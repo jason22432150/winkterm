@@ -26,7 +26,7 @@ Draft PR: https://github.com/jason22432150/winkterm/pull/1
 ## Not implemented / not ready for production
 
 - Existing saved SSH connection list and encrypted credentials vault (Alpha UI accepts transient PEM private keys only).
-- Full SFTP upload/download and VNC frontend/backend implementations.
+- Production-hardened chunked SFTP and VNC frontend/backend implementations.
 - AI inference, Agent tools, Codex, encrypted secrets vault and session RBAC.
 - Multi-user isolation, PTY output sequence/replay consistency under load,
   secure reverse-proxy session authentication and complete E2E/browser testing.
@@ -159,3 +159,72 @@ Both passwords and PEM private keys are transient and are not stored in SQLite. 
 ```
 
 An interrupted upload can leave a **partial file**; the backend attempts best-effort deletion on write/flush errors. These Alpha APIs do not yet implement atomic rename, transactions, resumable transfers, concurrent user ACLs or full host-side path-race prevention. Do not use them for critical production data. HTTPS/WSS is required outside loopback. The `DefaultBodyLimit` is 2 MiB per HTTP request; large files must use a later chunked, authenticated streaming design.
+
+## Experimental 32 MiB chunked SFTP transport
+
+The existing small-file upload/download endpoints remain available with
+their 1 MiB limit. The opt-in Rust Alpha UI also supports chunked transfers
+with a **32 MiB** file cap, **256 KiB** chunks, a maximum of **four active
+uploads**, and a **30-minute** transfer lifetime.
+
+Each mutating HTTP request needs `X-Access-Key` **and** transient SSH
+credentials. The registry stores only host/port, SSH username, target file
+path, upload UUID, expected size, final SHA-256 and acknowledged offset.
+It does not store SSH passwords, private keys or passphrases.
+
+### Chunked upload API
+
+- `POST /api/ssh/sftp/chunk/start`: supply host/port, username, auth type,
+  password **or** PEM private key, target `path`, `total_bytes` and the
+  full-file lowercase hex `sha256`. Response:
+  `{"upload":{"upload_id":"...","offset":0,"chunk_bytes":262144,...}}`.
+  The server creates a random `.winkterm-upload-<UUID>.part` file with
+  exclusive creation in the destination directory, not the final path.
+- `POST /api/ssh/sftp/chunk/write`: supply connection identity and credentials,
+  `upload_id`, the last acknowledged `offset`, `data_base64` and the
+  chunk `sha256`. Chunk hashes are validated before opening SSH.
+  Identical replay of an already accepted complete chunk is idempotent.
+- `POST /api/ssh/sftp/chunk/status`: supply host/port, username and
+  `upload_id`; returns last confirmed offset from in-memory state.
+- `POST /api/ssh/sftp/chunk/finish`: supply connection identity, credentials
+  and `upload_id`. The server rereads the staged file, verifies whole-file
+  SHA-256 and promotes it with an explicit `RenameFlags::empty()`.
+  **Do not pass None to libssh2 rename**: its default includes OVERWRITE.
+- `POST /api/ssh/sftp/chunk/abort`: supply the same identity and credentials.
+  Deletes the staging file after revalidating SSH host trust. Works on an
+  expired but still registered upload so that temporary files can be cleaned.
+
+**Resume scope:** retry after an HTTP/SSH interruption works while the same
+backend process is alive and the client retains its upload ID. Restarting
+the process or losing that ID cannot yet recover the transfer; a hidden
+`.winkterm-upload-*.part` file may be orphaned on the remote machine.
+The user may need to clean it using an independently authenticated SSH
+session. Rename atomicity and no-overwrite behavior depend on the remote
+SFTP server; these APIs **do not yet provide universal atomic guarantees**.
+
+### Chunked download API
+
+`POST /api/ssh/sftp/download/range` takes the normal SFTP connection
+parameters, a home-relative `path`, `offset` and optional
+`expected_total` / `expected_modified` from a prior response.
+It returns `{"range":{"offset","length","total_bytes","modified",
+"data_base64","sha256","relative_path"}}`. Each reply contains at most
+256 KiB and requires a regular file under the authenticated remote home
+whose total size is no more than 32 MiB. The React Alpha UI checks each
+chunk SHA-256 and metadata before saving the reconstructed file.
+
+Remote file timestamps may have limited precision: per-chunk hashes and
+size/mtime checks do **not** guarantee a consistent snapshot if another
+process rewrites the file during transfer. A snapshot-consistent full-file
+digest protocol remains future work.
+
+### Remaining production blockers
+
+- Durable restart-safe resume, automated cleanup of abandoned staging
+  files, global per-user quotas and identity-bound session ACLs.
+- Server-independent atomic no-clobber promotion and race-resistant remote
+  filesystem checks.
+- Hardened desktop/OS credential store instead of browser-managed PEM
+  private keys (JavaScript cannot guarantee immediate secret zeroization).
+- Large-file streaming beyond 32 MiB, load tests, browser E2E,
+  Windows/macOS/Android acceptance tests, and signed releases.

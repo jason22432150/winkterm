@@ -90,3 +90,17 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Path canonicalization within SFTP home plus traversal/symlink escape tests and OpenSSH roundtrip fixture.
 - [ ] Atomic/resumable uploads with chunking, server-enforced quotas, race-resistant path authorization and per-user ACL.
 - [ ] Browser E2E test for upload/download UI and larger cross-platform performance tests.
+
+## M1.5 — Chunked SFTP prototype
+
+- [x] 32 MiB file size and 256 KiB per-request chunks with bounded memory.
+- [x] Staged remote temporary upload with session-scoped UUID and offset.
+- [x] Per-chunk and whole-file SHA-256, duplicate-chunk idempotency.
+- [x] Explicit no-OVERWRITE rename flag on SFTP finalization.
+- [x] Authenticated cancellation, including expired-stage cleanup.
+- [x] 256 KiB ranged downloads with size/mtime and SHA-256 checks.
+- [x] Feature-gated React upload progress/resume/abort and ranged downloads.
+- [ ] Durable resume across Rust process restarts and lost browser sessions.
+- [ ] Multi-user ACLs, cryptographic snapshot consistency, universal
+      atomic no-clobber and remote path-race hardening.
+- [ ] Streaming 100 MiB+ tests and real browser E2E coverage.
