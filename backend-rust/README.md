@@ -147,3 +147,15 @@ CI now tests in-memory RSA private-key authentication against its disposable loo
 Only home-relative directory paths are accepted. Absolute paths, `..`, control characters and symlinks resolving outside the authenticated user's canonical SFTP home are refused. Responses contain up to **200 directory entries**, plus a `truncated` flag. There is no upload, download, overwrite or deletion operation in this Alpha. The experimental React SSH form can show folder names and sizes.
 
 Both passwords and PEM private keys are transient and are not stored in SQLite. A browser cannot guarantee immediate zeroization of secrets held in JavaScript memory, so avoid sensitive long-term keys until a native credential vault is available. OpenSSH CI uses disposable test credentials to validate private-key authentication, directory browsing and symlink escapes.
+
+## SFTP download / exclusive upload (experimental)
+
+`POST /api/ssh/sftp/download` accepts the same credentials and `path` fields as the read-only list route; it returns `{ "file": { "relative_path", "size", "sha256", "data_base64" } }`. Files are capped at **1 MiB**, including when the SSH server lies about their length. The Alpha browser validates the returned SHA-256 before offering a download.
+
+`POST /api/ssh/sftp/upload` accepts the same fields plus `data_base64` and the lowercase hex `sha256` digest of the raw file. The server validates content and checksum **before SSH access**, allows only a path within the authenticated account's canonical home, and uses SFTP `EXCLUSIVE` creation with `0600` mode. Existing files are never intentionally truncated or overwritten. Example:
+
+```json
+{"host":"server.example","port":22,"username":"alice","auth_type":"password","password":"TEMP_PASSWORD","path":"notes.txt","data_base64":"aGVsbG8=","sha256":"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}
+```
+
+An interrupted upload can leave a **partial file**; the backend attempts best-effort deletion on write/flush errors. These Alpha APIs do not yet implement atomic rename, transactions, resumable transfers, concurrent user ACLs or full host-side path-race prevention. Do not use them for critical production data. HTTPS/WSS is required outside loopback. The `DefaultBodyLimit` is 2 MiB per HTTP request; large files must use a later chunked, authenticated streaming design.

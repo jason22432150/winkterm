@@ -82,3 +82,11 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Add disposable OpenSSH key-auth and SFTP path-traversal integration fixtures (CI outcome must be confirmed on latest commit).
 - [ ] Complete secure SFTP upload/download with size controls, checksums and atomic updates.
 - [ ] Replace browser-managed secrets with OS keychain / server-side encrypted vault and add per-user ACLs.
+
+## SFTP transfer Alpha (current milestone)
+
+- [x] 1 MiB bounded Base64 SFTP download with SHA-256 digest and browser integrity verification.
+- [x] Exclusive-create upload with server-side checksum validation, 0600 mode and no intentional overwrite.
+- [x] Path canonicalization within SFTP home plus traversal/symlink escape tests and OpenSSH roundtrip fixture.
+- [ ] Atomic/resumable uploads with chunking, server-enforced quotas, race-resistant path authorization and per-user ACL.
+- [ ] Browser E2E test for upload/download UI and larger cross-platform performance tests.

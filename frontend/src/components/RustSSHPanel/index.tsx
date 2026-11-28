@@ -16,6 +16,13 @@ interface SftpListing {
   entries: Array<{ name: string; is_dir: boolean; size?: number | null }>;
   truncated: boolean;
 }
+interface TransferResult {
+  relative_path: string;
+  size: number;
+  sha256: string;
+  created?: boolean;
+  data_base64?: string;
+}
 interface Props {
   onConnect: (conn: { id: string; sessionId: string; title: string; host: string }) => void;
 }
@@ -47,6 +54,9 @@ export default function RustSSHPanel({ onConnect }: Props) {
   const [message, setMessage] = useState("");
   const [remotePath, setRemotePath] = useState(".");
   const [listing, setListing] = useState<SftpListing | null>(null);
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [uploadPath, setUploadPath] = useState("");
+  const [filePickerKey, setFilePickerKey] = useState(0);
 
   const invalidateKey = () => {
     setObserved(null);
@@ -172,6 +182,113 @@ export default function RustSSHPanel({ onConnect }: Props) {
     }
   };
 
+  const readyForTransfer = () =>
+    observed?.trust === "trusted" && username.trim().length > 0 &&
+    (authType === "password" ? password.length > 0 : privateKey.length > 0);
+
+  const transferAuth = () => {
+    if (!observed) throw new Error("SSH host has not been verified");
+    return {
+      host: observed.host,
+      port: observed.port,
+      username,
+      auth_type: authType,
+      ...(authType === "password"
+        ? { password }
+        : { private_key: privateKey, passphrase: passphrase || undefined }),
+    };
+  };
+
+  const digestHex = async (value: ArrayBuffer) => {
+    const hash = await crypto.subtle.digest("SHA-256", value);
+    return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("");
+  };
+
+  const encodeBase64 = (bytes: Uint8Array): string => {
+    let content = "";
+    for (let offset = 0; offset < bytes.length; offset += 8192) {
+      content += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
+    }
+    return btoa(content);
+  };
+
+  const downloadFile = async (path: string) => {
+    if (!readyForTransfer()) {
+      setMessage("下載前請先提供有效的 SSH 認證憑證。");
+      return;
+    }
+    setBusy(true);
+    setMessage("");
+    try {
+      requireSafeTransport();
+      const response = await axios.post<{ file: TransferResult }>("/api/ssh/sftp/download", {
+        ...transferAuth(), path,
+      });
+      const file = response.data.file;
+      if (!file.data_base64 || file.size > 1024 * 1024) {
+        throw new Error("Invalid download metadata");
+      }
+      const binary = atob(file.data_base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let index = 0; index < binary.length; index += 1) {
+        bytes[index] = binary.charCodeAt(index);
+      }
+      if (bytes.length !== file.size || await digestHex(bytes.buffer) !== file.sha256) {
+        throw new Error("SFTP download SHA256 verification failed");
+      }
+      const blob = new Blob([bytes.buffer], { type: "application/octet-stream" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = path.split("/").pop() || "download.bin";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 15000);
+      setMessage("下載完成，SHA-256 校驗通過。");
+    } catch {
+      setMessage("檔案下載失敗或 SHA-256 校驗不一致。");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const uploadSelected = async () => {
+    if (!readyForTransfer() || !uploadFile || !uploadPath.trim()) {
+      setMessage("請先選擇 1 MiB 內的檔案、上傳位置及有效的 SSH 憑證。");
+      return;
+    }
+    if (uploadFile.size === 0 || uploadFile.size > 1024 * 1024) {
+      setMessage("Alpha 僅允許大於 0 且不超過 1 MiB 的檔案。");
+      return;
+    }
+    setBusy(true);
+    setMessage("");
+    try {
+      requireSafeTransport();
+      const data = await uploadFile.arrayBuffer();
+      const sha256 = await digestHex(data);
+      const response = await axios.post<{ file: TransferResult }>("/api/ssh/sftp/upload", {
+        ...transferAuth(),
+        path: uploadPath,
+        data_base64: encodeBase64(new Uint8Array(data)),
+        sha256,
+      });
+      if (response.data.file.sha256 !== sha256 ||
+          response.data.file.size !== uploadFile.size ||
+          !response.data.file.created) {
+        throw new Error("Upload acknowledgement failed integrity checks");
+      }
+      setUploadFile(null);
+      setFilePickerKey(value => value + 1);
+      setMessage("上傳完成。伺服器不會覆蓋同名檔案，請重新讀取目錄確認。");
+    } catch {
+      setMessage("上傳失敗。同名檔案、錯誤路徑或大小超過限制都會被拒絕。");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const clearSecrets = () => {
     setPassword("");
     setPrivateKey("");
@@ -290,7 +407,7 @@ export default function RustSSHPanel({ onConnect }: Props) {
                 onClick={() => void connect()}>建立 Rust SSH 終端機</button>
               <div style={{ display: "grid", gap: 8 }}>
                 <h4>SFTP 目錄瀏覽（唯讀）</h4>
-                <p>僅允許家目錄內的相對路徑；不支援下載、刪除或上傳。</p>
+                <p>僅允許家目錄內的相對路徑。支援單檔最多 1 MiB 的下載與不覆蓋上傳；不支援刪除。</p>
                 <label>
                   相對路徑（. 表示家目錄）
                   <input value={remotePath} disabled={busy}
@@ -309,11 +426,40 @@ export default function RustSSHPanel({ onConnect }: Props) {
                         <li key={entry.name}>
                           {entry.is_dir ? "📁" : "📄"} {entry.name}
                           {typeof entry.size === "number" ? " (" + entry.size + " bytes)" : ""}
+                          {!entry.is_dir && (
+                            <button disabled={busy || !readyForTransfer()}
+                              onClick={() => void downloadFile(
+                                listing.relative_path === "."
+                                  ? entry.name
+                                  : listing.relative_path + "/" + entry.name
+                              )}>下載（最多 1 MiB）</button>
+                          )}
                         </li>
                       ))}
                     </ul>
                   </div>
                 )}
+                <div style={{ display: "grid", gap: 8 }}>
+                  <h4>SFTP 安全上傳（不覆蓋）</h4>
+                  <label>
+                    選擇檔案（單檔最多 1 MiB）
+                    <input key={filePickerKey} type="file" disabled={busy}
+                      onChange={(event) => {
+                        const file = event.target.files?.[0] || null;
+                        setUploadFile(file);
+                        setUploadPath(file?.name || "");
+                      }} />
+                  </label>
+                  <label>
+                    遠端相對檔名（同名檔案會拒絕）
+                    <input value={uploadPath} disabled={busy}
+                      onChange={(event) => setUploadPath(event.target.value)}
+                      placeholder="notes.txt" />
+                  </label>
+                  <button disabled={busy || !readyForTransfer() || !uploadFile ||
+                    uploadFile.size === 0 || uploadFile.size > 1024 * 1024}
+                    onClick={() => void uploadSelected()}>上傳新檔案</button>
+                </div>
               </div>
             </>
           )}
