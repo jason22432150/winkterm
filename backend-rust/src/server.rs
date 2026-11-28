@@ -535,8 +535,59 @@ async fn start_ssh_session(
     }
 }
 
+/// SFTP credential selection is consistent across listing, one-shot file
+/// operations and all resumable chunk actions. A saved UUID is a reference,
+/// never proof of ownership; decrypt only for the authenticated web user and
+/// exact SSH host/port/username. Inline secrets remain transient.
+fn resolve_sftp_credential(
+    state: &AppState, caller: &Principal, target: &SshTarget, username: &str,
+    credential_id: Option<String>, auth_type: Option<String>,
+    password: Option<String>, private_key: Option<String>, passphrase: Option<String>,
+) -> Result<SshCredential, Response> {
+    let password = password.map(Zeroizing::new);
+    let private_key = private_key.map(Zeroizing::new);
+    let passphrase = passphrase.map(Zeroizing::new);
+    let credential = if let Some(saved_id) = credential_id {
+        if auth_type.is_some() || password.is_some()
+            || private_key.is_some() || passphrase.is_some()
+        {
+            return Err((StatusCode::BAD_REQUEST, Json(json!({
+                "detail":"Cannot combine saved credential ID with inline SSH secrets"
+            }))).into_response());
+        }
+        if state.config.rbac_accounts.is_none() || !state.store.vault_enabled() {
+            return Err(forbidden("Encrypted SSH vault is disabled"));
+        }
+        match state.store.load_ssh_credential(
+            &caller.id, &saved_id, target, username,
+        ) {
+            Ok(Some(secret)) => secret,
+            Ok(None) => return Err(StatusCode::NOT_FOUND.into_response()),
+            Err(_) => return Err((StatusCode::BAD_REQUEST, Json(json!({
+                "detail":"Saved SSH credential could not be decrypted"
+            }))).into_response()),
+        }
+    } else {
+        match (auth_type.as_deref().unwrap_or("password"), password, private_key, passphrase) {
+            ("password", Some(password), None, None) => SshCredential::Password(password),
+            ("key", None, Some(pem), passphrase) => SshCredential::PrivateKey { pem, passphrase },
+            _ => return Err((StatusCode::BAD_REQUEST, Json(json!({
+                "detail":"Invalid SSH credentials"
+            }))).into_response()),
+        }
+    };
+    if credential.validate().is_err() {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({
+            "detail":"Invalid SSH credentials"
+        }))).into_response());
+    }
+    Ok(credential)
+}
+
 #[derive(Deserialize)]
 struct SftpListRequest {
+    #[serde(default)]
+    credential_id: Option<String>,
     host: String,
     #[serde(default = "default_ssh_port_for_api")]
     port: u16,
@@ -559,13 +610,10 @@ async fn list_sftp_directory(
     headers: HeaderMap,
     Json(request): Json<SftpListRequest>,
 ) -> Response {
-    let (_, lease) = match require_transfer_lease(&headers, &state) {
+    let (caller, lease) = match require_transfer_lease(&headers, &state) {
         Ok(authorized) => authorized,
         Err(response) => return response,
     };
-    let password = request.password.map(Zeroizing::new);
-    let private_key = request.private_key.map(Zeroizing::new);
-    let passphrase = request.passphrase.map(Zeroizing::new);
     let target = SshTarget { host: request.host, port: request.port };
     let path = request.path.unwrap_or_else(|| ".".to_owned());
     if target.validate().is_err() || sftp::validate_relative_path(&path).is_err()
@@ -574,16 +622,13 @@ async fn list_sftp_directory(
     {
         return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SFTP request"}))).into_response();
     }
-    let credential = match (
-        request.auth_type.as_deref().unwrap_or("password"), password, private_key, passphrase,
+    let credential = match resolve_sftp_credential(
+        &state, &caller, &target, &request.username,
+        request.credential_id, request.auth_type, request.password,
+        request.private_key, request.passphrase,
     ) {
-        ("password", Some(p), None, None) => SshCredential::Password(p),
-        ("key", None, Some(pem), passphrase) => SshCredential::PrivateKey { pem, passphrase },
-        _ => return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SFTP credentials"}))).into_response(),
+        Ok(secret) => secret, Err(response) => return response,
     };
-    if credential.validate().is_err() {
-        return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SFTP credentials"}))).into_response();
-    }
     let store = state.store.clone();
     let work_lease = lease.clone();
     let result = tokio::task::spawn_blocking(move || {
@@ -605,6 +650,8 @@ async fn list_sftp_directory(
 
 #[derive(Deserialize)]
 struct SftpFileRequest {
+    #[serde(default)]
+    credential_id: Option<String>,
     host: String,
     #[serde(default = "default_ssh_port_for_api")]
     port: u16,
@@ -640,7 +687,7 @@ async fn download_sftp_range(
     headers: HeaderMap,
     Json(request): Json<SftpFileRequest>,
 ) -> Response {
-    let (_, lease) = match require_transfer_lease(&headers, &state) {
+    let (caller, lease) = match require_transfer_lease(&headers, &state) {
         Ok(authorized) => authorized,
         Err(response) => return response,
     };
@@ -658,17 +705,13 @@ async fn download_sftp_range(
     if offset >= 32 * 1024 * 1024 || request.expected_total.is_some_and(|n| n > 32 * 1024 * 1024) {
         return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Ranged SFTP file exceeds limit"}))).into_response();
     }
-    let password = request.password.map(Zeroizing::new);
-    let pem = request.private_key.map(Zeroizing::new);
-    let passphrase = request.passphrase.map(Zeroizing::new);
-    let credential = match (request.auth_type.as_deref().unwrap_or("password"), password, pem, passphrase) {
-        ("password", Some(password), None, None) => SshCredential::Password(password),
-        ("key", None, Some(pem), passphrase) => SshCredential::PrivateKey { pem, passphrase },
-        _ => return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SFTP credentials"}))).into_response(),
+    let credential = match resolve_sftp_credential(
+        &state, &caller, &target, &request.username,
+        request.credential_id, request.auth_type, request.password,
+        request.private_key, request.passphrase,
+    ) {
+        Ok(secret) => secret, Err(response) => return response,
     };
-    if credential.validate().is_err() {
-        return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SFTP credentials"}))).into_response();
-    }
     let store = state.store.clone();
     let work_lease = lease.clone();
     let result = tokio::task::spawn_blocking(move || sftp::download_range_checked(
@@ -708,7 +751,7 @@ async fn transfer_sftp_file(
     request: SftpFileRequest,
     action: FileAction,
 ) -> Response {
-    let (_, lease) = match require_transfer_lease(&headers, &state) {
+    let (caller, lease) = match require_transfer_lease(&headers, &state) {
         Ok(authorized) => authorized,
         Err(response) => return response,
     };
@@ -739,19 +782,13 @@ async fn transfer_sftp_file(
             None
         }
     };
-    let password = request.password.map(Zeroizing::new);
-    let private_key = request.private_key.map(Zeroizing::new);
-    let passphrase = request.passphrase.map(Zeroizing::new);
-    let credential = match (
-        request.auth_type.as_deref().unwrap_or("password"), password, private_key, passphrase,
+    let credential = match resolve_sftp_credential(
+        &state, &caller, &target, &request.username,
+        request.credential_id, request.auth_type, request.password,
+        request.private_key, request.passphrase,
     ) {
-        ("password", Some(value), None, None) => SshCredential::Password(value),
-        ("key", None, Some(pem), passphrase) => SshCredential::PrivateKey { pem, passphrase },
-        _ => return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SFTP credentials"}))).into_response(),
+        Ok(secret) => secret, Err(response) => return response,
     };
-    if credential.validate().is_err() {
-        return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SFTP credentials"}))).into_response();
-    }
     let store = state.store.clone();
     let work_lease = lease.clone();
     let result = tokio::task::spawn_blocking(move || match upload {
@@ -778,6 +815,8 @@ async fn transfer_sftp_file(
 /// authenticated SSH operation and never retained by UploadRegistry.
 #[derive(Deserialize)]
 struct ChunkUploadRequest {
+    #[serde(default)]
+    credential_id: Option<String>,
     host: String,
     #[serde(default = "default_ssh_port_for_api")]
     port: u16,
@@ -853,20 +892,12 @@ async fn chunk_upload(
     let total_bytes = body.total_bytes;
     let sha256 = body.sha256;
     let data_base64 = body.data_base64;
-    // Securely wrap both credential variants on all return paths.
-    let password = body.password.map(Zeroizing::new);
-    let key = body.private_key.map(Zeroizing::new);
-    let passphrase = body.passphrase.map(Zeroizing::new);
-    let credential = {
-        let value = match (body.auth_type.as_deref().unwrap_or("password"), password, key, passphrase) {
-            ("password", Some(password), None, None) => SshCredential::Password(password),
-            ("key", None, Some(pem), passphrase) => SshCredential::PrivateKey { pem, passphrase },
-            _ => return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SSH credentials"}))).into_response(),
-        };
-        if value.validate().is_err() {
-            return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SSH credentials"}))).into_response();
-        }
-        Some(value)
+    let credential = match resolve_sftp_credential(
+        &state, &caller, &target, &username,
+        body.credential_id, body.auth_type, body.password,
+        body.private_key, body.passphrase,
+    ) {
+        Ok(secret) => Some(secret), Err(response) => return response,
     };
 
     // Reject size, chunk checksum and offsets *before* connecting to SSH.
