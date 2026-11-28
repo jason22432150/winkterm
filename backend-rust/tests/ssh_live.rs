@@ -236,6 +236,65 @@ async fn verified_openssh_shell_and_sftp_work() {
             password(), &chunk_store,
         ).unwrap());
 
+        // Restart the Rust registry against the exact same SQLite database.
+        // Checkpoints contain only transfer metadata; SSH credentials are
+        // provided again for every post-restart network operation.
+        let dbfile = std::env::temp_dir().join(
+            format!("winkterm-sftp-restart-{}.sqlite3", uuid::Uuid::new_v4())
+        );
+        let db_before = std::sync::Arc::new(Store::open(&dbfile).unwrap());
+        let durable = UploadRegistry::persistent(db_before.clone()).unwrap();
+        let durable_name = format!("durable-upload-{}.bin", uuid::Uuid::new_v4());
+        let durable_payload: Vec<u8> = (0..(MAX_CHUNK_BYTES + 1234))
+            .map(|i| (i % 193) as u8).collect();
+        let full_digest = format!("{:x}", Sha256::digest(&durable_payload));
+        let started = durable.start(
+            chunk_target.clone(), "winktermtest".into(), password(),
+            durable_name.clone(), durable_payload.len() as u64,
+            full_digest.clone(), &chunk_store,
+        ).unwrap();
+        let first_chunk = &durable_payload[..MAX_CHUNK_BYTES];
+        let first_digest = format!("{:x}", Sha256::digest(first_chunk));
+        durable.write(
+            &started.upload_id, chunk_target.clone(), "winktermtest".into(),
+            password(), 0, &STANDARD.encode(first_chunk), &first_digest,
+            &chunk_store,
+        ).unwrap();
+        assert_eq!(db_before.list_upload_checkpoints().unwrap().len(), 1);
+        assert_eq!(db_before.list_upload_checkpoints().unwrap()[0].offset, MAX_CHUNK_BYTES as u64);
+        drop(durable);
+        drop(db_before);
+
+        let db_after = std::sync::Arc::new(Store::open(&dbfile).unwrap());
+        let resumed = UploadRegistry::persistent(db_after.clone()).unwrap();
+        assert_eq!(resumed.status(
+            &started.upload_id, &chunk_target, "winktermtest",
+        ).unwrap().offset, MAX_CHUNK_BYTES as u64);
+        let tail = &durable_payload[MAX_CHUNK_BYTES..];
+        let tail_digest = format!("{:x}", Sha256::digest(tail));
+        resumed.write(
+            &started.upload_id, chunk_target.clone(), "winktermtest".into(),
+            password(), MAX_CHUNK_BYTES as u64, &STANDARD.encode(tail),
+            &tail_digest, &chunk_store,
+        ).unwrap();
+        resumed.finish(
+            &started.upload_id, chunk_target.clone(), "winktermtest".into(),
+            password(), &chunk_store,
+        ).unwrap();
+        assert!(db_after.list_upload_checkpoints().unwrap().is_empty());
+        let ssh = VerifiedSshSession::connect(chunk_target.clone(), &chunk_store).unwrap();
+        ssh.authenticate_password("winktermtest", "winkterm-ci-password").unwrap();
+        let remote = ssh.open_sftp().unwrap();
+        let mut verified = Vec::new();
+        remote.open(Path::new(&format!("/home/winktermtest/{durable_name}")))
+            .unwrap().read_to_end(&mut verified).unwrap();
+        assert_eq!(verified, durable_payload);
+        drop(resumed);
+        drop(db_after);
+        let _ = std::fs::remove_file(&dbfile);
+        let _ = std::fs::remove_file(dbfile.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(dbfile.with_extension("sqlite3-shm"));
+
         // An unfinished session can be explicitly aborted; temporary file
         // must disappear without ever exposing a final filename.
         let cancel_name = format!("cancel-upload-{}.bin", uuid::Uuid::new_v4());

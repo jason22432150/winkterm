@@ -19,11 +19,13 @@ async fn main() -> Result<()> {
         .init();
 
     let config = Config::from_env()?;
+    let store = Arc::new(Store::open(&config.database_path)?);
+    let upload_sessions = Arc::new(UploadRegistry::persistent(store.clone())?);
     let state = AppState {
-        store: Arc::new(Store::open(&config.database_path)?),
+        store,
         sessions: Arc::new(Sessions::default()),
         ssh_sessions: Arc::new(RemoteSessions::default()),
-        upload_sessions: Arc::new(UploadRegistry::default()),
+        upload_sessions,
         tickets: Arc::new(Tickets::default()),
         config: Arc::new(config.clone()),
     };

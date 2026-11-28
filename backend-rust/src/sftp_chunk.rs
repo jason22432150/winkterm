@@ -149,13 +149,6 @@ impl UploadRegistry {
         Ok(Self { uploads: Mutex::new(uploads), persistence: Some(store) })
     }
 
-    fn record(&self, upload: &Upload) -> Result<()> {
-        if let Some(store) = &self.persistence {
-            store.save_upload_checkpoint(&upload.checkpoint())?;
-        }
-        Ok(())
-    }
-
     fn advance(&self, id: &str, old: u64, new: u64) -> Result<()> {
         if let Some(store) = &self.persistence {
             store.advance_upload_checkpoint(id, old, new)?;
