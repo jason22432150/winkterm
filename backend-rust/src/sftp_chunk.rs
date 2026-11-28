@@ -6,7 +6,7 @@
 use crate::{
     sftp::{resolve_new_file_parent, validate_relative_path},
     ssh::{SshCredential, SshTarget, VerifiedSshSession},
-    storage::Store,
+    storage::{Store, UploadCheckpoint},
 };
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -18,7 +18,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -48,9 +48,25 @@ struct Upload {
     expected_sha256: String,
     offset: u64,
     started: Instant,
+    created_at_secs: u64,
 }
 
 impl Upload {
+    fn checkpoint(&self) -> UploadCheckpoint {
+        UploadCheckpoint {
+            id: self.id.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            username: self.username.clone(),
+            relative_path: self.relative_path.clone(),
+            remote_stage_name: self.remote_stage_name.clone(),
+            total_bytes: self.total_bytes,
+            expected_sha256: self.expected_sha256.clone(),
+            offset: self.offset,
+            created_at_secs: self.created_at_secs,
+        }
+    }
+
     fn status(&self) -> UploadStatus {
         UploadStatus {
             upload_id: self.id.clone(),
@@ -81,9 +97,82 @@ impl Upload {
 #[derive(Default)]
 pub struct UploadRegistry {
     uploads: Mutex<HashMap<String, Arc<Mutex<Upload>>>>,
+    persistence: Option<Arc<Store>>,
 }
 
 impl UploadRegistry {
+    /// Restore metadata after restart. Real SSH host trust and remote
+    /// staging bytes must still be freshly verified on subsequent requests.
+    /// No passwords, passphrases, private keys or live sockets are restored.
+    pub fn persistent(store: Arc<Store>) -> Result<Self> {
+        let checkpoints = store.list_upload_checkpoints()?;
+        if checkpoints.len() > MAX_ACTIVE_UPLOADS {
+            bail!("Persistent SFTP checkpoints exceed maximum active upload count");
+        }
+        let now_secs = unix_secs()?;
+        let mut uploads = HashMap::new();
+        for entry in checkpoints {
+            let target = SshTarget { host: entry.host.clone(), port: entry.port };
+            target.validate()?;
+            validate_relative_path(&entry.relative_path)?;
+            validate_hex_sha256(&entry.expected_sha256)?;
+            if Uuid::parse_str(&entry.id).is_err()
+                || entry.remote_stage_name != format!(".winkterm-upload-{}.part", entry.id)
+                || entry.host != target.canonical_host()
+                || entry.relative_path == "."
+                || entry.username.trim().is_empty() || entry.username.len() > 128
+                || entry.username.contains(&['\r', '\n', '\0'][..])
+                || !(1..=MAX_UPLOAD_BYTES).contains(&entry.total_bytes)
+                || entry.offset > entry.total_bytes
+                || entry.created_at_secs == 0 || entry.created_at_secs > now_secs + 60
+            {
+                bail!("Invalid persistent SFTP checkpoint; refusing untrusted recovery");
+            }
+            let age = now_secs.saturating_sub(entry.created_at_secs);
+            let started = Instant::now().checked_sub(Duration::from_secs(age))
+                .unwrap_or_else(|| Instant::now() - UPLOAD_LIFETIME);
+            let upload = Upload {
+                id: entry.id.clone(),
+                host: entry.host,
+                port: entry.port,
+                username: entry.username,
+                relative_path: entry.relative_path,
+                remote_stage_name: entry.remote_stage_name,
+                total_bytes: entry.total_bytes,
+                expected_sha256: entry.expected_sha256,
+                offset: entry.offset,
+                started,
+                created_at_secs: entry.created_at_secs,
+            };
+            uploads.insert(upload.id.clone(), Arc::new(Mutex::new(upload)));
+        }
+        Ok(Self { uploads: Mutex::new(uploads), persistence: Some(store) })
+    }
+
+    fn record(&self, upload: &Upload) -> Result<()> {
+        if let Some(store) = &self.persistence {
+            store.save_upload_checkpoint(&upload.checkpoint())?;
+        }
+        Ok(())
+    }
+
+    fn advance(&self, id: &str, old: u64, new: u64) -> Result<()> {
+        if let Some(store) = &self.persistence {
+            store.advance_upload_checkpoint(id, old, new)?;
+        }
+        Ok(())
+    }
+
+    fn remove_record(&self, id: &str) -> Result<()> {
+        if let Some(store) = &self.persistence {
+            store.remove_upload_checkpoint(id)?;
+        }
+        if let Ok(mut uploads) = self.uploads.lock() {
+            uploads.remove(id);
+        }
+        Ok(())
+    }
+
     fn reserve(
         &self, target: &SshTarget, username: &str, relative_path: &str,
         total_bytes: u64, expected_sha256: &str,
@@ -115,6 +204,7 @@ impl UploadRegistry {
             expected_sha256: expected_sha256.into(),
             offset: 0,
             started: Instant::now(),
+            created_at_secs: unix_secs()?,
         }));
         uploads.insert(id.clone(), upload.clone());
         Ok((id, upload))
@@ -163,6 +253,17 @@ impl UploadRegistry {
                 OpenType::File,
             ).context("Unable to create exclusive SFTP stage file")?;
             stage.flush()?;
+            drop(stage);
+            // Save only metadata after remote exclusive creation. If SQLite
+            // fails, best-effort remove the stage instead of acknowledging it.
+            let checkpoint = upload.lock()
+                .map_err(|_| anyhow!("Upload session poisoned"))?.checkpoint();
+            if let Some(store) = &self.persistence {
+                if let Err(err) = store.save_upload_checkpoint(&checkpoint) {
+                    let _ = sftp.unlink(&remote_stage);
+                    return Err(err);
+                }
+            }
             Ok(())
         })();
         if let Err(err) = result {
@@ -195,7 +296,24 @@ impl UploadRegistry {
         let stage_path = checked_remote_stage(&sftp, &upload)?;
         let stat = sftp.stat(&stage_path)?;
         if stat.size != Some(upload.offset) {
-            bail!("Remote stage length has diverged; abort the upload");
+            // Crash window: SSH bytes can be durably written before the
+            // SQLite offset transaction commits. Only accept a fully
+            // matching retry of the entire unacknowledged chunk; never
+            // silently adopt arbitrary remote data or partial writes.
+            if offset == upload.offset
+                && stat.size == Some(upload.offset + bytes.len() as u64)
+            {
+                let mut file = sftp.open(&stage_path)?;
+                file.seek(SeekFrom::Start(offset))?;
+                let mut remote = vec![0; bytes.len()];
+                file.read_exact(&mut remote)?;
+                if remote == bytes {
+                    self.advance(&upload.id, upload.offset, upload.offset + bytes.len() as u64)?;
+                    upload.offset += bytes.len() as u64;
+                    return Ok(upload.status());
+                }
+            }
+            bail!("Remote stage length diverged; abort or retry exactly the last chunk");
         }
         if offset < upload.offset {
             // Idempotent retry only when the previously accepted bytes match.
@@ -225,6 +343,7 @@ impl UploadRegistry {
         if verified != bytes || sftp.stat(&stage_path)?.size != Some(offset + bytes.len() as u64) {
             bail!("Chunk verification failed; staged file may need to be aborted");
         }
+        self.advance(&upload.id, upload.offset, upload.offset + bytes.len() as u64)?;
         upload.offset += bytes.len() as u64;
         Ok(upload.status())
     }
@@ -272,7 +391,7 @@ impl UploadRegistry {
         sftp.rename(&stage, &final_path, Some(RenameFlags::empty()))
             .context("Remote SFTP rename failed or destination exists")?;
         let status = upload.status();
-        self.remove(id);
+        self.remove_record(id)?;
         Ok(status)
     }
 
@@ -289,9 +408,14 @@ impl UploadRegistry {
         let sftp = ssh.open_sftp()?;
         let stage = checked_remote_stage(&sftp, &upload)?;
         sftp.unlink(&stage)?;
-        self.remove(id);
+        self.remove_record(id)?;
         Ok(true)
     }
+}
+
+fn unix_secs() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)
+        .context("System time is before the Unix epoch")?.as_secs())
 }
 
 fn connect(target: &SshTarget, username: &str, credential: &SshCredential, store: &Store) -> Result<VerifiedSshSession> {
