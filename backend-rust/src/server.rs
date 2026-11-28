@@ -16,7 +16,7 @@ use axum::{
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post, put},
-    Json, Router,
+    Json, Router, extract::DefaultBodyLimit,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -84,9 +84,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ssh/host-key/trust", post(trust_ssh_host))
         .route("/api/ssh/sessions", post(start_ssh_session))
         .route("/api/ssh/sftp/list", post(list_sftp_directory))
+        .route("/api/ssh/sftp/download", post(download_sftp_file))
+        .route("/api/ssh/sftp/upload", post(upload_sftp_file))
         .route("/api/ai/routes/{mode}", put(save_route))
         .route("/ws/terminal/{id}", get(terminal_ws))
         .with_state(state)
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(cors)
 }
 
@@ -293,6 +296,116 @@ async fn list_sftp_directory(
         Ok(Ok(listing)) => Json(json!({"directory":listing})).into_response(),
         Ok(Err(_)) => (StatusCode::BAD_GATEWAY, Json(json!({
             "detail":"SFTP request failed; check host trust, credentials and directory access"
+        }))).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+
+#[derive(Deserialize)]
+struct SftpFileRequest {
+    host: String,
+    #[serde(default = "default_ssh_port_for_api")]
+    port: u16,
+    username: String,
+    #[serde(default)]
+    auth_type: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    private_key: Option<String>,
+    #[serde(default)]
+    passphrase: Option<String>,
+    path: String,
+    #[serde(default)]
+    data_base64: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
+enum FileAction {
+    Download,
+    Upload,
+}
+
+async fn download_sftp_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<SftpFileRequest>,
+) -> Response {
+    transfer_sftp_file(state, headers, request, FileAction::Download).await
+}
+
+async fn upload_sftp_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<SftpFileRequest>,
+) -> Response {
+    transfer_sftp_file(state, headers, request, FileAction::Upload).await
+}
+
+async fn transfer_sftp_file(
+    state: AppState,
+    headers: HeaderMap,
+    request: SftpFileRequest,
+    action: FileAction,
+) -> Response {
+    if !authorized(&headers, None, &state.config) {
+        return unauthorized();
+    }
+    let target = SshTarget { host: request.host, port: request.port };
+    if target.validate().is_err() || sftp::validate_relative_path(&request.path).is_err()
+        || request.path == "." || request.username.trim().is_empty()
+        || request.username.len() > 128 || request.username.contains('\r')
+        || request.username.contains('\n')
+    {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SFTP file request"}))).into_response();
+    }
+
+    // Validate untrusted size, base64 and checksum before opening a socket.
+    let upload = match action {
+        FileAction::Upload => match (request.data_base64, request.sha256) {
+            (Some(data), Some(hash)) => {
+                if sftp::validate_upload_payload(&data, &hash).is_err() {
+                    return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SFTP file payload or SHA256"}))).into_response();
+                }
+                Some((data, hash))
+            }
+            _ => return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Upload data and SHA256 are required"}))).into_response(),
+        },
+        FileAction::Download => {
+            if request.data_base64.is_some() || request.sha256.is_some() {
+                return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Download cannot include upload data"}))).into_response();
+            }
+            None
+        }
+    };
+    let password = request.password.map(Zeroizing::new);
+    let private_key = request.private_key.map(Zeroizing::new);
+    let passphrase = request.passphrase.map(Zeroizing::new);
+    let credential = match (
+        request.auth_type.as_deref().unwrap_or("password"), password, private_key, passphrase,
+    ) {
+        ("password", Some(value), None, None) => SshCredential::Password(value),
+        ("key", None, Some(pem), passphrase) => SshCredential::PrivateKey { pem, passphrase },
+        _ => return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SFTP credentials"}))).into_response(),
+    };
+    if credential.validate().is_err() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SFTP credentials"}))).into_response();
+    }
+    let store = state.store.clone();
+    let result = tokio::task::spawn_blocking(move || match upload {
+        Some((data, hash)) => sftp::upload_file(
+            target, request.username, credential, request.path, data, hash, &store
+        ).map(|file| json!({"file":file})),
+        None => sftp::download_file(
+            target, request.username, credential, request.path, &store
+        ).map(|file| json!({"file":file})),
+    }).await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(_)) => (StatusCode::BAD_GATEWAY, Json(json!({
+            "detail":"SFTP transfer denied or failed; check host trust, path and file size"
         }))).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }

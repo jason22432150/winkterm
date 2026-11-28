@@ -1,16 +1,19 @@
-//! Read-only, bounded SFTP directory listing beneath the authenticated
-//! remote account's canonical home directory. No server-side file paths,
-//! uploads, downloads, or credential persistence in this Alpha.
+//! Bounded SFTP operations beneath the authenticated remote account's
+//! canonical home. No server filesystem paths or credential persistence.
+//! File transfer is experimental and limited to 1 MiB per request.
 use crate::{
     ssh::{SshCredential, SshTarget, VerifiedSshSession},
     storage::Store,
 };
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Serialize;
-use ssh2::ErrorCode;
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use ssh2::{ErrorCode, OpenFlags, OpenType};
+use std::{io::{Read, Write}, path::{Path, PathBuf}};
 
 const MAX_ENTRIES: usize = 200;
+pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 
 #[derive(Serialize)]
 pub struct RemoteEntry {
@@ -111,6 +114,192 @@ mod tests {
         }
         for path in [".", "folder", "folder/child", ".ssh"] {
             assert!(validate_relative_path(path).is_ok(), "{path}");
+        }
+    }
+}
+
+
+/// Bounded file transfer responses must not echo credentials.
+#[derive(Serialize)]
+pub struct FileDownload {
+    pub relative_path: String,
+    pub size: usize,
+    pub sha256: String,
+    pub data_base64: String,
+}
+
+#[derive(Serialize)]
+pub struct FileUpload {
+    pub relative_path: String,
+    pub size: usize,
+    pub sha256: String,
+    pub created: bool,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Decode and verify the content *before* contacting a remote SSH host.
+pub fn validate_upload_payload(encoded: &str, expected_sha256: &str) -> Result<Vec<u8>> {
+    if encoded.is_empty() || encoded.len() > (MAX_FILE_BYTES + 2) / 3 * 4 {
+        bail!("SFTP upload exceeds file limit");
+    }
+    if expected_sha256.len() != 64
+        || !expected_sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        bail!("Invalid upload checksum");
+    }
+    let bytes = STANDARD.decode(encoded).context("Invalid base64 data")?;
+    if bytes.is_empty() || bytes.len() > MAX_FILE_BYTES {
+        bail!("SFTP upload exceeds file limit");
+    }
+    if sha256_hex(&bytes) != expected_sha256 {
+        bail!("SFTP upload checksum mismatch");
+    }
+    Ok(bytes)
+}
+
+/// Resolve an existing remote file inside the authenticated SFTP home.
+/// Path normalization is performed by the *server* before opening.
+fn resolve_existing_file(sftp: &ssh2::Sftp, relative_path: &str) -> Result<PathBuf> {
+    validate_relative_path(relative_path)?;
+    if relative_path == "." {
+        bail!("A file path is required");
+    }
+    let home = sftp.realpath(Path::new("."))?;
+    if !home.is_absolute() {
+        bail!("SFTP home is not absolute");
+    }
+    let canonical = sftp.realpath(&home.join(relative_path))?;
+    if !canonical.starts_with(&home) {
+        bail!("Remote path escapes SFTP home");
+    }
+    if !sftp.stat(&canonical)?.is_file() {
+        bail!("Remote SFTP item is not a regular file");
+    }
+    Ok(canonical)
+}
+
+fn resolve_new_file_parent(sftp: &ssh2::Sftp, relative_path: &str) -> Result<PathBuf> {
+    validate_relative_path(relative_path)?;
+    if relative_path == "." {
+        bail!("A file path is required");
+    }
+    let (parent, filename) = relative_path.rsplit_once('/')
+        .map_or((".", relative_path), |(dir, file)| (dir, file));
+    if filename.is_empty() || filename == "." || filename == ".." {
+        bail!("Invalid remote file name");
+    }
+    let home = sftp.realpath(Path::new("."))?;
+    let canonical_parent = sftp.realpath(&home.join(parent))?;
+    if !home.is_absolute() || !canonical_parent.starts_with(&home)
+        || !sftp.stat(&canonical_parent)?.is_dir()
+    {
+        bail!("Remote destination is outside SFTP home");
+    }
+    Ok(canonical_parent.join(filename))
+}
+
+pub fn download_file(
+    target: SshTarget,
+    username: String,
+    credential: SshCredential,
+    relative_path: String,
+    store: &Store,
+) -> Result<FileDownload> {
+    validate_relative_path(&relative_path)?;
+    credential.validate()?;
+    let ssh = VerifiedSshSession::connect(target, store)?;
+    ssh.authenticate(&username, &credential)?;
+    drop(credential);
+    let sftp = ssh.open_sftp()?;
+    let remote = resolve_existing_file(&sftp, &relative_path)?;
+    let stat = sftp.stat(&remote)?;
+    if stat.size.is_some_and(|size| size > MAX_FILE_BYTES as u64) {
+        bail!("Remote SFTP file exceeds download limit");
+    }
+    let mut source = sftp.open(&remote)?;
+    // Bounded even if remote metadata is missing or malicious.
+    let mut bytes = Vec::new();
+    source.take((MAX_FILE_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_FILE_BYTES {
+        bail!("Remote SFTP file exceeds download limit");
+    }
+    Ok(FileDownload {
+        relative_path,
+        size: bytes.len(),
+        sha256: sha256_hex(&bytes),
+        data_base64: STANDARD.encode(&bytes),
+    })
+}
+
+pub fn upload_file(
+    target: SshTarget,
+    username: String,
+    credential: SshCredential,
+    relative_path: String,
+    encoded: String,
+    expected_sha256: String,
+    store: &Store,
+) -> Result<FileUpload> {
+    validate_relative_path(&relative_path)?;
+    if relative_path == "." {
+        bail!("A destination filename is required");
+    }
+    let bytes = validate_upload_payload(&encoded, &expected_sha256)?;
+    credential.validate()?;
+    let ssh = VerifiedSshSession::connect(target, store)?;
+    ssh.authenticate(&username, &credential)?;
+    drop(credential);
+    let sftp = ssh.open_sftp()?;
+    let remote = resolve_new_file_parent(&sftp, &relative_path)?;
+    // Explicit exclusive create, *never* TRUNCATE/OVERWRITE.
+    // An interrupted upload may leave a partial file, which is removed
+    // best-effort only when our exclusive create succeeded.
+    let mut output = sftp.open_mode(
+        &remote,
+        OpenFlags::WRITE | OpenFlags::EXCLUSIVE,
+        0o600,
+        OpenType::File,
+    ).context("Remote file already exists or cannot be created")?;
+    let result = output.write_all(&bytes).and_then(|()| output.flush());
+    drop(output);
+    if let Err(err) = result {
+        let _ = sftp.unlink(&remote);
+        return Err(err.into());
+    }
+    Ok(FileUpload {
+        relative_path,
+        size: bytes.len(),
+        sha256: expected_sha256,
+        created: true,
+    })
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_over_limit_and_checksum_mismatch() {
+        let valid = b"hello";
+        let base64 = STANDARD.encode(valid);
+        assert!(validate_upload_payload(&base64, &sha256_hex(valid)).is_ok());
+        assert!(validate_upload_payload(&base64, &"0".repeat(64)).is_err());
+        assert!(validate_upload_payload(&"A".repeat((MAX_FILE_BYTES + 2) / 3 * 4 + 4), &"0".repeat(64)).is_err());
+        assert!(validate_upload_payload("###", &"0".repeat(64)).is_err());
+        assert!(validate_upload_payload("", &"0".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn file_paths_must_not_be_directories_or_escape_home() {
+        for candidate in [".", "../secret", "sub/../../secret", "/etc/passwd", "x\\y"] {
+            if candidate == "." {
+                assert!(validate_relative_path(candidate).is_ok());
+            } else {
+                assert!(validate_relative_path(candidate).is_err());
+            }
         }
     }
 }

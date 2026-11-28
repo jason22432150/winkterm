@@ -67,6 +67,43 @@ async fn verified_openssh_shell_and_sftp_work() {
         assert!(escaped.is_err(), "SFTP symlink escaped the account's home");
     }).await.unwrap();
 
+
+    // End-to-end bounded download and upload, with duplicate-file refusal.
+    let transfer_target = target.clone();
+    let transfer_store = store.clone();
+    tokio::task::spawn_blocking(move || {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use sha2::{Digest, Sha256};
+        let received = winkterm_rust::sftp::download_file(
+            transfer_target.clone(), "winktermtest".into(),
+            SshCredential::Password(Zeroizing::new("winkterm-ci-password".into())),
+            "ci-test-file.txt".into(), &transfer_store,
+        ).unwrap();
+        assert_eq!(STANDARD.decode(&received.data_base64).unwrap(), b"hello from CI\n");
+        let bytes = b"Rust SFTP upload test\n";
+        let checksum = format!("{:x}", Sha256::digest(bytes));
+        let remote_name = format!("ci-upload-{}.txt", uuid::Uuid::new_v4());
+        let send = || winkterm_rust::sftp::upload_file(
+            transfer_target.clone(), "winktermtest".into(),
+            SshCredential::Password(Zeroizing::new("winkterm-ci-password".into())),
+            remote_name.clone(), STANDARD.encode(bytes), checksum.clone(), &transfer_store,
+        );
+        assert!(send().is_ok(), "First exclusive upload failed");
+        assert!(send().is_err(), "Existing file was overwritten");
+        let downloaded = winkterm_rust::sftp::download_file(
+            transfer_target.clone(), "winktermtest".into(),
+            SshCredential::Password(Zeroizing::new("winkterm-ci-password".into())),
+            remote_name, &transfer_store,
+        ).unwrap();
+        assert_eq!(STANDARD.decode(&downloaded.data_base64).unwrap(), bytes);
+        assert_eq!(downloaded.sha256, checksum);
+        assert!(winkterm_rust::sftp::download_file(
+            transfer_target, "winktermtest".into(),
+            SshCredential::Password(Zeroizing::new("winkterm-ci-password".into())),
+            "escape-external/passwd".into(), &transfer_store,
+        ).is_err());
+    }).await.unwrap();
+
     let worker = tokio::task::spawn_blocking(move || {
         RemoteTerminal::connect(
             target,

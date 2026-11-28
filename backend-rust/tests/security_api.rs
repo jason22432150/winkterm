@@ -280,3 +280,40 @@ async fn sftp_listing_rejects_path_traversal_before_connecting() {
         .unwrap();
     assert_eq!(test_app().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
 }
+
+
+#[tokio::test]
+async fn sftp_transfers_require_authentication() {
+    for uri in ["/api/ssh/sftp/download", "/api/ssh/sftp/upload"] {
+        let req = Request::builder()
+            .method("POST").uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"host":"localhost","username":"user","password":"secret","path":"file.txt"}"#))
+            .unwrap();
+        assert_eq!(test_app().oneshot(req).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[tokio::test]
+async fn sftp_transfer_blocks_traversal_before_opening_ssh() {
+    for uri in ["/api/ssh/sftp/download", "/api/ssh/sftp/upload"] {
+        let req = Request::builder()
+            .method("POST").uri(uri)
+            .header("x-access-key","test-secret-over-16-bytes")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"host":"localhost","username":"user","password":"secret","path":"../../etc/passwd"}"#))
+            .unwrap();
+        assert_eq!(test_app().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn invalid_upload_checksum_is_rejected_before_network_access() {
+    let req = Request::builder()
+        .method("POST").uri("/api/ssh/sftp/upload")
+        .header("x-access-key","test-secret-over-16-bytes")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"host":"localhost","username":"user","password":"secret","path":"file.txt","data_base64":"aGVsbG8=","sha256":"bad"}"#))
+        .unwrap();
+    assert_eq!(test_app().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+}
