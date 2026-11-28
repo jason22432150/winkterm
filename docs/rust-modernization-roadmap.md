@@ -231,7 +231,20 @@ Keep this project on its rewrite branch until the above items are addressed.
       raw authentication data; enforce exact host/port/username.
 - [x] Continue token-lease revocation checks and SSH pinned-host checks.
 - [x] API isolation tests and live OpenSSH transfer/continuation tests.
-- [ ] Saved-credential selector, create/delete forms and explicit
+- [x] Saved-credential selector, create/delete forms and explicit
       secret-handling UX in experimental React frontend.
 - [ ] Ensure server-side access audit, rate limits and full client E2E
       before production use.
+
+
+## M1.13 — Experimental React credential manager
+
+- [x] Explicit opt-in listing, creation, selection and confirmed deletion of saved credentials.
+- [x] Use saved IDs for terminal and all SFTP operations without raw authentication fields.
+- [x] Reset transfer view and re-probe host keys when changing saved targets.
+- [x] Display vault availability, limits and generic authorization/validation failures.
+- [x] Verify remote authentication through the existing SFTP list or SSH session API.
+- [x] Add request-boundary regression tests for host trust, exact target binding,
+      authentication exclusivity and configured/actual API transport agreement.
+- [ ] Confirm new CI regression gate and browser E2E with real Rust backend.
+- [ ] Native secret-store support and master-key lifecycle (M1.14/M1.15).

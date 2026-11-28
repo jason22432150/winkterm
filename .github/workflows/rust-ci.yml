@@ -74,6 +74,8 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - name: Install frontend dependencies
         run: npm ci --no-audit --no-fund
+      - name: Test Rust SSH credential request boundaries
+        run: node --experimental-strip-types --test tests/rust-credential-auth.test.mjs
       - name: Check TypeScript
         run: npx tsc --noEmit
       - name: Build static frontend

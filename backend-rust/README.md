@@ -666,10 +666,10 @@ separation and real OpenSSH authentication with a saved credential.
 ### Limitations
 
 - Saved credential IDs are supported across all Rust SFTP endpoints.
-  The current React client does not yet have a credential manager UI.
+  The opt-in React Alpha panel now supports saved credential management.
 - Native macOS Keychain / Linux Secret Service, hardware-bound master
-  keys, key rotation, secure export/recovery and React credential
-  manager UI remain future development.
+  keys, key rotation, secure export/recovery and full browser E2E
+  remain future development.
 - Deletion removes the live SQLite row, but cannot guarantee secure
   erasure from backups, WAL pages, snapshots or SSD copies.
 - Saving a secret does not prove that the remote credentials are valid
@@ -733,3 +733,31 @@ cancellation checks. Saved credentials are bound to the individual
 WinkTerm user but are still the actual remote SSH account's
 authentication material; avoid sharing remote accounts when file
 isolation is required.
+
+
+## M1.13 — React Alpha credential manager
+
+Open the experimental Rust SSH panel and choose **Refresh my credentials**
+(the UI labels are currently Traditional Chinese). An enabled vault and
+admin/operator token are required. A disabled vault does not disable the
+legacy transient SSH authentication workflow.
+
+1. To create a credential, probe the host and independently verify its
+   fingerprint, enter the SSH username and password or PEM key, refresh
+   the vault list, then provide a label and explicitly save the credential.
+2. Select a stored entry to fill its host, port and username. Probe the
+   host key again before use; the saved ID does not bypass host-key pins.
+3. Verify the credential by listing an SFTP directory or opening a shell.
+   Saving alone does not prove remote authentication works.
+4. Delete an entry only after confirming the prompt. Existing sessions
+   are not stopped by deletion; new requests cannot use the deleted ID.
+
+The request builder refuses unknown/mismatched saved IDs and emits only
+`credential_id` for saved authentication, never inline secrets. The panel
+clears inline fields after save/session attempts, but browser memory
+zeroization is not guaranteed. Credential metadata and SSH secrets are
+not written to local storage by this panel. Remote API requests require
+HTTPS; HTTP is restricted to loopback development, and the configured API
+base must match the actual Axios base. The existing browser access-key
+storage policy is unchanged. This is still Alpha; browser E2E and security
+review remain required.

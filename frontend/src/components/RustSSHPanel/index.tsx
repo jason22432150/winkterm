@@ -4,6 +4,7 @@ import { useState } from "react";
 import { isAxiosError } from "axios";
 import axios from "@/lib/axios";
 import { getApiBaseUrl } from "@/lib/config";
+import { buildSshAuth, inlineSshAuth, assertSafeTransport } from "./credentialAuth";
 
 interface SavedCredential {
   id: string;
@@ -69,11 +70,7 @@ interface Props {
 }
 
 function requireSafeTransport() {
-  const url = new URL(getApiBaseUrl() || window.location.origin, window.location.href);
-  if (url.protocol !== "https:" &&
-      !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
-    throw new Error("遠端服務必須使用 HTTPS，本機 localhost 測試除外。");
-  }
+  assertSafeTransport(window.location.href, getApiBaseUrl(), axios.defaults.baseURL);
 }
 
 function newId(prefix: string): string {
@@ -111,18 +108,16 @@ export default function RustSSHPanel({ onConnect }: Props) {
   const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
 
   const selectedCredential = credentials.find(item => item.id === credentialId);
-  const hasInlineAuth = () => authType === "password" ? !!password : !!privateKey;
-  const hasAuth = () => credentialId
-    ? !!selectedCredential && selectedCredential.host === observed?.host.toLowerCase()
-      && selectedCredential.port === observed?.port && selectedCredential.username === username
-    : hasInlineAuth();
-  const inlineAuth = () => ({
-    auth_type: authType,
-    ...(authType === "password"
-      ? { password }
-      : { private_key: privateKey, passphrase: passphrase || undefined }),
-  });
-  const sshAuth = () => credentialId ? { credential_id: credentialId } : inlineAuth();
+  const inlineAuth = () => inlineSshAuth({ authType, password, privateKey, passphrase });
+  const hasInlineAuth = () => inlineAuth() !== null;
+  const authPayload = () => buildSshAuth(observed, username, credentialId,
+    selectedCredential, { authType, password, privateKey, passphrase });
+  const hasAuth = () => authPayload() !== null;
+  const sshAuth = () => {
+    const payload = authPayload();
+    if (!payload) throw new Error("SSH authentication is not ready");
+    return payload;
+  };
 
   const clearInlineSecrets = () => {
     setPassword("");
@@ -183,6 +178,8 @@ export default function RustSSHPanel({ onConnect }: Props) {
   const saveCredential = async () => {
     if (!vaultAvailable || credentialId || !observed || observed.trust !== "trusted"
       || !username.trim() || !credentialLabel.trim() || !hasInlineAuth()) return;
+    const auth = inlineAuth();
+    if (!auth) return;
     setBusy(true);
     setMessage("");
     try {
@@ -192,7 +189,7 @@ export default function RustSSHPanel({ onConnect }: Props) {
         host: observed.host,
         port: observed.port,
         username,
-        ...inlineAuth(),
+        ...auth,
       });
       const item = response.data.credential;
       setCredentials(items => [...items.filter(existing => existing.id !== item.id), item]);
@@ -293,7 +290,6 @@ export default function RustSSHPanel({ onConnect }: Props) {
       if (response.data.session_id !== sessionId || !/^conn-[0-9a-f]{32}$/.test(connectionId)) {
         throw new Error("Invalid SSH session capability returned by backend");
       }
-      clearInlineSecrets();
       onConnect({
         id: connectionId,
         sessionId,
@@ -330,8 +326,11 @@ export default function RustSSHPanel({ onConnect }: Props) {
       });
       setListing(response.data.directory);
       if (credentialId) setMessage("已使用儲存的憑證完成 SSH 認證並讀取 SFTP 目錄。");
-    } catch {
-      setMessage("讀取 SFTP 目錄失敗，請確認相對路徑仍位於 SSH 帳號家目錄內。");
+    } catch (error) {
+      const status = isAxiosError(error) ? error.response?.status : undefined;
+      setMessage(credentialId && [401, 403, 404].includes(status ?? 0)
+        ? vaultError(error)
+        : "讀取 SFTP 目錄失敗，請確認 SSH 登入資料及相對路徑。");
     } finally {
       setBusy(false);
     }
