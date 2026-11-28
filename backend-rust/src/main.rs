@@ -1,0 +1,28 @@
+use anyhow::Result;
+use std::sync::Arc;
+use tracing::info;
+use winkterm_rust::{
+    config::Config,
+    server::{router, AppState},
+    storage::Store,
+    terminal::Sessions,
+};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| "winkterm_rust=info".into()))
+        .init();
+
+    let config = Config::from_env()?;
+    let state = AppState {
+        store: Arc::new(Store::open(&config.database_path)?),
+        sessions: Arc::new(Sessions::default()),
+        config: Arc::new(config.clone()),
+    };
+    let listener = tokio::net::TcpListener::bind(config.bind).await?;
+    info!(bind = %config.bind, "Rust migration service listening");
+    axum::serve(listener, router(state)).await?;
+    Ok(())
+}
