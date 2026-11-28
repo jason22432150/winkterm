@@ -1,6 +1,8 @@
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
+use crate::ssh::{HostTrust, ObservedHostKey, PinResult};
 use std::{path::Path, sync::Mutex};
 
 /// AI providers are configured independently per task.
@@ -66,6 +68,15 @@ impl Store {
                model TEXT NOT NULL,
                approval TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS ssh_host_keys (
+               host TEXT NOT NULL,
+               port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
+               algorithm TEXT NOT NULL,
+               public_key BLOB NOT NULL,
+               fingerprint_sha256 TEXT NOT NULL,
+               confirmed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+               PRIMARY KEY(host, port)
+             );
              CREATE TABLE IF NOT EXISTS audit_log (
                id INTEGER PRIMARY KEY AUTOINCREMENT,
                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
@@ -125,6 +136,63 @@ impl Store {
             )
             .optional()?)
     }
+
+    /// This check intentionally refuses unknown *and* changed keys.
+    pub fn check_ssh_host_key(&self, observed: &ObservedHostKey) -> Result<HostTrust> {
+        let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let saved: Option<(String, Vec<u8>)> = db
+            .query_row(
+                "SELECT algorithm, public_key FROM ssh_host_keys WHERE host=?1 AND port=?2",
+                params![observed.host, observed.port],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(match saved {
+            None => HostTrust::Unknown,
+            Some((algorithm, key)) if algorithm == observed.algorithm
+                && bool::from(key.ct_eq(&observed.public_key)) => HostTrust::Trusted,
+            Some(_) => HostTrust::Changed,
+        })
+    }
+
+    /// Atomic insert only: a changed key can never silently replace a pin.
+    /// The caller must first verify the observed fingerprint out of band.
+    pub fn pin_ssh_host_key(&self, observed: &ObservedHostKey) -> Result<PinResult> {
+        let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = db.unchecked_transaction()?;
+        let inserted = tx.execute(
+            "INSERT INTO ssh_host_keys(host,port,algorithm,public_key,fingerprint_sha256)
+             VALUES (?1,?2,?3,?4,?5) ON CONFLICT(host,port) DO NOTHING",
+            params![
+                observed.host, observed.port, observed.algorithm,
+                observed.public_key, observed.fingerprint_sha256
+            ],
+        )?;
+        let result = if inserted == 1 {
+            tx.execute(
+                "INSERT INTO audit_log(action,outcome) VALUES ('ssh.host_key.pin','success')",
+                [],
+            )?;
+            PinResult::Added
+        } else {
+            let (algorithm, key): (String, Vec<u8>) = tx.query_row(
+                "SELECT algorithm, public_key FROM ssh_host_keys WHERE host=?1 AND port=?2",
+                params![observed.host, observed.port],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if algorithm == observed.algorithm && bool::from(key.ct_eq(&observed.public_key)) {
+                PinResult::AlreadyTrusted
+            } else {
+                tx.execute(
+                    "INSERT INTO audit_log(action,outcome) VALUES ('ssh.host_key.pin','rejected_change')",
+                    [],
+                )?;
+                PinResult::Changed
+            }
+        };
+        tx.commit()?;
+        Ok(result)
+    }
 }
 
 #[cfg(test)]
@@ -143,6 +211,24 @@ mod tests {
         store.save_route(&route).unwrap();
         assert_eq!(store.get_route("reviewer").unwrap(), Some(route));
         assert_eq!(store.list_routes().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn host_keys_must_be_explicitly_pinned_and_never_overwritten() {
+        let store = Store::in_memory().unwrap();
+        let first = ObservedHostKey::from_key(
+            "server.example".into(), 2222, "Ed25519".into(), b"first".to_vec(),
+        );
+        let changed = ObservedHostKey::from_key(
+            "server.example".into(), 2222, "Ed25519".into(), b"attacker".to_vec(),
+        );
+        assert_eq!(store.check_ssh_host_key(&first).unwrap(), HostTrust::Unknown);
+        assert_eq!(store.pin_ssh_host_key(&first).unwrap(), PinResult::Added);
+        assert_eq!(store.check_ssh_host_key(&first).unwrap(), HostTrust::Trusted);
+        assert_eq!(store.pin_ssh_host_key(&first).unwrap(), PinResult::AlreadyTrusted);
+        assert_eq!(store.check_ssh_host_key(&changed).unwrap(), HostTrust::Changed);
+        assert_eq!(store.pin_ssh_host_key(&changed).unwrap(), PinResult::Changed);
+        assert_eq!(store.check_ssh_host_key(&first).unwrap(), HostTrust::Trusted);
     }
 
     #[test]

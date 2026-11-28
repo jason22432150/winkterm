@@ -2,6 +2,7 @@ use crate::{
     auth::{authorized, origin_allowed},
     config::Config,
     storage::{ModelRoute, Store},
+    ssh::{self, HostTrust, PinResult, SshTarget},
     terminal::{parse_input, ClientInput, Sessions, Terminal},
     tickets::Tickets,
 };
@@ -17,6 +18,7 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use subtle::ConstantTimeEq;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tracing::{info, warn};
@@ -73,6 +75,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/{id}", axum::routing::delete(close_session))
         .route("/api/ai/routes", get(list_routes))
+        .route("/api/ssh/host-key/probe", post(probe_ssh_host))
+        .route("/api/ssh/host-key/trust", post(trust_ssh_host))
         .route("/api/ai/routes/{mode}", put(save_route))
         .route("/ws/terminal/{id}", get(terminal_ws))
         .with_state(state)
@@ -145,6 +149,97 @@ async fn close_session(
     match state.sessions.close(&id) {
         Ok(true) => Json(json!({"ok":true,"session_id":id})).into_response(),
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+
+/// Observe a host key without authenticating or executing any commands.
+/// The fingerprint MUST be verified via an independent trusted channel.
+async fn probe_ssh_host(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(target): Json<SshTarget>,
+) -> Response {
+    if !authorized(&headers, None, &state.config) {
+        return unauthorized();
+    }
+    if let Err(err) = target.validate() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":err.to_string()}))).into_response();
+    }
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || {
+        let observed = ssh::probe_host(target)?;
+        let status = store.check_ssh_host_key(&observed)?;
+        Ok::<_, anyhow::Error>((observed, status))
+    }).await {
+        Ok(Ok((observed, status))) => Json(json!({
+            "host":observed.host, "port":observed.port,
+            "algorithm":observed.algorithm,
+            "fingerprint_sha256":observed.fingerprint_sha256,
+            "trust":status,
+            "warning":"Verify this fingerprint independently before trusting it."
+        })).into_response(),
+        Ok(Err(_)) => (StatusCode::BAD_GATEWAY, Json(json!({
+            "detail":"SSH handshake/host key inspection failed"
+        }))).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct TrustHostRequest {
+    host: String,
+    #[serde(default = "default_ssh_port_for_api")]
+    port: u16,
+    expected_fingerprint_sha256: String,
+}
+fn default_ssh_port_for_api() -> u16 { 22 }
+
+/// Pin only a freshly observed key whose SHA-256 fingerprint matches the user's
+/// out-of-band expectation. Existing pins can never be silently replaced.
+async fn trust_ssh_host(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<TrustHostRequest>,
+) -> Response {
+    if !authorized(&headers, None, &state.config) {
+        return unauthorized();
+    }
+    let target = SshTarget { host: body.host, port: body.port };
+    if let Err(err) = target.validate() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":err.to_string()}))).into_response();
+    }
+    if !body.expected_fingerprint_sha256.starts_with("SHA256:")
+        || body.expected_fingerprint_sha256.len() != 50
+    {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SHA-256 SSH fingerprint"}))).into_response();
+    }
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || {
+        let observed = ssh::probe_host(target)?;
+        if !bool::from(
+            observed.fingerprint_sha256.as_bytes().ct_eq(body.expected_fingerprint_sha256.as_bytes())
+        ) {
+            return Ok::<_, anyhow::Error>((None, observed.fingerprint_sha256));
+        }
+        let result = store.pin_ssh_host_key(&observed)?;
+        Ok((Some(result), observed.fingerprint_sha256))
+    }).await {
+        Ok(Ok((None, _))) => (StatusCode::CONFLICT, Json(json!({
+            "detail":"Observed SSH key does not match confirmed fingerprint"
+        }))).into_response(),
+        Ok(Ok((Some(PinResult::Changed), _))) => (StatusCode::CONFLICT, Json(json!({
+            "detail":"SSH host key was changed; existing trusted pin preserved"
+        }))).into_response(),
+        Ok(Ok((Some(outcome), fingerprint))) => Json(json!({
+            "trust":HostTrust::Trusted,
+            "result":outcome,
+            "fingerprint_sha256":fingerprint
+        })).into_response(),
+        Ok(Err(_)) => (StatusCode::BAD_GATEWAY, Json(json!({
+            "detail":"SSH handshake/verification failed"
+        }))).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }

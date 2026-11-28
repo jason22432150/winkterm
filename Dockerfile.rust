@@ -1,11 +1,13 @@
 # Experimental Rust-only service: does not replace the existing Dockerfile.
 FROM rust:1.99-bookworm AS build
+RUN apt-get update && apt-get install -y --no-install-recommends     pkg-config libssl-dev     && rm -rf /var/lib/apt/lists/*
 WORKDIR /work
 COPY backend-rust/Cargo.toml ./Cargo.toml
 COPY backend-rust/src ./src
 RUN cargo build --release
 
 FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends     libssl3 ca-certificates     && rm -rf /var/lib/apt/lists/*
 RUN useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin winkterm \
     && mkdir -p /data && chown 10001:10001 /data
 COPY --from=build /work/target/release/winkterm-rust /usr/local/bin/winkterm-rust

@@ -14,10 +14,11 @@ Use the isolated `rewrite/rust-backend-modernization` branch to validate migrati
 - SQLite WAL storage, AI provider routing *configuration* and simple audit records.
 - Read-only / Ask / Deny approval policy schema, with **automatic tool execution disabled**.
 - Minimal health, auth, terminal session and model-route endpoints.
+- Rust SSH host-key probe and fingerprint-confirmed pinning backed by SQLite; changes fail closed.
 
 ## Not implemented yet
 
-SSH host-key pinning and SSH session transport; SFTP; VNC; AI inference; Codex
+SSH interactive session transport; SFTP; VNC; AI inference; Codex
 OAuth; Agent tools; chat history migration; SSE session events; encrypted secret
 vault; web UI parity; desktop/android packaging.
 These features still require the legacy Python service. Never direct production
@@ -61,6 +62,8 @@ TLS, origin restrictions and a trusted reverse proxy.
 - `POST /api/auth/login` with `{"key":"..."}` (public validation)
 - `POST /api/auth/setup` always fails closed (403)
 - `GET /api/sessions` / `DELETE /api/sessions/:id` (X-Access-Key)
+- `POST /api/ssh/host-key/probe` (X-Access-Key; host and optional port)
+- `POST /api/ssh/host-key/trust` (X-Access-Key; explicit fingerprint confirmation)
 - `GET /api/ai/routes` (X-Access-Key)
 - `PUT /api/ai/routes/:mode` (X-Access-Key)
 - `POST /api/auth/ws-ticket` (X-Access-Key header; ticket expires in 30 seconds)
@@ -77,3 +80,22 @@ This persists only the routing choice. It does not connect to the model.
 
 The new SQLite database is independent from `~/.winkterm/config.json`.
 No legacy secret is imported automatically. Keep a backup before any future migration.
+
+## SSH trust workflow (host key only; remote PTY not yet wired)
+
+1. Call \`POST /api/ssh/host-key/probe\` with \`{"host":"host.example","port":22}\`.
+   **Why:** receive the SSH server key fingerprint without authenticating or
+   running remote commands. An unknown key is never trusted automatically.
+2. Independently verify the fingerprint with the server administrator or a
+   trusted console. **Why:** an attacker may intercept a first-time SSH
+   connection and present a false fingerprint.
+3. Call \`POST /api/ssh/host-key/trust\` with
+   \`{"host":"host.example","port":22,"expected_fingerprint_sha256":"SHA256:..."}\`.
+   **Why:** a fresh SSH handshake must yield the exact verified fingerprint
+   before the key is pinned. Existing keys cannot be silently replaced.
+4. If a later probe returns \`"trust":"changed"\`, investigate a possible
+   host replacement or MITM attack. There is deliberately no automatic
+   "accept changed key" mechanism.
+
+No private key, SSH password or shell command is used by these endpoints.
+Host keys live in the Rust SQLite database, not in the original Python config.
