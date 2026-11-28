@@ -237,7 +237,7 @@ export default function SplitLayout({ aiPanel }: LayoutProps) {
     const sshConnectionId = tab?.type === "ssh" ? tab.sshConnectionId : undefined;
     closeTab(paneId, tabId);
     import("@/lib/axios").then(({ default: axios }) => {
-      axios.delete(\`/api/sessions/\${encodeURIComponent(tabId)}\`, {
+      axios.delete("/api/sessions/" + encodeURIComponent(tabId), {
         headers: sshConnectionId ? { "x-ssh-connection-id": sshConnectionId } : {},
       }).catch(() => {});
     });
