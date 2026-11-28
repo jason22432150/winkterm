@@ -30,6 +30,7 @@ const UPLOAD_LIFETIME: Duration = Duration::from_secs(30 * 60);
 #[derive(Clone, Serialize)]
 pub struct UploadStatus {
     pub upload_id: String,
+    pub owner_id: String,
     pub relative_path: String,
     pub expected_sha256: String,
     pub offset: u64,
@@ -40,6 +41,7 @@ pub struct UploadStatus {
 
 struct Upload {
     id: String,
+    owner_id: String,
     host: String,
     port: u16,
     username: String,
@@ -56,6 +58,7 @@ impl Upload {
     fn checkpoint(&self) -> UploadCheckpoint {
         UploadCheckpoint {
             id: self.id.clone(),
+            owner_id: self.owner_id.clone(),
             host: self.host.clone(),
             port: self.port,
             username: self.username.clone(),
@@ -71,6 +74,7 @@ impl Upload {
     fn status(&self) -> UploadStatus {
         UploadStatus {
             upload_id: self.id.clone(),
+            owner_id: self.owner_id.clone(),
             relative_path: self.relative_path.clone(),
             expected_sha256: self.expected_sha256.clone(),
             offset: self.offset,
@@ -78,6 +82,13 @@ impl Upload {
             chunk_bytes: MAX_CHUNK_BYTES,
             expires_in_seconds: UPLOAD_LIFETIME.saturating_sub(self.started.elapsed()).as_secs(),
         }
+    }
+
+    fn check_actor(&self, actor: UploadActor<'_>) -> Result<()> {
+        if !actor.is_admin && self.owner_id != actor.id {
+            bail!("Upload not found for authenticated WinkTerm account");
+        }
+        Ok(())
     }
 
     fn check_owner(&self, target: &SshTarget, username: &str) -> Result<()> {
@@ -94,6 +105,15 @@ impl Upload {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct UploadActor<'a> {
+    pub id: &'a str,
+    pub is_admin: bool,
+}
+impl UploadActor<'_> {
+    fn legacy() -> Self { Self { id: "legacy-admin", is_admin: true } }
 }
 
 #[derive(Default)]
@@ -118,7 +138,7 @@ impl UploadRegistry {
             target.validate()?;
             validate_relative_path(&entry.relative_path)?;
             validate_hex_sha256(&entry.expected_sha256)?;
-            if Uuid::parse_str(&entry.id).is_err()
+            if !valid_owner_id(&entry.owner_id) || Uuid::parse_str(&entry.id).is_err()
                 || entry.remote_stage_name != format!(".winkterm-upload-{}.part", entry.id)
                 || entry.host != target.canonical_host()
                 || entry.relative_path == "."
@@ -135,6 +155,7 @@ impl UploadRegistry {
                 .unwrap_or_else(|| Instant::now() - UPLOAD_LIFETIME);
             let upload = Upload {
                 id: entry.id.clone(),
+                owner_id: entry.owner_id,
                 host: entry.host,
                 port: entry.port,
                 username: entry.username,
@@ -172,6 +193,14 @@ impl UploadRegistry {
         &self, target: &SshTarget, username: &str, relative_path: &str,
         total_bytes: u64, expected_sha256: &str,
     ) -> Result<(String, Arc<Mutex<Upload>>)> {
+        self.reserve_owned(target, username, relative_path, total_bytes, expected_sha256, "legacy-admin")
+    }
+
+    fn reserve_owned(
+        &self, target: &SshTarget, username: &str, relative_path: &str,
+        total_bytes: u64, expected_sha256: &str, owner_id: &str,
+    ) -> Result<(String, Arc<Mutex<Upload>>)> {
+        if !valid_owner_id(owner_id) { bail!("Invalid upload owner identity"); }
         target.validate()?;
         validate_relative_path(relative_path)?;
         if relative_path == "." || username.is_empty() || username.len() > 128 ||
@@ -190,6 +219,7 @@ impl UploadRegistry {
         let id = Uuid::new_v4().to_string();
         let upload = Arc::new(Mutex::new(Upload {
             id: id.clone(),
+            owner_id: owner_id.into(),
             host: target.canonical_host(),
             port: target.port,
             username: username.into(),
@@ -223,6 +253,12 @@ impl UploadRegistry {
     /// records over HTTP. The shared web access key alone is not sufficient
     /// to enumerate another remote account's staged upload metadata.
     pub fn list_for(&self, target: &SshTarget, username: &str) -> Result<Vec<UploadStatus>> {
+        self.list_for_actor(target, username, UploadActor::legacy())
+    }
+
+    pub fn list_for_actor(
+        &self, target: &SshTarget, username: &str, actor: UploadActor<'_>,
+    ) -> Result<Vec<UploadStatus>> {
         target.validate()?;
         let items = self.uploads.lock()
             .map_err(|_| anyhow!("Upload registry poisoned"))?
@@ -230,7 +266,7 @@ impl UploadRegistry {
         let mut statuses = Vec::new();
         for item in items {
             let upload = item.lock().map_err(|_| anyhow!("Upload session poisoned"))?;
-            if upload.check_owner(target, username).is_ok() {
+            if upload.check_owner(target, username).is_ok() && upload.check_actor(actor).is_ok() {
                 statuses.push(upload.status());
             }
         }
@@ -239,8 +275,13 @@ impl UploadRegistry {
     }
 
     pub fn status(&self, id: &str, target: &SshTarget, username: &str) -> Result<UploadStatus> {
+        self.status_as(id, target, username, UploadActor::legacy())
+    }
+
+    pub fn status_as(&self, id: &str, target: &SshTarget, username: &str, actor: UploadActor<'_>) -> Result<UploadStatus> {
         let state = self.get(id)?;
         let guard = state.lock().map_err(|_| anyhow!("Upload session poisoned"))?;
+        guard.check_actor(actor)?;
         guard.check_identity(target, username)?;
         Ok(guard.status())
     }
@@ -249,8 +290,19 @@ impl UploadRegistry {
         &self, target: SshTarget, username: String, credential: SshCredential,
         relative_path: String, total_bytes: u64, expected_sha256: String, store: &Store,
     ) -> Result<UploadStatus> {
+        self.start_owned(target, username, credential, relative_path, total_bytes,
+            expected_sha256, store, "legacy-admin")
+    }
+
+    pub fn start_owned(
+        &self, target: SshTarget, username: String, credential: SshCredential,
+        relative_path: String, total_bytes: u64, expected_sha256: String,
+        store: &Store, owner_id: &str,
+    ) -> Result<UploadStatus> {
         credential.validate()?;
-        let (id, upload) = self.reserve(&target, &username, &relative_path, total_bytes, &expected_sha256)?;
+        let (id, upload) = self.reserve_owned(
+            &target, &username, &relative_path, total_bytes, &expected_sha256, owner_id
+        )?;
         let result = (|| -> Result<()> {
             let ssh = connect(&target, &username, &credential, store)?;
             let sftp = ssh.open_sftp()?;
@@ -435,6 +487,11 @@ impl UploadRegistry {
         self.remove_record(id)?;
         Ok(true)
     }
+}
+
+fn valid_owner_id(id: &str) -> bool {
+    (3..=64).contains(&id.len())
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn unix_secs() -> Result<u64> {
