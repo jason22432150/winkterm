@@ -408,6 +408,30 @@ mod tests {
     }
 
     #[test]
+    fn late_ssh_connect_cannot_replace_a_newer_reservation() {
+        let sessions = RemoteSessions::default();
+        sessions.reserve("ssh-reused", "old-conn").unwrap();
+        sessions.cancel("ssh-reused", "old-conn");
+        sessions.reserve("ssh-reused", "new-conn").unwrap();
+
+        // Fabricate the old handle without opening a real network socket.
+        let (controls, _rx) = mpsc::sync_channel(2);
+        let (output, _) = broadcast::channel(2);
+        let alive = Arc::new(AtomicBool::new(true));
+        let old = Arc::new(RemoteTerminal {
+            connection_id: "old-conn".to_owned(),
+            controls,
+            output,
+            replay: Arc::new(Mutex::new(VecDeque::new())),
+            alive: alive.clone(),
+        });
+        assert!(sessions.finish("ssh-reused", old).is_err());
+        assert!(!alive.load(Ordering::Acquire));
+        assert!(sessions.has_id("ssh-reused"));
+        assert!(sessions.close_with_connection_id("ssh-reused", "new-conn"));
+    }
+
+    #[test]
     fn bounded_replay_discards_oldest_bytes() {
         let history = Mutex::new(VecDeque::new());
         append_replay(&history, &vec![b'a'; MAX_REPLAY_BYTES + 10]);

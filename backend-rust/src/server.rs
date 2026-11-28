@@ -71,7 +71,11 @@ pub fn router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(origins)
         .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
-        .allow_headers([header::CONTENT_TYPE, HeaderName::from_static("x-access-key")]);
+                .allow_headers([
+            header::CONTENT_TYPE,
+            HeaderName::from_static("x-access-key"),
+            HeaderName::from_static("x-ssh-connection-id"),
+        ]);
     Router::new()
         .route("/", get(root))
         .route("/health", get(health))

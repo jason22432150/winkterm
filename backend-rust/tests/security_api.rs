@@ -458,3 +458,31 @@ async fn session_list_never_returns_an_ssh_reservation_secret() {
     let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
     assert!(!String::from_utf8_lossy(&bytes).contains("secret-connection-identifier"));
 }
+
+
+#[tokio::test]
+async fn approved_origin_allows_scoped_ssh_close_header_preflight() {
+    let response = test_app().oneshot(Request::builder()
+        .method("OPTIONS").uri("/api/sessions/ssh-locked")
+        .header("origin", "http://localhost:3000")
+        .header("access-control-request-method", "DELETE")
+        .header("access-control-request-headers", "x-access-key,x-ssh-connection-id")
+        .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let allowed = response.headers().get("access-control-allow-headers")
+        .expect("CORS allowed headers missing").to_str().unwrap().to_ascii_lowercase();
+    assert!(allowed.contains("x-ssh-connection-id"));
+}
+
+#[tokio::test]
+async fn untrusted_origin_cannot_preflight_ssh_close_capability() {
+    let response = test_app().oneshot(Request::builder()
+        .method("OPTIONS").uri("/api/sessions/ssh-locked")
+        .header("origin", "https://attacker.invalid")
+        .header("access-control-request-method", "DELETE")
+        .header("access-control-request-headers", "x-access-key,x-ssh-connection-id")
+        .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert!(response.headers().get("access-control-allow-origin").is_none());
+}
