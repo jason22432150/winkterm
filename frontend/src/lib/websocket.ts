@@ -1,4 +1,4 @@
-import { getWsBaseUrl } from "./config";
+import { getApiBaseUrl, getWsBaseUrl } from "./config";
 import { getAccessKey } from "./auth";
 
 type MessageHandler = (data: string) => void;
@@ -7,6 +7,7 @@ type ReconnectFailedHandler = () => void;
 
 const RECONNECT_DELAY_MS = 3000;
 const MAX_RECONNECT_ATTEMPTS = 20;
+const redactUrl = (url: string) => url.replace(/([?&](?:key|ticket)=)[^&]*/gi, "$1[REDACTED]");
 
 // Debug logging utilities
 const DEBUG = process.env.NODE_ENV === "development";
@@ -41,6 +42,7 @@ export class TerminalWebSocket {
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private intentionallyClosed = false;
+  private connecting = false;
   private sessionId: string;
   private terminalType: "local" | "ssh";
   private sshConnectionId?: string;
@@ -60,7 +62,7 @@ export class TerminalWebSocket {
     this.sshConnectionId = sshConnectionId;
   }
 
-  private getWsUrl(): string {
+  private getWsUrl(ticket?: string): string {
     // Resolve the base lazily (not at module load) so desktop runtime
     // detection and same-origin resolution are accurate at connect time.
     const baseUrl = `${getWsBaseUrl()}/${this.sessionId}`;
@@ -71,9 +73,12 @@ export class TerminalWebSocket {
       params.set("connection_id", this.sshConnectionId);
     }
 
-    const accessKey = getAccessKey();
-    if (accessKey) {
-      params.set("key", accessKey);
+    if (ticket) {
+      params.set("ticket", ticket);
+    } else {
+      // Only for the legacy Python server. The Rust server rejects permanent WS keys.
+      const accessKey = getAccessKey();
+      if (accessKey) params.set("key", accessKey);
     }
 
     return params.toString() ? `${baseUrl}?${params}` : baseUrl;
@@ -81,7 +86,7 @@ export class TerminalWebSocket {
 
   connect(): void {
     this.intentionallyClosed = false;
-    if (this.ws?.readyState === WebSocket.OPEN) {
+    if (this.connecting || this.ws?.readyState === WebSocket.OPEN) {
       log.info("[connect] 已连接，跳过");
       return;
     }
@@ -92,9 +97,37 @@ export class TerminalWebSocket {
       log.info("[connect] 正在连接中，跳过");
       return;
     }
-    const wsUrl = this.getWsUrl();
-    log.info(`[connect] 开始连接: ${wsUrl}`);
-    this._connect(wsUrl);
+    this.connecting = true;
+    void this._connectWithTicket().finally(() => { this.connecting = false; });
+  }
+
+  private async _connectWithTicket(): Promise<void> {
+    try {
+      let ticket: string | undefined;
+      const key = getAccessKey();
+      if (key) {
+        const response = await fetch(`${getApiBaseUrl()}/api/auth/ws-ticket`, {
+          method: "POST",
+          headers: { "X-Access-Key": key },
+        });
+        if (response.ok) {
+          const data = (await response.json()) as { ticket?: unknown };
+          if (typeof data.ticket !== "string" || !data.ticket) {
+            throw new Error("Missing WebSocket ticket");
+          }
+          ticket = data.ticket;
+        } else if (response.status !== 404 && response.status !== 405) {
+          throw new Error(`WebSocket authorization rejected: HTTP ${response.status}`);
+        }
+      }
+      if (this.intentionallyClosed) return;
+      const wsUrl = this.getWsUrl(ticket);
+      log.info(`[connect] 开始连接: ${redactUrl(wsUrl)}`);
+      this._connect(wsUrl);
+    } catch (error) {
+      log.error("[connect] WebSocket authorization failed:", error);
+      if (!this.intentionallyClosed) this._scheduleReconnect();
+    }
   }
 
   private _connect(wsUrl: string): void {
