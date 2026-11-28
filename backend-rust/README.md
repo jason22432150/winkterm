@@ -271,3 +271,28 @@ The SQLite journal and the remote SFTP file are separate systems and
 cannot participate in a single atomic transaction. This Alpha uses
 full-chunk byte comparison to reconcile the most common interrupted write;
 it does not silently infer validity from a staging file's length alone.
+
+
+## SSH Session capability boundary (Alpha)
+
+The REST `/api/sessions` list no longer discloses the SSH `connection_id`.
+The `/api/auth/ws-ticket` endpoint checks that the SSH session and
+connection ID are an active matching pair before issuing a single-use ticket.
+The client retains this capability within its active tab state.
+
+Remote `DELETE /api/sessions/{id}` requires both `X-Access-Key` and the
+matching `X-SSH-Connection-ID` HTTP header. Local PTY close semantics are
+unchanged. The experimental React tab-close code supplies the capability in
+an HTTP header, not in a URL.
+
+SSH connection reservations are tied to their IDs: stale completions or
+cancellations cannot replace a newer reservation using the same session ID.
+
+SFTP upload progress (`/api/ssh/sftp/chunk/status`) now requires fresh,
+host-key-verified SSH authentication before revealing remote upload metadata,
+not just the shared web access key.
+
+**This is capability-based hardening, not true multi-user RBAC.**
+`WINKTERM_WEB_ACCESS_KEY` is still one global principal. Per-user accounts,
+scoped authentication, owner authorization and logout revocation remain
+required for secure multi-user deployment.

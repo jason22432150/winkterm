@@ -12,6 +12,10 @@ use winkterm_rust::{
 };
 
 fn test_app() -> axum::Router {
+    test_app_with_ssh(Arc::new(RemoteSessions::default()))
+}
+
+fn test_app_with_ssh(ssh_sessions: Arc<RemoteSessions>) -> axum::Router {
     let config = Config {
         bind: "127.0.0.1:8000".parse().unwrap(),
         access_key: "test-secret-over-16-bytes".to_owned(),
@@ -21,7 +25,7 @@ fn test_app() -> axum::Router {
     router(AppState {
         config: Arc::new(config),
         sessions: Arc::new(Sessions::default()),
-        ssh_sessions: Arc::new(RemoteSessions::default()),
+        ssh_sessions,
         upload_sessions: Arc::new(UploadRegistry::default()),
         tickets: Arc::new(Tickets::default()),
         store: Arc::new(Store::in_memory().unwrap()),
@@ -412,4 +416,45 @@ async fn upload_status_requires_fresh_ssh_credentials_not_only_shared_access_key
         .unwrap();
     // Must reject before any network access or upload ID lookup.
     assert_eq!(test_app().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+}
+
+
+#[tokio::test]
+async fn remote_close_endpoint_requires_the_connection_capability() {
+    let ssh_sessions = Arc::new(RemoteSessions::default());
+    ssh_sessions.reserve("ssh-locked", "private-conn-id").unwrap();
+    let app = test_app_with_ssh(ssh_sessions.clone());
+    for wrong in [None, Some("wrong-conn")] {
+        let mut request = Request::builder()
+            .method("DELETE").uri("/api/sessions/ssh-locked")
+            .header("x-access-key", "test-secret-over-16-bytes");
+        if let Some(value) = wrong {
+            request = request.header("x-ssh-connection-id", value);
+        }
+        let response = app.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(ssh_sessions.has_id("ssh-locked"));
+    }
+    let response = app.clone().oneshot(
+        Request::builder().method("DELETE").uri("/api/sessions/ssh-locked")
+            .header("x-access-key", "test-secret-over-16-bytes")
+            .header("x-ssh-connection-id", "private-conn-id")
+            .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!ssh_sessions.has_id("ssh-locked"));
+}
+
+#[tokio::test]
+async fn session_list_never_returns_an_ssh_reservation_secret() {
+    let ssh_sessions = Arc::new(RemoteSessions::default());
+    ssh_sessions.reserve("ssh-visible", "secret-connection-identifier").unwrap();
+    let app = test_app_with_ssh(ssh_sessions);
+    let response = app.oneshot(Request::builder()
+        .uri("/api/sessions").header("x-access-key", "test-secret-over-16-bytes")
+        .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("secret-connection-identifier"));
 }

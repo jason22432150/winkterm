@@ -108,3 +108,15 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [ ] Multi-user ACLs, cryptographic snapshot consistency, universal
       atomic no-clobber and remote path-race hardening.
 - [ ] Streaming 100 MiB+ tests and real browser E2E coverage.
+
+
+## M1.6 — SSH session capability hardening
+
+- [x] Omit SSH connection capability from global session listing.
+- [x] Require a live matching connection before minting a scoped WS ticket.
+- [x] Require connection capability for SSH session deletion, while keeping
+      local PTY close compatibility.
+- [x] Protect against stale SSH connect/cancel races on session ID reuse.
+- [x] Require fresh verified SSH authentication for SFTP progress queries.
+- [ ] Distinct web identities and per-user role/ownership authorization.
+- [ ] Revocation, browser E2E and robust credential vault integration.
