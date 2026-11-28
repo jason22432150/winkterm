@@ -6,7 +6,7 @@ use crate::{
     ssh::{self, HostTrust, PinResult, SshCredential, SshTarget},
     ssh_terminal::{RemoteSessions, RemoteTerminal},
     sftp,
-    sftp_chunk::{self, UploadRegistry},
+    sftp_chunk::{self, UploadActor, UploadRegistry},
     terminal::{parse_input, ClientInput, Sessions, Terminal},
     tickets::Tickets,
 };
@@ -307,7 +307,7 @@ async fn list_sftp_directory(
     headers: HeaderMap,
     Json(request): Json<SftpListRequest>,
 ) -> Response {
-    if let Err(response) = require_role(&headers, &state.config, Role::Admin) {
+    if let Err(response) = require_role(&headers, &state.config, Role::Operator) {
         return response;
     }
     let password = request.password.map(Zeroizing::new);
@@ -381,7 +381,7 @@ async fn download_sftp_range(
     headers: HeaderMap,
     Json(request): Json<SftpFileRequest>,
 ) -> Response {
-    if let Err(response) = require_role(&headers, &state.config, Role::Admin) {
+    if let Err(response) = require_role(&headers, &state.config, Role::Operator) {
         return response;
     }
     let target = SshTarget { host: request.host, port: request.port };
@@ -444,7 +444,7 @@ async fn transfer_sftp_file(
     request: SftpFileRequest,
     action: FileAction,
 ) -> Response {
-    if let Err(response) = require_role(&headers, &state.config, Role::Admin) {
+    if let Err(response) = require_role(&headers, &state.config, Role::Operator) {
         return response;
     }
     let target = SshTarget { host: request.host, port: request.port };
@@ -567,9 +567,10 @@ async fn abort_chunk_upload(State(state): State<AppState>, headers: HeaderMap, J
 async fn chunk_upload(
     state: AppState, headers: HeaderMap, body: ChunkUploadRequest, action: ChunkAction,
 ) -> Response {
-    if let Err(response) = require_role(&headers, &state.config, Role::Admin) {
-        return response;
-    }
+    let caller = match require_role(&headers, &state.config, Role::Operator) {
+        Ok(identity) => identity,
+        Err(response) => return response,
+    };
     let target = SshTarget { host: body.host, port: body.port };
     let username = body.username;
     if target.validate().is_err() || username.trim().is_empty() || username.len() > 128
@@ -624,21 +625,24 @@ async fn chunk_upload(
     let registry = state.upload_sessions.clone();
     let store = state.store.clone();
     let result = tokio::task::spawn_blocking(move || {
+        // Authenticated caller is captured from the access-key authorization
+        // check, never read from an untrusted JSON owner_id field.
+        let actor = UploadActor { id: &caller.id, is_admin: caller.role == Role::Admin };
         let value = match action {
-            ChunkAction::Start => registry.start(
+            ChunkAction::Start => registry.start_owned(
                 target, username, credential.ok_or_else(|| anyhow::anyhow!("SSH credential required"))?,
                 path.ok_or_else(|| anyhow::anyhow!("Upload path required"))?,
                 total_bytes.ok_or_else(|| anyhow::anyhow!("Upload total size required"))?,
                 sha256.ok_or_else(|| anyhow::anyhow!("Upload SHA256 required"))?,
-                &store,
+                &store, &caller.id,
             ).map(|upload| json!({"upload":upload})),
-            ChunkAction::Write => registry.write(
+            ChunkAction::Write => registry.write_as(
                 upload_id.as_deref().ok_or_else(|| anyhow::anyhow!("Upload ID required"))?,
                 target, username, credential.ok_or_else(|| anyhow::anyhow!("SSH credential required"))?,
                 offset.ok_or_else(|| anyhow::anyhow!("Upload offset required"))?,
                 data_base64.as_deref().ok_or_else(|| anyhow::anyhow!("Chunk data required"))?,
                 sha256.as_deref().ok_or_else(|| anyhow::anyhow!("Chunk digest required"))?,
-                &store,
+                &store, actor,
             ).map(|upload| json!({"upload":upload})),
             ChunkAction::Status => {
                 // A shared WinkTerm access key and guessed UUID are not
@@ -648,9 +652,9 @@ async fn chunk_upload(
                 let ssh = ssh::VerifiedSshSession::connect(target.clone(), &store)?;
                 ssh.authenticate(&username, &credential)?;
                 drop(credential);
-                registry.status(
+                registry.status_as(
                     upload_id.as_deref().ok_or_else(|| anyhow::anyhow!("Upload ID required"))?,
-                    &target, &username,
+                    &target, &username, actor,
                 ).map(|upload| json!({"upload":upload}))
             },
             ChunkAction::List => {
@@ -658,18 +662,18 @@ async fn chunk_upload(
                 let ssh = ssh::VerifiedSshSession::connect(target.clone(), &store)?;
                 ssh.authenticate(&username, &credential)?;
                 drop(credential);
-                registry.list_for(&target, &username)
+                registry.list_for_actor(&target, &username, actor)
                     .map(|uploads| json!({"uploads":uploads}))
             },
-            ChunkAction::Finish => registry.finish(
+            ChunkAction::Finish => registry.finish_as(
                 upload_id.as_deref().ok_or_else(|| anyhow::anyhow!("Upload ID required"))?,
                 target, username, credential.ok_or_else(|| anyhow::anyhow!("SSH credential required"))?,
-                &store,
+                &store, actor,
             ).map(|upload| json!({"upload":upload, "completed":true})),
-            ChunkAction::Abort => registry.abort(
+            ChunkAction::Abort => registry.abort_as(
                 upload_id.as_deref().ok_or_else(|| anyhow::anyhow!("Upload ID required"))?,
                 target, username, credential.ok_or_else(|| anyhow::anyhow!("SSH credential required"))?,
-                &store,
+                &store, actor,
             ).map(|aborted| json!({"aborted":aborted})),
         };
         value
