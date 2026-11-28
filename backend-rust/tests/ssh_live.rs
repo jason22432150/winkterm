@@ -12,6 +12,7 @@ use winkterm_rust::{
     terminal::Sessions,
     tickets::Tickets,
     storage::Store,
+    vault::VaultKey,
 };
 use zeroize::Zeroizing;
 
@@ -140,7 +141,80 @@ async fn verified_openssh_shell_and_sftp_work() {
             ]).to_string()).unwrap()),
         }),
     };
+    store.enable_vault(VaultKey::from_bytes([0x53; 32])).unwrap();
     let rbac_api = router(rbac_state);
+
+    // Saved credentials must be encrypted at rest and owned by the
+    // WinkTerm account even if both web users share a remote SSH login.
+    let saved_response = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/credentials")
+        .header("x-access-key","B".repeat(40))
+        .header("content-type","application/json")
+        .body(Body::from(serde_json::json!({
+            "label":"CI OpenSSH", "host":"127.0.0.1", "port":23222,
+            "username":"winktermtest", "auth_type":"password",
+            "password":password.clone(),
+        }).to_string())).unwrap()
+    ).await.unwrap();
+    assert_eq!(saved_response.status(), StatusCode::CREATED);
+    let saved_bytes = to_bytes(saved_response.into_body(), 8192).await.unwrap();
+    assert!(!String::from_utf8_lossy(&saved_bytes).contains(&password));
+    let saved: serde_json::Value = serde_json::from_slice(&saved_bytes).unwrap();
+    let credential_id = saved["credential"]["id"].as_str().unwrap().to_owned();
+
+    let bob_saved_list = rbac_api.clone().oneshot(Request::builder()
+        .uri("/api/ssh/credentials")
+        .header("x-access-key","C".repeat(40))
+        .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    let bob_data = to_bytes(bob_saved_list.into_body(), 8192).await.unwrap();
+    assert!(!String::from_utf8_lossy(&bob_data).contains(&credential_id));
+
+    let saved_session_id = format!("ssh-vault-{}", uuid::Uuid::new_v4().simple());
+    let saved_connect_body = serde_json::json!({
+        "session_id":saved_session_id, "host":"127.0.0.1", "port":23222,
+        "username":"winktermtest", "credential_id":credential_id,
+    }).to_string();
+    let bob_saved_connect = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sessions")
+        .header("x-access-key","C".repeat(40))
+        .header("content-type","application/json")
+        .body(Body::from(saved_connect_body.clone())).unwrap()
+    ).await.unwrap();
+    assert_eq!(bob_saved_connect.status(), StatusCode::NOT_FOUND);
+
+    let saved_connect = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sessions")
+        .header("x-access-key","B".repeat(40))
+        .header("content-type","application/json")
+        .body(Body::from(saved_connect_body)).unwrap()
+    ).await.unwrap();
+    assert_eq!(saved_connect.status(), StatusCode::CREATED);
+    let connected: serde_json::Value = serde_json::from_slice(
+        &to_bytes(saved_connect.into_body(), 8192).await.unwrap()
+    ).unwrap();
+    let saved_connection_id = connected["connection_id"].as_str().unwrap().to_owned();
+    let close_saved = rbac_api.clone().oneshot(Request::builder()
+        .method("DELETE").uri(format!("/api/sessions/{saved_session_id}"))
+        .header("x-access-key","B".repeat(40))
+        .header("x-ssh-connection-id",saved_connection_id)
+        .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(close_saved.status(), StatusCode::OK);
+
+    let saved_delete_bob = rbac_api.clone().oneshot(Request::builder()
+        .method("DELETE").uri(format!("/api/ssh/credentials/{credential_id}"))
+        .header("x-access-key","C".repeat(40))
+        .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(saved_delete_bob.status(), StatusCode::NOT_FOUND);
+    let saved_delete_alice = rbac_api.clone().oneshot(Request::builder()
+        .method("DELETE").uri(format!("/api/ssh/credentials/{credential_id}"))
+        .header("x-access-key","B".repeat(40))
+        .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(saved_delete_alice.status(), StatusCode::OK);
+
     let rbac_session = format!("ssh-owner-{}", uuid::Uuid::new_v4().simple());
     let created = rbac_api.clone().oneshot(Request::builder()
         .method("POST").uri("/api/ssh/sessions")
