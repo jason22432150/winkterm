@@ -405,15 +405,69 @@ atomic no-overwrite rename on arbitrary SFTP implementations.
 
 ### Security and limitations
 
-- The account API keys are bearer credentials, with no password-based
-  user enrollment, MFA, rotation endpoint, automatic expiration,
-  per-user API throttling or administrative UI.
-- Removing a token from the process configuration only takes effect
-  after a backend restart; previously issued WebSocket tickets are
-  not centrally revoked until expiry (at most 30 seconds).
+- The account API keys remain bearer credentials. Basic rotation and
+  revocation endpoints now exist; user enrollment, MFA, automatic
+  expiration, per-user API throttling and an admin UI remain absent.
+- Rotation/revocation changes take effect immediately for subsequent
+  HTTP requests and WebSocket upgrades. Already attached WebSockets
+  revalidate periodically and should disconnect within about one second,
+  but in-flight operations may finish. Remote SSH processes remain open
+  until explicitly closed; termination is not currently guaranteed by
+  token revocation alone.
 - Shared local PTYs are still admin-only; they cannot yet be safely
   exposed to multiple operators.
 - The original `WINKTERM_WEB_ACCESS_KEY` must be kept secure in
   legacy mode, and is never a multi-user authorization mechanism.
 - Reverse-proxy TLS, protected server environment variables, browser
   token storage and an external deployment review remain necessary.
+
+
+## M1.8 — API token rotation and revocation (Alpha)
+
+Management requires RBAC mode enabled with `WINKTERM_RBAC_USERS_JSON`
+and an **active admin token** in the `X-Access-Key` header. No sensitive
+token value is accepted in URL query strings. Legacy single-key mode
+deliberately **does not** expose this management API.
+
+- `GET /api/admin/accounts` returns the configured user IDs, roles,
+  `rotated` and `revoked` flags. It **never** returns any token or token hash.
+- `POST /api/admin/accounts/{user_id}/rotate` generates a fresh 64-character
+  hexadecimal token (two independently OS-random UUID v4 values), stores
+  only its SHA-256 digest and returns the new plaintext **once**, with
+  `Cache-Control: no-store`. The old token is immediately invalid. A
+  previously revoked account is re-enabled by rotation.
+- `POST /api/admin/accounts/{user_id}/revoke` disables the account's token,
+  including a previously rotated token, without restarting Rust. Repeated
+  revocation of the same non-admin user is safe. Revoking the last active
+  admin is refused.
+
+The changes persist in the **experimental Rust SQLite database**
+`api_token_overrides`; the database contains digests and flags, not
+plaintext API tokens. A restart preserves token status. Server-provisioned
+users and roles still come from `WINKTERM_RBAC_USERS_JSON`. Rotating a
+token overrides the original startup key even if the old environment
+variable remains set. A backup of this database protects both SFTP
+checkpoints and token override status; losing the DB while reusing the
+original environment keys can **reactivate old startup credentials**.
+
+**Operational sequence:** an admin calls the rotate endpoint over HTTPS,
+copies the returned token into the intended user's secure credential
+manager, and updates that user's browser/client access key. Do not call
+rotate on your only active admin unless you can capture and store the
+one-time replacement token. A revoked user can be restored by an
+authorized admin rotating that user's key again.
+
+**WebSocket invalidation:** new tickets are bound to the SHA-256 digest of
+the API key used at issuance. At upgrade, the exact digest and account
+must still be current. Existing WebSockets revalidate their credential
+against SQLite once per second (and before replaying output) and close
+when revoked or rotated. This does **not** automatically kill the remote
+SSH process, clear the browser's saved token, cancel a long-running
+in-flight SFTP request, revoke independently held SSH passwords, or
+provide atomic global-session logout. Do not treat this Alpha as a
+fully reviewed enterprise identity provider.
+
+A security review should still address HTTPS reverse proxies,
+host-level access to environment variables and SQLite, true
+user enrollment, refresh-token handling, revocation propagation to
+long-lived jobs, rate limiting and malicious administrator actions.

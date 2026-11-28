@@ -153,3 +153,24 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [ ] API-key lifecycle, rotation, revocation, login throttling,
       UI account management and authentication security review.
 - [ ] Explicit per-user local PTY ownership and per-user rate limits.
+
+
+## M1.8 — API Token rotation/revocation (Alpha)
+
+- [x] Persist only replacement SHA-256 digests and revoked flags in a
+      separate SQLite table; ensure repeated restart keeps status.
+- [x] Re-evaluate every protected HTTP request against live token state
+      and refuse original environment token after rotation.
+- [x] Admin-only account listing without secrets, one-time replacement
+      token response with no-store, and admin-guarded revoke.
+- [x] Reject revocation of last active RBAC admin; allow re-rotation of
+      revoked identities.
+- [x] Bind WebSocket single-use tickets to exact issuing credential hash.
+      Refuse ticket upgrades after rotation/revocation; revalidate active
+      sockets every second.
+- [x] Test role checks, old/new tokens, revocation, stale tickets and
+      SQLite persistence.
+- [ ] Automatic termination of SSH server-side processes and cancellation
+      of already in-flight SFTP requests on account revocation.
+- [ ] Self-service credential vault, token-expiration policy, per-user
+      rate limits, MFA, audit retention and complete browser E2E.
