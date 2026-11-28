@@ -28,12 +28,18 @@ fn test_app_with_ssh(ssh_sessions: Arc<RemoteSessions>) -> axum::Router {
 }
 
 fn test_app_with_config(ssh_sessions: Arc<RemoteSessions>, config: Config) -> axum::Router {
+    test_app_with_config_and_tickets(ssh_sessions, Arc::new(Tickets::default()), config)
+}
+
+fn test_app_with_config_and_tickets(
+    ssh_sessions: Arc<RemoteSessions>, tickets: Arc<Tickets>, config: Config
+) -> axum::Router {
     router(AppState {
         config: Arc::new(config),
         sessions: Arc::new(Sessions::default()),
         ssh_sessions,
         upload_sessions: Arc::new(UploadRegistry::default()),
-        tickets: Arc::new(Tickets::default()),
+        tickets,
         store: Arc::new(Store::in_memory().unwrap()),
     })
 }
@@ -798,4 +804,77 @@ fn outstanding_ticket_fingerprint_becomes_invalid_on_rotation_or_revoke() {
         &token, "ssh-alice", "ssh", Some("conn-secret"),
     ).unwrap();
     assert!(principal_for_digest_live(&claim.credential_digest, &cfg, &store).is_none());
+}
+
+
+#[tokio::test]
+async fn revoke_reclaims_own_ssh_resources_and_pending_tickets_without_harming_others() {
+    use sha2::{Digest, Sha256};
+    let ssh = Arc::new(RemoteSessions::default());
+    let tickets = Arc::new(Tickets::default());
+    let app = test_app_with_config_and_tickets(
+        ssh.clone(), tickets.clone(), rbac_test_config()
+    );
+
+    ssh.reserve_owned("alice-slow", "alice-connection", "alice").unwrap();
+    ssh.reserve_owned("bob-slow", "bob-connection", "bob").unwrap();
+    let alice_hash: [u8;32] = Sha256::digest("B".repeat(40).as_bytes()).into();
+    let bob_hash: [u8;32] = Sha256::digest("C".repeat(40).as_bytes()).into();
+    let alice_ticket = tickets.issue_for(
+        "alice-slow", "ssh", Some("alice-connection"), "alice", alice_hash
+    ).unwrap();
+    let bob_ticket = tickets.issue_for(
+        "bob-slow", "ssh", Some("bob-connection"), "bob", bob_hash
+    ).unwrap();
+
+    let resp = app.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/admin/accounts/alice/revoke")
+        .header("x-access-key", "A".repeat(40))
+        .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(result["ssh_sessions_closed"], 1);
+    assert_eq!(result["pending_tickets_purged"], 1);
+    assert_eq!(result["cleanup_complete"], true);
+    assert!(!ssh.has_id("alice-slow"));
+    assert!(ssh.has_id("bob-slow"));
+    assert!(tickets.consume_for(
+        &alice_ticket, "alice-slow", "ssh", Some("alice-connection")
+    ).is_none());
+    assert!(tickets.consume_for(
+        &bob_ticket, "bob-slow", "ssh", Some("bob-connection")
+    ).is_some());
+
+    // Repeated cleanup is safe. Rotating Alice's key re-enables her account
+    // but must not reanimate previously stopped SSH sessions.
+    let rotated = app.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/admin/accounts/alice/rotate")
+        .header("x-access-key", "A".repeat(40))
+        .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(rotated.status(), StatusCode::OK);
+    assert!(!ssh.has_id("alice-slow"));
+    assert!(ssh.has_id("bob-slow"));
+}
+
+#[tokio::test]
+async fn rotating_a_token_terminates_previous_connection_reservation() {
+    let ssh = Arc::new(RemoteSessions::default());
+    let app = rbac_test_app(ssh.clone());
+    ssh.reserve_owned("alice-reserved", "old-key-cap", "alice").unwrap();
+    ssh.reserve_owned("bob-reserved", "bob-key-cap", "bob").unwrap();
+    let response = app.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/admin/accounts/alice/rotate")
+        .header("x-access-key", "A".repeat(40))
+        .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!ssh.has_id("alice-reserved"));
+    assert!(ssh.has_id("bob-reserved"));
+    let result = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&result).unwrap();
+    assert_eq!(json["ssh_sessions_closed"], 1);
+    assert_eq!(json["cleanup_complete"], true);
 }
