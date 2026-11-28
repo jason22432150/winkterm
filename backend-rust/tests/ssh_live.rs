@@ -310,6 +310,23 @@ async fn verified_openssh_shell_and_sftp_work() {
             &cancel.upload_id, chunk_target.clone(), "winktermtest".into(), password(), &chunk_store
         ).unwrap());
         assert!(sftp.lstat(Path::new(&format!("/home/winktermtest/{cancel_name}"))).is_err());
+
+        // Recover from remote staging deletion without leaking a permanent
+        // SQLite checkpoint or permitting deletion of arbitrary remote files.
+        let vanished_name = format!("already-removed-{}.bin", uuid::Uuid::new_v4());
+        let vanished = registry.start(
+            chunk_target.clone(), "winktermtest".into(), password(),
+            vanished_name, 12, "0".repeat(64), &chunk_store,
+        ).unwrap();
+        let stage_path = format!("/home/winktermtest/.winkterm-upload-{}.part", vanished.upload_id);
+        sftp.unlink(Path::new(&stage_path)).unwrap();
+        assert!(registry.abort(
+            &vanished.upload_id, chunk_target.clone(), "winktermtest".into(),
+            password(), &chunk_store
+        ).unwrap());
+        assert!(registry.status(
+            &vanished.upload_id, &chunk_target, "winktermtest"
+        ).is_err());
     }).await.unwrap();
 
     let worker = tokio::task::spawn_blocking(move || {

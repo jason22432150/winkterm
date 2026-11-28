@@ -420,8 +420,18 @@ impl UploadRegistry {
         upload.check_owner(&target, &username)?;
         let ssh = connect(&target, &username, &credential, store)?;
         let sftp = ssh.open_sftp()?;
-        let stage = checked_remote_stage(&sftp, &upload)?;
-        sftp.unlink(&stage)?;
+        let remote_final = resolve_new_file_parent(&sftp, &upload.relative_path)?;
+        let stage = remote_final.with_file_name(&upload.remote_stage_name);
+        match sftp.lstat(&stage) {
+            // If someone already deleted the staging file, clear the stale
+            // checkpoint only after authenticating to the same SSH account.
+            Err(err) if err.code() == ssh2::ErrorCode::SFTP(2) => {}
+            Err(err) => return Err(err.into()),
+            Ok(_) => {
+                let checked = checked_remote_stage(&sftp, &upload)?;
+                sftp.unlink(&checked)?;
+            }
+        }
         self.remove_record(id)?;
         Ok(true)
     }
