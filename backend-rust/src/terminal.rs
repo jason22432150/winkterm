@@ -3,7 +3,7 @@
 //! disabled until their authorization and lifecycle tests are in place.
 
 use anyhow::{anyhow, bail, Result};
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize, PtySystem};
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::{
     collections::{HashMap, VecDeque},
     io::{Read, Write},
