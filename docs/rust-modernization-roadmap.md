@@ -39,7 +39,8 @@ isolated database, ports, Dockerfile and Compose stack.
 - [x] Feature-flagged React Alpha form for key trust and SSH shell.
 - [ ] Migrate the original saved-connection UI and secure its secrets.
 - [ ] Implement full SFTP file transfers with path and size checks.
-- [ ] Add SSH private-key authentication to the HTTP/UI transport securely.
+- [x] Support in-memory PEM private keys for HTTP SSH session startup and opt-in Alpha UI; no server-side key paths.
+- [ ] Integrate OS keychain/vault and security-harden browser private-key handling before production.
 - [ ] Handle session output backpressure/ordering with bounded snapshots.
 - [ ] Test Windows/macOS PTY and real-world SSH server compatibility.
 

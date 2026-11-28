@@ -32,6 +32,10 @@ export default function RustSSHPanel({ onConnect }: Props) {
   const [port, setPort] = useState(22);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [authType, setAuthType] = useState<"password" | "key">("password");
+  const [privateKey, setPrivateKey] = useState("");
+  const [keyFileName, setKeyFileName] = useState("");
+  const [passphrase, setPassphrase] = useState("");
   const [manualFingerprint, setManualFingerprint] = useState("");
   const [observed, setObserved] = useState<ObservedHost | null>(null);
   const [busy, setBusy] = useState(false);
@@ -84,8 +88,9 @@ export default function RustSSHPanel({ onConnect }: Props) {
   };
 
   const connect = async () => {
-    if (!observed || observed.trust !== "trusted" || !username || !password) {
-      setMessage("必須先信任主機金鑰，並填入使用者名稱與密碼。");
+    if (!observed || observed.trust !== "trusted" || !username ||
+        (authType === "password" ? !password : !privateKey)) {
+      setMessage("請先信任主機金鑰，並提供登入帳號與所選認證方式的憑證。");
       return;
     }
     setBusy(true);
@@ -100,11 +105,17 @@ export default function RustSSHPanel({ onConnect }: Props) {
         host: observed.host,
         port: observed.port,
         username,
-        password,
+        auth_type: authType,
+        ...(authType === "password"
+          ? { password }
+          : { private_key: privateKey, passphrase: passphrase || undefined }),
         cols: 80,
         rows: 24,
       });
       setPassword("");
+      setPrivateKey("");
+      setPassphrase("");
+      setKeyFileName("");
       onConnect({
         id: connectionId,
         sessionId,
@@ -114,7 +125,35 @@ export default function RustSSHPanel({ onConnect }: Props) {
     } catch {
       setMessage("無法建立 SSH Shell，請檢查主機信任狀態或登入資訊。");
     } finally {
+      // JS heap memory cannot be guaranteed to be zeroized immediately, so
+      // never persist credentials and clear the React fields after each try.
+      setPassword("");
+      setPrivateKey("");
+      setPassphrase("");
+      setKeyFileName("");
       setBusy(false);
+    }
+  };
+
+  const loadPrivateKey = async (file: File | undefined) => {
+    setPrivateKey("");
+    setKeyFileName("");
+    if (!file) return;
+    if (file.size > 64 * 1024) {
+      setMessage("私鑰超過 64 KiB 上限。");
+      return;
+    }
+    try {
+      const value = await file.text();
+      if (!value.includes("-----BEGIN ") || !value.includes("PRIVATE KEY-----")) {
+        setMessage("請選擇 PEM 格式的 SSH 私鑰。");
+        return;
+      }
+      setPrivateKey(value);
+      setKeyFileName(file.name);
+      setMessage("已在瀏覽器記憶體讀取私鑰，尚未傳送到伺服器。");
+    } catch {
+      setMessage("無法讀取所選私鑰檔案。");
     }
   };
 
@@ -122,7 +161,7 @@ export default function RustSSHPanel({ onConnect }: Props) {
     <section aria-label="Rust SSH 測試面板"
       style={{ padding: 16, display: "grid", gap: 12 }}>
       <h3>Rust SSH — Alpha</h3>
-      <p>此頁僅供測試，密碼只用於當次連線，不會儲存到 Rust 資料庫。</p>
+      <p>僅供 Alpha 測試。密碼或私鑰僅用於當次認證，不儲存到 Rust 資料庫。遠端 API 需要 HTTPS。</p>
       <label>
         SSH 主機
         <input value={host} disabled={busy}
@@ -166,11 +205,43 @@ export default function RustSSHPanel({ onConnect }: Props) {
                   onChange={(e) => setUsername(e.target.value)} />
               </label>
               <label>
-                SSH 密碼
-                <input type="password" autoComplete="off" value={password} disabled={busy}
-                  onChange={(e) => setPassword(e.target.value)} />
+                認證方式
+                <select value={authType} disabled={busy}
+                  onChange={(e) => {
+                    setAuthType(e.target.value as "password" | "key");
+                    setPassword("");
+                    setPrivateKey("");
+                    setPassphrase("");
+                    setKeyFileName("");
+                  }}>
+                  <option value="password">SSH 密碼</option>
+                  <option value="key">PEM 私鑰（僅此連線使用）</option>
+                </select>
               </label>
-              <button disabled={busy || !username || !password}
+              {authType === "password" ? (
+                <label>
+                  SSH 密碼
+                  <input type="password" autoComplete="off" value={password} disabled={busy}
+                    onChange={(e) => setPassword(e.target.value)} />
+                </label>
+              ) : (
+                <>
+                  <label>
+                    選擇 PEM 私鑰檔案（不會保存到 Rust 資料庫）
+                    <input type="file" accept=".pem,.key,.rsa,.txt"
+                      disabled={busy}
+                      onChange={(e) => void loadPrivateKey(e.target.files?.[0])} />
+                  </label>
+                  {keyFileName && <p>已讀取：{keyFileName}</p>}
+                  <label>
+                    私鑰密碼（如有）
+                    <input type="password" autoComplete="off" value={passphrase} disabled={busy}
+                      onChange={(e) => setPassphrase(e.target.value)} />
+                  </label>
+                </>
+              )}
+              <button disabled={busy || !username ||
+                (authType === "password" ? !password : !privateKey)}
                 onClick={() => void connect()}>建立 Rust SSH 終端機</button>
             </>
           )}

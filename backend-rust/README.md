@@ -18,15 +18,14 @@ Draft PR: https://github.com/jason22432150/winkterm/pull/1
 - SSH host-key probe and independent-fingerprint confirmation; unknown and
   changed host keys are rejected before any SSH credentials are sent.
 - Native ssh2 password/key-file authentication, PTY and SFTP library primitives.
-- Rust SSH HTTP session creation and reconnectable WebSocket PTY transport
-  (password authentication only in the HTTP API).
+- Rust SSH HTTP session creation with password or transient in-memory PEM private key, and reconnectable WebSocket PTY transport.
 - An optional React Alpha SSH form that probes/pins keys and opens a terminal.
 - GitHub Actions Rust/React/Docker jobs and a real loopback OpenSSH fixture
   covering host-key trust, password auth, remote Shell, resize and SFTP.
 
 ## Not implemented / not ready for production
 
-- Existing saved SSH connection list, its secrets and key-file preferences.
+- Existing saved SSH connection list and encrypted credentials vault (Alpha UI accepts transient PEM private keys only).
 - Complete SFTP upload/download and VNC frontend/backend implementations.
 - AI inference, Agent tools, Codex, encrypted secrets vault and session RBAC.
 - Multi-user isolation, PTY output sequence/replay consistency under load,
@@ -83,12 +82,19 @@ flash firmware, overwrite the Python backend or modify existing user data.
      "host": "server.example",
      "port": 22,
      "username": "alice",
+     "auth_type": "password",
      "password": "YOUR_PASSWORD_NOT_SAVED",
      "cols": 80,
      "rows": 24
    }
    ```
    This authenticates and starts the SSH PTY in its own worker.
+   Alternatively use "auth_type": "key" with a PEM "private_key" string
+   and optional "passphrase"; never supply both a password and a private key.
+   The API rejects arbitrary server-side "private_key_path" requests.
+   The Alpha UI reads a chosen PEM file in browser memory for this request.
+   JavaScript cannot guarantee immediate secret zeroization, so avoid using
+   valuable long-term private keys with untrusted browsers or extensions.
 4. `POST /api/auth/ws-ticket` with `X-Access-Key` and:
    ```json
    {
@@ -126,3 +132,5 @@ server still does and must not be confused with the experimental Rust backend.
 - No automatic AI tool execution, no implicit trust for localhost, and no
   automatic migration of existing Python credentials or configuration.
 - A separate SQLite database is used; keep your original data untouched.
+
+CI now tests in-memory RSA private-key authentication against its disposable loopback OpenSSH server, in addition to password auth and SFTP. No private keys are committed.
