@@ -344,10 +344,19 @@ impl UploadRegistry {
         &self, id: &str, target: SshTarget, username: String, credential: SshCredential,
         offset: u64, encoded: &str, chunk_sha256: &str, store: &Store,
     ) -> Result<UploadStatus> {
+        self.write_as(id, target, username, credential, offset, encoded, chunk_sha256,
+            store, UploadActor::legacy())
+    }
+
+    pub fn write_as(
+        &self, id: &str, target: SshTarget, username: String, credential: SshCredential,
+        offset: u64, encoded: &str, chunk_sha256: &str, store: &Store, actor: UploadActor<'_>,
+    ) -> Result<UploadStatus> {
         credential.validate()?;
         let bytes = decode_chunk(encoded, chunk_sha256)?;
         let session = self.get(id)?;
         let mut upload = session.lock().map_err(|_| anyhow!("Upload session poisoned"))?;
+        upload.check_actor(actor)?;
         upload.check_identity(&target, &username)?;
         if offset.checked_add(bytes.len() as u64).is_none_or(|end| end > upload.total_bytes) {
             bail!("Chunk exceeds total upload size");
@@ -418,9 +427,17 @@ impl UploadRegistry {
         &self, id: &str, target: SshTarget, username: String,
         credential: SshCredential, store: &Store,
     ) -> Result<UploadStatus> {
+        self.finish_as(id, target, username, credential, store, UploadActor::legacy())
+    }
+
+    pub fn finish_as(
+        &self, id: &str, target: SshTarget, username: String,
+        credential: SshCredential, store: &Store, actor: UploadActor<'_>,
+    ) -> Result<UploadStatus> {
         credential.validate()?;
         let session = self.get(id)?;
         let upload = session.lock().map_err(|_| anyhow!("Upload session poisoned"))?;
+        upload.check_actor(actor)?;
         upload.check_identity(&target, &username)?;
         if upload.offset != upload.total_bytes {
             bail!("Upload is incomplete");
@@ -465,9 +482,17 @@ impl UploadRegistry {
         &self, id: &str, target: SshTarget, username: String,
         credential: SshCredential, store: &Store,
     ) -> Result<bool> {
+        self.abort_as(id, target, username, credential, store, UploadActor::legacy())
+    }
+
+    pub fn abort_as(
+        &self, id: &str, target: SshTarget, username: String,
+        credential: SshCredential, store: &Store, actor: UploadActor<'_>,
+    ) -> Result<bool> {
         credential.validate()?;
         let session = self.get(id)?;
         let upload = session.lock().map_err(|_| anyhow!("Upload session poisoned"))?;
+        upload.check_actor(actor)?;
         // Even an expired session can be aborted to remove its remote stage.
         upload.check_owner(&target, &username)?;
         let ssh = connect(&target, &username, &credential, store)?;
@@ -575,5 +600,44 @@ mod tests {
         }
         assert!(reg.reserve(&target, "alice", "last", 10, &"0".repeat(64)).is_err());
         assert!(reg.reserve(&target, "alice", "../bad", 10, &"0".repeat(64)).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod owner_access_tests {
+    use super::*;
+
+    #[test]
+    fn web_owners_are_isolated_even_with_the_same_remote_ssh_account() {
+        let registry = UploadRegistry::default();
+        let ssh = SshTarget { host: "example.org".into(), port: 22 };
+        let (id, upload) = registry.reserve_owned(
+            &ssh, "shared-ssh-user", "notes.txt", 100, &"a".repeat(64), "alice"
+        ).unwrap();
+        assert_eq!(upload.lock().unwrap().owner_id, "alice");
+        let alice = UploadActor { id: "alice", is_admin: false };
+        let bob = UploadActor { id: "bob", is_admin: false };
+        let admin = UploadActor { id: "root", is_admin: true };
+        assert_eq!(registry.status_as(&id, &ssh, "shared-ssh-user", alice).unwrap().owner_id, "alice");
+        assert!(registry.status_as(&id, &ssh, "shared-ssh-user", bob).is_err());
+        assert!(registry.list_for_actor(&ssh, "shared-ssh-user", bob).unwrap().is_empty());
+        assert_eq!(registry.list_for_actor(&ssh, "shared-ssh-user", alice).unwrap().len(), 1);
+        assert_eq!(registry.list_for_actor(&ssh, "shared-ssh-user", admin).unwrap().len(), 1);
+        assert!(upload.lock().unwrap().check_actor(bob).is_err());
+        assert!(upload.lock().unwrap().check_actor(admin).is_ok());
+    }
+
+    #[test]
+    fn migrated_upload_records_are_only_visible_to_admin() {
+        let registry = UploadRegistry::default();
+        let ssh = SshTarget { host: "example.org".into(), port: 22 };
+        let (id, _) = registry.reserve(&ssh, "remote", "old.txt", 100, &"a".repeat(64)).unwrap();
+        assert!(registry.status_as(
+            &id, &ssh, "remote", UploadActor { id: "alice", is_admin: false },
+        ).is_err());
+        assert!(registry.status_as(
+            &id, &ssh, "remote", UploadActor { id: "root", is_admin: true },
+        ).is_ok());
     }
 }
