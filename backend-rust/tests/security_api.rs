@@ -494,8 +494,8 @@ async fn untrusted_origin_cannot_preflight_ssh_close_capability() {
 }
 
 
-fn rbac_test_app(ssh: Arc<RemoteSessions>) -> axum::Router {
-    let config = Config {
+fn rbac_test_config() -> Config {
+    Config {
         bind: "127.0.0.1:8000".parse().unwrap(),
         access_key: "test-secret-over-16-bytes".into(),
         allowed_origins: vec!["http://localhost:3000".into()],
@@ -506,8 +506,11 @@ fn rbac_test_app(ssh: Arc<RemoteSessions>) -> axum::Router {
             {"id":"bob","role":"operator","token":"C".repeat(40)},
             {"id":"guest","role":"viewer","token":"D".repeat(40)}
         ]).to_string()).unwrap()),
-    };
-    test_app_with_config(ssh, config)
+    }
+}
+
+fn rbac_test_app(ssh: Arc<RemoteSessions>) -> axum::Router {
+    test_app_with_config(ssh, rbac_test_config())
 }
 
 #[tokio::test]
@@ -674,4 +677,125 @@ fn persisted_upload_owner_must_survive_restarting_the_rust_registry() {
     assert!(resumed.status_as(&id, &ssh, "same-remote-user", bob).is_err());
     assert!(resumed.list_for_actor(&ssh, "same-remote-user", bob).unwrap().is_empty());
     assert_eq!(resumed.list_for_actor(&ssh, "same-remote-user", admin).unwrap().len(), 1);
+}
+
+
+#[tokio::test]
+async fn rbac_admin_can_rotate_and_revoke_single_account_without_restart() {
+    let app = rbac_test_app(Arc::new(RemoteSessions::default()));
+    let root = "A".repeat(40);
+    let alice = "B".repeat(40);
+    // The list must never reveal any credential or digest.
+    let res = app.clone().oneshot(Request::builder()
+        .uri("/api/admin/accounts")
+        .header("x-access-key", &root)
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), 8192).await.unwrap();
+    let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(list["accounts"].as_array().unwrap().len(), 4);
+    let encoded = String::from_utf8_lossy(&body);
+    assert!(!encoded.contains(&alice));
+    assert!(!encoded.contains("token_sha256"));
+
+    let response = app.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/admin/accounts/alice/rotate")
+        .header("x-access-key", &root)
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let result = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+    let rotated: serde_json::Value = serde_json::from_slice(&result).unwrap();
+    let new_token = rotated["token"].as_str().unwrap().to_owned();
+    assert_eq!(new_token.len(), 64);
+    assert_ne!(new_token, alice);
+    let old = app.clone().oneshot(Request::builder()
+        .uri("/api/sessions").header("x-access-key", &alice)
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(old.status(), StatusCode::UNAUTHORIZED);
+    let new = app.clone().oneshot(Request::builder()
+        .uri("/api/sessions").header("x-access-key", &new_token)
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(new.status(), StatusCode::OK);
+
+    let revoked = app.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/admin/accounts/alice/revoke")
+        .header("x-access-key", &root)
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(revoked.status(), StatusCode::OK);
+    let blocked = app.clone().oneshot(Request::builder()
+        .uri("/api/sessions").header("x-access-key", &new_token)
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(blocked.status(), StatusCode::UNAUTHORIZED);
+
+    // A re-rotation re-enables a revoked account while invalidating the
+    // prior rotated value, rather than exposing the original env token.
+    let response = app.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/admin/accounts/alice/rotate")
+        .header("x-access-key", &root)
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let result = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+    let again: serde_json::Value = serde_json::from_slice(&result).unwrap();
+    let enabled = app.oneshot(Request::builder()
+        .uri("/api/sessions")
+        .header("x-access-key", again["token"].as_str().unwrap())
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(enabled.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn only_admin_may_manage_tokens_and_last_admin_is_immutable() {
+    let app = rbac_test_app(Arc::new(RemoteSessions::default()));
+    for uri in ["/api/admin/accounts/root/revoke", "/api/admin/accounts/root/rotate"] {
+        let op = app.clone().oneshot(Request::builder()
+            .method("POST").uri(uri).header("x-access-key", "B".repeat(40))
+            .body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(op.status(), StatusCode::FORBIDDEN);
+        let viewer = app.clone().oneshot(Request::builder()
+            .method("POST").uri(uri).header("x-access-key", "D".repeat(40))
+            .body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(viewer.status(), StatusCode::FORBIDDEN);
+    }
+    let root = "A".repeat(40);
+    let self_revoke = app.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/admin/accounts/root/revoke")
+        .header("x-access-key", &root).body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(self_revoke.status(), StatusCode::CONFLICT);
+    let unknown = app.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/admin/accounts/not-a-user/rotate")
+        .header("x-access-key", &root).body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(unknown.status(), StatusCode::CONFLICT);
+    let alive = app.oneshot(Request::builder()
+        .uri("/api/admin/accounts").header("x-access-key", &root)
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(alive.status(), StatusCode::OK);
+}
+
+#[test]
+fn outstanding_ticket_fingerprint_becomes_invalid_on_rotation_or_revoke() {
+    use sha2::{Digest, Sha256};
+    use winkterm_rust::auth::principal_for_digest_live;
+    let cfg = rbac_test_config();
+    let store = Store::in_memory().unwrap();
+    let tickets = Tickets::default();
+    let alice = "B".repeat(40);
+    let digest: [u8; 32] = Sha256::digest(alice.as_bytes()).into();
+    let token = tickets.issue_for(
+        "ssh-alice", "ssh", Some("conn-secret"), "alice", digest,
+    ).unwrap();
+    store.rotate_api_token(&cfg, "alice", [0x4a; 32]).unwrap();
+    let claim = tickets.consume_for(
+        &token, "ssh-alice", "ssh", Some("conn-secret"),
+    ).unwrap();
+    assert_eq!(claim.owner_id, "alice");
+    assert!(principal_for_digest_live(&claim.credential_digest, &cfg, &store).is_none());
+    let token = tickets.issue_for(
+        "ssh-alice", "ssh", Some("conn-secret"), "alice", [0x4a; 32],
+    ).unwrap();
+    store.revoke_api_token(&cfg, "alice").unwrap();
+    let claim = tickets.consume_for(
+        &token, "ssh-alice", "ssh", Some("conn-secret"),
+    ).unwrap();
+    assert!(principal_for_digest_live(&claim.credential_digest, &cfg, &store).is_none());
 }
