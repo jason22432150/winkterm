@@ -82,12 +82,14 @@ export default function RustSSHPanel({ onConnect }: Props) {
     uploadId: string; size: number; fullSha256: string; path: string; fileName: string;
   } | null>(null);
   const [chunkProgress, setChunkProgress] = useState(0);
+  const [pendingUploads, setPendingUploads] = useState<ChunkUploadStatus[]>([]);
   const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
 
   const invalidateKey = () => {
     setObserved(null);
     setManualFingerprint("");
     setListing(null);
+    setPendingUploads([]);
     setMessage("");
   };
 
@@ -461,6 +463,59 @@ export default function RustSSHPanel({ onConnect }: Props) {
     }
   };
 
+  const listPendingUploads = async () => {
+    if (!readyForTransfer()) {
+      setMessage("請先提供並驗證同一個 SSH 帳號的登入資訊。");
+      return;
+    }
+    setBusy(true);
+    setMessage("");
+    try {
+      requireSafeTransport();
+      const response = await axios.post<{ uploads: ChunkUploadStatus[] }>(
+        "/api/ssh/sftp/chunk/list", transferAuth()
+      );
+      setPendingUploads(response.data.uploads);
+      setMessage(response.data.uploads.length === 0
+        ? "這個 SSH 帳號目前沒有已登記的暫存上傳。"
+        : "已取得目前帳號的暫存上傳；逾期或不再需要的項目可以明確取消。");
+    } catch {
+      setPendingUploads([]);
+      setMessage("查詢暫存上傳失敗，請確認 SSH 登入憑證與伺服器狀態。");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removePendingUpload = async (upload: ChunkUploadStatus) => {
+    if (!readyForTransfer()) return;
+    if (!window.confirm(
+      "確定清除遠端暫存上傳「" + upload.relative_path +
+      "」？只刪除對應的 WinkTerm 暫存檔，不會刪除正式檔案。"
+    )) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      requireSafeTransport();
+      const result = await axios.post<{ aborted: boolean }>(
+        "/api/ssh/sftp/chunk/abort", {
+          ...transferAuth(), upload_id: upload.upload_id,
+        }
+      );
+      if (!result.data.aborted) throw new Error("SFTP cleanup refused");
+      setPendingUploads(items => items.filter(item => item.upload_id !== upload.upload_id));
+      if (chunkUpload?.uploadId === upload.upload_id) {
+        setChunkUpload(null);
+        setChunkProgress(0);
+      }
+      setMessage("已清除指定的遠端暫存上傳及 SQLite 紀錄。");
+    } catch {
+      setMessage("清理失敗，暫存紀錄仍保留，請確認 SSH 權限後再試。");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const recoverChunkUpload = async () => {
     if (!readyForTransfer() || !uploadFile || !uploadPath.trim()) {
       setMessage("請先重新選擇原始檔案、輸入 SSH 登入資訊與目的檔名。");
@@ -700,6 +755,27 @@ export default function RustSSHPanel({ onConnect }: Props) {
                   <button disabled={busy || chunkUpload !== null || !readyForTransfer() || !uploadFile ||
                     uploadFile.size === 0 || uploadFile.size > 1024 * 1024}
                     onClick={() => void uploadSelected()}>上傳新檔案（1 MiB 內）</button>
+                  <h4>找回或清理未完成上傳</h4>
+                  <p>重新輸入 SSH 憑證後，可搜尋本帳號的上傳紀錄；不會儲存憑證。</p>
+                  <button disabled={busy || !readyForTransfer()}
+                    onClick={() => void listPendingUploads()}>
+                    查看本 SSH 帳號的未完成上傳
+                  </button>
+                  {pendingUploads.length > 0 && (
+                    <ul>
+                      {pendingUploads.map(pending => (
+                        <li key={pending.upload_id}>
+                          <span>{pending.relative_path}，已確認 {pending.offset} / {pending.total_bytes} bytes
+                            {pending.expires_in_seconds === 0 ? "（逾期）" : ""}
+                          </span>
+                          <button disabled={busy || !readyForTransfer()}
+                            onClick={() => void removePendingUpload(pending)}>
+                            清理此暫存檔
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                   <h4>SFTP 分段上傳（最多 32 MiB）</h4>
                   <p>每塊 256 KiB。Rust 重啟後可從 SQLite 找回進度；仍需重新輸入 SSH 憑證。</p>
                   {chunkUpload && (
