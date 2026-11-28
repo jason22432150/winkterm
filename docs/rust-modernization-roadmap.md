@@ -219,7 +219,8 @@ Keep this project on its rewrite branch until the above items are addressed.
       secrets or disabled vaults before attempting remote SSH.
 - [x] Test all SFTP routes for foreign UUID denial and verify full
       saved-credential SFTP lifecycle on a real OpenSSH fixture.
-- [ ] Native Keychain/Secret Service integration and React UI.
+- [x] React credential manager and browser E2E (M1.13).
+- [ ] Native Keychain/Secret Service/Credential Manager integration (M1.14).
 - [ ] Master-key rotation and robust recovery/backup workflow.
 
 
@@ -247,5 +248,17 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Add request-boundary regression tests for host trust, exact target binding,
       authentication exclusivity and configured/actual API transport agreement.
 - [x] Request-boundary regression gate passed in GitHub Actions.
-- [ ] Confirm browser E2E with real Rust backend and disposable OpenSSH fixture.
+- [x] Browser E2E with real Rust backend and disposable OpenSSH fixture passed (CI 46179251732).
 - [ ] Native secret-store support and master-key lifecycle (M1.14/M1.15).
+
+
+## M1.14 — Native master-key sources (server-side)
+
+- [x] Explicit, mutually exclusive key-file and macOS Keychain configuration.
+- [x] Read-only macOS Keychain lookup with an explicit item account and keychain path;
+      no implicit creation, replacement, fallback or secret command arguments during lookup.
+- [x] Reject invalid key material and fail startup if any existing encrypted record cannot authenticate.
+- [x] Add isolated macOS Keychain CI fixture and configuration/encoding regressions.
+- [ ] Confirm new macOS and Linux CI results.
+- [ ] Linux Secret Service and Windows Credential Manager providers.
+- [ ] Native-store provisioning, migration/rotation, recovery and real deployment validation.

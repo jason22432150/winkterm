@@ -10,3 +10,5 @@ pub mod sftp;
 pub mod sftp_chunk;
 
 pub mod vault;
+
+pub mod vault_key_source;

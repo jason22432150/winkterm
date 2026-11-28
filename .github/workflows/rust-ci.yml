@@ -128,3 +128,32 @@ jobs:
         run: npx tsc --noEmit
       - name: Build static frontend
         run: npm run build
+
+  macos-keychain:
+    name: macOS Keychain vault source
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend-rust
+      - name: Test isolated Keychain and vault startup validation
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          keychain="$RUNNER_TEMP/winkterm-ci.keychain-db"
+          fixture_password="$(openssl rand -hex 24)"
+          echo "::add-mask::$fixture_password"
+          trap '/usr/bin/security delete-keychain "$keychain" >/dev/null 2>&1 || true' EXIT
+          /usr/bin/security create-keychain -p "$fixture_password" "$keychain"
+          /usr/bin/security unlock-keychain -p "$fixture_password" "$keychain"
+          /usr/bin/security set-keychain-settings -lut 1800 "$keychain"
+          fixture_hex="$(printf 'ab%.0s' {1..32})"
+          /usr/bin/security add-generic-password -s org.winkterm.vault.master-key.v1 -a ci-good -w "$fixture_hex" -T /usr/bin/security "$keychain"
+          /usr/bin/security add-generic-password -s org.winkterm.vault.master-key.v1 -a ci-malformed -w invalid -T /usr/bin/security "$keychain"
+          export WINKTERM_CI_KEYCHAIN_PATH="$keychain"
+          export OPENSSL_DIR="$(brew --prefix openssl@3)"
+          cargo test --manifest-path backend-rust/Cargo.toml --lib vault

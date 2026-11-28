@@ -175,6 +175,25 @@ impl Store {
         let mut lock = self.vault.lock()
             .map_err(|_| anyhow::anyhow!("Vault key lock poisoned"))?;
         if lock.is_some() { bail!("SSH vault key is already configured"); }
+        // Refuse a wrong key or tampered existing record before accepting
+        // requests; do not create a vault containing mixed master keys.
+        let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let mut stmt = db.prepare(
+            "SELECT id,owner_id,label,host,port,username,auth_type,nonce,ciphertext
+             FROM ssh_saved_credentials"
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let info = CredentialInfo {
+                id: row.get(0)?, owner_id: row.get(1)?, label: row.get(2)?,
+                host: row.get(3)?, port: row.get(4)?, username: row.get(5)?,
+                auth_type: row.get(6)?,
+            };
+            let nonce: Vec<u8> = row.get(7)?;
+            let ciphertext: Vec<u8> = row.get(8)?;
+            key.open(&info, &nonce, &ciphertext)
+                .map_err(|_| anyhow::anyhow!("SSH vault startup validation failed; check the original master key and database integrity"))?;
+        }
         *lock = Some(Arc::new(key));
         Ok(())
     }
@@ -187,7 +206,7 @@ impl Store {
         self.vault.lock()
             .map_err(|_| anyhow::anyhow!("Vault key lock poisoned"))?
             .as_ref().cloned()
-            .ok_or_else(|| anyhow::anyhow!("SSH vault is disabled; configure WINKTERM_VAULT_KEY_FILE"))
+            .ok_or_else(|| anyhow::anyhow!("SSH vault is disabled; configure an explicit master key source"))
     }
 
     /// Credential payload is authenticated against all metadata, including
@@ -799,6 +818,29 @@ mod vault_storage_tests {
     }
 
     #[test]
+    fn tampered_record_prevents_vault_startup() {
+        let file = std::env::temp_dir().join(
+            format!("winkterm-tampered-vault-{}.sqlite3", uuid::Uuid::new_v4())
+        );
+        {
+            let store = Store::open(&file).unwrap();
+            store.enable_vault(VaultKey::from_bytes([8; 32])).unwrap();
+            store.save_ssh_credential(&meta("alice"), &SshCredential::Password(
+                Zeroizing::new("fixture secret".into())
+            )).unwrap();
+            store.db.lock().unwrap().execute(
+                "UPDATE ssh_saved_credentials SET label='tampered'", []
+            ).unwrap();
+        }
+        {
+            let store = Store::open(&file).unwrap();
+            assert!(store.enable_vault(VaultKey::from_bytes([8; 32])).is_err());
+            assert!(!store.vault_enabled());
+        }
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
     fn saved_ciphertext_survives_restart_but_wrong_key_cannot_unlock() {
         let file = std::env::temp_dir().join(
             format!("winkterm-ssh-vault-{}.sqlite3", uuid::Uuid::new_v4())
@@ -814,8 +856,12 @@ mod vault_storage_tests {
         let target = SshTarget { host: "example.org".into(), port: 22 };
         {
             let store = Store::open(&file).unwrap();
-            store.enable_vault(VaultKey::from_bytes([2; 32])).unwrap();
+            assert!(store.enable_vault(VaultKey::from_bytes([2; 32])).is_err());
+            assert!(!store.vault_enabled());
             assert!(store.load_ssh_credential("alice", &info.id, &target, "remote").is_err());
+            assert!(store.save_ssh_credential(&meta("alice"), &SshCredential::Password(
+                Zeroizing::new("must not create a mixed-key vault".into())
+            )).is_err());
         }
         {
             let store = Store::open(&file).unwrap();

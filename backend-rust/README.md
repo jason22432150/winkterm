@@ -767,5 +767,41 @@ loopback Rust server and disposable OpenSSH fixture, using the existing
 Puppeteer lockfile. It exercises password and PEM credential creation,
 owner isolation, viewer denial, deletion, re-selection, host trust, SFTP
 listing and SSH session creation. Browser-wide secret erasure and full
-file-transfer UI parity are outside this test. The CI result must be
-checked before marking this gate passed.
+file-transfer UI parity are outside this test. This browser gate passed in CI run 46179251732 on commit cadd1d9.
+
+
+## M1.14 — macOS Keychain master-key source (Alpha)
+
+The server can explicitly load its existing 256-bit vault master key from
+macOS Keychain instead of a raw key file. This is **server-side** storage:
+it applies to the OS that runs Rust, not the browser's OS. File mode and
+disabled-by-default behavior are retained. No native item is created,
+updated or deleted automatically.
+
+For macOS, provision a generic password item using Keychain Access in a
+local, unlocked keychain owned by the server's OS user. The item service
+must be `org.winkterm.vault.master-key.v1`, its account must be a unique
+instance identifier (1–64 ASCII letters, digits, hyphens or underscores),
+and its password must be exactly 64 hexadecimal characters encoding the
+32-byte master key. For an existing database, encode the **same** original
+key; do not generate a replacement. Keep an independent secure backup.
+Configure these non-secret environment variables:
+
+- `WINKTERM_VAULT_KEYCHAIN_ACCOUNT`: item account identifier.
+- `WINKTERM_VAULT_KEYCHAIN_PATH`: absolute path of the designated keychain.
+
+Unset `WINKTERM_VAULT_KEY_FILE` when selecting Keychain; simultaneous or
+incomplete sources are rejected. RBAC remains required. The process uses
+macOS's absolute-path `/usr/bin/security` utility with no shell, and the
+secret is not passed in arguments or environment variables. Lookup is
+read-only and has a ten-second deadline; missing/locked/unauthorized items
+or invalid values stop startup. Keychain access may require OS user approval;
+this Alpha integration is not an unattended service or data-protection
+Keychain guarantee. The key is held in process memory while the vault runs.
+
+Before enabling either source, startup authenticates every existing vault
+record, refusing a wrong key or corrupted data rather than accepting a
+mixed-key vault. This is not rotation or recovery. Deploy only one server
+process per database. Linux/Windows native providers and automated safe
+provisioning remain pending. The isolated macOS runner test must pass before
+claiming native integration validation.
