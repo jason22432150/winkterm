@@ -207,6 +207,100 @@ async fn verified_openssh_shell_and_sftp_work() {
     ).await.unwrap();
     assert_eq!(owner_close.status(), StatusCode::OK);
 
+    // Same remote SSH username and password for TWO WinkTerm accounts:
+    // the transfer owner is the authenticated WEB principal, not SSH user.
+    let transfer_bytes = b"rbac-scoped-resumable-upload";
+    use sha2::Digest as _;
+    use base64::Engine as _;
+    let upload_hash = format!("{:x}", sha2::Sha256::digest(transfer_bytes));
+    let transfer_path = format!("rbac-test-{}.txt", uuid::Uuid::new_v4());
+    let created_upload = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sftp/chunk/start")
+        .header("x-access-key","B".repeat(40))
+        .header("content-type","application/json")
+        .body(Body::from(serde_json::json!({
+            "host":"127.0.0.1", "port":23222, "username":"winktermtest",
+            "password":password.clone(), "path":transfer_path,
+            "total_bytes":transfer_bytes.len(), "sha256":upload_hash,
+            "owner_id":"bob"
+        }).to_string())).unwrap()
+    ).await.unwrap();
+    assert_eq!(created_upload.status(), StatusCode::OK);
+    let data: serde_json::Value = serde_json::from_slice(
+        &to_bytes(created_upload.into_body(), 65536).await.unwrap()
+    ).unwrap();
+    let upload_id = data["upload"]["upload_id"].as_str().unwrap().to_owned();
+    assert_eq!(data["upload"]["owner_id"], "alice",
+        "request owner_id is untrusted and must be ignored");
+
+    let remote_status = serde_json::json!({
+        "host":"127.0.0.1", "port":23222, "username":"winktermtest",
+        "password":password.clone(), "upload_id":upload_id
+    }).to_string();
+    let foreign_status = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sftp/chunk/status")
+        .header("x-access-key","C".repeat(40))
+        .header("content-type","application/json")
+        .body(Body::from(remote_status.clone())).unwrap()
+    ).await.unwrap();
+    assert_eq!(foreign_status.status(), StatusCode::CONFLICT);
+    let foreign_abort = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sftp/chunk/abort")
+        .header("x-access-key","C".repeat(40))
+        .header("content-type","application/json")
+        .body(Body::from(remote_status.clone())).unwrap()
+    ).await.unwrap();
+    assert_eq!(foreign_abort.status(), StatusCode::CONFLICT);
+    let foreign_list = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sftp/chunk/list")
+        .header("x-access-key","C".repeat(40))
+        .header("content-type","application/json")
+        .body(Body::from(serde_json::json!({
+            "host":"127.0.0.1", "port":23222, "username":"winktermtest",
+            "password":password.clone(),
+        }).to_string())).unwrap()
+    ).await.unwrap();
+    assert_eq!(foreign_list.status(), StatusCode::OK);
+    let bob_data: serde_json::Value = serde_json::from_slice(
+        &to_bytes(foreign_list.into_body(), 65536).await.unwrap()
+    ).unwrap();
+    assert_eq!(bob_data["uploads"].as_array().unwrap().len(), 0);
+
+    let chunk_body = serde_json::json!({
+        "host":"127.0.0.1", "port":23222, "username":"winktermtest",
+        "password":password.clone(), "upload_id":upload_id, "offset":0,
+        "data_base64":base64::engine::general_purpose::STANDARD.encode(transfer_bytes),
+        "sha256":upload_hash,
+    }).to_string();
+    let foreign_write = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sftp/chunk/write")
+        .header("x-access-key","C".repeat(40))
+        .header("content-type","application/json")
+        .body(Body::from(chunk_body.clone())).unwrap()
+    ).await.unwrap();
+    assert_eq!(foreign_write.status(), StatusCode::CONFLICT);
+    let owner_write = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sftp/chunk/write")
+        .header("x-access-key","B".repeat(40))
+        .header("content-type","application/json")
+        .body(Body::from(chunk_body)).unwrap()
+    ).await.unwrap();
+    assert_eq!(owner_write.status(), StatusCode::OK);
+    let foreign_finish = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sftp/chunk/finish")
+        .header("x-access-key","C".repeat(40))
+        .header("content-type","application/json")
+        .body(Body::from(remote_status.clone())).unwrap()
+    ).await.unwrap();
+    assert_eq!(foreign_finish.status(), StatusCode::CONFLICT);
+    let owner_finish = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sftp/chunk/finish")
+        .header("x-access-key","B".repeat(40))
+        .header("content-type","application/json")
+        .body(Body::from(remote_status)).unwrap()
+    ).await.unwrap();
+    assert_eq!(owner_finish.status(), StatusCode::OK);
+
     let verify_store = store.clone();
     let verify_target = target.clone();
     let sftp_password = Zeroizing::new(password.clone());
