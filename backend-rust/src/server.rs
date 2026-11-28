@@ -5,6 +5,7 @@ use crate::{
     ssh::{self, HostTrust, PinResult, SshCredential, SshTarget},
     ssh_terminal::{RemoteSessions, RemoteTerminal},
     sftp,
+    sftp_chunk::{self, UploadRegistry},
     terminal::{parse_input, ClientInput, Sessions, Terminal},
     tickets::Tickets,
 };
@@ -32,6 +33,7 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub sessions: Arc<Sessions>,
     pub ssh_sessions: Arc<RemoteSessions>,
+    pub upload_sessions: Arc<UploadRegistry>,
     pub tickets: Arc<Tickets>,
     pub store: Arc<Store>,
 }
@@ -86,6 +88,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ssh/sftp/list", post(list_sftp_directory))
         .route("/api/ssh/sftp/download", post(download_sftp_file))
         .route("/api/ssh/sftp/upload", post(upload_sftp_file))
+        .route("/api/ssh/sftp/chunk/start", post(start_chunk_upload))
+        .route("/api/ssh/sftp/chunk/write", post(write_chunk_upload))
+        .route("/api/ssh/sftp/chunk/status", post(status_chunk_upload))
+        .route("/api/ssh/sftp/chunk/finish", post(finish_chunk_upload))
+        .route("/api/ssh/sftp/chunk/abort", post(abort_chunk_upload))
         .route("/api/ai/routes/{mode}", put(save_route))
         .route("/ws/terminal/{id}", get(terminal_ws))
         .with_state(state)
@@ -406,6 +413,163 @@ async fn transfer_sftp_file(
         Ok(Ok(value)) => Json(value).into_response(),
         Ok(Err(_)) => (StatusCode::BAD_GATEWAY, Json(json!({
             "detail":"SFTP transfer denied or failed; check host trust, path and file size"
+        }))).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// Multi-request bounded transfer. Credentials are provided for each
+/// authenticated SSH operation and never retained by UploadRegistry.
+#[derive(Deserialize)]
+struct ChunkUploadRequest {
+    host: String,
+    #[serde(default = "default_ssh_port_for_api")]
+    port: u16,
+    username: String,
+    #[serde(default)]
+    auth_type: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    private_key: Option<String>,
+    #[serde(default)]
+    passphrase: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    upload_id: Option<String>,
+    #[serde(default)]
+    offset: Option<u64>,
+    #[serde(default)]
+    total_bytes: Option<u64>,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    data_base64: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum ChunkAction {
+    Start,
+    Write,
+    Status,
+    Finish,
+    Abort,
+}
+
+async fn start_chunk_upload(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<ChunkUploadRequest>) -> Response {
+    chunk_upload(state, headers, body, ChunkAction::Start).await
+}
+async fn write_chunk_upload(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<ChunkUploadRequest>) -> Response {
+    chunk_upload(state, headers, body, ChunkAction::Write).await
+}
+async fn status_chunk_upload(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<ChunkUploadRequest>) -> Response {
+    chunk_upload(state, headers, body, ChunkAction::Status).await
+}
+async fn finish_chunk_upload(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<ChunkUploadRequest>) -> Response {
+    chunk_upload(state, headers, body, ChunkAction::Finish).await
+}
+async fn abort_chunk_upload(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<ChunkUploadRequest>) -> Response {
+    chunk_upload(state, headers, body, ChunkAction::Abort).await
+}
+
+async fn chunk_upload(
+    state: AppState, headers: HeaderMap, body: ChunkUploadRequest, action: ChunkAction,
+) -> Response {
+    if !authorized(&headers, None, &state.config) {
+        return unauthorized();
+    }
+    let target = SshTarget { host: body.host, port: body.port };
+    let username = body.username;
+    if target.validate().is_err() || username.trim().is_empty() || username.len() > 128
+        || username.contains('\r') || username.contains('\n') || username.contains('\0')
+    {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SSH target or username"}))).into_response();
+    }
+    let upload_id = body.upload_id;
+    let path = body.path;
+    let offset = body.offset;
+    let total_bytes = body.total_bytes;
+    let sha256 = body.sha256;
+    let data_base64 = body.data_base64;
+    // Securely wrap both credential variants on all return paths.
+    let password = body.password.map(Zeroizing::new);
+    let key = body.private_key.map(Zeroizing::new);
+    let passphrase = body.passphrase.map(Zeroizing::new);
+    let credential = if matches!(action, ChunkAction::Status) {
+        None
+    } else {
+        let value = match (body.auth_type.as_deref().unwrap_or("password"), password, key, passphrase) {
+            ("password", Some(password), None, None) => SshCredential::Password(password),
+            ("key", None, Some(pem), passphrase) => SshCredential::PrivateKey { pem, passphrase },
+            _ => return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SSH credentials"}))).into_response(),
+        };
+        if value.validate().is_err() {
+            return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SSH credentials"}))).into_response();
+        }
+        Some(value)
+    };
+
+    // Reject size, chunk checksum and offsets *before* connecting to SSH.
+    let valid = match action {
+        ChunkAction::Start =>
+            path.as_deref().is_some_and(|p| sftp::validate_relative_path(p).is_ok() && p != ".")
+            && total_bytes.is_some_and(|n| (1..=sftp_chunk::MAX_UPLOAD_BYTES).contains(&n))
+            && sha256.as_deref().is_some_and(|h| sftp_chunk::validate_hex_sha256(h).is_ok())
+            && upload_id.is_none() && offset.is_none() && data_base64.is_none(),
+        ChunkAction::Write =>
+            upload_id.as_deref().is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+            && offset.is_some()
+            && data_base64.as_deref().zip(sha256.as_deref())
+                .is_some_and(|(data, hash)| sftp_chunk::decode_chunk(data, hash).is_ok()),
+        ChunkAction::Status | ChunkAction::Finish | ChunkAction::Abort =>
+            upload_id.as_deref().is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+            && data_base64.is_none() && sha256.is_none() && offset.is_none(),
+    };
+    if !valid {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid resumable SFTP request"}))).into_response();
+    }
+
+    let registry = state.upload_sessions.clone();
+    let store = state.store.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let value = match action {
+            ChunkAction::Start => registry.start(
+                target, username, credential.ok_or_else(|| anyhow::anyhow!("SSH credential required"))?,
+                path.ok_or_else(|| anyhow::anyhow!("Upload path required"))?,
+                total_bytes.ok_or_else(|| anyhow::anyhow!("Upload total size required"))?,
+                sha256.ok_or_else(|| anyhow::anyhow!("Upload SHA256 required"))?,
+                &store,
+            ).map(|upload| json!({"upload":upload})),
+            ChunkAction::Write => registry.write(
+                upload_id.as_deref().ok_or_else(|| anyhow::anyhow!("Upload ID required"))?,
+                target, username, credential.ok_or_else(|| anyhow::anyhow!("SSH credential required"))?,
+                offset.ok_or_else(|| anyhow::anyhow!("Upload offset required"))?,
+                data_base64.as_deref().ok_or_else(|| anyhow::anyhow!("Chunk data required"))?,
+                sha256.as_deref().ok_or_else(|| anyhow::anyhow!("Chunk digest required"))?,
+                &store,
+            ).map(|upload| json!({"upload":upload})),
+            ChunkAction::Status => registry.status(
+                upload_id.as_deref().ok_or_else(|| anyhow::anyhow!("Upload ID required"))?,
+                &target, &username,
+            ).map(|upload| json!({"upload":upload})),
+            ChunkAction::Finish => registry.finish(
+                upload_id.as_deref().ok_or_else(|| anyhow::anyhow!("Upload ID required"))?,
+                target, username, credential.ok_or_else(|| anyhow::anyhow!("SSH credential required"))?,
+                &store,
+            ).map(|upload| json!({"upload":upload, "completed":true})),
+            ChunkAction::Abort => registry.abort(
+                upload_id.as_deref().ok_or_else(|| anyhow::anyhow!("Upload ID required"))?,
+                target, username, credential.ok_or_else(|| anyhow::anyhow!("SSH credential required"))?,
+                &store,
+            ).map(|aborted| json!({"aborted":aborted})),
+        };
+        value
+    }).await;
+    match result {
+        Ok(Ok(data)) => Json(data).into_response(),
+        Ok(Err(_)) => (StatusCode::CONFLICT, Json(json!({
+            "detail":"Upload failed; check SSH trust, credentials, offset, destination and remaining size"
         }))).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }

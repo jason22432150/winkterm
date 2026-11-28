@@ -319,3 +319,34 @@ async fn invalid_upload_checksum_is_rejected_before_network_access() {
         .unwrap();
     assert_eq!(test_app().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
 }
+
+
+#[tokio::test]
+async fn resumable_sftp_routes_deny_unauthenticated_clients() {
+    for route in ["start", "write", "status", "finish", "abort"] {
+        let req = Request::builder()
+            .method("POST").uri(format!("/api/ssh/sftp/chunk/{route}"))
+            .header("content-type","application/json")
+            .body(Body::from(r#"{"host":"localhost","username":"alice"}"#))
+            .unwrap();
+        assert_eq!(test_app().oneshot(req).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[tokio::test]
+async fn resumable_sftp_rejects_bad_sizes_and_checksums_without_ssh() {
+    let req = Request::builder()
+        .method("POST").uri("/api/ssh/sftp/chunk/start")
+        .header("x-access-key", "test-secret-over-16-bytes")
+        .header("content-type","application/json")
+        .body(Body::from(r#"{"host":"localhost","username":"alice","password":"secret","path":"test.txt","total_bytes":0,"sha256":"bad"}"#))
+        .unwrap();
+    assert_eq!(test_app().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    let req = Request::builder()
+        .method("POST").uri("/api/ssh/sftp/chunk/write")
+        .header("x-access-key", "test-secret-over-16-bytes")
+        .header("content-type","application/json")
+        .body(Body::from(r#"{"host":"localhost","username":"alice","password":"secret","upload_id":"aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa","offset":0,"data_base64":"YWJj","sha256":"bad"}"#))
+        .unwrap();
+    assert_eq!(test_app().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+}

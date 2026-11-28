@@ -86,7 +86,7 @@ impl UploadRegistry {
         target.validate()?;
         validate_relative_path(relative_path)?;
         if relative_path == "." || username.is_empty() || username.len() > 128 ||
-            username.contains(['\r', '\n', '\0'])
+            username.contains(&['\r', '\n', '\0'][..])
         {
             bail!("Invalid resumable upload destination or user");
         }
