@@ -562,9 +562,7 @@ async fn chunk_upload(
     let password = body.password.map(Zeroizing::new);
     let key = body.private_key.map(Zeroizing::new);
     let passphrase = body.passphrase.map(Zeroizing::new);
-    let credential = if matches!(action, ChunkAction::Status) {
-        None
-    } else {
+    let credential = {
         let value = match (body.auth_type.as_deref().unwrap_or("password"), password, key, passphrase) {
             ("password", Some(password), None, None) => SshCredential::Password(password),
             ("key", None, Some(pem), passphrase) => SshCredential::PrivateKey { pem, passphrase },
@@ -617,10 +615,19 @@ async fn chunk_upload(
                 sha256.as_deref().ok_or_else(|| anyhow::anyhow!("Chunk digest required"))?,
                 &store,
             ).map(|upload| json!({"upload":upload})),
-            ChunkAction::Status => registry.status(
-                upload_id.as_deref().ok_or_else(|| anyhow::anyhow!("Upload ID required"))?,
-                &target, &username,
-            ).map(|upload| json!({"upload":upload})),
+            ChunkAction::Status => {
+                // A shared WinkTerm access key and guessed UUID are not
+                // proof of ownership. Require a fresh, pinned SSH login
+                // before revealing a remote account's upload metadata.
+                let credential = credential.ok_or_else(|| anyhow::anyhow!("SSH credential required"))?;
+                let ssh = ssh::VerifiedSshSession::connect(target.clone(), &store)?;
+                ssh.authenticate(&username, &credential)?;
+                drop(credential);
+                registry.status(
+                    upload_id.as_deref().ok_or_else(|| anyhow::anyhow!("Upload ID required"))?,
+                    &target, &username,
+                ).map(|upload| json!({"upload":upload}))
+            },
             ChunkAction::List => {
                 let credential = credential.ok_or_else(|| anyhow::anyhow!("SSH credential required"))?;
                 let ssh = ssh::VerifiedSshSession::connect(target.clone(), &store)?;

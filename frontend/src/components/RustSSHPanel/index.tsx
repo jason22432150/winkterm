@@ -404,8 +404,7 @@ export default function RustSSHPanel({ onConnect }: Props) {
           throw new Error("請先取消目前的分段上傳才能變更檔案");
         }
         const response = await axios.post<ChunkUploadResponse>("/api/ssh/sftp/chunk/status", {
-          host: auth.host, port: auth.port, username: auth.username,
-          upload_id: session.uploadId,
+          ...auth, upload_id: session.uploadId,
         });
         status = response.data.upload;
       } else {

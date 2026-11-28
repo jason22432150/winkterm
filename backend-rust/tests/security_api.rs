@@ -400,3 +400,16 @@ async fn ssh_session_without_owning_connection_cannot_be_closed() {
         .body(Body::empty()).unwrap();
     assert_eq!(test_app().oneshot(req).await.unwrap().status(), StatusCode::NOT_FOUND);
 }
+
+
+#[tokio::test]
+async fn upload_status_requires_fresh_ssh_credentials_not_only_shared_access_key() {
+    let req = Request::builder()
+        .method("POST").uri("/api/ssh/sftp/chunk/status")
+        .header("x-access-key", "test-secret-over-16-bytes")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"host":"valid.example","username":"alice","upload_id":"aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"}"#))
+        .unwrap();
+    // Must reject before any network access or upload ID lookup.
+    assert_eq!(test_app().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+}
