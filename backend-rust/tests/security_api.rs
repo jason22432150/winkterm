@@ -688,7 +688,7 @@ async fn rbac_admin_can_rotate_and_revoke_single_account_without_restart() {
     // The list must never reveal any credential or digest.
     let res = app.clone().oneshot(Request::builder()
         .uri("/api/admin/accounts")
-        .header("x-access-key", &root)
+        .header("x-access-key", root.as_str())
         .body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let body = axum::body::to_bytes(res.into_body(), 8192).await.unwrap();
@@ -700,7 +700,7 @@ async fn rbac_admin_can_rotate_and_revoke_single_account_without_restart() {
 
     let response = app.clone().oneshot(Request::builder()
         .method("POST").uri("/api/admin/accounts/alice/rotate")
-        .header("x-access-key", &root)
+        .header("x-access-key", root.as_str())
         .body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["cache-control"], "no-store");
@@ -710,7 +710,7 @@ async fn rbac_admin_can_rotate_and_revoke_single_account_without_restart() {
     assert_eq!(new_token.len(), 64);
     assert_ne!(new_token, alice);
     let old = app.clone().oneshot(Request::builder()
-        .uri("/api/sessions").header("x-access-key", &alice)
+        .uri("/api/sessions").header("x-access-key", alice.as_str())
         .body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(old.status(), StatusCode::UNAUTHORIZED);
     let new = app.clone().oneshot(Request::builder()
@@ -720,7 +720,7 @@ async fn rbac_admin_can_rotate_and_revoke_single_account_without_restart() {
 
     let revoked = app.clone().oneshot(Request::builder()
         .method("POST").uri("/api/admin/accounts/alice/revoke")
-        .header("x-access-key", &root)
+        .header("x-access-key", root.as_str())
         .body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(revoked.status(), StatusCode::OK);
     let blocked = app.clone().oneshot(Request::builder()
@@ -732,7 +732,7 @@ async fn rbac_admin_can_rotate_and_revoke_single_account_without_restart() {
     // prior rotated value, rather than exposing the original env token.
     let response = app.clone().oneshot(Request::builder()
         .method("POST").uri("/api/admin/accounts/alice/rotate")
-        .header("x-access-key", &root)
+        .header("x-access-key", root.as_str())
         .body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let result = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
@@ -760,14 +760,14 @@ async fn only_admin_may_manage_tokens_and_last_admin_is_immutable() {
     let root = "A".repeat(40);
     let self_revoke = app.clone().oneshot(Request::builder()
         .method("POST").uri("/api/admin/accounts/root/revoke")
-        .header("x-access-key", &root).body(Body::empty()).unwrap()).await.unwrap();
+        .header("x-access-key", root.as_str()).body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(self_revoke.status(), StatusCode::CONFLICT);
     let unknown = app.clone().oneshot(Request::builder()
         .method("POST").uri("/api/admin/accounts/not-a-user/rotate")
-        .header("x-access-key", &root).body(Body::empty()).unwrap()).await.unwrap();
+        .header("x-access-key", root.as_str()).body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(unknown.status(), StatusCode::CONFLICT);
     let alive = app.oneshot(Request::builder()
-        .uri("/api/admin/accounts").header("x-access-key", &root)
+        .uri("/api/admin/accounts").header("x-access-key", root.as_str())
         .body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(alive.status(), StatusCode::OK);
 }

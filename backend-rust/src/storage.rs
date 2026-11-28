@@ -576,6 +576,37 @@ mod api_token_tests {
     }
 
     #[test]
+    fn token_override_and_revoke_survive_sqlite_restart() {
+        let (_, cfg) = setup();
+        let path = std::env::temp_dir()
+            .join(format!("winkterm-token-lifecycle-{}.sqlite3", uuid::Uuid::new_v4()));
+        let first = [0x61; 32];
+        {
+            let store = Store::open(&path).unwrap();
+            store.rotate_api_token(&cfg, "alice", first).unwrap();
+            store.revoke_api_token(&cfg, "alice").unwrap();
+        }
+        {
+            let store = Store::open(&path).unwrap();
+            let state = store.list_api_token_overrides().unwrap();
+            let alice = state.iter().find(|v| v.user_id == "alice").unwrap();
+            assert_eq!(alice.token_hash, Some(first));
+            assert!(alice.revoked);
+            store.rotate_api_token(&cfg, "alice", [0x72; 32]).unwrap();
+        }
+        {
+            let store = Store::open(&path).unwrap();
+            let state = store.list_api_token_overrides().unwrap();
+            let alice = state.iter().find(|v| v.user_id == "alice").unwrap();
+            assert_eq!(alice.token_hash, Some([0x72; 32]));
+            assert!(!alice.revoked);
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-shm"));
+    }
+
+    #[test]
     fn last_active_admin_cannot_be_revoked() {
         let (store, cfg) = setup();
         store.revoke_api_token(&cfg, "backup").unwrap();
