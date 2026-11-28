@@ -113,13 +113,24 @@ async fn auth_login(
     }
 }
 
-async fn issue_ws_ticket(State(state): State<AppState>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct WsTicketRequest {
+    session_id: String,
+    terminal_type: String,
+    connection_id: Option<String>,
+}
+
+async fn issue_ws_ticket(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<WsTicketRequest>,
+) -> Response {
     if !authorized(&headers, None, &state.config) {
         return unauthorized();
     }
-    match state.tickets.issue() {
+    match state.tickets.issue(&body.session_id, &body.terminal_type, body.connection_id.as_deref()) {
         Ok(ticket) => Json(json!({"ticket":ticket,"expires_in_seconds":30})).into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) => (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid WebSocket ticket scope"}))).into_response(),
     }
 }
 
@@ -407,6 +418,16 @@ async fn terminal_ws(
     if !origin_allowed(&headers, &state.config) {
         return forbidden("WebSocket Origin is not allowed");
     }
+    // Always authenticate the exact terminal before spawning a local shell
+    // or reading a remote SSH session from the registry.
+    if !state.tickets.consume(
+        args.ticket.as_deref().unwrap_or(""),
+        &id,
+        args.r#type.as_deref().unwrap_or("local"),
+        args.connection_id.as_deref(),
+    ) {
+        return unauthorized();
+    }
     let terminal = match args.r#type.as_deref().unwrap_or("local") {
         "local" => {
             if state.ssh_sessions.has_id(&id) {
@@ -428,10 +449,6 @@ async fn terminal_ws(
         }
         _ => return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Unsupported terminal type"}))).into_response(),
     };
-    // Tickets are only consumed after the requested session type is checked.
-    if !state.tickets.consume(args.ticket.as_deref().unwrap_or("")) {
-        return unauthorized();
-    }
     info!(session = %id, terminal_type = ?args.r#type, "terminal websocket attached");
     ws.max_message_size(64 * 1024)
         .on_upgrade(move |socket| terminal_socket(socket, terminal))

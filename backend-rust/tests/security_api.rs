@@ -94,7 +94,8 @@ async fn ws_ticket_endpoint_requires_authentication() {
             Request::builder()
                 .method("POST")
                 .uri("/api/auth/ws-ticket")
-                .body(Body::empty())
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"session_id":"default","terminal_type":"local"}"#))
                 .unwrap(),
         )
         .await
@@ -110,7 +111,8 @@ async fn authorized_client_can_issue_ws_ticket() {
                 .method("POST")
                 .uri("/api/auth/ws-ticket")
                 .header("x-access-key", "test-secret-over-16-bytes")
-                .body(Body::empty())
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"session_id":"default","terminal_type":"local"}"#))
                 .unwrap(),
         )
         .await
@@ -192,5 +194,44 @@ async fn malformed_ssh_fingerprint_is_rejected_without_network_request() {
         .body(Body::from(r#"{"host":"valid.example","expected_fingerprint_sha256":"MD5:weak"}"#))
         .unwrap();
     let response = test_app().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+
+#[tokio::test]
+async fn invalid_ticket_scope_fails_before_any_websocket_session() {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/auth/ws-ticket")
+        .header("x-access-key", "test-secret-over-16-bytes")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"session_id":"../escape","terminal_type":"local"}"#))
+        .unwrap();
+    let response = test_app().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn ssh_session_start_requires_authentication() {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/ssh/sessions")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"session_id":"ssh1","connection_id":"conn1","host":"valid.example","username":"alice","password":"secret"}"#))
+        .unwrap();
+    let response = test_app().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn empty_ssh_password_fails_before_network_access() {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/ssh/sessions")
+        .header("x-access-key", "test-secret-over-16-bytes")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"session_id":"ssh1","connection_id":"conn1","host":"valid.example","username":"alice","password":""}"#))
+        .unwrap();
+    let response = test_app().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }

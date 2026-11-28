@@ -108,7 +108,15 @@ export class TerminalWebSocket {
       if (key) {
         const response = await fetch(`${getApiBaseUrl()}/api/auth/ws-ticket`, {
           method: "POST",
-          headers: { "X-Access-Key": key },
+          headers: {
+            "X-Access-Key": key,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            session_id: this.sessionId,
+            terminal_type: this.terminalType,
+            connection_id: this.terminalType === "ssh" ? this.sshConnectionId : null,
+          }),
         });
         if (response.ok) {
           const data = (await response.json()) as { ticket?: unknown };
