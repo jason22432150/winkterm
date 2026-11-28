@@ -559,3 +559,118 @@ retry must verify exact remote contents or fail closed. Remote SSH
 credentials, remote shell processes and filesystem ACLs are independent
 from WinkTerm API tokens. This Alpha is not a guarantee of hard
 cancellation or transactional SFTP commit.
+
+
+## M1.11 — Encrypted SSH credential vault (opt-in Alpha)
+
+The Rust backend now supports optional **AES-256-GCM encryption at rest**
+for saved SSH passwords and PEM private keys. This is a server-side
+encrypted SQLite vault, **not** native macOS Keychain, Linux Secret
+Service, or a reviewed external KMS integration.
+
+### Activation and key management
+
+The feature is disabled by default. It requires multi-user RBAC
+(`WINKTERM_RBAC_USERS_JSON`) and `WINKTERM_VAULT_KEY_FILE` pointing
+to a restricted, regular, non-symlink file containing **exactly 32
+cryptographically random raw bytes**. Configure the file path in the
+Rust server environment; never supply the master key itself as an
+API argument or plaintext environment-variable value.
+
+To create a development-only vault key on Linux/macOS:
+
+```bash
+umask 077
+openssl rand -out winkterm-vault.key 32
+chmod 600 winkterm-vault.key
+```
+
+- `umask 077` prevents new files being accessible to other local users.
+- `openssl rand -out ... 32` writes 32 cryptographically random binary
+  bytes, the required 256-bit encryption key (not hex or a passphrase).
+- `chmod 600` restricts access to the file owner. For a container,
+  mount the key **read-only** and give the process owner read access.
+  Group/other permissions, symlinks and invalid lengths fail startup.
+
+For Docker, use a **local uncommitted Compose override** to mount the
+key read-only and set `WINKTERM_VAULT_KEY_FILE` to its path inside the
+container. The default Compose config deliberately does not enable
+the vault. Do not put host key-file paths or secret bytes in Git.
+
+**Back up the key separately and securely from SQLite.** Losing it
+makes the saved SSH credentials unrecoverable. Replacing the key file
+without re-encrypting records makes them undecryptable; automated
+master-key rotation is not yet implemented. If an attacker obtains
+both the database and unlocked key, they can decrypt stored secrets.
+Use HTTPS/WSS for network clients.
+
+### Saved credential API
+
+Endpoints require an active WinkTerm admin or operator API token in
+`X-Access-Key`. Viewers and deployments without an enabled vault are
+denied. Each identity may save up to **12 credentials**. Admins do not
+have implicit permission to decrypt another user's vault entries.
+
+| Endpoint | Action |
+| --- | --- |
+| `POST /api/ssh/credentials` | Encrypt a password or PEM key; return ID and metadata only |
+| `GET /api/ssh/credentials` | List only your own non-secret saved credential metadata |
+| `DELETE /api/ssh/credentials/{id}` | Delete only your own saved record |
+| `POST /api/ssh/sessions` | Connect using `credential_id` instead of inline secrets |
+
+To save a password, POST JSON:
+
+```json
+{
+  "label": "Lab Server",
+  "host": "example.org",
+  "port": 22,
+  "username": "operator",
+  "auth_type": "password",
+  "password": "<the-SSH-password>"
+}
+```
+
+For a PEM private key, use `"auth_type":"key"` with
+`"private_key":"-----BEGIN ... PRIVATE KEY-----"` and optional
+`"passphrase"` instead of `"password"`. The response never contains
+password, private key or passphrase; avoid putting them in command-line
+history, logs or plaintext client-side storage.
+
+Use a saved credential by sending this SSH session request:
+
+```json
+{
+  "session_id": "ssh-example-1",
+  "host": "example.org",
+  "port": 22,
+  "username": "operator",
+  "credential_id": "<returned-credential-uuid>"
+}
+```
+
+Do not combine `credential_id` with `password`, `private_key`,
+`passphrase` or `auth_type`. Only the owner can decrypt and use a
+saved credential, and the original canonical SSH host, port and
+username must match. Decryption happens inside the Rust server and
+secret values are never sent back to the browser. SSH host-key
+pinning is still mandatory **before remote authentication**. Inline
+credentials continue to work unchanged.
+
+Each record uses a fresh AES-GCM nonce and authenticates its UUID,
+owner ID, label, host, port, username and authentication type as AAD.
+Changes to any of these fields or ciphertext invalidate decryption.
+Tests cover tampering, wrong keys, persistence across restart, owner
+separation and real OpenSSH authentication with a saved credential.
+
+### Limitations
+
+- Saved credential IDs are not yet supported across every SFTP endpoint;
+  this stage connects them to SSH terminal sessions first.
+- Native macOS Keychain / Linux Secret Service, hardware-bound master
+  keys, key rotation, secure export/recovery and React credential
+  manager UI remain future development.
+- Deletion removes the live SQLite row, but cannot guarantee secure
+  erasure from backups, WAL pages, snapshots or SSD copies.
+- Saving a secret does not prove that the remote credentials are valid
+  or bypass host-key trust checks.

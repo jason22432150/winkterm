@@ -11,6 +11,9 @@ services:
       # Environment passthrough: omitted when unset; never provide a default user token.
       WINKTERM_RBAC_USERS_JSON:
       WINKTERM_DB_PATH: /data/winkterm.sqlite3
+      # Opt-in SSH credential vault. Supply a restricted read-only key
+      # file through an uncommitted local Compose override.
+      # WINKTERM_VAULT_KEY_FILE: /run/secrets/winkterm_vault_key
       WINKTERM_ALLOWED_ORIGINS: ${WINKTERM_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,http://localhost:8001,http://127.0.0.1:8001}
     volumes:
       - rust-data:/data

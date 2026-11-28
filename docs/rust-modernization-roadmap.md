@@ -198,3 +198,21 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [ ] Abort an individual libssh2 operation already blocked in the OS.
 - [ ] Atomically coordinate revocation, database offsets and remote rename.
 - [ ] Owner-aware remote orphan reconciliation and guarded cleanup.
+
+
+## M1.11 — Opt-in encrypted SSH credential vault Alpha
+
+- [x] AES-256-GCM authenticated envelopes for SSH passwords and
+      PEM private keys with random nonce and metadata-bound AAD.
+- [x] Separate 32-byte binary master-key file with Unix permission
+      checks and fail-closed startup; vault disabled by default.
+- [x] Save only encrypted secret payloads to SQLite; return only
+      metadata from HTTP, with owner-only save/list/delete APIs.
+- [x] Enforce a 12-credential limit per WinkTerm user.
+- [x] Use a saved `credential_id` when creating SSH terminal
+      sessions, while rejecting mixed inline credentials.
+- [x] Include crypto, SQLite persistence, HTTP ownership and
+      live OpenSSH integration tests.
+- [ ] Saved credential references for every SFTP route.
+- [ ] Native Keychain/Secret Service integration and React UI.
+- [ ] Master-key rotation and robust recovery/backup workflow.
