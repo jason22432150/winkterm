@@ -307,8 +307,8 @@ async fn list_sftp_directory(
     headers: HeaderMap,
     Json(request): Json<SftpListRequest>,
 ) -> Response {
-    if !authorized(&headers, None, &state.config) {
-        return unauthorized();
+    if let Err(response) = require_role(&headers, &state.config, Role::Admin) {
+        return response;
     }
     let password = request.password.map(Zeroizing::new);
     let private_key = request.private_key.map(Zeroizing::new);
@@ -381,8 +381,8 @@ async fn download_sftp_range(
     headers: HeaderMap,
     Json(request): Json<SftpFileRequest>,
 ) -> Response {
-    if !authorized(&headers, None, &state.config) {
-        return unauthorized();
+    if let Err(response) = require_role(&headers, &state.config, Role::Admin) {
+        return response;
     }
     let target = SshTarget { host: request.host, port: request.port };
     if target.validate().is_err() || sftp::validate_relative_path(&request.path).is_err()
@@ -444,8 +444,8 @@ async fn transfer_sftp_file(
     request: SftpFileRequest,
     action: FileAction,
 ) -> Response {
-    if !authorized(&headers, None, &state.config) {
-        return unauthorized();
+    if let Err(response) = require_role(&headers, &state.config, Role::Admin) {
+        return response;
     }
     let target = SshTarget { host: request.host, port: request.port };
     if target.validate().is_err() || sftp::validate_relative_path(&request.path).is_err()
@@ -567,8 +567,8 @@ async fn abort_chunk_upload(State(state): State<AppState>, headers: HeaderMap, J
 async fn chunk_upload(
     state: AppState, headers: HeaderMap, body: ChunkUploadRequest, action: ChunkAction,
 ) -> Response {
-    if !authorized(&headers, None, &state.config) {
-        return unauthorized();
+    if let Err(response) = require_role(&headers, &state.config, Role::Admin) {
+        return response;
     }
     let target = SshTarget { host: body.host, port: body.port };
     let username = body.username;
@@ -795,8 +795,8 @@ async fn trust_ssh_host(
     headers: HeaderMap,
     Json(body): Json<TrustHostRequest>,
 ) -> Response {
-    if !authorized(&headers, None, &state.config) {
-        return unauthorized();
+    if let Err(response) = require_role(&headers, &state.config, Role::Admin) {
+        return response;
     }
     let target = SshTarget { host: body.host, port: body.port };
     if let Err(err) = target.validate() {
@@ -852,8 +852,8 @@ async fn save_route(
     headers: HeaderMap,
     Json(route): Json<ModelRoute>,
 ) -> Response {
-    if !authorized(&headers, None, &state.config) {
-        return unauthorized();
+    if let Err(response) = require_role(&headers, &state.config, Role::Admin) {
+        return response;
     }
     if mode != route.mode {
         return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Mode does not match path"}))).into_response();

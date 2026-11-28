@@ -2,7 +2,7 @@ use axum::{body::Body, http::{Request, StatusCode}};
 use std::{path::PathBuf, sync::Arc};
 use tower::ServiceExt;
 use winkterm_rust::{
-    config::Config,
+    config::{Config, parse_rbac_accounts},
     server::{router, AppState},
     storage::Store,
     terminal::Sessions,
@@ -23,6 +23,10 @@ fn test_app_with_ssh(ssh_sessions: Arc<RemoteSessions>) -> axum::Router {
         database_path: PathBuf::from(":memory:"),
         rbac_accounts: None,
     };
+    test_app_with_config(ssh_sessions, config)
+}
+
+fn test_app_with_config(ssh_sessions: Arc<RemoteSessions>, config: Config) -> axum::Router {
     router(AppState {
         config: Arc::new(config),
         sessions: Arc::new(Sessions::default()),
@@ -486,4 +490,112 @@ async fn untrusted_origin_cannot_preflight_ssh_close_capability() {
         .body(Body::empty()).unwrap()
     ).await.unwrap();
     assert!(response.headers().get("access-control-allow-origin").is_none());
+}
+
+
+fn rbac_test_app(ssh: Arc<RemoteSessions>) -> axum::Router {
+    let config = Config {
+        bind: "127.0.0.1:8000".parse().unwrap(),
+        access_key: "test-secret-over-16-bytes".into(),
+        allowed_origins: vec!["http://localhost:3000".into()],
+        database_path: ":memory:".into(),
+        rbac_accounts: Some(parse_rbac_accounts(&serde_json::json!([
+            {"id":"root","role":"admin","token":"A".repeat(40)},
+            {"id":"alice","role":"operator","token":"B".repeat(40)},
+            {"id":"bob","role":"operator","token":"C".repeat(40)},
+            {"id":"guest","role":"viewer","token":"D".repeat(40)}
+        ]).to_string()).unwrap()),
+    };
+    test_app_with_config(ssh, config)
+}
+
+#[tokio::test]
+async fn rbac_disables_legacy_key_and_reports_individual_identity() {
+    let app = rbac_test_app(Arc::new(RemoteSessions::default()));
+    let old = app.clone().oneshot(
+        Request::builder().uri("/api/ai/routes")
+            .header("x-access-key","test-secret-over-16-bytes")
+            .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(old.status(), StatusCode::UNAUTHORIZED);
+    let response = app.clone().oneshot(
+        Request::builder().uri("/api/auth/status")
+            .header("x-access-key","B".repeat(40))
+            .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+    let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status["authenticated"], true);
+    assert_eq!(status["user_id"], "alice");
+    assert_eq!(status["role"], "operator");
+    let response = app.oneshot(Request::builder()
+        .uri("/api/ai/routes")
+        .header("x-access-key", "D".repeat(40))
+        .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn rbac_roles_deny_privileged_operations_before_network_access() {
+    let app = rbac_test_app(Arc::new(RemoteSessions::default()));
+    for (verb, endpoint, body) in [
+        ("POST", "/api/ssh/host-key/trust", "{}"),
+        ("POST", "/api/ssh/sftp/list", "{}"),
+        ("POST", "/api/ssh/sftp/chunk/start", "{}"),
+        ("PUT", "/api/ai/routes/chat", "{}"),
+    ] {
+        let response = app.clone().oneshot(Request::builder()
+            .method(verb).uri(endpoint)
+            .header("x-access-key", "B".repeat(40))
+            .header("content-type", "application/json")
+            .body(Body::from(body)).unwrap()
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{endpoint}");
+    }
+    let viewer = app.clone().oneshot(Request::builder()
+        .uri("/api/sessions")
+        .header("x-access-key","D".repeat(40))
+        .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(viewer.status(), StatusCode::FORBIDDEN);
+    let local_ticket = app.oneshot(Request::builder()
+        .method("POST").uri("/api/auth/ws-ticket")
+        .header("x-access-key", "B".repeat(40))
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"session_id":"local1","terminal_type":"local"}"#))
+        .unwrap()
+    ).await.unwrap();
+    assert_eq!(local_ticket.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn rbac_owner_cannot_close_or_list_other_ssh_users_sessions() {
+    let ssh = Arc::new(RemoteSessions::default());
+    ssh.reserve_owned("ssh-alice", "cap-alice", "alice").unwrap();
+    ssh.reserve_owned("ssh-bob", "cap-bob", "bob").unwrap();
+    let app = rbac_test_app(ssh.clone());
+    let list = app.clone().oneshot(Request::builder()
+        .uri("/api/sessions").header("x-access-key","B".repeat(40))
+        .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(list.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(list.into_body(), 8192).await.unwrap();
+    assert!(!String::from_utf8_lossy(&body).contains("ssh-bob"));
+    let close_foreign = app.clone().oneshot(Request::builder()
+        .method("DELETE").uri("/api/sessions/ssh-bob")
+        .header("x-access-key","B".repeat(40))
+        .header("x-ssh-connection-id","cap-bob")
+        .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(close_foreign.status(), StatusCode::NOT_FOUND);
+    assert!(ssh.has_id("ssh-bob"));
+    let close_own = app.oneshot(Request::builder()
+        .method("DELETE").uri("/api/sessions/ssh-alice")
+        .header("x-access-key","B".repeat(40))
+        .header("x-ssh-connection-id","cap-alice")
+        .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(close_own.status(), StatusCode::OK);
+    assert!(!ssh.has_id("ssh-alice"));
 }
