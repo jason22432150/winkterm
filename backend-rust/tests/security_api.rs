@@ -539,11 +539,17 @@ async fn rbac_disables_legacy_key_and_reports_individual_identity() {
 #[tokio::test]
 async fn rbac_roles_deny_privileged_operations_before_network_access() {
     let app = rbac_test_app(Arc::new(RemoteSessions::default()));
+    // The JSON must be structurally valid; otherwise Axum returns 422
+    // at the extraction layer before the authorization guard is reached.
     for (verb, endpoint, body) in [
-        ("POST", "/api/ssh/host-key/trust", "{}"),
-        ("POST", "/api/ssh/sftp/list", "{}"),
-        ("POST", "/api/ssh/sftp/chunk/start", "{}"),
-        ("PUT", "/api/ai/routes/chat", "{}"),
+        ("POST", "/api/ssh/host-key/trust",
+         r#"{"host":"example.org","port":22,"expected_fingerprint_sha256":"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#),
+        ("POST", "/api/ssh/sftp/list",
+         r#"{"host":"example.org","username":"alice","password":"not-used","path":"."}"#),
+        ("POST", "/api/ssh/sftp/chunk/start",
+         r#"{"host":"example.org","username":"alice","password":"not-used","path":"notes.txt","total_bytes":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#),
+        ("PUT", "/api/ai/routes/chat",
+         r#"{"mode":"chat","provider":"ollama","model":"test","approval":"deny"}"#),
     ] {
         let response = app.clone().oneshot(Request::builder()
             .method(verb).uri(endpoint)
