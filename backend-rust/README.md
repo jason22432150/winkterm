@@ -309,3 +309,79 @@ This prevents an HTTP client from accidentally choosing a predictable
 attachment/deletion capability. Do not log or place this ID in shared
 session discovery responses. It remains sensitive even though it is
 not a password or SSH private key.
+
+
+## Optional multi-user authentication — first RBAC milestone
+
+The existing Python implementation and default Rust configuration are
+unchanged: when `WINKTERM_RBAC_USERS_JSON` is **absent**, the Rust backend
+accepts the original `WINKTERM_WEB_ACCESS_KEY` as the single
+`legacy-admin`. This compatibility mode **does not isolate users**.
+
+To opt in to isolated API identities, configure an array of 1–32 users
+via the *server process environment* `WINKTERM_RBAC_USERS_JSON`:
+
+```json
+[
+  {"id":"administrator","role":"admin","token":"<individually_generated_random_token>"},
+  {"id":"developer1","role":"operator","token":"<another_random_token>"},
+  {"id":"auditor1","role":"viewer","token":"<third_random_token>"}
+]
+```
+
+Replace **every** placeholder with its own unpredictable secret consisting
+of at least 32 and at most 256 non-whitespace ASCII characters.
+For example, run `openssl rand -hex 32` locally *once for each user*:
+it prints 64 hexadecimal characters derived from 32 random bytes. Do
+not copy the printed tokens into Git, issue trackers, chat messages or
+frontend build variables. Keep the JSON in a restricted deployment secret
+store, **not in committed configuration files**. The Rust process
+hashes each user token with SHA-256 and keeps only the digests in its
+configuration; secrets still exist in the process environment and
+the user's browser storage and this is **not** a credential vault.
+
+The experimental `docker-compose.rust.yml` passes this variable through
+from the host environment only when set. When RBAC is enabled, the old
+`WINKTERM_WEB_ACCESS_KEY` is **rejected for authentication**, even if still
+configured. A RBAC admin token must be used instead; at least one admin
+is required. Account IDs and API tokens must be unique and invalid
+configuration fails on startup. Remove the RBAC variable entirely to
+return to single-key compatibility mode, not to create a new user.
+
+### Role policy (this incremental milestone)
+
+| Route or operation | admin | operator | viewer |
+| --- | --- | --- | --- |
+| View AI route configuration / authentication status | yes | yes | yes |
+| Discover SSH host fingerprints | yes | yes | no |
+| Start / list / attach / close SSH PTYs | all | **only owned SSH sessions** | no |
+| Pin SSH host keys / update AI route settings | yes | no | no |
+| Local PTY access | yes | no | no |
+| SFTP list, download, upload, resumable transfer | yes | no | no |
+
+SSH session IDs and attachment capabilities are separate. A session is
+owned by the token identity that created it. Operators cannot enumerate,
+attach to or close other identities' sessions. The server generates a
+random connection capability; WebSocket ticket issuance validates both
+that capability and the owner. Existing SSH sessions are **in-memory**
+and are not restored after a Rust process restart.
+
+Non-admin SFTP access is **intentionally denied** in this milestone
+because the current durable SFTP checkpoint table does not record a
+WinkTerm user owner. The next stage will add per-user SFTP ownership
+and a safe database migration before enabling operator transfers.
+
+### Security and limitations
+
+- The account API keys are bearer credentials, with no password-based
+  user enrollment, MFA, rotation endpoint, automatic expiration,
+  per-user API throttling or administrative UI.
+- Removing a token from the process configuration only takes effect
+  after a backend restart; previously issued WebSocket tickets are
+  not centrally revoked until expiry (at most 30 seconds).
+- Shared local PTYs are still admin-only; they cannot yet be safely
+  exposed to multiple operators.
+- The original `WINKTERM_WEB_ACCESS_KEY` must be kept secure in
+  legacy mode, and is never a multi-user authorization mechanism.
+- Reverse-proxy TLS, protected server environment variables, browser
+  token storage and an external deployment review remain necessary.

@@ -129,3 +129,21 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Add live OpenSSH HTTP regression tests: creation, listing capability
       redaction, incorrect WebSocket ticket rejection, valid ticket issuance,
       missing close-capability refusal and capability-bound shutdown.
+
+
+## M1.7 — Opt-in multi-user RBAC Alpha
+
+- [x] Server-provisioned individual API token identities, SHA-256 digests,
+      unique IDs and required admin; reject invalid/duplicate accounts.
+- [x] Roles: admin, operator, viewer; legacy global key is rejected when
+      the multi-user identity configuration is enabled.
+- [x] SSH sessions retain creator identity in connecting and ready states.
+- [x] Operators can issue scoped tickets, list and close their own remote
+      SSH sessions; admin can oversee all sessions.
+- [x] Restrict local PTYs and all SFTP operations to admin until
+      owner-aware migration is implemented.
+- [x] HTTP tests for cross-user SSH denial and role restrictions.
+- [ ] Durable per-user SFTP ownership and administrative recovery flow.
+- [ ] API-key lifecycle, rotation, revocation, login throttling,
+      UI account management and authentication security review.
+- [ ] Explicit per-user local PTY ownership and per-user rate limits.

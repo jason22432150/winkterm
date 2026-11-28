@@ -82,6 +82,7 @@ impl Config {
             .ok().map(|v| parse_rbac_accounts(&v)).transpose()?;
         let access_key = match env::var("WINKTERM_WEB_ACCESS_KEY") {
             Ok(key) if key.len() >= 16 => key,
+            Ok(key) if key.is_empty() && rbac_accounts.is_some() => String::new(),
             Ok(_) => bail!("WINKTERM_WEB_ACCESS_KEY must contain at least 16 characters"),
             Err(_) if rbac_accounts.is_some() => String::new(),
             Err(_) => bail!("Set WINKTERM_WEB_ACCESS_KEY (minimum 16 characters)"),
