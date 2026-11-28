@@ -978,3 +978,144 @@ async fn vault_fails_closed_when_disabled_and_rejects_owner_injection() {
         }).to_string())).unwrap()).await.unwrap();
     assert_eq!(conflicting.status(), StatusCode::BAD_REQUEST);
 }
+
+
+#[tokio::test]
+async fn saved_ssh_credentials_are_owner_scoped_on_every_sftp_entry_point() {
+    let api = encrypted_vault_api();
+    let saved = api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/credentials")
+        .header("content-type","application/json")
+        .header("x-access-key","B".repeat(40))
+        .body(Body::from(serde_json::json!({
+            "label":"Remote SFTP", "host":"127.0.0.1","port":2222,
+            "username":"remote", "auth_type":"password",
+            "password":"Example SSH password never returned"
+        }).to_string())).unwrap()).await.unwrap();
+    assert_eq!(saved.status(),StatusCode::CREATED);
+    let body = axum::body::to_bytes(saved.into_body(), 16384).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let id = payload["credential"]["id"].as_str().unwrap();
+
+    // Every SFTP route must reject Bob, even though he holds a valid
+    // WinkTerm Operator API key and knows Alice's credential UUID.
+    for (uri, extra) in [
+        ("/api/ssh/sftp/list", serde_json::json!({"path":"."})),
+        ("/api/ssh/sftp/download", serde_json::json!({"path":"notes.txt"})),
+        ("/api/ssh/sftp/download/range", serde_json::json!({"path":"notes.txt","offset":0})),
+        ("/api/ssh/sftp/upload", serde_json::json!({
+            "path":"notes.txt","data_base64":"YQ==",
+            "sha256":"ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
+        })),
+        ("/api/ssh/sftp/chunk/start", serde_json::json!({
+            "path":"notes.txt","total_bytes":1,"sha256":"a".repeat(64)
+        })),
+        ("/api/ssh/sftp/chunk/write", serde_json::json!({
+            "upload_id":uuid::Uuid::new_v4().to_string(),"offset":0,
+            "data_base64":"YQ==",
+            "sha256":"ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
+        })),
+        ("/api/ssh/sftp/chunk/status", serde_json::json!({
+            "upload_id":uuid::Uuid::new_v4().to_string()
+        })),
+        ("/api/ssh/sftp/chunk/list", serde_json::json!({})),
+        ("/api/ssh/sftp/chunk/finish", serde_json::json!({
+            "upload_id":uuid::Uuid::new_v4().to_string()
+        })),
+        ("/api/ssh/sftp/chunk/abort", serde_json::json!({
+            "upload_id":uuid::Uuid::new_v4().to_string()
+        })),
+    ] {
+        let mut request = serde_json::json!({
+            "host":"127.0.0.1", "port":2222, "username":"remote",
+            "credential_id":id
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            request[key] = value.clone();
+        }
+        for (key, expected) in [("C".repeat(40),StatusCode::NOT_FOUND),
+                                ("D".repeat(40),StatusCode::FORBIDDEN)] {
+            let denied = api.clone().oneshot(Request::builder()
+                .method("POST").uri(uri)
+                .header("content-type","application/json")
+                .header("x-access-key",key)
+                .body(Body::from(request.to_string())).unwrap()).await.unwrap();
+            assert_eq!(denied.status(),expected,"{uri}");
+        }
+    }
+
+    for (uri, extra) in [
+        ("/api/ssh/sftp/list",serde_json::json!({"path":"."})),
+        ("/api/ssh/sftp/chunk/list",serde_json::json!({})),
+    ] {
+        for mixed in [
+            serde_json::json!({"password":"wrong"}),
+            serde_json::json!({"auth_type":"password"}),
+            serde_json::json!({"private_key":"-----BEGIN PRIVATE KEY-----"}),
+            serde_json::json!({"passphrase":"not-allowed"}),
+        ] {
+            let mut request = serde_json::json!({
+                "host":"127.0.0.1", "port":2222, "username":"remote",
+                "credential_id":id
+            });
+            for obj in [extra.as_object().unwrap(),mixed.as_object().unwrap()] {
+                for (key, value) in obj {
+                    request[key] = value.clone();
+                }
+            }
+            let denied = api.clone().oneshot(Request::builder()
+                .method("POST").uri(uri)
+                .header("content-type","application/json")
+                .header("x-access-key","B".repeat(40))
+                .body(Body::from(request.to_string())).unwrap()).await.unwrap();
+            assert_eq!(denied.status(),StatusCode::BAD_REQUEST,"{uri}");
+        }
+    }
+
+    for (host,port,username) in [
+        ("another.host",2222,"remote"),
+        ("127.0.0.1",2022,"remote"),
+        ("127.0.0.1",2222,"someone-else"),
+    ] {
+        let denied = api.clone().oneshot(Request::builder()
+            .method("POST").uri("/api/ssh/sftp/list")
+            .header("content-type","application/json")
+            .header("x-access-key","B".repeat(40))
+            .body(Body::from(serde_json::json!({
+                "host":host,"port":port,"username":username,
+                "credential_id":id,"path":"."
+            }).to_string())).unwrap()).await.unwrap();
+        assert_eq!(denied.status(),StatusCode::NOT_FOUND);
+    }
+
+    // Deleting the saved entry must invalidate the UUID for future
+    // SFTP requests, regardless of the original API session.
+    let deleted = api.clone().oneshot(Request::builder()
+        .method("DELETE").uri(format!("/api/ssh/credentials/{id}"))
+        .header("x-access-key","B".repeat(40))
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(deleted.status(),StatusCode::OK);
+    let gone = api.oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sftp/list")
+        .header("content-type","application/json")
+        .header("x-access-key","B".repeat(40))
+        .body(Body::from(serde_json::json!({
+            "host":"127.0.0.1","port":2222,"username":"remote",
+            "credential_id":id,"path":"."
+        }).to_string())).unwrap()).await.unwrap();
+    assert_eq!(gone.status(),StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn saved_sftp_reference_requires_enabled_vault() {
+    let api = rbac_test_app(Arc::new(RemoteSessions::default()));
+    let denied = api.oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sftp/list")
+        .header("content-type","application/json")
+        .header("x-access-key","B".repeat(40))
+        .body(Body::from(serde_json::json!({
+            "host":"127.0.0.1","port":2222,"username":"remote",
+            "credential_id":uuid::Uuid::new_v4().to_string(),"path":"."
+        }).to_string())).unwrap()).await.unwrap();
+    assert_eq!(denied.status(),StatusCode::FORBIDDEN);
+}
