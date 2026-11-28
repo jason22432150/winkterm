@@ -802,6 +802,35 @@ Keychain guarantee. The key is held in process memory while the vault runs.
 Before enabling either source, startup authenticates every existing vault
 record, refusing a wrong key or corrupted data rather than accepting a
 mixed-key vault. This is not rotation or recovery. Deploy only one server
-process per database. Linux/Windows native providers and automated safe
-provisioning remain pending. The isolated macOS runner test must pass before
-claiming native integration validation.
+process per database. The isolated macOS runner and existing Linux regression suite passed in
+CI run 46179951154. Automated safe provisioning remains pending.
+
+
+### Linux Secret Service master-key source (Alpha)
+
+On Linux, select the existing native master-key item using the non-secret
+`WINKTERM_VAULT_SECRET_SERVICE_ACCOUNT` environment variable. Unset both
+Keychain settings and `WINKTERM_VAULT_KEY_FILE`. Exactly one complete
+source is accepted, and RBAC is still mandatory.
+
+The server requires an existing user D-Bus session (`DBUS_SESSION_BUS_ADDRESS`)
+and a Secret Service provider with the item accessible. Install the
+system `secret-tool` utility (Debian/Ubuntu: `libsecret-tools`). The item
+must use attributes `service=org.winkterm.vault.master-key.v1` and
+`account=<unique-instance-id>`, and contain the same 64 hexadecimal
+characters encoding the existing 32-byte master key. Use one unique item
+per deployment; the lookup utility returns a matching item, not an
+enumeration or duplicate check. Do not place key bytes in command-line
+arguments or environment variables. Provision the item separately through
+the OS secret manager. Lookup uses the absolute `/usr/bin/secret-tool`
+path and shares the ten-second deadline and strict decoder with macOS.
+Missing tools, missing or locked items, invalid content and unavailable
+session buses fail startup; no key-file fallback occurs.
+
+GNOME Keyring is the CI fixture, not a guarantee for every Secret Service
+implementation. The runner uses a private temporary HOME and D-Bus
+session. Headless servers and containers without an unlocked user secret
+service should keep using the restricted key-file mode; automatic unlock,
+provisioning, rotation and recovery are not implemented. Windows native
+storage remains pending. The new Linux native-store CI gate is pending
+verification.

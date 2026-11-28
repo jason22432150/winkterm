@@ -157,3 +157,42 @@ jobs:
           export WINKTERM_CI_KEYCHAIN_PATH="$keychain"
           export OPENSSL_DIR="$(brew --prefix openssl@3)"
           cargo test --manifest-path backend-rust/Cargo.toml --lib vault
+
+  linux-secret-service:
+    name: Linux Secret Service vault source
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend-rust
+      - name: Install isolated Secret Service fixture dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends dbus gnome-keyring libsecret-tools
+      - name: Test isolated Secret Service and vault startup validation
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          fixture="$(mktemp -d "$RUNNER_TEMP/winkterm-secret-service.XXXXXX")"
+          trap 'rm -rf "$fixture"' EXIT
+          export HOME="$fixture/home"
+          export XDG_CONFIG_HOME="$HOME/.config"
+          export XDG_DATA_HOME="$HOME/.local/share"
+          export XDG_CACHE_HOME="$HOME/.cache"
+          export XDG_RUNTIME_DIR="$fixture/runtime"
+          mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR"
+          unset GNOME_KEYRING_CONTROL SSH_AUTH_SOCK DBUS_SESSION_BUS_ADDRESS
+          dbus-run-session -- bash -euo pipefail -c '
+            fixture_password="$(openssl rand -hex 24)"
+            printf "%s" "$fixture_password" | gnome-keyring-daemon --daemonize --replace --unlock --components=secrets >/dev/null
+            printf "cd%.0s" {1..32} | timeout 20s /usr/bin/secret-tool store --label="WinkTerm CI only" service org.winkterm.vault.master-key.v1 account ci-good
+            printf "%s" invalid | timeout 20s /usr/bin/secret-tool store --label="WinkTerm malformed CI only" service org.winkterm.vault.master-key.v1 account ci-malformed
+            export WINKTERM_CI_SECRET_SERVICE=1
+            cargo test --manifest-path backend-rust/Cargo.toml --lib vault
+          '

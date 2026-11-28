@@ -259,6 +259,10 @@ Keep this project on its rewrite branch until the above items are addressed.
       no implicit creation, replacement, fallback or secret command arguments during lookup.
 - [x] Reject invalid key material and fail startup if any existing encrypted record cannot authenticate.
 - [x] Add isolated macOS Keychain CI fixture and configuration/encoding regressions.
-- [ ] Confirm new macOS and Linux CI results.
-- [ ] Linux Secret Service and Windows Credential Manager providers.
+- [x] macOS Keychain and existing Linux CI passed (run 46179951154).
+- [x] Linux Secret Service read-only provider, explicit account and session bus;
+      no implicit fallback, provisioning or new Rust dependency.
+- [x] Isolated Linux D-Bus/GNOME Keyring CI fixture and missing/malformed item tests.
+- [ ] Confirm Linux Secret Service CI result.
+- [ ] Windows Credential Manager provider.
 - [ ] Native-store provisioning, migration/rotation, recovery and real deployment validation.
