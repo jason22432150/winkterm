@@ -3,7 +3,7 @@
 //! No SSH credential is stored in the registry or database.
 
 use crate::{
-    ssh::{SshTarget, VerifiedSshSession},
+    ssh::{SshCredential, SshTarget, VerifiedSshSession},
     storage::Store,
     terminal::valid_session_id,
 };
@@ -53,11 +53,27 @@ impl RemoteTerminal {
         rows: u16,
         store: Arc<Store>,
     ) -> Result<Arc<Self>> {
+        Self::connect_with_credential(
+            target, username, SshCredential::Password(password),
+            connection_id, cols, rows, store,
+        )
+    }
+
+    pub fn connect_with_credential(
+        target: SshTarget,
+        username: String,
+        credential: SshCredential,
+        connection_id: String,
+        cols: u16,
+        rows: u16,
+        store: Arc<Store>,
+    ) -> Result<Arc<Self>> {
         validate_dimensions(cols, rows)?;
-        // Authentication is never attempted before a fresh pinned-host-key check.
+        credential.validate()?;
+        // Only authenticate after comparing a fresh SSH host key against its pin.
         let ssh = VerifiedSshSession::connect(target, &store)?;
-        ssh.authenticate_password(&username, password.as_str())?;
-        drop(password);
+        ssh.authenticate(&username, &credential)?;
+        drop(credential);
         let channel = ssh.open_shell(cols, rows)?;
         ssh.set_nonblocking();
 

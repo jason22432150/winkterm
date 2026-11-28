@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use ssh2::{Channel, Session, Sftp};
 use crate::storage::Store;
 use std::path::Path;
+use zeroize::Zeroizing;
 use std::{
     net::{TcpStream, ToSocketAddrs},
     time::Duration,
@@ -125,6 +126,30 @@ pub fn require_trusted_host(store: &Store, observed: &ObservedHostKey) -> Result
     }
 }
 
+/// Transient secrets are zeroized when they leave authentication scope.
+/// Never serialize or print this enum in request logs.
+pub enum SshCredential {
+    Password(Zeroizing<String>),
+    PrivateKey {
+        pem: Zeroizing<String>,
+        passphrase: Option<Zeroizing<String>>,
+    },
+}
+
+impl SshCredential {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Password(p) if !p.is_empty() && p.len() <= 1024 => Ok(()),
+            Self::PrivateKey { pem, passphrase } if !pem.is_empty()
+                && pem.len() <= 64 * 1024
+                && passphrase.as_ref().is_none_or(|p| p.len() <= 4096)
+                && pem.contains("-----BEGIN ")
+                && pem.contains("PRIVATE KEY-----") => Ok(()),
+            _ => bail!("Invalid SSH authentication credentials"),
+        }
+    }
+}
+
 /// Native SSH transport; the object cannot be created until the host key has
 /// been freshly validated against the pinned SQLite key.
 pub struct VerifiedSshSession {
@@ -164,6 +189,33 @@ impl VerifiedSshSession {
             bail!("SSH authentication incomplete");
         }
         Ok(())
+    }
+
+    /// In-memory auth prevents remote clients from selecting arbitrary
+    /// private-key file paths on the server.
+    pub fn authenticate_key_memory(
+        &self, username: &str, private_key: &str, passphrase: Option<&str>,
+    ) -> Result<()> {
+        validate_username(username)?;
+        if private_key.is_empty() || private_key.len() > 64 * 1024 {
+            bail!("Invalid SSH private key");
+        }
+        self.session.userauth_pubkey_memory(username, None, private_key, passphrase)
+            .context("SSH in-memory key authentication failed")?;
+        if !self.session.authenticated() {
+            bail!("SSH authentication incomplete");
+        }
+        Ok(())
+    }
+
+    pub fn authenticate(&self, username: &str, credential: &SshCredential) -> Result<()> {
+        credential.validate()?;
+        match credential {
+            SshCredential::Password(password) => self.authenticate_password(username, password),
+            SshCredential::PrivateKey { pem, passphrase } => self.authenticate_key_memory(
+                username, pem, passphrase.as_ref().map(|p| p.as_str())
+            ),
+        }
     }
 
     pub fn open_shell(&self, cols: u16, rows: u16) -> Result<Channel> {
@@ -254,6 +306,18 @@ mod tests {
             assert!(validate_username(username).is_err());
         }
         assert!(validate_username("alice@example.test").is_ok());
+    }
+
+    #[test]
+    fn malformed_key_and_empty_password_are_rejected() {
+        assert!(SshCredential::Password(Zeroizing::new(String::new())).validate().is_err());
+        assert!(SshCredential::PrivateKey {
+            pem: Zeroizing::new("not a PEM key".into()), passphrase: None
+        }.validate().is_err());
+        assert!(SshCredential::PrivateKey {
+            pem: Zeroizing::new("-----BEGIN RSA PRIVATE KEY-----\nxxx\n-----END RSA PRIVATE KEY-----".into()),
+            passphrase: None
+        }.validate().is_ok());
     }
 
     #[test]

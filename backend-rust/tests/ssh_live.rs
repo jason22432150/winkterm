@@ -2,7 +2,7 @@
 //! Disabled unless the CI job opts in.
 use std::{env, path::Path, sync::Arc, time::Duration};
 use winkterm_rust::{
-    ssh::{probe_host, require_trusted_host, HostTrust, PinResult, SshTarget, VerifiedSshSession},
+    ssh::{probe_host, require_trusted_host, HostTrust, PinResult, SshCredential, SshTarget, VerifiedSshSession},
     ssh_terminal::RemoteTerminal,
     storage::Store,
 };
@@ -31,6 +31,20 @@ async fn verified_openssh_shell_and_sftp_work() {
     tokio::task::spawn_blocking(move || {
         let ssh = VerifiedSshSession::connect(verify_target, &verify_store).unwrap();
         ssh.authenticate_password("winktermtest", &sftp_password).unwrap();
+        ssh.open_sftp().unwrap().stat(Path::new("/home/winktermtest")).unwrap();
+    }).await.unwrap();
+
+    // Authenticate using a disposable PEM kept only in process memory.
+    let private_path = env::var("WINKTERM_SSH_E2E_CLIENT_KEY").expect("CI client key fixture missing");
+    let private_pem = std::fs::read_to_string(private_path).unwrap();
+    let key_target = target.clone();
+    let key_store = store.clone();
+    tokio::task::spawn_blocking(move || {
+        let ssh = VerifiedSshSession::connect(key_target, &key_store).unwrap();
+        let key = SshCredential::PrivateKey {
+            pem: Zeroizing::new(private_pem), passphrase: None,
+        };
+        ssh.authenticate("winktermtest", &key).unwrap();
         ssh.open_sftp().unwrap().stat(Path::new("/home/winktermtest")).unwrap();
     }).await.unwrap();
 

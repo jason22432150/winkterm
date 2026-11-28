@@ -4,6 +4,10 @@ sudo apt-get update -qq
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server
 sudo useradd --create-home --shell /bin/bash winktermtest
 echo 'winktermtest:winkterm-ci-password' | sudo chpasswd
+ssh-keygen -q -t rsa -b 3072 -m PEM -N "" -f "$RUNNER_TEMP/winkterm_ci_client"
+sudo install -d -m 0700 -o winktermtest -g winktermtest /home/winktermtest/.ssh
+sudo install -m 0600 -o winktermtest -g winktermtest "$RUNNER_TEMP/winkterm_ci_client.pub" /home/winktermtest/.ssh/authorized_keys
+echo "WINKTERM_SSH_E2E_CLIENT_KEY=$RUNNER_TEMP/winkterm_ci_client" >> "$GITHUB_ENV"
 sudo install -d -m 0755 /run/sshd
 fixture="$RUNNER_TEMP/winkterm-ssh-e2e"
 mkdir -p "$fixture"
@@ -18,7 +22,7 @@ PasswordAuthentication yes
 KbdInteractiveAuthentication no
 UsePAM no
 PermitRootLogin no
-PubkeyAuthentication no
+PubkeyAuthentication yes
 AllowUsers winktermtest
 Subsystem sftp internal-sftp
 PrintMotd no

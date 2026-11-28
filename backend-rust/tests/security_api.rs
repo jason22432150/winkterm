@@ -235,3 +235,26 @@ async fn empty_ssh_password_fails_before_network_access() {
     let response = test_app().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
+
+
+#[tokio::test]
+async fn key_auth_cannot_select_arbitrary_server_file_paths() {
+    let req = Request::builder()
+        .method("POST").uri("/api/ssh/sessions")
+        .header("x-access-key", "test-secret-over-16-bytes")
+        .header("content-type","application/json")
+        .body(Body::from(r#"{"session_id":"ssh-test","connection_id":"conn-test","host":"valid.example","username":"user","auth_type":"key","private_key_path":"/etc/ssh/id_rsa"}"#))
+        .unwrap();
+    assert_eq!(test_app().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn mixed_password_and_private_key_are_rejected() {
+    let req = Request::builder()
+        .method("POST").uri("/api/ssh/sessions")
+        .header("x-access-key", "test-secret-over-16-bytes")
+        .header("content-type","application/json")
+        .body(Body::from(r#"{"session_id":"ssh-test","connection_id":"conn-test","host":"valid.example","username":"user","auth_type":"key","password":"secret","private_key":"-----BEGIN RSA PRIVATE KEY-----"}"#))
+        .unwrap();
+    assert_eq!(test_app().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+}

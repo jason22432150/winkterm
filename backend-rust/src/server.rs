@@ -2,7 +2,7 @@ use crate::{
     auth::{authorized, origin_allowed},
     config::Config,
     storage::{ModelRoute, Store},
-    ssh::{self, HostTrust, PinResult, SshTarget},
+    ssh::{self, HostTrust, PinResult, SshCredential, SshTarget},
     ssh_terminal::{RemoteSessions, RemoteTerminal},
     terminal::{parse_input, ClientInput, Sessions, Terminal},
     tickets::Tickets,
@@ -147,7 +147,14 @@ struct StartSshSession {
     #[serde(default = "default_ssh_port_for_api")]
     port: u16,
     username: String,
-    password: String,
+    #[serde(default)]
+    auth_type: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    private_key: Option<String>,
+    #[serde(default)]
+    passphrase: Option<String>,
     #[serde(default)]
     cols: Option<u16>,
     #[serde(default)]
@@ -164,15 +171,28 @@ async fn start_ssh_session(
     if !authorized(&headers, None, &state.config) {
         return unauthorized();
     }
-    let password = Zeroizing::new(request.password);
+    let password = request.password.map(Zeroizing::new);
+    let private_key = request.private_key.map(Zeroizing::new);
+    let passphrase = request.passphrase.map(Zeroizing::new);
     let target = SshTarget { host: request.host, port: request.port };
     if let Err(err) = target.validate() {
         return (StatusCode::BAD_REQUEST, Json(json!({"detail":err.to_string()}))).into_response();
     }
     if request.username.trim().is_empty() || request.username.len() > 128
         || request.username.contains('\r') || request.username.contains('\n')
-        || password.is_empty() || password.len() > 1024
     {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SSH username"}))).into_response();
+    }
+    let credential = match (
+        request.auth_type.as_deref().unwrap_or("password"), password, private_key, passphrase,
+    ) {
+        ("password", Some(password), None, None) => SshCredential::Password(password),
+        ("key", None, Some(pem), passphrase) => SshCredential::PrivateKey { pem, passphrase },
+        _ => return (StatusCode::BAD_REQUEST, Json(json!({
+            "detail":"Choose password OR in-memory private key authentication"
+        }))).into_response(),
+    };
+    if credential.validate().is_err() {
         return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SSH credentials"}))).into_response();
     }
     let cols = request.cols.unwrap_or(80);
@@ -193,7 +213,7 @@ async fn start_ssh_session(
     let registry = state.ssh_sessions.clone();
     let cid = connection_id.clone();
     let result = tokio::task::spawn_blocking(move || {
-        RemoteTerminal::connect(target, request.username, password, cid, cols, rows, store)
+        RemoteTerminal::connect_with_credential(target, request.username, credential, cid, cols, rows, store)
     }).await;
 
     match result {
