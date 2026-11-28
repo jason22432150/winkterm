@@ -181,3 +181,20 @@ Keep this project on its rewrite branch until the above items are addressed.
       cancellation of already in-flight SFTP requests on revocation.
 - [ ] Self-service credential vault, token-expiration policy, per-user
       rate limits, MFA, audit retention and complete browser E2E.
+
+
+## M1.10 — Revocation-aware SFTP operations
+
+- [x] Request-scoped authorization lease binds original API token hash,
+      authenticated owner and role to live SQLite token status.
+- [x] Recheck before and between bounded SFTP reads/writes, remote
+      stage creation, digest verification, rename and deletion.
+- [x] Recheck authorization after blocking operations and refuse
+      stale-key data or success responses.
+- [x] Preserve checkpoints and forbid silent offset acknowledgement
+      after partial writes; retain explicit administrator cleanup.
+- [x] Add live OpenSSH tests for old-key denial, resumable uploads
+      after rotation, revoked-user cleanup, and partial-write cancellation.
+- [ ] Abort an individual libssh2 operation already blocked in the OS.
+- [ ] Atomically coordinate revocation, database offsets and remote rename.
+- [ ] Owner-aware remote orphan reconciliation and guarded cleanup.

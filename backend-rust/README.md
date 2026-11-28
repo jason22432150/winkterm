@@ -413,8 +413,10 @@ atomic no-overwrite rename on arbitrary SFTP implementations.
   are removed and active SSH terminal actors are signaled to stop.
   Pending one-use WebSocket tickets are purged. Already attached
   WebSockets detect revocation (or the actor shutdown) promptly, with
-  periodic token rechecks every second. In-flight SFTP operations may
-  still finish; remote SSH processes can outlive a local stop request.
+  periodic token rechecks every second. SFTP calls now cooperatively
+  revalidate the original token between bounded I/O operations; a
+  single blocking SSH call or a close-in-time remote commit may still
+  finish. Remote SSH processes can outlive a local stop request.
 - Shared local PTYs are still admin-only; they cannot yet be safely
   exposed to multiple operators.
 - The original `WINKTERM_WEB_ACCESS_KEY` must be kept secure in
@@ -504,12 +506,56 @@ retain detached child processes depending on the SSH server.
 SSH credentials already sent to the remote machine are a separate
 identity and are not revoked by disabling a WinkTerm API token.
 
-**Do not assume instantaneous cancellation of in-progress SFTP
-requests.** A long-running SFTP operation may finish even after
-its invoking API token is revoked. The remote staging file and its
-SQLite metadata remain for explicit authenticated cleanup, but an
-administrator should investigate any transfers that were in progress
-at the time of revocation.
+**SFTP cancellation is cooperative rather than instantaneous.** An
+in-progress SFTP call rechecks its original API token at network
+boundaries and between 16 KiB transfers. A blocking libssh2 call
+cannot be interrupted safely by revocation, and a rename already
+initiated at the server may still commit. A partially written stage
+can differ from the last acknowledged SQLite offset; never adopt it
+without validating an exact retry. A current administrator may use
+fresh SSH credentials to abort and clean the stage.
 
 No changes are made to the legacy Python backend or to the global
 `WINKTERM_WEB_ACCESS_KEY` single-user compatibility mode.
+
+
+## M1.10 — Cooperative SFTP cancellation on RBAC token changes
+
+All experimental Rust SFTP API entry points now bind the original
+WinkTerm token digest, creator identity and required Operator role to
+a per-request `ApiLease`. The lease never contains plaintext API tokens,
+SSH passwords or PEM private keys. Before and during blocking SSH/SFTP
+work, each operation checks the current SQLite token override state and
+fails closed if the original key has rotated or been revoked. A new
+token cannot authorize work initiated with a superseded one.
+
+The guard covers directory enumeration (each entry), single-file and
+ranged downloads (16 KiB reads), single-file uploads (16 KiB writes),
+staging-file creation, each resumable chunk write, final remote digest
+verification (32 KiB reads), staged-file promotion and authenticated
+cleanup. All HTTP entry points additionally check the original token
+after the blocking work completes, preventing stale-key responses.
+
+On a canceled single-file upload, the new exclusively created partial
+destination is removed best effort. On initial staging creation,
+cancellation before recording the checkpoint prompts best-effort
+staging-file removal. For an existing resumable stage, however, a
+canceled partial write is deliberately **not** automatically deleted,
+because the registered checkpoint must remain available for verified
+reconciliation or authorized administrative cleanup.
+
+The CI fixture exercises a simulated revocation after 16 KiB of a
+32 KiB SFTP chunk write, showing that the persisted offset is not
+acknowledged and a current administrator can remove the partial stage.
+Additional live OpenSSH tests cover old-key denial, new-key resume
+after rotation, and administrator cleanup after user revocation.
+
+**Limitations:** This is cooperative cancellation. An individual
+blocking libssh2 call is not forcibly interrupted and authorization
+revocation cannot be atomically synchronized with a remote `rename`.
+Some remote operations may therefore race revocation. A partially
+written staging file may diverge from its SQLite offset; a future
+retry must verify exact remote contents or fail closed. Remote SSH
+credentials, remote shell processes and filesystem ACLs are independent
+from WinkTerm API tokens. This Alpha is not a guarantee of hard
+cancellation or transactional SFTP commit.
