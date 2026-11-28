@@ -301,6 +301,51 @@ async fn verified_openssh_shell_and_sftp_work() {
     ).await.unwrap();
     assert_eq!(owner_finish.status(), StatusCode::OK);
 
+    // Token rotation must affect the real SFTP HTTP entrypoint immediately,
+    // without requiring an API restart or changing the SSH account.
+    let rotate = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/admin/accounts/alice/rotate")
+        .header("x-access-key","A".repeat(40))
+        .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(rotate.status(), StatusCode::OK);
+    let rotated: serde_json::Value = serde_json::from_slice(
+        &to_bytes(rotate.into_body(), 8192).await.unwrap()
+    ).unwrap();
+    let new_token = rotated["token"].as_str().unwrap().to_owned();
+    let list_body = serde_json::json!({
+        "host":"127.0.0.1", "port":23222,
+        "username":"winktermtest", "password":password.clone(),
+        "path":".",
+    }).to_string();
+    let old_login = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sftp/list")
+        .header("x-access-key","B".repeat(40))
+        .header("content-type","application/json")
+        .body(Body::from(list_body.clone())).unwrap()
+    ).await.unwrap();
+    assert_eq!(old_login.status(), StatusCode::UNAUTHORIZED);
+    let refreshed = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sftp/list")
+        .header("x-access-key",new_token.clone())
+        .header("content-type","application/json")
+        .body(Body::from(list_body.clone())).unwrap()
+    ).await.unwrap();
+    assert_eq!(refreshed.status(), StatusCode::OK);
+    let revocation = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/admin/accounts/alice/revoke")
+        .header("x-access-key","A".repeat(40))
+        .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(revocation.status(), StatusCode::OK);
+    let disabled = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sftp/list")
+        .header("x-access-key",new_token)
+        .header("content-type","application/json")
+        .body(Body::from(list_body)).unwrap()
+    ).await.unwrap();
+    assert_eq!(disabled.status(), StatusCode::UNAUTHORIZED);
+
     let verify_store = store.clone();
     let verify_target = target.clone();
     let sftp_password = Zeroizing::new(password.clone());
