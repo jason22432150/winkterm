@@ -10,7 +10,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, Query, State,
     },
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post, put},
     Json, Router,
@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tracing::{info, warn};
+use tower_http::cors::CorsLayer;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -50,6 +51,18 @@ fn unauthorized() -> Response {
 }
 
 pub fn router(state: AppState) -> Router {
+    // Explicit browser origins for the separate React dev server and desktop UI.
+    // Keep this aligned with the WebSocket Origin allowlist.
+    let origins = state
+        .config
+        .allowed_origins
+        .iter()
+        .filter_map(|origin| HeaderValue::from_str(origin).ok())
+        .collect::<Vec<_>>();
+    let cors = CorsLayer::new()
+        .allow_origin(origins)
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
+        .allow_headers([header::CONTENT_TYPE, HeaderName::from_static("x-access-key")]);
     Router::new()
         .route("/", get(root))
         .route("/health", get(health))
@@ -63,6 +76,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ai/routes/{mode}", put(save_route))
         .route("/ws/terminal/{id}", get(terminal_ws))
         .with_state(state)
+        .layer(cors)
 }
 
 async fn root() -> Json<Value> {

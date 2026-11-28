@@ -115,3 +115,29 @@ async fn authorized_client_can_issue_ws_ticket() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn cors_allows_configured_origin_and_rejects_others() {
+    for (origin, allowed) in [
+        ("http://localhost:3000", true),
+        ("https://untrusted.invalid", false),
+    ] {
+        let response = test_app()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/api/auth/ws-ticket")
+                    .header("origin", origin)
+                    .header("access-control-request-method", "POST")
+                    .header("access-control-request-headers", "x-access-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.headers().get("access-control-allow-origin").is_some(),
+            allowed,
+        );
+    }
+}
