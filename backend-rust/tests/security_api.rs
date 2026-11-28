@@ -323,7 +323,7 @@ async fn invalid_upload_checksum_is_rejected_before_network_access() {
 
 #[tokio::test]
 async fn resumable_sftp_routes_deny_unauthenticated_clients() {
-    for route in ["start", "write", "status", "finish", "abort"] {
+    for route in ["start", "write", "status", "list", "finish", "abort"] {
         let req = Request::builder()
             .method("POST").uri(format!("/api/ssh/sftp/chunk/{route}"))
             .header("content-type","application/json")
@@ -365,4 +365,17 @@ async fn ranged_download_blocks_traversal_and_oversized_offsets() {
             .body(Body::from(body)).unwrap();
         assert_eq!(test_app().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
     }
+}
+
+
+#[tokio::test]
+async fn resumable_sftp_list_does_not_accept_untrusted_queries() {
+    let req = Request::builder()
+        .method("POST").uri("/api/ssh/sftp/chunk/list")
+        .header("x-access-key", "test-secret-over-16-bytes")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"host":"localhost","username":"alice","password":"test","path":"../other"}"#
+        )).unwrap();
+    assert_eq!(test_app().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
 }

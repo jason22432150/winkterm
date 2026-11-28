@@ -92,6 +92,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ssh/sftp/chunk/start", post(start_chunk_upload))
         .route("/api/ssh/sftp/chunk/write", post(write_chunk_upload))
         .route("/api/ssh/sftp/chunk/status", post(status_chunk_upload))
+        .route("/api/ssh/sftp/chunk/list", post(list_chunk_uploads))
         .route("/api/ssh/sftp/chunk/finish", post(finish_chunk_upload))
         .route("/api/ssh/sftp/chunk/abort", post(abort_chunk_upload))
         .route("/api/ai/routes/{mode}", put(save_route))
@@ -506,6 +507,7 @@ enum ChunkAction {
     Start,
     Write,
     Status,
+    List,
     Finish,
     Abort,
 }
@@ -518,6 +520,9 @@ async fn write_chunk_upload(State(state): State<AppState>, headers: HeaderMap, J
 }
 async fn status_chunk_upload(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<ChunkUploadRequest>) -> Response {
     chunk_upload(state, headers, body, ChunkAction::Status).await
+}
+async fn list_chunk_uploads(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<ChunkUploadRequest>) -> Response {
+    chunk_upload(state, headers, body, ChunkAction::List).await
 }
 async fn finish_chunk_upload(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<ChunkUploadRequest>) -> Response {
     chunk_upload(state, headers, body, ChunkAction::Finish).await
@@ -578,6 +583,8 @@ async fn chunk_upload(
         ChunkAction::Status | ChunkAction::Finish | ChunkAction::Abort =>
             upload_id.as_deref().is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
             && data_base64.is_none() && sha256.is_none() && offset.is_none(),
+        ChunkAction::List => upload_id.is_none() && path.is_none() && offset.is_none()
+            && total_bytes.is_none() && sha256.is_none() && data_base64.is_none(),
     };
     if !valid {
         return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid resumable SFTP request"}))).into_response();
@@ -606,6 +613,14 @@ async fn chunk_upload(
                 upload_id.as_deref().ok_or_else(|| anyhow::anyhow!("Upload ID required"))?,
                 &target, &username,
             ).map(|upload| json!({"upload":upload})),
+            ChunkAction::List => {
+                let credential = credential.ok_or_else(|| anyhow::anyhow!("SSH credential required"))?;
+                let ssh = ssh::VerifiedSshSession::connect(target.clone(), &store)?;
+                ssh.authenticate(&username, &credential)?;
+                drop(credential);
+                registry.list_for(&target, &username)
+                    .map(|uploads| json!({"uploads":uploads}))
+            },
             ChunkAction::Finish => registry.finish(
                 upload_id.as_deref().ok_or_else(|| anyhow::anyhow!("Upload ID required"))?,
                 target, username, credential.ok_or_else(|| anyhow::anyhow!("SSH credential required"))?,

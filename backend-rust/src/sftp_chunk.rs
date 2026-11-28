@@ -217,6 +217,25 @@ impl UploadRegistry {
         }
     }
 
+    /// Caller must authenticate to the SSH server before exposing these
+    /// records over HTTP. The shared web access key alone is not sufficient
+    /// to enumerate another remote account's staged upload metadata.
+    pub fn list_for(&self, target: &SshTarget, username: &str) -> Result<Vec<UploadStatus>> {
+        target.validate()?;
+        let items = self.uploads.lock()
+            .map_err(|_| anyhow!("Upload registry poisoned"))?
+            .values().cloned().collect::<Vec<_>>();
+        let mut statuses = Vec::new();
+        for item in items {
+            let upload = item.lock().map_err(|_| anyhow!("Upload session poisoned"))?;
+            if upload.check_owner(target, username).is_ok() {
+                statuses.push(upload.status());
+            }
+        }
+        statuses.sort_by(|a, b| a.upload_id.cmp(&b.upload_id));
+        Ok(statuses)
+    }
+
     pub fn status(&self, id: &str, target: &SshTarget, username: &str) -> Result<UploadStatus> {
         let state = self.get(id)?;
         let guard = state.lock().map_err(|_| anyhow!("Upload session poisoned"))?;
