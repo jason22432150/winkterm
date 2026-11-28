@@ -15,6 +15,13 @@ struct Ticket {
     session_id: String,
     terminal_type: String,
     connection_id: Option<String>,
+    owner_id: Option<String>,
+    credential_digest: Option<[u8; 32]>,
+}
+
+pub struct TicketClaim {
+    pub owner_id: String,
+    pub credential_digest: [u8; 32],
 }
 
 #[derive(Default)]
@@ -24,6 +31,24 @@ pub struct Tickets {
 
 impl Tickets {
     pub fn issue(&self, session_id: &str, terminal_type: &str, connection_id: Option<&str>) -> Result<String> {
+        self.issue_inner(session_id, terminal_type, connection_id, None)
+    }
+
+    pub fn issue_for(
+        &self, session_id: &str, terminal_type: &str, connection_id: Option<&str>,
+        owner_id: &str, credential_digest: [u8; 32],
+    ) -> Result<String> {
+        if owner_id.is_empty() || owner_id.len() > 64 {
+            bail!("Invalid ticket owner");
+        }
+        self.issue_inner(session_id, terminal_type, connection_id,
+            Some((owner_id, credential_digest)))
+    }
+
+    fn issue_inner(
+        &self, session_id: &str, terminal_type: &str, connection_id: Option<&str>,
+        owner: Option<(&str, [u8; 32])>,
+    ) -> Result<String> {
         if !crate::terminal::valid_session_id(session_id) {
             bail!("Invalid terminal session id");
         }
@@ -43,20 +68,42 @@ impl Tickets {
             session_id: session_id.to_owned(),
             terminal_type: terminal_type.to_owned(),
             connection_id: connection_id.map(str::to_owned),
+            owner_id: owner.as_ref().map(|(id, _)| (*id).to_owned()),
+            credential_digest: owner.map(|(_, hash)| hash),
         });
         Ok(token)
     }
 
     pub fn consume(&self, token: &str, session_id: &str, terminal_type: &str, connection_id: Option<&str>) -> bool {
-        if token.is_empty() {
-            return false;
+        self.take(token, session_id, terminal_type, connection_id)
+            .is_some_and(|t| t.owner_id.is_none())
+    }
+
+    /// Production WebSockets only accept identity-bound tickets.
+    /// The caller MUST revalidate the credential digest against the current
+    /// SQLite override before starting or continuing the socket.
+    pub fn consume_for(
+        &self, token: &str, session_id: &str, terminal_type: &str, connection_id: Option<&str>,
+    ) -> Option<TicketClaim> {
+        let ticket = self.take(token, session_id, terminal_type, connection_id)?;
+        Some(TicketClaim {
+            owner_id: ticket.owner_id?,
+            credential_digest: ticket.credential_digest?,
+        })
+    }
+
+    fn take(&self, token: &str, session_id: &str, terminal_type: &str,
+            connection_id: Option<&str>) -> Option<Ticket> {
+        if token.is_empty() { return None; }
+        let ticket = self.pending.lock().ok()?.remove(token)?;
+        if ticket.expires > Instant::now()
+            && ticket.session_id == session_id
+            && ticket.terminal_type == terminal_type
+            && ticket.connection_id.as_deref() == connection_id {
+            Some(ticket)
+        } else {
+            None
         }
-        self.pending.lock().ok()
-            .and_then(|mut pending| pending.remove(token))
-            .is_some_and(|t| t.expires > Instant::now()
-                && t.session_id == session_id
-                && t.terminal_type == terminal_type
-                && t.connection_id.as_deref() == connection_id)
     }
 }
 
@@ -83,5 +130,30 @@ mod tests {
         assert!(store.issue("../etc", "local", None).is_err());
         let token = store.issue("terminal1", "local", None).unwrap();
         assert!(!store.consume(&token, "terminal1", "ssh", None));
+    }
+}
+
+
+#[cfg(test)]
+mod credential_ticket_tests {
+    use super::*;
+    #[test]
+    fn scoped_ticket_returns_credential_binding_once_only() {
+        let tickets = Tickets::default();
+        let hash = [0x5A; 32];
+        let id = tickets.issue_for("ssh-alice", "ssh", Some("conn-alice"), "alice", hash).unwrap();
+        let claim = tickets.consume_for(&id, "ssh-alice", "ssh", Some("conn-alice")).unwrap();
+        assert_eq!(claim.owner_id, "alice");
+        assert_eq!(claim.credential_digest, hash);
+        assert!(tickets.consume_for(&id, "ssh-alice", "ssh", Some("conn-alice")).is_none());
+        let id = tickets.issue_for("ssh-alice", "ssh", Some("conn-alice"), "alice", hash).unwrap();
+        assert!(!tickets.consume(&id, "ssh-alice", "ssh", Some("conn-alice")));
+    }
+
+    #[test]
+    fn legacy_unscoped_ticket_cannot_upgrade_a_production_socket() {
+        let tickets = Tickets::default();
+        let token = tickets.issue("pty-1", "local", None).unwrap();
+        assert!(tickets.consume_for(&token, "pty-1", "local", None).is_none());
     }
 }
