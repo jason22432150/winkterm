@@ -104,3 +104,26 @@ Host keys live in the Rust SQLite database, not in the original Python config.
 ## Native SSH library API
 
 `VerifiedSshSession::connect()` performs a fresh SSH handshake and checks the received raw host key against the SQLite pin **before** any credential is sent. After successful verification, `authenticate_password()` or `authenticate_key_file()` may be called, followed by `open_shell()` or `open_sftp()`. These are Rust-only primitives; remote WebSocket and file transfer routes remain disabled until session lifecycle tests are complete.
+
+
+## Experimental SSH interactive session (password authentication)
+
+This is a separate API for Rust-only test clients, **not yet wired into the
+existing saved-connection UI**. Verify and pin the host fingerprint first.
+
+- \`POST /api/ssh/sessions\` (X-Access-Key, JSON), with
+  \`{"session_id":"ssh-1","connection_id":"conn-1","host":"server.example","port":22,"username":"alice","password":"<your-password>","cols":80,"rows":24}\`.
+  It opens a verified shell, without saving the password or private keys.
+- Get an ephemeral WS ticket from \`POST /api/auth/ws-ticket\`, then connect
+  \`/ws/terminal/ssh-1?type=ssh&connection_id=conn-1&ticket=<ticket>\`.
+  The wire protocol matches the existing xterm.js raw-text format.
+- \`DELETE /api/sessions/ssh-1\` stops its SSH worker. WebSocket disconnect
+  **does not** close the remote shell; a new valid ticket can reattach.
+- At most 8 active/pending SSH sessions, 16 KiB input per message, 128 queued
+  commands, 256 KiB pending input and 256 KiB bounded replay per session.
+
+Credentials are transmitted only in an authenticated HTTP request and must
+be protected by HTTPS if the API is not reached exclusively through a trusted
+loopback tunnel. Existing keys are never replaced on mismatch. SSH key-file
+authentication is supported in the Rust library but not yet accepted in this
+HTTP endpoint to avoid arbitrary server-side private-key path access.

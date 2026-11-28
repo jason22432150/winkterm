@@ -6,6 +6,7 @@ use winkterm_rust::{
     server::{router, AppState},
     storage::Store,
     terminal::Sessions,
+    ssh_terminal::RemoteSessions,
     tickets::Tickets,
 };
 
@@ -19,6 +20,7 @@ fn test_app() -> axum::Router {
     router(AppState {
         config: Arc::new(config),
         sessions: Arc::new(Sessions::default()),
+        ssh_sessions: Arc::new(RemoteSessions::default()),
         tickets: Arc::new(Tickets::default()),
         store: Arc::new(Store::in_memory().unwrap()),
     })

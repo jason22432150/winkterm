@@ -3,6 +3,7 @@ use crate::{
     config::Config,
     storage::{ModelRoute, Store},
     ssh::{self, HostTrust, PinResult, SshTarget},
+    ssh_terminal::{RemoteSessions, RemoteTerminal},
     terminal::{parse_input, ClientInput, Sessions, Terminal},
     tickets::Tickets,
 };
@@ -18,6 +19,7 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use zeroize::Zeroizing;
 use subtle::ConstantTimeEq;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -28,6 +30,7 @@ use tower_http::cors::CorsLayer;
 pub struct AppState {
     pub config: Arc<Config>,
     pub sessions: Arc<Sessions>,
+    pub ssh_sessions: Arc<RemoteSessions>,
     pub tickets: Arc<Tickets>,
     pub store: Arc<Store>,
 }
@@ -42,6 +45,7 @@ struct WsArgs {
     ticket: Option<String>,
     #[serde(default)]
     r#type: Option<String>,
+    connection_id: Option<String>,
 }
 
 fn forbidden(message: &'static str) -> Response {
@@ -77,6 +81,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ai/routes", get(list_routes))
         .route("/api/ssh/host-key/probe", post(probe_ssh_host))
         .route("/api/ssh/host-key/trust", post(trust_ssh_host))
+        .route("/api/ssh/sessions", post(start_ssh_session))
         .route("/api/ai/routes/{mode}", put(save_route))
         .route("/ws/terminal/{id}", get(terminal_ws))
         .with_state(state)
@@ -123,15 +128,95 @@ async fn auth_setup_disabled() -> Response {
     forbidden("Bootstrap is restricted to WINKTERM_WEB_ACCESS_KEY on the host")
 }
 
+#[derive(Deserialize)]
+struct StartSshSession {
+    session_id: String,
+    connection_id: String,
+    host: String,
+    #[serde(default = "default_ssh_port_for_api")]
+    port: u16,
+    username: String,
+    password: String,
+    #[serde(default)]
+    cols: Option<u16>,
+    #[serde(default)]
+    rows: Option<u16>,
+}
+
+/// Explicitly start a verified remote PTY. Password is only used during SSH
+/// authentication and never persisted or sent through a WS query parameter.
+async fn start_ssh_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<StartSshSession>,
+) -> Response {
+    if !authorized(&headers, None, &state.config) {
+        return unauthorized();
+    }
+    let password = Zeroizing::new(request.password);
+    let target = SshTarget { host: request.host, port: request.port };
+    if let Err(err) = target.validate() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":err.to_string()}))).into_response();
+    }
+    if request.username.trim().is_empty() || request.username.len() > 128
+        || request.username.contains('\r') || request.username.contains('\n')
+        || password.is_empty() || password.len() > 1024
+    {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SSH credentials"}))).into_response();
+    }
+    let cols = request.cols.unwrap_or(80);
+    let rows = request.rows.unwrap_or(24);
+    if !(20..=500).contains(&cols) || !(5..=200).contains(&rows) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SSH PTY size"}))).into_response();
+    }
+    if state.sessions.contains_id(&request.session_id) {
+        return (StatusCode::CONFLICT, Json(json!({"detail":"Session ID already used by local PTY"}))).into_response();
+    }
+    if let Err(err) = state.ssh_sessions.reserve(&request.session_id, &request.connection_id) {
+        return (StatusCode::CONFLICT, Json(json!({"detail":err.to_string()}))).into_response();
+    }
+
+    let session_id = request.session_id;
+    let connection_id = request.connection_id;
+    let store = state.store.clone();
+    let registry = state.ssh_sessions.clone();
+    let cid = connection_id.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        RemoteTerminal::connect(target, request.username, password, cid, cols, rows, store)
+    }).await;
+
+    match result {
+        Ok(Ok(terminal)) => match registry.finish(&session_id, terminal) {
+            Ok(()) => (StatusCode::CREATED, Json(json!({
+                "session_id":session_id, "connection_id":connection_id,
+                "type":"ssh", "status":"ready"
+            }))).into_response(),
+            Err(_) => (StatusCode::CONFLICT, Json(json!({
+                "detail":"SSH session creation was cancelled"
+            }))).into_response(),
+        },
+        Ok(Err(_)) | Err(_) => {
+            registry.cancel(&session_id);
+            // Never put authentication details or server strings in HTTP errors.
+            (StatusCode::BAD_GATEWAY, Json(json!({
+                "detail":"SSH host validation, authentication or shell startup failed"
+            }))).into_response()
+        }
+    }
+}
+
 async fn list_sessions(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !authorized(&headers, None, &state.config) {
         return unauthorized();
     }
     match state.sessions.list_ids() {
         Ok(ids) => {
-            let sessions = ids.into_iter().map(|id| {
+            let mut sessions = ids.into_iter().map(|id| {
                 json!({"session_id":id,"id":id,"type":"local","user_visible":true})
             }).collect::<Vec<_>>();
+            sessions.extend(state.ssh_sessions.list().into_iter().map(|(id, connection_id)| {
+                json!({"session_id":id,"id":id,"type":"ssh","connection_id":connection_id,"user_visible":true})
+            }));
             Json(json!({"sessions":sessions})).into_response()
         }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -146,10 +231,13 @@ async fn close_session(
     if !authorized(&headers, None, &state.config) {
         return unauthorized();
     }
+    let remote_closed = state.ssh_sessions.close(&id);
     match state.sessions.close(&id) {
-        Ok(true) => Json(json!({"ok":true,"session_id":id})).into_response(),
+        Ok(local_closed) if local_closed || remote_closed =>
+            Json(json!({"ok":true,"session_id":id})).into_response(),
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Ok(true) => Json(json!({"ok":true,"session_id":id})).into_response(),
     }
 }
 
@@ -272,6 +360,43 @@ async fn save_route(
     }
 }
 
+enum AttachedTerminal {
+    Local(Arc<Terminal>),
+    Ssh(Arc<RemoteTerminal>),
+}
+impl AttachedTerminal {
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Vec<u8>> {
+        match self {
+            Self::Local(terminal) => terminal.output.subscribe(),
+            Self::Ssh(terminal) => terminal.subscribe(),
+        }
+    }
+    fn replay(&self) -> Vec<u8> {
+        match self {
+            Self::Local(terminal) => terminal.replay(),
+            Self::Ssh(terminal) => terminal.replay(),
+        }
+    }
+    fn write(&self, data: &[u8]) -> anyhow::Result<()> {
+        match self {
+            Self::Local(terminal) => terminal.write(data),
+            Self::Ssh(terminal) => terminal.write(data),
+        }
+    }
+    fn resize(&self, cols: u16, rows: u16) -> anyhow::Result<()> {
+        match self {
+            Self::Local(terminal) => terminal.resize(cols, rows),
+            Self::Ssh(terminal) => terminal.resize(cols, rows),
+        }
+    }
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Local(_) => true,
+            Self::Ssh(terminal) => terminal.is_alive(),
+        }
+    }
+}
+
 async fn terminal_ws(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -282,19 +407,34 @@ async fn terminal_ws(
     if !origin_allowed(&headers, &state.config) {
         return forbidden("WebSocket Origin is not allowed");
     }
+    let terminal = match args.r#type.as_deref().unwrap_or("local") {
+        "local" => {
+            if state.ssh_sessions.has_id(&id) {
+                return (StatusCode::CONFLICT, Json(json!({"detail":"Session ID belongs to SSH"}))).into_response();
+            }
+            match state.sessions.get_or_create(&id) {
+                Ok(session) => AttachedTerminal::Local(session),
+                Err(err) => return (StatusCode::BAD_REQUEST, Json(json!({"detail":err.to_string()}))).into_response(),
+            }
+        }
+        "ssh" => {
+            let connection_id = args.connection_id.as_deref().unwrap_or("");
+            match state.ssh_sessions.get(&id, connection_id) {
+                Some(session) => AttachedTerminal::Ssh(session),
+                None => return (StatusCode::NOT_FOUND, Json(json!({
+                    "detail":"SSH session not ready, closed or connection ID mismatched"
+                }))).into_response(),
+            }
+        }
+        _ => return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Unsupported terminal type"}))).into_response(),
+    };
+    // Tickets are only consumed after the requested session type is checked.
     if !state.tickets.consume(args.ticket.as_deref().unwrap_or("")) {
         return unauthorized();
     }
-    if args.r#type.as_deref().unwrap_or("local") != "local" {
-        return (StatusCode::NOT_IMPLEMENTED, Json(json!({"detail":"SSH PTY migration is pending"}))).into_response();
-    }
-    let session = match state.sessions.get_or_create(&id) {
-        Ok(session) => session,
-        Err(err) => return (StatusCode::BAD_REQUEST, Json(json!({"detail":err.to_string()}))).into_response(),
-    };
-    info!(session = %id, "terminal websocket attached");
+    info!(session = %id, terminal_type = ?args.r#type, "terminal websocket attached");
     ws.max_message_size(64 * 1024)
-        .on_upgrade(move |socket| terminal_socket(socket, session))
+        .on_upgrade(move |socket| terminal_socket(socket, terminal))
         .into_response()
 }
 
@@ -355,9 +495,9 @@ mod decoder_tests {
     }
 }
 
-async fn terminal_socket(socket: WebSocket, session: Arc<Terminal>) {
+async fn terminal_socket(socket: WebSocket, session: AttachedTerminal) {
     let (mut sender, mut receiver) = socket.split();
-    let mut output = session.output.subscribe();
+    let mut output = session.subscribe();
     let mut decoder = Utf8Decoder::default();
     let replay = session.replay();
     if !replay.is_empty()
@@ -366,12 +506,16 @@ async fn terminal_socket(socket: WebSocket, session: Arc<Terminal>) {
         return;
     }
     loop {
+        if !session.is_alive() { break; }
         tokio::select! {
             next = receiver.next() => match next {
                 Some(Ok(Message::Text(data))) => {
                     match parse_input(data.as_str()) {
                         ClientInput::Resize { rows, cols } => {
-                            let _ = session.resize(cols, rows);
+                            if session.resize(cols, rows).is_err() {
+                                warn!("PTY resize failed");
+                                break;
+                            }
                         }
                         ClientInput::Ignore => {}
                         ClientInput::Data(input) => {

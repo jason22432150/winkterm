@@ -6,6 +6,7 @@ use winkterm_rust::{
     server::{router, AppState},
     storage::Store,
     terminal::Sessions,
+    ssh_terminal::RemoteSessions,
     tickets::Tickets,
 };
 
@@ -20,6 +21,7 @@ async fn main() -> Result<()> {
     let state = AppState {
         store: Arc::new(Store::open(&config.database_path)?),
         sessions: Arc::new(Sessions::default()),
+        ssh_sessions: Arc::new(RemoteSessions::default()),
         tickets: Arc::new(Tickets::default()),
         config: Arc::new(config.clone()),
     };

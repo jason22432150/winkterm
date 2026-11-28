@@ -179,6 +179,12 @@ impl VerifiedSshSession {
         Ok(channel)
     }
 
+    /// Must only be called after opening a shell; allows one dedicated actor
+    /// to multiplex stdin, stdout and resize without blocking other Tokio tasks.
+    pub fn set_nonblocking(&self) {
+        self.session.set_blocking(false);
+    }
+
     pub fn open_sftp(&self) -> Result<Sftp> {
         if !self.session.authenticated() {
             bail!("SSH authentication required before opening SFTP");

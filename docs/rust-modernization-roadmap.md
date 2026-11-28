@@ -45,7 +45,10 @@ Rust axum gateway (auth, Origin validation, ACL, audit)
 ### M1 Security gate
 - [x] Rust host-key probe + independently verified fingerprint confirmation with immutable SQLite pin.
 - [x] Add Rust native verified-session, password/key auth, PTY and SFTP library primitives.
-- [ ] Wire Rust SSH sessions to WebSocket/session manager with reconnect, cancellation and resource limits.
+- [x] Implement Rust SSH actor with bounded input, replay, resize, reconnect and explicit cancellation.
+- [x] Add authenticated HTTP SSH-session startup and WebSocket attachment using the existing xterm protocol.
+- [ ] Integrate with the saved SSH connection UI and compare behavior against real OpenSSH servers.
+- [ ] Scope WebSocket tickets to session/type/connection identity and add per-user ACLs.
 - [ ] Expose authenticated SFTP transfer API with path controls and size limits.
 - [ ] Use OS credential stores for Desktop and encrypted host-keystore for Docker.
 - [ ] RBAC / session ACL and per-tool scoped approvals with timeout/deny-by-default.

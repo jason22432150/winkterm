@@ -111,6 +111,10 @@ pub struct Sessions {
 }
 
 impl Sessions {
+    pub fn contains_id(&self, id: &str) -> bool {
+        self.sessions.lock().is_ok_and(|sessions| sessions.contains_key(id))
+    }
+
     pub fn get_or_create(&self, id: &str) -> Result<Arc<Terminal>> {
         if !valid_session_id(id) {
             bail!("Invalid terminal session id");

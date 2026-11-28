@@ -1,0 +1,365 @@
+//! Isolated SSH actor. libssh2 performs blocking handshakes in a dedicated worker,
+//! then the authenticated shell is polled in nonblocking mode.
+//! No SSH credential is stored in the registry or database.
+
+use crate::{
+    ssh::{SshTarget, VerifiedSshSession},
+    storage::Store,
+    terminal::valid_session_id,
+};
+use anyhow::{anyhow, bail, Result};
+use std::{
+    collections::{HashMap, VecDeque},
+    io::{ErrorKind, Read, Write},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+        Arc, Mutex,
+    },
+    thread,
+    time::Duration,
+};
+use tokio::sync::broadcast;
+use zeroize::Zeroizing;
+
+const MAX_SSH_SESSIONS: usize = 8;
+const MAX_REPLAY_BYTES: usize = 256 * 1024;
+const MAX_INPUT_BYTES: usize = 16 * 1024;
+const MAX_PENDING_WRITE: usize = 256 * 1024;
+const POLL_INTERVAL: Duration = Duration::from_millis(12);
+
+enum Command {
+    Input(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+    Stop,
+}
+
+/// No passwords, key material or outbound SSH socket are held by this handle.
+pub struct RemoteTerminal {
+    pub connection_id: String,
+    controls: SyncSender<Command>,
+    output: broadcast::Sender<Vec<u8>>,
+    replay: Arc<Mutex<VecDeque<u8>>>,
+    alive: Arc<AtomicBool>,
+}
+
+impl RemoteTerminal {
+    pub fn connect(
+        target: SshTarget,
+        username: String,
+        password: Zeroizing<String>,
+        connection_id: String,
+        cols: u16,
+        rows: u16,
+        store: Arc<Store>,
+    ) -> Result<Arc<Self>> {
+        validate_dimensions(cols, rows)?;
+        // Authentication is never attempted before a fresh pinned-host-key check.
+        let ssh = VerifiedSshSession::connect(target, &store)?;
+        ssh.authenticate_password(&username, password.as_str())?;
+        drop(password);
+        let channel = ssh.open_shell(cols, rows)?;
+        ssh.set_nonblocking();
+
+        let (controls, receiver) = mpsc::sync_channel(128);
+        let (output, _) = broadcast::channel(128);
+        let replay = Arc::new(Mutex::new(VecDeque::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+        let handle = Arc::new(Self {
+            connection_id,
+            controls,
+            output: output.clone(),
+            replay: replay.clone(),
+            alive: alive.clone(),
+        });
+        thread::Builder::new().name("winkterm-ssh-actor".into()).spawn(move || {
+            run_actor(ssh, channel, receiver, output, replay, alive);
+        })?;
+        Ok(handle)
+    }
+
+    pub fn write(&self, data: &[u8]) -> Result<()> {
+        if data.len() > MAX_INPUT_BYTES {
+            bail!("SSH input message exceeds limit");
+        }
+        self.send(Command::Input(data.to_vec()))
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        validate_dimensions(cols, rows)?;
+        self.send(Command::Resize { cols, rows })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Vec<u8>> {
+        self.output.subscribe()
+    }
+
+    pub fn replay(&self) -> Vec<u8> {
+        self.replay
+            .lock()
+            .map(|items| items.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    pub fn stop(&self) {
+        self.alive.store(false, Ordering::Release);
+        let _ = self.controls.try_send(Command::Stop);
+        // When the bounded queue is full, the actor still observes alive=false.
+    }
+
+    fn send(&self, command: Command) -> Result<()> {
+        if !self.is_alive() {
+            bail!("SSH session is closed");
+        }
+        match self.controls.try_send(command) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => bail!("SSH input queue is full"),
+            Err(TrySendError::Disconnected(_)) => bail!("SSH worker has terminated"),
+        }
+    }
+}
+
+fn validate_dimensions(cols: u16, rows: u16) -> Result<()> {
+    if !(20..=500).contains(&cols) || !(5..=200).contains(&rows) {
+        bail!("Invalid SSH PTY dimensions");
+    }
+    Ok(())
+}
+
+fn append_replay(replay: &Mutex<VecDeque<u8>>, bytes: &[u8]) {
+    if let Ok(mut history) = replay.lock() {
+        history.extend(bytes.iter().copied());
+        while history.len() > MAX_REPLAY_BYTES {
+            history.pop_front();
+        }
+    }
+}
+
+fn emit(
+    output: &broadcast::Sender<Vec<u8>>,
+    replay: &Mutex<VecDeque<u8>>,
+    bytes: &[u8],
+) {
+    append_replay(replay, bytes);
+    let _ = output.send(bytes.to_vec());
+}
+
+fn process_command(
+    command: Command,
+    pending: &mut VecDeque<u8>,
+    resize: &mut Option<(u16, u16)>,
+) -> Result<bool> {
+    match command {
+        Command::Stop => Ok(false),
+        Command::Resize { cols, rows } => {
+            *resize = Some((cols, rows));
+            Ok(true)
+        }
+        Command::Input(bytes) => {
+            if pending.len() + bytes.len() > MAX_PENDING_WRITE {
+                bail!("SSH pending input exceeded the per-session limit");
+            }
+            pending.extend(bytes);
+            Ok(true)
+        }
+    }
+}
+
+fn run_actor(
+    _session: VerifiedSshSession,
+    mut channel: ssh2::Channel,
+    rx: Receiver<Command>,
+    output: broadcast::Sender<Vec<u8>>,
+    replay: Arc<Mutex<VecDeque<u8>>>,
+    alive: Arc<AtomicBool>,
+) {
+    let mut write_buffer = VecDeque::<u8>::new();
+    let mut pending_resize = None;
+    let mut scratch = [0u8; 4096];
+    while alive.load(Ordering::Acquire) {
+        let mut should_stop = false;
+        // Never allow a sustained flood of commands to starve remote output.
+        for _ in 0..64 {
+            match rx.try_recv() {
+                Ok(command) => match process_command(command, &mut write_buffer, &mut pending_resize) {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => { should_stop = true; break; }
+                },
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => { should_stop = true; break; }
+            }
+        }
+        if should_stop || !alive.load(Ordering::Acquire) {
+            break;
+        }
+
+        if let Some((cols, rows)) = pending_resize {
+            match channel.request_pty_size(cols.into(), rows.into(), None, None) {
+                Ok(()) => pending_resize = None,
+                Err(err) if err.code() == ssh2::ErrorCode::Session(-37) => {}
+                Err(_) => break,
+            }
+        }
+
+        if !write_buffer.is_empty() {
+            let (front, _) = write_buffer.as_slices();
+            let limit = front.len().min(4096);
+            match channel.write(&front[..limit]) {
+                Ok(n) if n > 0 => { write_buffer.drain(..n); }
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+        }
+
+        match channel.read(&mut scratch) {
+            Ok(n) if n > 0 => emit(&output, &replay, &scratch[..n]),
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+        // stderr is a separate ssh2 stream; forward both to the same xterm.
+        match channel.stderr().read(&mut scratch) {
+            Ok(n) if n > 0 => emit(&output, &replay, &scratch[..n]),
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+        if channel.eof() {
+            break;
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+    alive.store(false, Ordering::Release);
+    emit(&output, &replay, b"\r\n[SSH session closed]\r\n");
+    // Drop the session/channel without waiting indefinitely for remote close.
+}
+
+enum Slot {
+    Connecting,
+    Ready(Arc<RemoteTerminal>),
+}
+
+#[derive(Default)]
+pub struct RemoteSessions {
+    slots: Mutex<HashMap<String, Slot>>,
+}
+
+impl RemoteSessions {
+    pub fn reserve(&self, id: &str, connection_id: &str) -> Result<()> {
+        if !valid_session_id(id) || !valid_session_id(connection_id) {
+            bail!("Invalid SSH session or connection ID");
+        }
+        let mut slots = self.slots.lock().map_err(|_| anyhow!("SSH registry poisoned"))?;
+        if slots.contains_key(id) {
+            bail!("SSH session ID is already in use");
+        }
+        if slots.len() >= MAX_SSH_SESSIONS {
+            bail!("Too many SSH sessions");
+        }
+        slots.insert(id.to_owned(), Slot::Connecting);
+        Ok(())
+    }
+
+    pub fn finish(&self, id: &str, terminal: Arc<RemoteTerminal>) -> Result<()> {
+        let mut slots = self.slots.lock().map_err(|_| anyhow!("SSH registry poisoned"))?;
+        match slots.get_mut(id) {
+            Some(slot @ Slot::Connecting) => {
+                *slot = Slot::Ready(terminal);
+                Ok(())
+            }
+            _ => {
+                terminal.stop();
+                bail!("SSH session creation was cancelled")
+            }
+        }
+    }
+
+    pub fn cancel(&self, id: &str) {
+        if let Ok(mut slots) = self.slots.lock() {
+            if matches!(slots.get(id), Some(Slot::Connecting)) {
+                slots.remove(id);
+            }
+        }
+    }
+
+    pub fn get(&self, id: &str, connection_id: &str) -> Option<Arc<RemoteTerminal>> {
+        self.slots.lock().ok().and_then(|slots| {
+            match slots.get(id) {
+                Some(Slot::Ready(terminal)) if terminal.connection_id == connection_id
+                    && terminal.is_alive() => Some(terminal.clone()),
+                _ => None,
+            }
+        })
+    }
+
+    pub fn has_id(&self, id: &str) -> bool {
+        self.slots.lock().is_ok_and(|slots| slots.contains_key(id))
+    }
+
+    pub fn list(&self) -> Vec<(String, String)> {
+        self.slots.lock().map(|slots| {
+            slots.iter().filter_map(|(id, slot)| match slot {
+                Slot::Ready(terminal) => Some((id.clone(), terminal.connection_id.clone())),
+                Slot::Connecting => None,
+            }).collect()
+        }).unwrap_or_default()
+    }
+
+    pub fn close(&self, id: &str) -> bool {
+        let slot = self.slots.lock().ok().and_then(|mut slots| slots.remove(id));
+        if let Some(Slot::Ready(terminal)) = &slot {
+            terminal.stop();
+        }
+        slot.is_some()
+    }
+}
+
+impl Drop for RemoteSessions {
+    fn drop(&mut self) {
+        if let Ok(slots) = self.slots.get_mut() {
+            for slot in slots.values() {
+                if let Slot::Ready(terminal) = slot {
+                    terminal.stop();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_ids_and_limits_before_network_io() {
+        let sessions = RemoteSessions::default();
+        assert!(sessions.reserve("../escape", "connection").is_err());
+        assert!(sessions.reserve("ssh-1", "").is_err());
+        sessions.reserve("ssh-1", "conn-1").unwrap();
+        assert!(sessions.reserve("ssh-1", "conn-2").is_err());
+        assert!(sessions.has_id("ssh-1"));
+        assert!(sessions.close("ssh-1"));
+        assert!(!sessions.close("ssh-1"));
+    }
+
+    #[test]
+    fn bounded_replay_discards_oldest_bytes() {
+        let history = Mutex::new(VecDeque::new());
+        append_replay(&history, &vec![b'a'; MAX_REPLAY_BYTES + 10]);
+        let data: Vec<u8> = history.lock().unwrap().iter().copied().collect();
+        assert_eq!(data.len(), MAX_REPLAY_BYTES);
+    }
+
+    #[test]
+    fn cannot_enqueue_unbounded_input() {
+        let mut queue = VecDeque::new();
+        let mut resize = None;
+        assert!(process_command(Command::Input(vec![0; MAX_PENDING_WRITE]), &mut queue, &mut resize).unwrap());
+        assert!(process_command(Command::Input(vec![1]), &mut queue, &mut resize).is_err());
+    }
+}
