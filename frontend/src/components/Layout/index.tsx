@@ -9,6 +9,7 @@ import { useToast } from "@/lib/toast";
 import Terminal from "@/components/Terminal";
 import SettingsPanel from "@/components/SettingsPanel";
 import SSHPanel from "@/components/SSHPanel";
+import RustSSHPanel from "@/components/RustSSHPanel";
 import TitleBar from "@/components/TitleBar";
 import SplitContainer from "@/components/SplitContainer";
 import "./Layout.css";
@@ -237,9 +238,10 @@ export default function SplitLayout({ aiPanel }: LayoutProps) {
   }, [closeTab]);
 
   // Handle SSH connection — add to first pane
-  const handleSSHConnect = (conn: { id: string; title: string; host: string; color?: string }) => {
+  const handleSSHConnect = (conn: { id: string; sessionId?: string; title: string; host: string; color?: string }) => {
     const firstPaneId = panes[0].id;
     addTab(firstPaneId, {
+      id: conn.sessionId,
       type: "ssh",
       sshConnectionId: conn.id,
       title: conn.title || conn.host,
@@ -284,6 +286,10 @@ export default function SplitLayout({ aiPanel }: LayoutProps) {
     isCompact && activeActivity === "chat"
       ? true
       : !isCompact && (activeActivity === "ssh" || activeActivity === "settings");
+
+  const sshPanel = process.env.NEXT_PUBLIC_EXPERIMENTAL_RUST_SSH === "1"
+    ? <RustSSHPanel onConnect={handleSSHConnect} />
+    : <SSHPanel onConnect={handleSSHConnect} onVNCConnect={handleVNCConnect} />;
 
   return (
     <div
@@ -359,10 +365,10 @@ export default function SplitLayout({ aiPanel }: LayoutProps) {
           {activeActivity === "ssh" &&
             (isCompact ? (
               <div className="side-panel-overlay">
-                <SSHPanel onConnect={handleSSHConnect} onVNCConnect={handleVNCConnect} />
+                {sshPanel}
               </div>
             ) : (
-              <SSHPanel onConnect={handleSSHConnect} onVNCConnect={handleVNCConnect} />
+              sshPanel
             ))}
           {activeActivity === "settings" &&
             (isCompact ? (

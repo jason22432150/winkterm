@@ -1,0 +1,182 @@
+"use client";
+
+import { useState } from "react";
+import axios from "@/lib/axios";
+import { getApiBaseUrl } from "@/lib/config";
+
+interface ObservedHost {
+  host: string;
+  port: number;
+  algorithm: string;
+  fingerprint_sha256: string;
+  trust: "unknown" | "trusted" | "changed";
+}
+interface Props {
+  onConnect: (conn: { id: string; sessionId: string; title: string; host: string }) => void;
+}
+
+function requireSafeTransport() {
+  const url = new URL(getApiBaseUrl() || window.location.origin, window.location.href);
+  if (url.protocol !== "https:" &&
+      !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
+    throw new Error("遠端服務必須使用 HTTPS，本機 localhost 測試除外。");
+  }
+}
+
+function newId(prefix: string): string {
+  return prefix + "-" + crypto.randomUUID().replace(/-/g, "");
+}
+
+export default function RustSSHPanel({ onConnect }: Props) {
+  const [host, setHost] = useState("");
+  const [port, setPort] = useState(22);
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [manualFingerprint, setManualFingerprint] = useState("");
+  const [observed, setObserved] = useState<ObservedHost | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+
+  const invalidateKey = () => {
+    setObserved(null);
+    setManualFingerprint("");
+    setMessage("");
+  };
+
+  const probe = async () => {
+    setBusy(true);
+    setMessage("");
+    try {
+      requireSafeTransport();
+      const result = await axios.post<ObservedHost>("/api/ssh/host-key/probe", { host, port });
+      setObserved(result.data);
+      setManualFingerprint("");
+    } catch {
+      setObserved(null);
+      setMessage("無法取得主機指紋，請檢查 Rust 後端、連線和存取金鑰。");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const trust = async () => {
+    if (!observed || observed.trust !== "unknown") return;
+    if (manualFingerprint.trim() !== observed.fingerprint_sha256) {
+      setMessage("請先從伺服器主控台或管理員獨立核對完整指紋。");
+      return;
+    }
+    setBusy(true);
+    setMessage("");
+    try {
+      requireSafeTransport();
+      await axios.post("/api/ssh/host-key/trust", {
+        host: observed.host,
+        port: observed.port,
+        expected_fingerprint_sha256: manualFingerprint.trim(),
+      });
+      setObserved({ ...observed, trust: "trusted" });
+      setMessage("已儲存經確認的主機金鑰。");
+    } catch {
+      setMessage("金鑰確認失敗，主機金鑰可能已變更；請停止連線並重新核對。");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const connect = async () => {
+    if (!observed || observed.trust !== "trusted" || !username || !password) {
+      setMessage("必須先信任主機金鑰，並填入使用者名稱與密碼。");
+      return;
+    }
+    setBusy(true);
+    setMessage("");
+    try {
+      requireSafeTransport();
+      const sessionId = newId("ssh");
+      const connectionId = newId("conn");
+      await axios.post("/api/ssh/sessions", {
+        session_id: sessionId,
+        connection_id: connectionId,
+        host: observed.host,
+        port: observed.port,
+        username,
+        password,
+        cols: 80,
+        rows: 24,
+      });
+      setPassword("");
+      onConnect({
+        id: connectionId,
+        sessionId,
+        title: username + "@" + observed.host,
+        host: observed.host,
+      });
+    } catch {
+      setMessage("無法建立 SSH Shell，請檢查主機信任狀態或登入資訊。");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section aria-label="Rust SSH 測試面板"
+      style={{ padding: 16, display: "grid", gap: 12 }}>
+      <h3>Rust SSH — Alpha</h3>
+      <p>此頁僅供測試，密碼只用於當次連線，不會儲存到 Rust 資料庫。</p>
+      <label>
+        SSH 主機
+        <input value={host} disabled={busy}
+          onChange={(e) => { setHost(e.target.value); invalidateKey(); }}
+          placeholder="server.example" />
+      </label>
+      <label>
+        Port
+        <input type="number" min={1} max={65535} value={port} disabled={busy}
+          onChange={(e) => { setPort(Number(e.target.value)); invalidateKey(); }} />
+      </label>
+      <button disabled={busy || !host.trim()} onClick={() => void probe()}>
+        檢查 SSH 主機指紋
+      </button>
+      {observed && (
+        <>
+          <p>主機金鑰：{observed.algorithm}</p>
+          <code style={{ overflowWrap: "anywhere" }}>{observed.fingerprint_sha256}</code>
+          {observed.trust === "changed" && (
+            <p role="alert">主機金鑰已變更，為安全起見禁止連線。</p>
+          )}
+          {observed.trust === "unknown" && (
+            <>
+              <p>請從伺服器管理員或可信任的主控台獨立取得指紋，不要只相信這裡的值。</p>
+              <label>
+                已核對的完整 SHA-256 指紋
+                <input value={manualFingerprint} disabled={busy}
+                  onChange={(e) => setManualFingerprint(e.target.value)}
+                  placeholder="SHA256:..." />
+              </label>
+              <button disabled={busy || !manualFingerprint}
+                onClick={() => void trust()}>確認並信任主機</button>
+            </>
+          )}
+          {observed.trust === "trusted" && (
+            <>
+              <p>已信任此 SSH 主機。</p>
+              <label>
+                使用者名稱
+                <input autoComplete="username" value={username} disabled={busy}
+                  onChange={(e) => setUsername(e.target.value)} />
+              </label>
+              <label>
+                SSH 密碼
+                <input type="password" autoComplete="off" value={password} disabled={busy}
+                  onChange={(e) => setPassword(e.target.value)} />
+              </label>
+              <button disabled={busy || !username || !password}
+                onClick={() => void connect()}>建立 Rust SSH 終端機</button>
+            </>
+          )}
+        </>
+      )}
+      {message && <p role="status">{message}</p>}
+    </section>
+  );
+}
