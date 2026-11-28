@@ -170,7 +170,14 @@ Keep this project on its rewrite branch until the above items are addressed.
       sockets every second.
 - [x] Test role checks, old/new tokens, revocation, stale tickets and
       SQLite persistence.
-- [ ] Automatic termination of SSH server-side processes and cancellation
-      of already in-flight SFTP requests on account revocation.
+- [x] Remove owner-bound connecting and ready SSH sessions, request
+      actor shutdown and purge outstanding owner-bound WS tickets on
+      both rotation and revocation.
+- [x] Recheck original token digest before completing slow SSH handshakes.
+- [x] Unit/API/OpenSSH tests ensure other accounts' sessions survive.
+- [x] Cap each account to 3 concurrent SSH PTYs and 2 staged SFTP
+      upload jobs, alongside existing global 8/4 limits.
+- [ ] Guaranteed remote server-side process termination and
+      cancellation of already in-flight SFTP requests on revocation.
 - [ ] Self-service credential vault, token-expiration policy, per-user
       rate limits, MFA, audit retention and complete browser E2E.

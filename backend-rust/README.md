@@ -409,11 +409,12 @@ atomic no-overwrite rename on arbitrary SFTP implementations.
   revocation endpoints now exist; user enrollment, MFA, automatic
   expiration, per-user API throttling and an admin UI remain absent.
 - Rotation/revocation changes take effect immediately for subsequent
-  HTTP requests and WebSocket upgrades. Already attached WebSockets
-  revalidate periodically and should disconnect within about one second,
-  but in-flight operations may finish. Remote SSH processes remain open
-  until explicitly closed; termination is not currently guaranteed by
-  token revocation alone.
+  HTTP requests and WebSocket upgrades. Owned SSH connection reservations
+  are removed and active SSH terminal actors are signaled to stop.
+  Pending one-use WebSocket tickets are purged. Already attached
+  WebSockets detect revocation (or the actor shutdown) promptly, with
+  periodic token rechecks every second. In-flight SFTP operations may
+  still finish; remote SSH processes can outlive a local stop request.
 - Shared local PTYs are still admin-only; they cannot yet be safely
   exposed to multiple operators.
 - The original `WINKTERM_WEB_ACCESS_KEY` must be kept secure in
@@ -471,3 +472,44 @@ A security review should still address HTTPS reverse proxies,
 host-level access to environment variables and SQLite, true
 user enrollment, refresh-token handling, revocation propagation to
 long-lived jobs, rate limiting and malicious administrator actions.
+
+
+## M1.9 — Owner resource reclamation and fair-use caps (Alpha)
+
+Each WinkTerm account may hold at most **three** SSH remote-terminal
+reservations (connecting and ready combined) and **two** resumable SFTP
+staged-upload records at a time. Existing global caps remain eight SSH
+sessions and four staged uploads. Stale upload records restored from
+SQLite count toward the quota until completed or explicitly cleaned up.
+A user cannot bypass the quota by trying a different remote SSH login.
+The SFTP registry keeps owner metadata alongside the per-upload lock so
+quota enforcement does not need to acquire locks in the opposite order.
+
+Successful admin token `rotate` or `revoke` requests now perform three
+actions after the SQLite token-state commit: (1) remove that user's
+connecting SSH reservations and active terminal entries; (2) request
+all associated SSH actor threads stop, closing their sockets when the
+actors process the request; (3) purge that user's unconsumed
+WebSocket tickets. An SSH handshake started with the old key is checked
+again *before* it can become a ready session; if its token has
+changed, the connection is stopped instead. No other user's SSH
+sessions or pending tickets are removed.
+
+The management response includes `ssh_sessions_closed`,
+`pending_tickets_purged` and `cleanup_complete`. Here
+`cleanup_complete` means *the in-process registry and ticket cleanup
+calls succeeded*, **not** that the remote operating system killed
+every child process. Remote SSH shells may continue briefly or
+retain detached child processes depending on the SSH server.
+SSH credentials already sent to the remote machine are a separate
+identity and are not revoked by disabling a WinkTerm API token.
+
+**Do not assume instantaneous cancellation of in-progress SFTP
+requests.** A long-running SFTP operation may finish even after
+its invoking API token is revoked. The remote staging file and its
+SQLite metadata remain for explicit authenticated cleanup, but an
+administrator should investigate any transfers that were in progress
+at the time of revocation.
+
+No changes are made to the legacy Python backend or to the global
+`WINKTERM_WEB_ACCESS_KEY` single-user compatibility mode.
