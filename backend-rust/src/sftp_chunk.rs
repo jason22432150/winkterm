@@ -345,6 +345,21 @@ mod tests {
     }
 
     #[test]
+    fn expired_uploads_can_still_be_cleaned_by_the_same_remote_identity() {
+        let reg = UploadRegistry::default();
+        let host = SshTarget { host: "example.org".into(), port: 22 };
+        let (id, upload) = reg.reserve(&host, "alice", "notes.txt", 12, &"a".repeat(64)).unwrap();
+        {
+            let mut state = upload.lock().unwrap();
+            state.started = Instant::now() - UPLOAD_LIFETIME - Duration::from_secs(1);
+            assert!(state.check_identity(&host, "alice").is_err());
+            assert!(state.check_owner(&host, "alice").is_ok());
+            assert!(state.check_owner(&host, "eve").is_err());
+        }
+        assert!(reg.status(&id, &host, "alice").is_err());
+    }
+
+    #[test]
     fn session_limits_and_host_binding() {
         let reg = UploadRegistry::default();
         let target = SshTarget { host: "example.org".into(), port: 22 };

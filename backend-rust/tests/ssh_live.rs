@@ -197,6 +197,45 @@ async fn verified_openssh_shell_and_sftp_work() {
             filename, bytes.len() as u64, checksum, &chunk_store,
         ).is_err(), "Existing target file must not be replaced");
 
+        // Security regression: the destination appears AFTER staging.
+        // No-OVERWRITE rename must refuse to destroy a newly created file.
+        let race_name = format!("no-overwrite-{}.bin", uuid::Uuid::new_v4());
+        let race_bytes = b"new staged content";
+        let race_hash = format!("{:x}", Sha256::digest(race_bytes));
+        let race = registry.start(
+            chunk_target.clone(), "winktermtest".into(), password(),
+            race_name.clone(), race_bytes.len() as u64, race_hash.clone(), &chunk_store,
+        ).unwrap();
+        let accepted = registry.write(
+            &race.upload_id, chunk_target.clone(), "winktermtest".into(), password(),
+            0, &STANDARD.encode(race_bytes), &race_hash, &chunk_store,
+        ).unwrap();
+        assert_eq!(accepted.offset as usize, race_bytes.len());
+        let race_path = format!("/home/winktermtest/{race_name}");
+        let mut original = sftp.open_mode(
+            Path::new(&race_path),
+            ssh2::OpenFlags::WRITE | ssh2::OpenFlags::EXCLUSIVE,
+            0o600,
+            ssh2::OpenType::File,
+        ).unwrap();
+        use std::io::Write;
+        original.write_all(b"do not replace this").unwrap();
+        original.flush().unwrap();
+        drop(original);
+
+        assert!(registry.finish(
+            &race.upload_id, chunk_target.clone(), "winktermtest".into(),
+            password(), &chunk_store
+        ).is_err(), "SFTP commit replaced a file created during upload");
+        let mut check = sftp.open(Path::new(&race_path)).unwrap();
+        let mut preserved = Vec::new();
+        check.read_to_end(&mut preserved).unwrap();
+        assert_eq!(preserved, b"do not replace this");
+        assert!(registry.abort(
+            &race.upload_id, chunk_target.clone(), "winktermtest".into(),
+            password(), &chunk_store,
+        ).unwrap());
+
         // An unfinished session can be explicitly aborted; temporary file
         // must disappear without ever exposing a final filename.
         let cancel_name = format!("cancel-upload-{}.bin", uuid::Uuid::new_v4());
