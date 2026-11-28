@@ -48,6 +48,7 @@ async fn verified_openssh_shell_and_sftp_work() {
             access_key: "test-secret-over-16-bytes".into(),
             allowed_origins: vec!["http://localhost:3000".into()],
             database_path: ":memory:".into(),
+            rbac_accounts: None,
         }),
     });
     let started = api.clone().oneshot(

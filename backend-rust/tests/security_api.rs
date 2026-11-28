@@ -21,6 +21,7 @@ fn test_app_with_ssh(ssh_sessions: Arc<RemoteSessions>) -> axum::Router {
         access_key: "test-secret-over-16-bytes".to_owned(),
         allowed_origins: vec!["http://localhost:3000".to_owned()],
         database_path: PathBuf::from(":memory:"),
+        rbac_accounts: None,
     };
     router(AppState {
         config: Arc::new(config),
