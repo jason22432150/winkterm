@@ -8,7 +8,7 @@ use winkterm_rust::{
     ssh_terminal::{RemoteTerminal, RemoteSessions},
     sftp_chunk::UploadRegistry,
     server::{router, AppState},
-    config::Config,
+    config::{Config, parse_rbac_accounts},
     terminal::Sessions,
     tickets::Tickets,
     storage::Store,
@@ -115,6 +115,97 @@ async fn verified_openssh_shell_and_sftp_work() {
             .body(Body::empty()).unwrap()
     ).await.unwrap();
     assert_eq!(closed.status(), StatusCode::OK);
+
+
+    // Verify SSH Session ownership in the real HTTP + OpenSSH flow. Both
+    // WinkTerm accounts deliberately share the *same* remote SSH account:
+    // guessing the other person's session ID and attachment capability
+    // must not allow disclosure or takeover.
+    let rbac_state = AppState {
+        store: store.clone(),
+        sessions: Arc::new(Sessions::default()),
+        ssh_sessions: Arc::new(RemoteSessions::default()),
+        upload_sessions: Arc::new(UploadRegistry::default()),
+        tickets: Arc::new(Tickets::default()),
+        config: Arc::new(Config {
+            bind: "127.0.0.1:8000".parse().unwrap(),
+            access_key: "test-secret-over-16-bytes".into(),
+            allowed_origins: vec!["http://localhost:3000".into()],
+            database_path: ":memory:".into(),
+            rbac_accounts: Some(parse_rbac_accounts(&serde_json::json!([
+                {"id":"root","role":"admin","token":"A".repeat(40)},
+                {"id":"alice","role":"operator","token":"B".repeat(40)},
+                {"id":"bob","role":"operator","token":"C".repeat(40)},
+                {"id":"guest","role":"viewer","token":"D".repeat(40)}
+            ]).to_string()).unwrap()),
+        }),
+    };
+    let rbac_api = router(rbac_state);
+    let rbac_session = format!("ssh-owner-{}", uuid::Uuid::new_v4().simple());
+    let created = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sessions")
+        .header("x-access-key","B".repeat(40))
+        .header("content-type","application/json")
+        .body(Body::from(serde_json::json!({
+            "session_id":rbac_session, "host":"127.0.0.1", "port":23222,
+            "username":"winktermtest", "password":password.clone(),
+        }).to_string())).unwrap()
+    ).await.unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let json: serde_json::Value = serde_json::from_slice(
+        &to_bytes(created.into_body(), 16 * 1024).await.unwrap()
+    ).unwrap();
+    let rbac_cid = json["connection_id"].as_str().unwrap().to_owned();
+
+    let bob_list = rbac_api.clone().oneshot(Request::builder()
+        .uri("/api/sessions").header("x-access-key","C".repeat(40))
+        .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    let bob_data = to_bytes(bob_list.into_body(), 16 * 1024).await.unwrap();
+    assert!(!String::from_utf8_lossy(&bob_data).contains(&rbac_session));
+    let alice_list = rbac_api.clone().oneshot(Request::builder()
+        .uri("/api/sessions").header("x-access-key","B".repeat(40))
+        .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    let alice_data = to_bytes(alice_list.into_body(), 16 * 1024).await.unwrap();
+    assert!(String::from_utf8_lossy(&alice_data).contains(&rbac_session));
+    assert!(!String::from_utf8_lossy(&alice_data).contains(&rbac_cid));
+
+    let bogus_ticket = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/auth/ws-ticket")
+        .header("x-access-key","C".repeat(40))
+        .header("content-type","application/json")
+        .body(Body::from(serde_json::json!({
+            "session_id":rbac_session, "terminal_type":"ssh",
+            "connection_id":rbac_cid,
+        }).to_string())).unwrap()
+    ).await.unwrap();
+    assert_eq!(bogus_ticket.status(), StatusCode::NOT_FOUND);
+    let foreign_close = rbac_api.clone().oneshot(Request::builder()
+        .method("DELETE").uri(format!("/api/sessions/{rbac_session}"))
+        .header("x-access-key","C".repeat(40))
+        .header("x-ssh-connection-id",rbac_cid.clone())
+        .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(foreign_close.status(), StatusCode::NOT_FOUND);
+
+    let owner_ticket = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/auth/ws-ticket")
+        .header("x-access-key","B".repeat(40))
+        .header("content-type","application/json")
+        .body(Body::from(serde_json::json!({
+            "session_id":rbac_session, "terminal_type":"ssh",
+            "connection_id":rbac_cid,
+        }).to_string())).unwrap()
+    ).await.unwrap();
+    assert_eq!(owner_ticket.status(), StatusCode::OK);
+    let owner_close = rbac_api.clone().oneshot(Request::builder()
+        .method("DELETE").uri(format!("/api/sessions/{rbac_session}"))
+        .header("x-access-key","B".repeat(40))
+        .header("x-ssh-connection-id",rbac_cid)
+        .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(owner_close.status(), StatusCode::OK);
 
     let verify_store = store.clone();
     let verify_target = target.clone();

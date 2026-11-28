@@ -1,5 +1,5 @@
 use crate::{
-    auth::{authorized, origin_allowed, principal as resolve_principal, principal_for_key, Principal},
+    auth::{origin_allowed, principal as resolve_principal, principal_for_key, Principal},
     config::Role,
     config::Config,
     storage::{ModelRoute, Store},
