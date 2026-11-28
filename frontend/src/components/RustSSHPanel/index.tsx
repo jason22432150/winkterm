@@ -144,10 +144,8 @@ export default function RustSSHPanel({ onConnect }: Props) {
     try {
       requireSafeTransport();
       const sessionId = newId("ssh");
-      const connectionId = newId("conn");
-      await axios.post("/api/ssh/sessions", {
+      const response = await axios.post<{ connection_id: string; session_id: string }>("/api/ssh/sessions", {
         session_id: sessionId,
-        connection_id: connectionId,
         host: observed.host,
         port: observed.port,
         username,
@@ -158,6 +156,10 @@ export default function RustSSHPanel({ onConnect }: Props) {
         cols: 80,
         rows: 24,
       });
+      const connectionId = response.data.connection_id;
+      if (response.data.session_id !== sessionId || !/^conn-[0-9a-f]{32}$/.test(connectionId)) {
+        throw new Error("Invalid SSH session capability returned by backend");
+      }
       setPassword("");
       setPrivateKey("");
       setPassphrase("");

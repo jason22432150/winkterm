@@ -78,7 +78,6 @@ flash firmware, overwrite the Python backend or modify existing user data.
    ```json
    {
      "session_id": "ssh-test1",
-     "connection_id": "conn-test1",
      "host": "server.example",
      "port": 22,
      "username": "alice",
@@ -296,3 +295,17 @@ not just the shared web access key.
 `WINKTERM_WEB_ACCESS_KEY` is still one global principal. Per-user accounts,
 scoped authentication, owner authorization and logout revocation remain
 required for secure multi-user deployment.
+
+
+### Server-minted SSH attachment capability
+
+On a successful `POST /api/ssh/sessions`, Rust generates a random
+`conn-<32 lowercase hexadecimal characters>` connection ID using a new
+UUID v4 and returns it with the public session ID in the JSON response.
+Client-supplied `connection_id` is ignored (Alpha API migration).
+The React Alpha panel uses **only the returned value** for its terminal tab.
+
+This prevents an HTTP client from accidentally choosing a predictable
+attachment/deletion capability. Do not log or place this ID in shared
+session discovery responses. It remains sensitive even though it is
+not a password or SSH private key.

@@ -168,7 +168,6 @@ async fn auth_setup_disabled() -> Response {
 #[derive(Deserialize)]
 struct StartSshSession {
     session_id: String,
-    connection_id: String,
     host: String,
     #[serde(default = "default_ssh_port_for_api")]
     port: u16,
@@ -229,12 +228,14 @@ async fn start_ssh_session(
     if state.sessions.contains_id(&request.session_id) {
         return (StatusCode::CONFLICT, Json(json!({"detail":"Session ID already used by local PTY"}))).into_response();
     }
-    if let Err(err) = state.ssh_sessions.reserve(&request.session_id, &request.connection_id) {
+    // Attachment capabilities are minted by the trusted Rust server. A
+    // client-selected connection ID might be predictable or reused.
+    let connection_id = format!("conn-{}", uuid::Uuid::new_v4().simple());
+    if let Err(err) = state.ssh_sessions.reserve(&request.session_id, &connection_id) {
         return (StatusCode::CONFLICT, Json(json!({"detail":err.to_string()}))).into_response();
     }
 
     let session_id = request.session_id;
-    let connection_id = request.connection_id;
     let store = state.store.clone();
     let registry = state.ssh_sessions.clone();
     let cid = connection_id.clone();
