@@ -7,6 +7,7 @@ use winkterm_rust::{
     storage::Store,
     terminal::Sessions,
     ssh_terminal::RemoteSessions,
+    sftp_chunk::UploadRegistry,
     tickets::Tickets,
 };
 
@@ -21,6 +22,7 @@ fn test_app() -> axum::Router {
         config: Arc::new(config),
         sessions: Arc::new(Sessions::default()),
         ssh_sessions: Arc::new(RemoteSessions::default()),
+        upload_sessions: Arc::new(UploadRegistry::default()),
         tickets: Arc::new(Tickets::default()),
         store: Arc::new(Store::in_memory().unwrap()),
     })

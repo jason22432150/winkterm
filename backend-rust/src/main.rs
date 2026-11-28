@@ -7,6 +7,7 @@ use winkterm_rust::{
     storage::Store,
     terminal::Sessions,
     ssh_terminal::RemoteSessions,
+    sftp_chunk::UploadRegistry,
     tickets::Tickets,
 };
 
@@ -22,6 +23,7 @@ async fn main() -> Result<()> {
         store: Arc::new(Store::open(&config.database_path)?),
         sessions: Arc::new(Sessions::default()),
         ssh_sessions: Arc::new(RemoteSessions::default()),
+        upload_sessions: Arc::new(UploadRegistry::default()),
         tickets: Arc::new(Tickets::default()),
         config: Arc::new(config.clone()),
     };

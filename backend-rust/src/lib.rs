@@ -7,3 +7,4 @@ pub mod tickets;
 pub mod ssh;
 pub mod ssh_terminal;
 pub mod sftp;
+pub mod sftp_chunk;

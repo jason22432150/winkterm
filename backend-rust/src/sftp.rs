@@ -181,7 +181,7 @@ fn resolve_existing_file(sftp: &ssh2::Sftp, relative_path: &str) -> Result<PathB
     Ok(canonical)
 }
 
-fn resolve_new_file_parent(sftp: &ssh2::Sftp, relative_path: &str) -> Result<PathBuf> {
+pub(crate) fn resolve_new_file_parent(sftp: &ssh2::Sftp, relative_path: &str) -> Result<PathBuf> {
     validate_relative_path(relative_path)?;
     if relative_path == "." {
         bail!("A file path is required");
