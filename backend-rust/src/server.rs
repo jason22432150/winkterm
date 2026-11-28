@@ -218,10 +218,18 @@ async fn rotate_api_account(
     let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
     match state.store.rotate_api_token(&state.config, &id, digest) {
         Ok(()) => {
+            // Do this only after SQLite commits the new hash. Otherwise a
+            // concurrent request could still be authorized by the old key.
+            let closed = state.ssh_sessions.close_all_owned(&id);
+            let purged = state.tickets.purge_owner(&id);
+            let clean = closed.is_ok() && purged.is_ok();
             let mut response = Json(json!({
                 "user_id":id,
                 "token":token,
                 "rotated":true,
+                "ssh_sessions_closed":closed.unwrap_or(0),
+                "pending_tickets_purged":purged.unwrap_or(0),
+                "cleanup_complete":clean,
                 "warning":"Save this token securely now; it will not be shown again."
             })).into_response();
             response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -243,7 +251,17 @@ async fn revoke_api_account(
         return forbidden("RBAC account management requires multiuser mode");
     }
     match state.store.revoke_api_token(&state.config, &id) {
-        Ok(()) => Json(json!({"user_id":id,"revoked":true})).into_response(),
+        Ok(()) => {
+            let closed = state.ssh_sessions.close_all_owned(&id);
+            let purged = state.tickets.purge_owner(&id);
+            let clean = closed.is_ok() && purged.is_ok();
+            Json(json!({
+                "user_id":id,"revoked":true,
+                "ssh_sessions_closed":closed.unwrap_or(0),
+                "pending_tickets_purged":purged.unwrap_or(0),
+                "cleanup_complete":clean,
+            })).into_response()
+        },
         Err(_) => (StatusCode::CONFLICT, Json(json!({
             "detail":"Cannot revoke unknown user or final active administrator"
         }))).into_response(),
@@ -286,6 +304,10 @@ async fn start_ssh_session(
     let caller = match require_role(&headers, &state, Role::Operator) {
         Ok(p) => p,
         Err(response) => return response,
+    };
+    let original_digest = match token_digest_from_header(&headers) {
+        Some(digest) => digest,
+        None => return unauthorized(),
     };
     let password = request.password.map(Zeroizing::new);
     let private_key = request.private_key.map(Zeroizing::new);
@@ -335,7 +357,18 @@ async fn start_ssh_session(
     }).await;
 
     match result {
-        Ok(Ok(terminal)) => match registry.finish(&session_id, terminal) {
+        Ok(Ok(terminal)) => {
+            // SSH handshakes may take seconds. Never complete a reservation
+            // if its issuing token was rotated/revoked while connecting.
+            let still_authenticated = principal_for_digest_live(
+                &original_digest, &state.config, &state.store
+            ).is_some_and(|p| p.id == caller.id && p.role.permits(Role::Operator));
+            if !still_authenticated {
+                terminal.stop();
+                registry.cancel(&session_id, &connection_id);
+                return unauthorized();
+            }
+            match registry.finish(&session_id, terminal) {
             Ok(()) => (StatusCode::CREATED, Json(json!({
                 "session_id":session_id, "connection_id":connection_id,
                 "type":"ssh", "status":"ready"
@@ -343,6 +376,7 @@ async fn start_ssh_session(
             Err(_) => (StatusCode::CONFLICT, Json(json!({
                 "detail":"SSH session creation was cancelled"
             }))).into_response(),
+            }
         },
         Ok(Err(_)) | Err(_) => {
             registry.cancel(&session_id, &connection_id);
