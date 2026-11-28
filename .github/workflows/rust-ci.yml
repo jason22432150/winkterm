@@ -34,6 +34,14 @@ jobs:
       - name: Clippy warnings
         working-directory: backend-rust
         run: cargo clippy --all-targets
+      - name: Start isolated loopback OpenSSH fixture
+        run: bash .github/scripts/setup-sshd-test.sh
+      - name: Test real SSH trust, shell, resize, shutdown and SFTP
+        working-directory: backend-rust
+        env:
+          WINKTERM_SSH_E2E: "1"
+          WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
+        run: cargo test --test ssh_live -- --nocapture
   container:
     name: Build experimental container
     runs-on: ubuntu-latest
