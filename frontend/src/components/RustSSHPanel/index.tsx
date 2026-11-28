@@ -23,6 +23,17 @@ interface TransferResult {
   created?: boolean;
   data_base64?: string;
 }
+interface ChunkUploadStatus {
+  upload_id: string;
+  relative_path: string;
+  offset: number;
+  total_bytes: number;
+  chunk_bytes: number;
+  expires_in_seconds: number;
+}
+interface ChunkUploadResponse {
+  upload: ChunkUploadStatus;
+}
 interface Props {
   onConnect: (conn: { id: string; sessionId: string; title: string; host: string }) => void;
 }
@@ -57,6 +68,10 @@ export default function RustSSHPanel({ onConnect }: Props) {
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadPath, setUploadPath] = useState("");
   const [filePickerKey, setFilePickerKey] = useState(0);
+  const [chunkUpload, setChunkUpload] = useState<{
+    uploadId: string; size: number; fullSha256: string; path: string; fileName: string;
+  } | null>(null);
+  const [chunkProgress, setChunkProgress] = useState(0);
 
   const invalidateKey = () => {
     setObserved(null);
@@ -289,6 +304,106 @@ export default function RustSSHPanel({ onConnect }: Props) {
     }
   };
 
+  const uploadByChunks = async () => {
+    if (!readyForTransfer() || !uploadFile || !uploadPath.trim() ||
+        uploadFile.size === 0 || uploadFile.size > 32 * 1024 * 1024) {
+      setMessage("請選擇不超過 32 MiB 的檔案並提供有效的 SSH 憑證。");
+      return;
+    }
+    setBusy(true);
+    setMessage("");
+    try {
+      requireSafeTransport();
+      const fileSha256 = await digestHex(await uploadFile.arrayBuffer());
+      const auth = transferAuth();
+      let session = chunkUpload;
+      let status: ChunkUploadStatus;
+
+      if (session) {
+        if (session.fullSha256 !== fileSha256 || session.size !== uploadFile.size ||
+            session.path !== uploadPath || session.fileName !== uploadFile.name) {
+          throw new Error("請先取消目前的分段上傳才能變更檔案");
+        }
+        const response = await axios.post<ChunkUploadResponse>("/api/ssh/sftp/chunk/status", {
+          host: auth.host, port: auth.port, username: auth.username,
+          upload_id: session.uploadId,
+        });
+        status = response.data.upload;
+      } else {
+        const response = await axios.post<ChunkUploadResponse>("/api/ssh/sftp/chunk/start", {
+          ...auth,
+          path: uploadPath,
+          total_bytes: uploadFile.size,
+          sha256: fileSha256,
+        });
+        status = response.data.upload;
+        session = {
+          uploadId: status.upload_id,
+          size: uploadFile.size,
+          fullSha256: fileSha256,
+          path: uploadPath,
+          fileName: uploadFile.name,
+        };
+        setChunkUpload(session);
+      }
+      let offset = status.offset;
+      if (!Number.isSafeInteger(offset) || offset < 0 || offset > uploadFile.size) {
+        throw new Error("Invalid upload resume offset");
+      }
+      setChunkProgress(Math.floor(offset * 100 / uploadFile.size));
+      while (offset < uploadFile.size) {
+        const end = Math.min(offset + 256 * 1024, uploadFile.size);
+        const chunk = await uploadFile.slice(offset, end).arrayBuffer();
+        const sha256 = await digestHex(chunk);
+        const response = await axios.post<ChunkUploadResponse>("/api/ssh/sftp/chunk/write", {
+          ...auth, upload_id: session.uploadId,
+          offset, data_base64: encodeBase64(new Uint8Array(chunk)), sha256,
+        });
+        if (response.data.upload.offset !== end) {
+          throw new Error("Remote SFTP offset mismatch");
+        }
+        offset = end;
+        setChunkProgress(Math.floor(offset * 100 / uploadFile.size));
+      }
+      const complete = await axios.post<{ completed: boolean }>("/api/ssh/sftp/chunk/finish", {
+        ...auth, upload_id: session.uploadId,
+      });
+      if (!complete.data.completed) throw new Error("SFTP upload not completed");
+      setChunkUpload(null);
+      setUploadFile(null);
+      setUploadPath("");
+      setFilePickerKey(value => value + 1);
+      setChunkProgress(100);
+      setMessage("分段上傳與 SHA-256 完整性驗證完成，未覆蓋任何既有目的檔名。");
+    } catch {
+      // Never discard the upload ID on errors; a later click first asks the
+      // server for the last confirmed offset and resumes without duplication.
+      setMessage("分段上傳中斷。請保留同一個檔案與登入資訊後按「查詢進度並續傳」，或取消暫存。");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const abortChunkUpload = async () => {
+    if (!chunkUpload || !readyForTransfer()) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      requireSafeTransport();
+      const response = await axios.post<{ aborted: boolean }>("/api/ssh/sftp/chunk/abort", {
+        ...transferAuth(), upload_id: chunkUpload.uploadId,
+      });
+      if (!response.data.aborted) throw new Error("Unable to abort remote upload");
+      setChunkUpload(null);
+      setChunkProgress(0);
+      setMessage("已取消分段上傳並移除已建立的遠端暫存檔。");
+    } catch {
+      setMessage("取消失敗，遠端暫存檔可能仍存在，請檢查 SSH 連線後再重試。");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const clearSecrets = () => {
     setPassword("");
     setPrivateKey("");
@@ -443,7 +558,7 @@ export default function RustSSHPanel({ onConnect }: Props) {
                   <h4>SFTP 安全上傳（不覆蓋）</h4>
                   <label>
                     選擇檔案（單檔最多 1 MiB）
-                    <input key={filePickerKey} type="file" disabled={busy}
+                    <input key={filePickerKey} type="file" disabled={busy || chunkUpload !== null}
                       onChange={(event) => {
                         const file = event.target.files?.[0] || null;
                         setUploadFile(file);
@@ -456,9 +571,25 @@ export default function RustSSHPanel({ onConnect }: Props) {
                       onChange={(event) => setUploadPath(event.target.value)}
                       placeholder="notes.txt" />
                   </label>
-                  <button disabled={busy || !readyForTransfer() || !uploadFile ||
+                  <button disabled={busy || chunkUpload !== null || !readyForTransfer() || !uploadFile ||
                     uploadFile.size === 0 || uploadFile.size > 1024 * 1024}
-                    onClick={() => void uploadSelected()}>上傳新檔案</button>
+                    onClick={() => void uploadSelected()}>上傳新檔案（1 MiB 內）</button>
+                  <h4>SFTP 分段上傳（最多 32 MiB）</h4>
+                  <p>每塊 256 KiB。斷線時可按續傳；僅同一後端程序內有效。</p>
+                  {chunkUpload && (
+                    <p>暫存上傳：{chunkUpload.path}，已確認 {chunkProgress}%</p>
+                  )}
+                  <button disabled={busy || !readyForTransfer() || !uploadFile ||
+                    uploadFile.size === 0 || uploadFile.size > 32 * 1024 * 1024}
+                    onClick={() => void uploadByChunks()}>
+                    {chunkUpload ? "查詢進度並續傳" : "開始分段上傳"}
+                  </button>
+                  {chunkUpload && (
+                    <button disabled={busy || !readyForTransfer()}
+                      onClick={() => void abortChunkUpload()}>
+                      放棄上傳並刪除遠端暫存檔
+                    </button>
+                  )}
                 </div>
               </div>
             </>
