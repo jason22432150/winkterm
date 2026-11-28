@@ -2,6 +2,8 @@ use axum::http::HeaderMap;
 use subtle::ConstantTimeEq;
 
 use crate::{config::{Config, Role}, storage::Store};
+use std::sync::Arc;
+use anyhow::{bail, Result};
 use sha2::{Digest, Sha256};
 
 /// Compare supplied credentials without byte-by-byte short-circuiting.
@@ -80,6 +82,44 @@ pub fn live_principal(headers: &HeaderMap, cfg: &Config, store: &Store) -> Optio
 pub fn token_digest_from_header(headers: &HeaderMap) -> Option<[u8; 32]> {
     let token = headers.get("x-access-key")?.to_str().ok()?;
     Some(Sha256::digest(token.as_bytes()).into())
+}
+
+/// A non-secret, request-scoped authorization lease for blocking SSH/SFTP
+/// work. It is bound to the exact key hash that started the request:
+/// changing or revoking that key invalidates the lease, even if the
+/// same account subsequently receives another valid API token.
+#[derive(Clone)]
+pub struct ApiLease {
+    cfg: Arc<Config>,
+    store: Arc<Store>,
+    owner_id: String,
+    credential_digest: [u8; 32],
+    required_role: Role,
+}
+
+impl ApiLease {
+    pub fn new(
+        cfg: Arc<Config>, store: Arc<Store>, principal: &Principal,
+        credential_digest: [u8; 32], required_role: Role,
+    ) -> Self {
+        Self {
+            cfg, store, owner_id: principal.id.clone(), credential_digest, required_role,
+        }
+    }
+
+    /// Fail closed on database errors and when the original credential
+    /// changes, is revoked, or no longer has the required privileges.
+    pub fn check(&self) -> Result<()> {
+        let identity = principal_for_digest_live(
+            &self.credential_digest, &self.cfg, &self.store,
+        );
+        if !identity.is_some_and(|current| {
+            current.id == self.owner_id && current.role.permits(self.required_role)
+        }) {
+            bail!("SFTP request authorization expired or was revoked");
+        }
+        Ok(())
+    }
 }
 
 /// Legacy clients may send the access key as a WebSocket query parameter.
@@ -194,5 +234,43 @@ mod live_token_tests {
         let digest: [u8; 32] = Sha256::digest(new_key.as_bytes()).into();
         assert!(principal_for_digest_live(&digest, &cfg, &store).is_none());
         assert_eq!(principal_for_key_live(&"A".repeat(40), &cfg, &store).unwrap().id, "root");
+    }
+}
+
+
+#[cfg(test)]
+mod sftp_lease_tests {
+    use super::*;
+    use crate::config::parse_rbac_accounts;
+
+    #[test]
+    fn lease_fails_after_token_rotation_even_if_account_is_reenabled() {
+        let mut cfg = super::tests::cfg();
+        cfg.rbac_accounts = Some(parse_rbac_accounts(&serde_json::json!([
+            {"id":"root","role":"admin","token":"A".repeat(40)},
+            {"id":"alice","role":"operator","token":"B".repeat(40)}
+        ]).to_string()).unwrap());
+        let cfg = Arc::new(cfg);
+        let store = Arc::new(Store::in_memory().unwrap());
+        let original = "B".repeat(40);
+        let old_digest: [u8; 32] = Sha256::digest(original.as_bytes()).into();
+        let alice = principal_for_digest_live(&old_digest, &cfg, &store).unwrap();
+        let lease = ApiLease::new(cfg.clone(), store.clone(), &alice, old_digest, Role::Operator);
+        assert!(lease.check().is_ok());
+        let new_digest: [u8; 32] = Sha256::digest("C".repeat(40).as_bytes()).into();
+        store.rotate_api_token(&cfg, "alice", new_digest).unwrap();
+        assert!(lease.check().is_err());
+        assert!(ApiLease::new(cfg.clone(), store.clone(), &alice, new_digest, Role::Operator).check().is_ok());
+        store.revoke_api_token(&cfg, "alice").unwrap();
+        assert!(ApiLease::new(cfg, store, &alice, new_digest, Role::Operator).check().is_err());
+    }
+
+    #[test]
+    fn lease_remains_valid_in_legacy_mode_without_rbac() {
+        let cfg = Arc::new(super::tests::cfg());
+        let store = Arc::new(Store::in_memory().unwrap());
+        let digest: [u8; 32] = Sha256::digest(cfg.access_key.as_bytes()).into();
+        let admin = principal_for_digest_live(&digest, &cfg, &store).unwrap();
+        assert!(ApiLease::new(cfg, store, &admin, digest, Role::Operator).check().is_ok());
     }
 }
