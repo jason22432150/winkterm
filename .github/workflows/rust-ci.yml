@@ -1,0 +1,47 @@
+name: Rust backend CI
+
+on:
+  push:
+    branches: ["rewrite/rust-backend-modernization"]
+    paths: ["backend-rust/**", ".github/workflows/rust-ci.yml", "Dockerfile.rust", "docker-compose.rust.yml"]
+  pull_request:
+    paths: ["backend-rust/**", ".github/workflows/rust-ci.yml", "Dockerfile.rust", "docker-compose.rust.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Compile and test (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend-rust
+      - name: Check Rust backend
+        working-directory: backend-rust
+        run: cargo check --all-targets
+      - name: Run backend tests
+        working-directory: backend-rust
+        run: cargo test --all-targets
+      - name: Clippy warnings
+        working-directory: backend-rust
+        run: cargo clippy --all-targets
+  container:
+    name: Build experimental container
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build without publishing
+        run: docker build --file Dockerfile.rust --tag winkterm-rust:ci .

@@ -1,0 +1,26 @@
+services:
+  winkterm-rust:
+    build:
+      context: .
+      dockerfile: Dockerfile.rust
+    ports:
+      - "127.0.0.1:8001:8000"
+    environment:
+      WINKTERM_BIND: 0.0.0.0:8000
+      WINKTERM_WEB_ACCESS_KEY: ${WINKTERM_WEB_ACCESS_KEY:?Set a random access key of at least 16 characters}
+      WINKTERM_DB_PATH: /data/winkterm.sqlite3
+      WINKTERM_ALLOWED_ORIGINS: ${WINKTERM_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,http://localhost:8001,http://127.0.0.1:8001}
+    volumes:
+      - rust-data:/data
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/winkterm-rust", "--help"]
+      disable: true
+
+volumes:
+  rust-data:
