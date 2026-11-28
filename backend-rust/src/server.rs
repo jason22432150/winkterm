@@ -3,6 +3,7 @@ use crate::{
     config::Config,
     storage::{ModelRoute, Store},
     terminal::{parse_input, ClientInput, Sessions, Terminal},
+    tickets::Tickets,
 };
 use axum::{
     extract::{
@@ -24,6 +25,7 @@ use tracing::{info, warn};
 pub struct AppState {
     pub config: Arc<Config>,
     pub sessions: Arc<Sessions>,
+    pub tickets: Arc<Tickets>,
     pub store: Arc<Store>,
 }
 
@@ -34,7 +36,7 @@ struct KeyRequest {
 
 #[derive(Debug, Default, Deserialize)]
 struct WsArgs {
-    key: Option<String>,
+    ticket: Option<String>,
     #[serde(default)]
     r#type: Option<String>,
 }
@@ -53,6 +55,7 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/ws-ticket", post(issue_ws_ticket))
         .route("/api/auth/setup", post(auth_setup_disabled))
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/{id}", axum::routing::delete(close_session))
@@ -84,6 +87,16 @@ async fn auth_login(
         Json(json!({"success":true})).into_response()
     } else {
         unauthorized()
+    }
+}
+
+async fn issue_ws_ticket(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, None, &state.config) {
+        return unauthorized();
+    }
+    match state.tickets.issue() {
+        Ok(ticket) => Json(json!({"ticket":ticket,"expires_in_seconds":30})).into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
 
@@ -160,7 +173,7 @@ async fn terminal_ws(
     if !origin_allowed(&headers, &state.config) {
         return forbidden("WebSocket Origin is not allowed");
     }
-    if !authorized(&headers, args.key.as_deref(), &state.config) {
+    if !state.tickets.consume(args.ticket.as_deref().unwrap_or("")) {
         return unauthorized();
     }
     if args.r#type.as_deref().unwrap_or("local") != "local" {

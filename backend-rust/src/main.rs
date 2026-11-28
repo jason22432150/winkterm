@@ -6,6 +6,7 @@ use winkterm_rust::{
     server::{router, AppState},
     storage::Store,
     terminal::Sessions,
+    tickets::Tickets,
 };
 
 #[tokio::main]
@@ -19,6 +20,7 @@ async fn main() -> Result<()> {
     let state = AppState {
         store: Arc::new(Store::open(&config.database_path)?),
         sessions: Arc::new(Sessions::default()),
+        tickets: Arc::new(Tickets::default()),
         config: Arc::new(config.clone()),
     };
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
