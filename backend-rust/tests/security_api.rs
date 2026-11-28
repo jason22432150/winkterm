@@ -4,10 +4,11 @@ use tower::ServiceExt;
 use winkterm_rust::{
     config::{Config, parse_rbac_accounts},
     server::{router, AppState},
-    storage::Store,
+    storage::{Store, UploadCheckpoint},
+    ssh::SshTarget,
     terminal::Sessions,
     ssh_terminal::RemoteSessions,
-    sftp_chunk::UploadRegistry,
+    sftp_chunk::{UploadRegistry, UploadActor},
     tickets::Tickets,
 };
 
@@ -637,4 +638,40 @@ async fn sftp_operator_cannot_use_owner_id_field_to_impersonate_someone() {
     // Request lacks SSH authentication. It must be rejected before any
     // remote SFTP creation or a client-supplied owner could take effect.
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+
+#[test]
+fn persisted_upload_owner_must_survive_restarting_the_rust_registry() {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let id = uuid::Uuid::new_v4().to_string();
+    let created_at_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    store.save_upload_checkpoint(&UploadCheckpoint {
+        id: id.clone(),
+        owner_id: "alice".into(),
+        host: "example.org".into(),
+        port: 22,
+        username: "same-remote-user".into(),
+        relative_path: "notes.txt".into(),
+        remote_stage_name: format!(".winkterm-upload-{id}.part"),
+        total_bytes: 100,
+        expected_sha256: "a".repeat(64),
+        offset: 0,
+        created_at_secs,
+    }).unwrap();
+
+    // Construct and discard one registry, then restore the records into
+    // another. The owner is loaded from SQLite, never the caller's JSON.
+    let previous = UploadRegistry::persistent(store.clone()).unwrap();
+    drop(previous);
+    let resumed = UploadRegistry::persistent(store.clone()).unwrap();
+    let ssh = SshTarget { host: "example.org".into(), port: 22 };
+    let alice = UploadActor { id: "alice", is_admin: false };
+    let bob = UploadActor { id: "bob", is_admin: false };
+    let admin = UploadActor { id: "root", is_admin: true };
+    assert_eq!(resumed.status_as(&id, &ssh, "same-remote-user", alice).unwrap().owner_id, "alice");
+    assert!(resumed.status_as(&id, &ssh, "same-remote-user", bob).is_err());
+    assert!(resumed.list_for_actor(&ssh, "same-remote-user", bob).unwrap().is_empty());
+    assert_eq!(resumed.list_for_actor(&ssh, "same-remote-user", admin).unwrap().len(), 1);
 }
