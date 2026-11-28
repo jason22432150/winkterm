@@ -74,6 +74,18 @@ impl Tickets {
         Ok(token)
     }
 
+    /// Remove outstanding single-use tickets for this user, including
+    /// tickets issued before a rotation/revocation. This is defense in
+    /// depth: every WebSocket upgrade must additionally validate the
+    /// credential hash against current SQLite state.
+    pub fn purge_owner(&self, owner: &str) -> Result<usize> {
+        let mut pending = self.pending.lock()
+            .map_err(|_| anyhow!("Tickets poisoned"))?;
+        let before = pending.len();
+        pending.retain(|_, ticket| ticket.owner_id.as_deref() != Some(owner));
+        Ok(before - pending.len())
+    }
+
     pub fn consume(&self, token: &str, session_id: &str, terminal_type: &str, connection_id: Option<&str>) -> bool {
         self.take(token, session_id, terminal_type, connection_id)
             .is_some_and(|t| t.owner_id.is_none())
@@ -155,5 +167,23 @@ mod credential_ticket_tests {
         let tickets = Tickets::default();
         let token = tickets.issue("pty-1", "local", None).unwrap();
         assert!(tickets.consume_for(&token, "pty-1", "local", None).is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod owner_purge_tests {
+    use super::*;
+    #[test]
+    fn rotate_or_revoke_purges_only_target_accounts_pending_tickets() {
+        let tickets = Tickets::default();
+        let a = tickets.issue_for("ssh-a","ssh",Some("cap-a"),"alice",[1;32]).unwrap();
+        let b = tickets.issue_for("ssh-b","ssh",Some("cap-b"),"bob",[2;32]).unwrap();
+        let a2 = tickets.issue_for("ssh-a","ssh",Some("cap-a"),"alice",[1;32]).unwrap();
+        assert_eq!(tickets.purge_owner("alice").unwrap(), 2);
+        assert_eq!(tickets.purge_owner("alice").unwrap(), 0);
+        assert!(tickets.consume_for(&a,"ssh-a","ssh",Some("cap-a")).is_none());
+        assert!(tickets.consume_for(&a2,"ssh-a","ssh",Some("cap-a")).is_none());
+        assert!(tickets.consume_for(&b,"ssh-b","ssh",Some("cap-b")).is_some());
     }
 }

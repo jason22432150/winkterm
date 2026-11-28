@@ -23,6 +23,9 @@ use tokio::sync::broadcast;
 use zeroize::Zeroizing;
 
 const MAX_SSH_SESSIONS: usize = 8;
+/// Applies to both connecting and active PTYs; prevents one account
+/// from exhausting every shared remote-session slot.
+const MAX_SSH_SESSIONS_PER_OWNER: usize = 3;
 const MAX_REPLAY_BYTES: usize = 256 * 1024;
 const MAX_INPUT_BYTES: usize = 16 * 1024;
 const MAX_PENDING_WRITE: usize = 256 * 1024;
@@ -291,6 +294,10 @@ impl RemoteSessions {
         if slots.len() >= MAX_SSH_SESSIONS {
             bail!("Too many SSH sessions");
         }
+        if slots.values().filter(|slot| slot.owner_id() == owner_id).count()
+            >= MAX_SSH_SESSIONS_PER_OWNER {
+            bail!("This WinkTerm account has reached its SSH session limit");
+        }
         slots.insert(id.to_owned(), Slot::Connecting { connection_id: connection_id.to_owned(), owner_id: owner_id.to_owned() });
         Ok(())
     }
@@ -387,6 +394,35 @@ impl RemoteSessions {
             terminal.stop();
         }
         slot.is_some()
+    }
+
+    /// Reclaim both connecting reservations and ready remote PTYs owned by
+    /// an account after key rotation/revocation. Outstanding slow SSH
+    /// connection attempts fail on finish because their slots disappear.
+    /// Do not hold the registry mutex while signaling SSH actor workers.
+    pub fn close_all_owned(&self, owner: &str) -> Result<usize> {
+        let removed = {
+            let mut slots = self.slots.lock()
+                .map_err(|_| anyhow!("SSH registry poisoned"))?;
+            let mut terminals = Vec::new();
+            let mut removed_count = 0;
+            slots.retain(|_, slot| {
+                if slot.owner_id() == owner {
+                    removed_count += 1;
+                    if let Slot::Ready { terminal, .. } = slot {
+                        terminals.push(terminal.clone());
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            (terminals, removed_count)
+        };
+        for terminal in &removed.0 {
+            terminal.stop();
+        }
+        Ok(removed.1)
     }
 
     pub fn close(&self, id: &str) -> bool {
@@ -506,5 +542,51 @@ mod rbac_owner_tests {
         assert!(sessions.has_id("ssh-alice"));
         assert!(sessions.close_owned("ssh-alice", "conn-alice", "alice", false));
         assert!(sessions.close_owned("ssh-bob", "conn-bob", "root", true));
+    }
+}
+
+
+#[cfg(test)]
+mod account_resource_tests {
+    use super::*;
+
+    #[test]
+    fn revoking_user_closes_only_their_reservations_and_frees_quota() {
+        let sessions = RemoteSessions::default();
+        sessions.reserve_owned("alice-1", "cap1", "alice").unwrap();
+        sessions.reserve_owned("alice-2", "cap2", "alice").unwrap();
+        sessions.reserve_owned("alice-3", "cap3", "alice").unwrap();
+        sessions.reserve_owned("bob-1", "cap4", "bob").unwrap();
+        assert!(sessions.reserve_owned("alice-4", "cap5", "alice").is_err());
+        assert_eq!(sessions.close_all_owned("alice").unwrap(), 3);
+        assert!(!sessions.has_id("alice-1"));
+        assert!(!sessions.has_id("alice-2"));
+        assert!(!sessions.has_id("alice-3"));
+        assert!(sessions.has_id("bob-1"));
+        assert_eq!(sessions.close_all_owned("alice").unwrap(), 0);
+        sessions.reserve_owned("alice-4", "cap5", "alice").unwrap();
+        assert!(sessions.close_all_owned("bob").unwrap() == 1);
+    }
+
+    #[test]
+    fn account_cleanup_stops_running_terminal_and_preserves_other_account() {
+        let sessions = RemoteSessions::default();
+        sessions.reserve_owned("alice-pty", "cap-alice", "alice").unwrap();
+        sessions.reserve_owned("bob-pty", "cap-bob", "bob").unwrap();
+        let (controls, _rx) = mpsc::sync_channel(2);
+        let (output, _) = broadcast::channel(2);
+        let alive = Arc::new(AtomicBool::new(true));
+        let terminal = Arc::new(RemoteTerminal {
+            connection_id: "cap-alice".to_owned(),
+            controls,
+            output,
+            replay: Arc::new(Mutex::new(VecDeque::new())),
+            alive: alive.clone(),
+        });
+        sessions.finish("alice-pty", terminal).unwrap();
+        assert_eq!(sessions.close_all_owned("alice").unwrap(), 1);
+        assert!(!alive.load(Ordering::Acquire));
+        assert!(sessions.has_id("bob-pty"));
+        assert!(!sessions.get_owned("alice-pty", "cap-alice", "alice", false).is_some());
     }
 }
