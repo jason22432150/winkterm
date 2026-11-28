@@ -1,5 +1,6 @@
 use crate::{
-    auth::{origin_allowed, principal as resolve_principal, principal_for_key, Principal},
+    auth::{origin_allowed, live_principal, principal_for_key_live,
+        principal_for_digest_live, token_digest_from_header, Principal},
     config::Role,
     config::Config,
     storage::{ModelRoute, Store},
@@ -22,6 +23,7 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 use subtle::ConstantTimeEq;
 use serde_json::{json, Value};
@@ -60,8 +62,8 @@ fn unauthorized() -> Response {
     (StatusCode::UNAUTHORIZED, Json(json!({"detail":"AUTH_REQUIRED"}))).into_response()
 }
 
-fn require_role(headers: &HeaderMap, cfg: &Config, required: Role) -> Result<Principal, Response> {
-    match resolve_principal(headers, cfg) {
+fn require_role(headers: &HeaderMap, state: &AppState, required: Role) -> Result<Principal, Response> {
+    match live_principal(headers, &state.config, &state.store) {
         None => Err(unauthorized()),
         Some(identity) if identity.role.permits(required) => Ok(identity),
         Some(_) => Err(forbidden("Insufficient role for this API")),
@@ -92,6 +94,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/ws-ticket", post(issue_ws_ticket))
         .route("/api/auth/setup", post(auth_setup_disabled))
+        .route("/api/admin/accounts", get(list_api_accounts))
+        .route("/api/admin/accounts/{id}/rotate", post(rotate_api_account))
+        .route("/api/admin/accounts/{id}/revoke", post(revoke_api_account))
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/{id}", axum::routing::delete(close_session))
         .route("/api/ai/routes", get(list_routes))
@@ -125,7 +130,7 @@ async fn health() -> Json<Value> {
 }
 
 async fn auth_status(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
-    let caller = resolve_principal(&headers, &state.config);
+    let caller = live_principal(&headers, &state.config, &state.store);
     Json(json!({
         "local":false, "configured":true, "authenticated":caller.is_some(),
         "rbac_enabled":state.config.rbac_accounts.is_some(),
@@ -138,7 +143,7 @@ async fn auth_login(
     State(state): State<AppState>,
     Json(body): Json<KeyRequest>,
 ) -> Response {
-    match principal_for_key(&body.key, &state.config) {
+    match principal_for_key_live(&body.key, &state.config, &state.store) {
         Some(p) => Json(json!({"success":true,"user_id":p.id,"role":p.role.as_str()})).into_response(),
         None => unauthorized(),
     }
@@ -156,7 +161,7 @@ async fn issue_ws_ticket(
     headers: HeaderMap,
     Json(body): Json<WsTicketRequest>,
 ) -> Response {
-    let caller = match require_role(&headers, &state.config, Role::Operator) {
+    let caller = match require_role(&headers, &state, Role::Operator) {
         Ok(p) => p,
         Err(response) => return response,
     };
@@ -176,6 +181,66 @@ async fn issue_ws_ticket(
     match state.tickets.issue(&body.session_id, &body.terminal_type, body.connection_id.as_deref()) {
         Ok(ticket) => Json(json!({"ticket":ticket,"expires_in_seconds":30})).into_response(),
         Err(_) => (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid WebSocket ticket scope"}))).into_response(),
+    }
+}
+
+
+async fn list_api_accounts(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = require_role(&headers, &state, Role::Admin) {
+        return response;
+    }
+    match state.store.list_api_accounts(&state.config) {
+        Ok(accounts) => Json(json!({"accounts":accounts})).into_response(),
+        Err(_) => forbidden("RBAC account management is disabled or unavailable"),
+    }
+}
+
+/// Rotation uses fresh OS-random UUID v4 material and returns the plaintext
+/// once. The SQLite row contains only its SHA-256 hash; the original env
+/// token is no longer valid for this identity after the transaction commits.
+async fn rotate_api_account(
+    State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap,
+) -> Response {
+    if let Err(response) = require_role(&headers, &state, Role::Admin) {
+        return response;
+    }
+    if state.config.rbac_accounts.is_none() {
+        return forbidden("RBAC account management requires multiuser mode");
+    }
+    let token = format!("{}{}", uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple());
+    let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    match state.store.rotate_api_token(&state.config, &id, digest) {
+        Ok(()) => {
+            let mut response = Json(json!({
+                "user_id":id,
+                "token":token,
+                "rotated":true,
+                "warning":"Save this token securely now; it will not be shown again."
+            })).into_response();
+            response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }
+        Err(_) => (StatusCode::CONFLICT, Json(json!({
+            "detail":"Cannot rotate this RBAC account"
+        }))).into_response(),
+    }
+}
+
+async fn revoke_api_account(
+    State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap,
+) -> Response {
+    if let Err(response) = require_role(&headers, &state, Role::Admin) {
+        return response;
+    }
+    if state.config.rbac_accounts.is_none() {
+        return forbidden("RBAC account management requires multiuser mode");
+    }
+    match state.store.revoke_api_token(&state.config, &id) {
+        Ok(()) => Json(json!({"user_id":id,"revoked":true})).into_response(),
+        Err(_) => (StatusCode::CONFLICT, Json(json!({
+            "detail":"Cannot revoke unknown user or final active administrator"
+        }))).into_response(),
     }
 }
 
@@ -212,7 +277,7 @@ async fn start_ssh_session(
     headers: HeaderMap,
     Json(request): Json<StartSshSession>,
 ) -> Response {
-    let caller = match require_role(&headers, &state.config, Role::Operator) {
+    let caller = match require_role(&headers, &state, Role::Operator) {
         Ok(p) => p,
         Err(response) => return response,
     };
@@ -307,7 +372,7 @@ async fn list_sftp_directory(
     headers: HeaderMap,
     Json(request): Json<SftpListRequest>,
 ) -> Response {
-    if let Err(response) = require_role(&headers, &state.config, Role::Operator) {
+    if let Err(response) = require_role(&headers, &state, Role::Operator) {
         return response;
     }
     let password = request.password.map(Zeroizing::new);
@@ -381,7 +446,7 @@ async fn download_sftp_range(
     headers: HeaderMap,
     Json(request): Json<SftpFileRequest>,
 ) -> Response {
-    if let Err(response) = require_role(&headers, &state.config, Role::Operator) {
+    if let Err(response) = require_role(&headers, &state, Role::Operator) {
         return response;
     }
     let target = SshTarget { host: request.host, port: request.port };
@@ -444,7 +509,7 @@ async fn transfer_sftp_file(
     request: SftpFileRequest,
     action: FileAction,
 ) -> Response {
-    if let Err(response) = require_role(&headers, &state.config, Role::Operator) {
+    if let Err(response) = require_role(&headers, &state, Role::Operator) {
         return response;
     }
     let target = SshTarget { host: request.host, port: request.port };
@@ -567,7 +632,7 @@ async fn abort_chunk_upload(State(state): State<AppState>, headers: HeaderMap, J
 async fn chunk_upload(
     state: AppState, headers: HeaderMap, body: ChunkUploadRequest, action: ChunkAction,
 ) -> Response {
-    let caller = match require_role(&headers, &state.config, Role::Operator) {
+    let caller = match require_role(&headers, &state, Role::Operator) {
         Ok(identity) => identity,
         Err(response) => return response,
     };
@@ -688,7 +753,7 @@ async fn chunk_upload(
 }
 
 async fn list_sessions(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let caller = match require_role(&headers, &state.config, Role::Operator) {
+    let caller = match require_role(&headers, &state, Role::Operator) {
         Ok(p) => p,
         Err(response) => return response,
     };
@@ -719,7 +784,7 @@ async fn close_session(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let caller = match require_role(&headers, &state.config, Role::Operator) {
+    let caller = match require_role(&headers, &state, Role::Operator) {
         Ok(p) => p,
         Err(response) => return response,
     };
@@ -757,7 +822,7 @@ async fn probe_ssh_host(
     headers: HeaderMap,
     Json(target): Json<SshTarget>,
 ) -> Response {
-    if let Err(response) = require_role(&headers, &state.config, Role::Operator) {
+    if let Err(response) = require_role(&headers, &state, Role::Operator) {
         return response;
     }
     if let Err(err) = target.validate() {
@@ -799,7 +864,7 @@ async fn trust_ssh_host(
     headers: HeaderMap,
     Json(body): Json<TrustHostRequest>,
 ) -> Response {
-    if let Err(response) = require_role(&headers, &state.config, Role::Admin) {
+    if let Err(response) = require_role(&headers, &state, Role::Admin) {
         return response;
     }
     let target = SshTarget { host: body.host, port: body.port };
@@ -841,7 +906,7 @@ async fn trust_ssh_host(
 }
 
 async fn list_routes(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(response) = require_role(&headers, &state.config, Role::Viewer) {
+    if let Err(response) = require_role(&headers, &state, Role::Viewer) {
         return response;
     }
     match state.store.list_routes() {
@@ -856,7 +921,7 @@ async fn save_route(
     headers: HeaderMap,
     Json(route): Json<ModelRoute>,
 ) -> Response {
-    if let Err(response) = require_role(&headers, &state.config, Role::Admin) {
+    if let Err(response) = require_role(&headers, &state, Role::Admin) {
         return response;
     }
     if mode != route.mode {
