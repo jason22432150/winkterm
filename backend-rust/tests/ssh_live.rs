@@ -325,6 +325,36 @@ async fn verified_openssh_shell_and_sftp_work() {
         connection_ids.push(result["connection_id"].as_str().unwrap().to_owned());
     }
 
+    // Leave a legitimate owner-bound staged upload unfinished. Token
+    // rotation must deny the old key while preserving the checkpoint so
+    // the owner can resume using the new authorized key.
+    let suspended_bytes = b"safe upload after winkterm API token rotation";
+    let suspended_hash = format!("{:x}", sha2::Sha256::digest(suspended_bytes));
+    let suspended_path = format!("revoked-sftp-{}.bin", uuid::Uuid::new_v4());
+    let suspended_started = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sftp/chunk/start")
+        .header("x-access-key","B".repeat(40))
+        .header("content-type","application/json")
+        .body(Body::from(serde_json::json!({
+            "host":"127.0.0.1", "port":23222,
+            "username":"winktermtest", "password":password.clone(),
+            "path":suspended_path, "total_bytes":suspended_bytes.len(),
+            "sha256":suspended_hash,
+        }).to_string())).unwrap()
+    ).await.unwrap();
+    assert_eq!(suspended_started.status(), StatusCode::OK);
+    let suspended_json: serde_json::Value = serde_json::from_slice(
+        &to_bytes(suspended_started.into_body(), 8192).await.unwrap()
+    ).unwrap();
+    let suspended_id = suspended_json["upload"]["upload_id"].as_str().unwrap().to_owned();
+    let suspended_write = serde_json::json!({
+        "host":"127.0.0.1", "port":23222,
+        "username":"winktermtest", "password":password.clone(),
+        "upload_id":suspended_id, "offset":0,
+        "data_base64":base64::engine::general_purpose::STANDARD.encode(suspended_bytes),
+        "sha256":suspended_hash,
+    }).to_string();
+
     // Token rotation must affect the real SFTP HTTP entrypoint immediately,
     // without requiring an API restart or changing the SSH account.
     let rotate = rbac_api.clone().oneshot(Request::builder()
@@ -378,6 +408,31 @@ async fn verified_openssh_shell_and_sftp_work() {
         .body(Body::from(list_body.clone())).unwrap()
     ).await.unwrap();
     assert_eq!(old_login.status(), StatusCode::UNAUTHORIZED);
+    let old_write = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sftp/chunk/write")
+        .header("x-access-key","B".repeat(40))
+        .header("content-type","application/json")
+        .body(Body::from(suspended_write.clone())).unwrap()
+    ).await.unwrap();
+    assert_eq!(old_write.status(), StatusCode::UNAUTHORIZED);
+    let resumed_write = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sftp/chunk/write")
+        .header("x-access-key",new_token.clone())
+        .header("content-type","application/json")
+        .body(Body::from(suspended_write)).unwrap()
+    ).await.unwrap();
+    assert_eq!(resumed_write.status(), StatusCode::OK);
+    let resumed_finish = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sftp/chunk/finish")
+        .header("x-access-key",new_token.clone())
+        .header("content-type","application/json")
+        .body(Body::from(serde_json::json!({
+            "host":"127.0.0.1", "port":23222,
+            "username":"winktermtest", "password":password.clone(),
+            "upload_id":suspended_id
+        }).to_string())).unwrap()
+    ).await.unwrap();
+    assert_eq!(resumed_finish.status(), StatusCode::OK);
     let refreshed = rbac_api.clone().oneshot(Request::builder()
         .method("POST").uri("/api/ssh/sftp/list")
         .header("x-access-key",new_token.clone())
@@ -385,6 +440,24 @@ async fn verified_openssh_shell_and_sftp_work() {
         .body(Body::from(list_body.clone())).unwrap()
     ).await.unwrap();
     assert_eq!(refreshed.status(), StatusCode::OK);
+    // A revoked account must not be able to remove its own remote stage;
+    // a current admin with valid SSH credentials must be able to clean it.
+    let cleanup_start = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sftp/chunk/start")
+        .header("x-access-key",new_token.clone())
+        .header("content-type","application/json")
+        .body(Body::from(serde_json::json!({
+            "host":"127.0.0.1", "port":23222,
+            "username":"winktermtest", "password":password.clone(),
+            "path":format!("cleanup-{}.txt",uuid::Uuid::new_v4()),
+            "total_bytes":1, "sha256":format!("{:x}", sha2::Sha256::digest(b"z")),
+        }).to_string())).unwrap()
+    ).await.unwrap();
+    assert_eq!(cleanup_start.status(), StatusCode::OK);
+    let pending: serde_json::Value = serde_json::from_slice(
+        &to_bytes(cleanup_start.into_body(), 8192).await.unwrap()
+    ).unwrap();
+    let pending_id = pending["upload"]["upload_id"].as_str().unwrap().to_owned();
     let revocation = rbac_api.clone().oneshot(Request::builder()
         .method("POST").uri("/api/admin/accounts/alice/revoke")
         .header("x-access-key","A".repeat(40))
@@ -398,6 +471,25 @@ async fn verified_openssh_shell_and_sftp_work() {
         .body(Body::from(list_body)).unwrap()
     ).await.unwrap();
     assert_eq!(disabled.status(), StatusCode::UNAUTHORIZED);
+    let abort_body = serde_json::json!({
+        "host":"127.0.0.1", "port":23222,
+        "username":"winktermtest", "password":password.clone(),
+        "upload_id":pending_id,
+    }).to_string();
+    let revoked_abort = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sftp/chunk/abort")
+        .header("x-access-key","B".repeat(40))
+        .header("content-type","application/json")
+        .body(Body::from(abort_body.clone())).unwrap()
+    ).await.unwrap();
+    assert_eq!(revoked_abort.status(), StatusCode::UNAUTHORIZED);
+    let admin_abort = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sftp/chunk/abort")
+        .header("x-access-key","A".repeat(40))
+        .header("content-type","application/json")
+        .body(Body::from(abort_body)).unwrap()
+    ).await.unwrap();
+    assert_eq!(admin_abort.status(), StatusCode::OK);
 
     let verify_store = store.clone();
     let verify_target = target.clone();
