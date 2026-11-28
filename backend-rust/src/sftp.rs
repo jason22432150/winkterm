@@ -162,7 +162,7 @@ pub fn validate_upload_payload(encoded: &str, expected_sha256: &str) -> Result<V
 
 /// Resolve an existing remote file inside the authenticated SFTP home.
 /// Path normalization is performed by the *server* before opening.
-fn resolve_existing_file(sftp: &ssh2::Sftp, relative_path: &str) -> Result<PathBuf> {
+pub(crate) fn resolve_existing_file(sftp: &ssh2::Sftp, relative_path: &str) -> Result<PathBuf> {
     validate_relative_path(relative_path)?;
     if relative_path == "." {
         bail!("A file path is required");
@@ -301,5 +301,77 @@ mod transfer_tests {
                 assert!(validate_relative_path(candidate).is_err());
             }
         }
+    }
+}
+
+
+/// Bounded SFTP range response; client verifies each digest and rejects
+/// changed file metadata between requests.
+#[derive(Serialize)]
+pub struct FileRange {
+    pub relative_path: String,
+    pub offset: u64,
+    pub total_bytes: u64,
+    pub modified: Option<u64>,
+    pub length: usize,
+    pub sha256: String,
+    pub data_base64: String,
+}
+
+pub fn download_range(
+    target: SshTarget,
+    username: String,
+    credential: SshCredential,
+    relative_path: String,
+    offset: u64,
+    expected_total: Option<u64>,
+    expected_modified: Option<u64>,
+    store: &Store,
+) -> Result<FileRange> {
+    validate_relative_path(&relative_path)?;
+    if relative_path == "." {
+        bail!("A file is required for ranged SFTP download");
+    }
+    credential.validate()?;
+    let ssh = VerifiedSshSession::connect(target, store)?;
+    ssh.authenticate(&username, &credential)?;
+    drop(credential);
+    let sftp = ssh.open_sftp()?;
+    let remote = resolve_existing_file(&sftp, &relative_path)?;
+    let mut file = sftp.open(&remote)?;
+    let stat = file.stat()?;
+    if !stat.is_file() {
+        bail!("SFTP range target is not a regular file");
+    }
+    let size = stat.size.context("SFTP remote file size unavailable")?;
+    if size == 0 || size > 32 * 1024 * 1024 || offset >= size {
+        bail!("SFTP ranged download is outside the 32 MiB size limit");
+    }
+    if expected_total.is_some_and(|expected| expected != size) ||
+        expected_modified.is_some_and(|expected| Some(expected) != stat.mtime)
+    {
+        bail!("Remote file metadata changed during download");
+    }
+    let length = ((size - offset) as usize).min(256 * 1024);
+    let mut buffer = vec![0; length];
+    file.seek(std::io::SeekFrom::Start(offset))?;
+    file.read_exact(&mut buffer)?;
+    let after = file.stat()?;
+    if after.size != Some(size) || after.mtime != stat.mtime {
+        bail!("Remote file changed during ranged download");
+    }
+    Ok(FileRange {
+        relative_path, offset, total_bytes: size, modified: stat.mtime,
+        length, sha256: sha256_hex(&buffer), data_base64: STANDARD.encode(buffer),
+    })
+}
+
+#[cfg(test)]
+mod range_tests {
+    #[test]
+    fn range_size_calculation_is_bounded() {
+        let size = 32 * 1024 * 1024u64;
+        assert_eq!(((size - 0) as usize).min(256 * 1024), 256 * 1024);
+        assert_eq!(((size - (size - 12)) as usize).min(256 * 1024), 12);
     }
 }

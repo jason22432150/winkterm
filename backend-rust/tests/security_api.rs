@@ -350,3 +350,19 @@ async fn resumable_sftp_rejects_bad_sizes_and_checksums_without_ssh() {
         .unwrap();
     assert_eq!(test_app().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
 }
+
+
+#[tokio::test]
+async fn ranged_download_blocks_traversal_and_oversized_offsets() {
+    for (path, offset) in [("../secrets", 0), ("notes.txt", 33554432)] {
+        let body = format!(
+            r#"{{"host":"localhost","username":"alice","password":"test","path":"{path}","offset":{offset}}}"#
+        );
+        let req = Request::builder()
+            .method("POST").uri("/api/ssh/sftp/download/range")
+            .header("x-access-key","test-secret-over-16-bytes")
+            .header("content-type","application/json")
+            .body(Body::from(body)).unwrap();
+        assert_eq!(test_app().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+}

@@ -87,6 +87,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ssh/sessions", post(start_ssh_session))
         .route("/api/ssh/sftp/list", post(list_sftp_directory))
         .route("/api/ssh/sftp/download", post(download_sftp_file))
+        .route("/api/ssh/sftp/download/range", post(download_sftp_range))
         .route("/api/ssh/sftp/upload", post(upload_sftp_file))
         .route("/api/ssh/sftp/chunk/start", post(start_chunk_upload))
         .route("/api/ssh/sftp/chunk/write", post(write_chunk_upload))
@@ -328,11 +329,63 @@ struct SftpFileRequest {
     data_base64: Option<String>,
     #[serde(default)]
     sha256: Option<String>,
+    #[serde(default)]
+    offset: Option<u64>,
+    #[serde(default)]
+    expected_total: Option<u64>,
+    #[serde(default)]
+    expected_modified: Option<u64>,
 }
 
 enum FileAction {
     Download,
     Upload,
+}
+
+async fn download_sftp_range(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<SftpFileRequest>,
+) -> Response {
+    if !authorized(&headers, None, &state.config) {
+        return unauthorized();
+    }
+    let target = SshTarget { host: request.host, port: request.port };
+    if target.validate().is_err() || sftp::validate_relative_path(&request.path).is_err()
+        || request.path == "." || request.username.trim().is_empty()
+        || request.username.len() > 128 || request.username.contains('\r')
+        || request.username.contains('\n') || request.username.contains('\0')
+        || request.data_base64.is_some() || request.sha256.is_some()
+    {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SFTP ranged download request"}))).into_response();
+    }
+    // Reject extreme offsets before even establishing the SSH connection.
+    let offset = request.offset.unwrap_or(0);
+    if offset >= 32 * 1024 * 1024 || request.expected_total.is_some_and(|n| n > 32 * 1024 * 1024) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Ranged SFTP file exceeds limit"}))).into_response();
+    }
+    let password = request.password.map(Zeroizing::new);
+    let pem = request.private_key.map(Zeroizing::new);
+    let passphrase = request.passphrase.map(Zeroizing::new);
+    let credential = match (request.auth_type.as_deref().unwrap_or("password"), password, pem, passphrase) {
+        ("password", Some(password), None, None) => SshCredential::Password(password),
+        ("key", None, Some(pem), passphrase) => SshCredential::PrivateKey { pem, passphrase },
+        _ => return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SFTP credentials"}))).into_response(),
+    };
+    if credential.validate().is_err() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SFTP credentials"}))).into_response();
+    }
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || sftp::download_range(
+        target, request.username, credential, request.path,
+        offset, request.expected_total, request.expected_modified, &store
+    )).await {
+        Ok(Ok(range)) => Json(json!({"range":range})).into_response(),
+        Ok(Err(_)) => (StatusCode::CONFLICT, Json(json!({
+            "detail":"SFTP range failed, file changed or exceeded 32 MiB"
+        }))).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 async fn download_sftp_file(

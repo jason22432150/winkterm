@@ -174,6 +174,24 @@ async fn verified_openssh_shell_and_sftp_work() {
         file.read_to_end(&mut downloaded).unwrap();
         assert_eq!(downloaded, bytes);
         assert_eq!(format!("{:x}", Sha256::digest(&downloaded)), checksum);
+        let mut assembled = Vec::new();
+        let mut position = 0u64;
+        let mut known_modified: Option<u64> = None;
+        while position < downloaded.len() as u64 {
+            let range = winkterm_rust::sftp::download_range(
+                chunk_target.clone(), "winktermtest".into(),
+                password(), filename.clone(), position,
+                Some(downloaded.len() as u64), known_modified, &chunk_store,
+            ).unwrap();
+            known_modified = range.modified;
+            let part = STANDARD.decode(range.data_base64).unwrap();
+            assert_eq!(part.len(), range.length);
+            assert_eq!(format!("{:x}", Sha256::digest(&part)), range.sha256);
+            assembled.extend(part);
+            position += range.length as u64;
+        }
+        assert_eq!(assembled, downloaded);
+
         assert!(registry.start(
             chunk_target.clone(), "winktermtest".into(), password(),
             filename, bytes.len() as u64, checksum, &chunk_store,
