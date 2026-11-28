@@ -216,6 +216,52 @@ mod tests {
     }
 
     #[test]
+    fn pem_and_passphrase_round_trip_with_authenticated_type() {
+        let key = VaultKey::from_bytes([0x31; 32]);
+        let mut info = example();
+        info.auth_type = "key".into();
+        let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nexample-test-only\n-----END OPENSSH PRIVATE KEY-----";
+        let credential = SshCredential::PrivateKey {
+            pem: Zeroizing::new(pem.into()),
+            passphrase: Some(Zeroizing::new("private-key-passphrase".into())),
+        };
+        let (nonce, ciphertext) = key.seal(&info, &credential).unwrap();
+        assert!(!ciphertext.windows(b"private-key-passphrase".len())
+            .any(|part| part == b"private-key-passphrase"));
+        match key.open(&info, &nonce, &ciphertext).unwrap() {
+            SshCredential::PrivateKey { pem: restored, passphrase } => {
+                assert_eq!(restored.as_str(), pem);
+                assert_eq!(passphrase.unwrap().as_str(), "private-key-passphrase");
+            }
+            _ => panic!("Stored PEM credential changed type"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn master_key_file_requires_32_binary_bytes_and_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let filename = std::env::temp_dir()
+            .join(format!("winkterm-vault-file-{}.key", uuid::Uuid::new_v4()));
+        std::fs::write(&filename, [0x7Bu8; 32]).unwrap();
+        std::fs::set_permissions(&filename,
+            std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(VaultKey::from_file(&filename).is_ok());
+        std::fs::set_permissions(&filename,
+            std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(VaultKey::from_file(&filename).is_err());
+        std::fs::set_permissions(&filename,
+            std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&filename, [0x7Bu8; 31]).unwrap();
+        assert!(VaultKey::from_file(&filename).is_err());
+        let link = filename.with_extension("link");
+        std::os::unix::fs::symlink(&filename, &link).unwrap();
+        assert!(VaultKey::from_file(&link).is_err());
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&filename);
+    }
+
+    #[test]
     fn rejects_mismatched_auth_type_and_invalid_metadata() {
         let key = VaultKey::from_bytes([5;32]);
         let mut info = example();
