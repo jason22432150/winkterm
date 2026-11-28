@@ -541,19 +541,33 @@ async fn rbac_roles_deny_privileged_operations_before_network_access() {
     let app = rbac_test_app(Arc::new(RemoteSessions::default()));
     // The JSON must be structurally valid; otherwise Axum returns 422
     // at the extraction layer before the authorization guard is reached.
+    // Operators are allowed SFTP access only after the *remote* SSH
+    // server authenticates them. Admin-only operations must fail first.
     for (verb, endpoint, body) in [
         ("POST", "/api/ssh/host-key/trust",
          r#"{"host":"example.org","port":22,"expected_fingerprint_sha256":"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#),
-        ("POST", "/api/ssh/sftp/list",
-         r#"{"host":"example.org","username":"alice","password":"not-used","path":"."}"#),
-        ("POST", "/api/ssh/sftp/chunk/start",
-         r#"{"host":"example.org","username":"alice","password":"not-used","path":"notes.txt","total_bytes":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#),
         ("PUT", "/api/ai/routes/chat",
          r#"{"mode":"chat","provider":"ollama","model":"test","approval":"deny"}"#),
     ] {
         let response = app.clone().oneshot(Request::builder()
             .method(verb).uri(endpoint)
             .header("x-access-key", "B".repeat(40))
+            .header("content-type", "application/json")
+            .body(Body::from(body)).unwrap()
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{endpoint}");
+    }
+    // Viewers may not browse or mutate remote files, even when they
+    // happen to hold a valid credential to the same SSH account.
+    for endpoint in ["/api/ssh/sftp/list", "/api/ssh/sftp/chunk/start"] {
+        let body = if endpoint.ends_with("start") {
+            r#"{"host":"example.org","username":"alice","password":"not-used","path":"notes.txt","total_bytes":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#
+        } else {
+            r#"{"host":"example.org","username":"alice","password":"not-used","path":"."}"#
+        };
+        let response = app.clone().oneshot(Request::builder()
+            .method("POST").uri(endpoint)
+            .header("x-access-key", "D".repeat(40))
             .header("content-type", "application/json")
             .body(Body::from(body)).unwrap()
         ).await.unwrap();
@@ -604,4 +618,23 @@ async fn rbac_owner_cannot_close_or_list_other_ssh_users_sessions() {
     ).await.unwrap();
     assert_eq!(close_own.status(), StatusCode::OK);
     assert!(!ssh.has_id("ssh-alice"));
+}
+
+
+#[tokio::test]
+async fn sftp_operator_cannot_use_owner_id_field_to_impersonate_someone() {
+    let app = rbac_test_app(Arc::new(RemoteSessions::default()));
+    let body = serde_json::json!({
+        "host":"example.org", "username":"alice", "path":"notes.txt",
+        "owner_id":"bob", "total_bytes":1, "sha256":"a".repeat(64)
+    }).to_string();
+    let response = app.oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/sftp/chunk/start")
+        .header("x-access-key","B".repeat(40))
+        .header("content-type","application/json")
+        .body(Body::from(body)).unwrap()
+    ).await.unwrap();
+    // Request lacks SSH authentication. It must be rejected before any
+    // remote SFTP creation or a client-supplied owner could take effect.
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
