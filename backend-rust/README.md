@@ -311,7 +311,7 @@ session discovery responses. It remains sensitive even though it is
 not a password or SSH private key.
 
 
-## Optional multi-user authentication — first RBAC milestone
+## Optional multi-user authentication and owner-bound SFTP — RBAC Alpha
 
 The existing Python implementation and default Rust configuration are
 unchanged: when `WINKTERM_RBAC_USERS_JSON` is **absent**, the Rust backend
@@ -357,7 +357,8 @@ return to single-key compatibility mode, not to create a new user.
 | Start / list / attach / close SSH PTYs | all | **only owned SSH sessions** | no |
 | Pin SSH host keys / update AI route settings | yes | no | no |
 | Local PTY access | yes | no | no |
-| SFTP list, download, upload, resumable transfer | yes | no | no |
+| SFTP file/list operations | yes | with SSH credentials | no |
+| SFTP resumable upload checkpoints | all | **owned uploads only** | no |
 
 SSH session IDs and attachment capabilities are separate. A session is
 owned by the token identity that created it. Operators cannot enumerate,
@@ -366,10 +367,41 @@ random connection capability; WebSocket ticket issuance validates both
 that capability and the owner. Existing SSH sessions are **in-memory**
 and are not restored after a Rust process restart.
 
-Non-admin SFTP access is **intentionally denied** in this milestone
-because the current durable SFTP checkpoint table does not record a
-WinkTerm user owner. The next stage will add per-user SFTP ownership
-and a safe database migration before enabling operator transfers.
+### Owned SFTP checkpoints and database migration
+
+The SQLite `sftp_upload_checkpoints` table now contains `owner_id`, which
+always comes from the **authenticated WinkTerm API token identity**, never
+from a browser-provided JSON field. The owner survives Rust restarts.
+Operators may start, list, query, write, finish and abort **only their own
+upload checkpoints**. Admins can list and recover all checkpoints on a
+remote SSH account, but must still authenticate that SSH account and
+validate its pinned host key. Viewers cannot use SFTP.
+
+Existing SQLite databases are migrated in place: records from before this
+change receive the reserved owner ID `legacy-admin`. In RBAC mode,
+ordinary users cannot claim or access these legacy rows; a current admin
+can clean up or finish them with legitimate remote SSH authentication.
+The upgrade is idempotent and retains existing upload IDs, sizes, hashes
+and resume offsets. Make a backup of the experimental Rust SQLite database
+before any real deployment migration.
+
+**Critical isolation boundary:** one remote SSH account is one remote
+filesystem security identity. If two WinkTerm users provide credentials
+for the **same SSH account**, both may read or alter that SSH account's
+*ordinary files* as allowed by that server. Web-level upload checkpoint
+ownership does **not** isolate their remote directories or prevent
+someone with remote shell access from changing staging files. Use
+different remote SSH users, remote filesystem ACLs and independent
+home directories for meaningful file isolation.
+
+A transfer involves both a WinkTerm API identity and fresh, independently
+authenticated SSH credentials. No SSH password, PEM private key,
+passphrase or per-user API token is stored in upload checkpoints.
+`owner_id` is metadata, not secret material.
+
+This feature does not yet include true per-user transfer quotas,
+transactional cross-system staging and SQLite updates, or guaranteed
+atomic no-overwrite rename on arbitrary SFTP implementations.
 
 ### Security and limitations
 

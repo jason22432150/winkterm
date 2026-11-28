@@ -140,10 +140,16 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] SSH sessions retain creator identity in connecting and ready states.
 - [x] Operators can issue scoped tickets, list and close their own remote
       SSH sessions; admin can oversee all sessions.
-- [x] Restrict local PTYs and all SFTP operations to admin until
-      owner-aware migration is implemented.
+- [x] Restrict local PTYs to admin; allow operator SFTP with fresh SSH
+      authentication and owner-scoped resumable upload checkpoints.
 - [x] HTTP tests for cross-user SSH denial and role restrictions.
-- [ ] Durable per-user SFTP ownership and administrative recovery flow.
+- [x] Add SQLite owner_id with idempotent legacy checkpoint migration.
+- [x] Preserve ownership over backend restart and restrict status, listing,
+      chunk writes, finish and abort to the authenticated user or admin.
+- [x] Keep legacy checkpoints admin-only and require remote SSH credentials.
+- [x] Exercise shared-remote-SSH cross-user denial in an OpenSSH E2E test.
+- [ ] Add per-user remote filesystem isolation (separate SSH identities),
+      quotas and owner-aware staging garbage collection.
 - [ ] API-key lifecycle, rotation, revocation, login throttling,
       UI account management and authentication security review.
 - [ ] Explicit per-user local PTY ownership and per-user rate limits.
