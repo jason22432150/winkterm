@@ -270,6 +270,10 @@ async fn verified_openssh_shell_and_sftp_work() {
         assert_eq!(resumed.status(
             &started.upload_id, &chunk_target, "winktermtest",
         ).unwrap().offset, MAX_CHUNK_BYTES as u64);
+        let available = resumed.list_for(&chunk_target, "winktermtest").unwrap();
+        assert_eq!(available.len(), 1);
+        assert_eq!(available[0].expected_sha256, full_digest);
+        assert!(resumed.list_for(&chunk_target, "some-other-user").unwrap().is_empty());
         let tail = &durable_payload[MAX_CHUNK_BYTES..];
         let tail_digest = format!("{:x}", Sha256::digest(tail));
         resumed.write(

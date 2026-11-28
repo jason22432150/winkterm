@@ -35,6 +35,7 @@ interface DownloadRange {
 interface ChunkUploadStatus {
   upload_id: string;
   relative_path: string;
+  expected_sha256: string;
   offset: number;
   total_bytes: number;
   chunk_bytes: number;
@@ -460,6 +461,49 @@ export default function RustSSHPanel({ onConnect }: Props) {
     }
   };
 
+  const recoverChunkUpload = async () => {
+    if (!readyForTransfer() || !uploadFile || !uploadPath.trim()) {
+      setMessage("請先重新選擇原始檔案、輸入 SSH 登入資訊與目的檔名。");
+      return;
+    }
+    setBusy(true);
+    setMessage("");
+    try {
+      requireSafeTransport();
+      const fileSha256 = await digestHex(await uploadFile.arrayBuffer());
+      const response = await axios.post<{ uploads: ChunkUploadStatus[] }>(
+        "/api/ssh/sftp/chunk/list", transferAuth()
+      );
+      const candidates = response.data.uploads.filter(candidate =>
+        candidate.relative_path === uploadPath &&
+        candidate.expected_sha256 === fileSha256 &&
+        candidate.total_bytes === uploadFile.size
+      );
+      if (candidates.length !== 1) {
+        setMessage(candidates.length === 0
+          ? "找不到與目前檔案內容、大小及目的檔名都相符的暫存上傳。"
+          : "找到多筆相同的暫存上傳，為避免接錯檔案，不會自動選擇。");
+        return;
+      }
+      const upload = candidates[0];
+      setChunkUpload({
+        uploadId: upload.upload_id,
+        size: uploadFile.size,
+        fullSha256: fileSha256,
+        path: uploadPath,
+        fileName: uploadFile.name,
+      });
+      setChunkProgress(Math.floor(upload.offset * 100 / uploadFile.size));
+      setMessage(upload.expires_in_seconds === 0
+        ? "已找回逾期的暫存檔；請按「放棄上傳」進行清理。"
+        : "已找回 SQLite 上傳進度，可按「查詢進度並續傳」。");
+    } catch {
+      setMessage("無法找回暫存上傳：請確認 Rust 後端、SSH 主機信任與登入憑證。");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const abortChunkUpload = async () => {
     if (!chunkUpload || !readyForTransfer()) return;
     setBusy(true);
@@ -657,9 +701,16 @@ export default function RustSSHPanel({ onConnect }: Props) {
                     uploadFile.size === 0 || uploadFile.size > 1024 * 1024}
                     onClick={() => void uploadSelected()}>上傳新檔案（1 MiB 內）</button>
                   <h4>SFTP 分段上傳（最多 32 MiB）</h4>
-                  <p>每塊 256 KiB。斷線時可按續傳；僅同一後端程序內有效。</p>
+                  <p>每塊 256 KiB。Rust 重啟後可從 SQLite 找回進度；仍需重新輸入 SSH 憑證。</p>
                   {chunkUpload && (
                     <p>暫存上傳：{chunkUpload.path}，已確認 {chunkProgress}%</p>
+                  )}
+                  {!chunkUpload && (
+                    <button disabled={busy || !readyForTransfer() || !uploadFile ||
+                      uploadFile.size === 0 || uploadFile.size > 32 * 1024 * 1024}
+                      onClick={() => void recoverChunkUpload()}>
+                      登入 SSH 並搜尋可續傳的暫存上傳
+                    </button>
                   )}
                   <button disabled={busy || !readyForTransfer() || !uploadFile ||
                     uploadFile.size === 0 || uploadFile.size > 32 * 1024 * 1024}

@@ -31,6 +31,7 @@ const UPLOAD_LIFETIME: Duration = Duration::from_secs(30 * 60);
 pub struct UploadStatus {
     pub upload_id: String,
     pub relative_path: String,
+    pub expected_sha256: String,
     pub offset: u64,
     pub total_bytes: u64,
     pub chunk_bytes: usize,
@@ -71,6 +72,7 @@ impl Upload {
         UploadStatus {
             upload_id: self.id.clone(),
             relative_path: self.relative_path.clone(),
+            expected_sha256: self.expected_sha256.clone(),
             offset: self.offset,
             total_bytes: self.total_bytes,
             chunk_bytes: MAX_CHUNK_BYTES,
