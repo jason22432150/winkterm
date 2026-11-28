@@ -1,8 +1,28 @@
 "use client";
 
 import { useState } from "react";
+import { isAxiosError } from "axios";
 import axios from "@/lib/axios";
 import { getApiBaseUrl } from "@/lib/config";
+
+interface SavedCredential {
+  id: string;
+  label: string;
+  host: string;
+  port: number;
+  username: string;
+  auth_type: "password" | "key";
+}
+
+function vaultError(error: unknown): string {
+  const status = isAxiosError(error) ? error.response?.status : undefined;
+  if (status === 401) return "存取金鑰無效或已撤銷，請重新登入。";
+  if (status === 403) return "憑證庫未啟用，或目前帳號沒有使用權限。仍可使用原有的臨時認證方式（依帳號權限）。";
+  if (status === 404) return "憑證不存在或已刪除，請重新整理清單。";
+  if (status === 409) return "無法儲存憑證，請確認憑證庫設定及每人 12 筆上限。";
+  if (status === 400) return "憑證資料格式不正確，請確認名稱、帳號與認證資料。";
+  return "憑證庫操作失敗，請確認 HTTPS、後端連線與帳號權限。";
+}
 
 interface ObservedHost {
   host: string;
@@ -64,6 +84,11 @@ export default function RustSSHPanel({ onConnect }: Props) {
   const [host, setHost] = useState("");
   const [port, setPort] = useState(22);
   const [username, setUsername] = useState("");
+  const [credentials, setCredentials] = useState<SavedCredential[]>([]);
+  const [vaultAvailable, setVaultAvailable] = useState(false);
+  const [credentialId, setCredentialId] = useState("");
+  const [credentialLabel, setCredentialLabel] = useState("");
+  const [keyPickerVersion, setKeyPickerVersion] = useState(0);
   const [password, setPassword] = useState("");
   const [authType, setAuthType] = useState<"password" | "key">("password");
   const [privateKey, setPrivateKey] = useState("");
@@ -85,12 +110,123 @@ export default function RustSSHPanel({ onConnect }: Props) {
   const [pendingUploads, setPendingUploads] = useState<ChunkUploadStatus[]>([]);
   const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
 
+  const selectedCredential = credentials.find(item => item.id === credentialId);
+  const hasInlineAuth = () => authType === "password" ? !!password : !!privateKey;
+  const hasAuth = () => credentialId
+    ? !!selectedCredential && selectedCredential.host === observed?.host.toLowerCase()
+      && selectedCredential.port === observed?.port && selectedCredential.username === username
+    : hasInlineAuth();
+  const inlineAuth = () => ({
+    auth_type: authType,
+    ...(authType === "password"
+      ? { password }
+      : { private_key: privateKey, passphrase: passphrase || undefined }),
+  });
+  const sshAuth = () => credentialId ? { credential_id: credentialId } : inlineAuth();
+
+  const clearInlineSecrets = () => {
+    setPassword("");
+    setPrivateKey("");
+    setPassphrase("");
+    setKeyFileName("");
+    setKeyPickerVersion(value => value + 1);
+  };
+
+  const resetTransferView = () => {
+    setListing(null);
+    setPendingUploads([]);
+    setChunkUpload(null);
+    setChunkProgress(0);
+  };
+
   const invalidateKey = () => {
     setObserved(null);
     setManualFingerprint("");
-    setListing(null);
-    setPendingUploads([]);
+    resetTransferView();
     setMessage("");
+  };
+
+  const refreshCredentials = async () => {
+    setBusy(true);
+    setMessage("");
+    try {
+      requireSafeTransport();
+      const response = await axios.get<{ credentials: SavedCredential[] }>("/api/ssh/credentials");
+      setCredentials(response.data.credentials);
+      setVaultAvailable(true);
+      if (credentialId && !response.data.credentials.some(item => item.id === credentialId)) {
+        setCredentialId("");
+        resetTransferView();
+      }
+      setMessage("已更新目前帳號的憑證清單。");
+    } catch (error) {
+      setCredentials([]);
+      setVaultAvailable(false);
+      setCredentialId("");
+      resetTransferView();
+      setMessage(vaultError(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const selectCredential = (item: SavedCredential) => {
+    clearInlineSecrets();
+    setHost(item.host);
+    setPort(item.port);
+    setUsername(item.username);
+    setCredentialId(item.id);
+    invalidateKey();
+    setMessage("已選取憑證，請重新檢查並確認 SSH 主機指紋。");
+  };
+
+  const saveCredential = async () => {
+    if (!vaultAvailable || credentialId || !observed || observed.trust !== "trusted"
+      || !username.trim() || !credentialLabel.trim() || !hasInlineAuth()) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      requireSafeTransport();
+      const response = await axios.post<{ credential: SavedCredential }>("/api/ssh/credentials", {
+        label: credentialLabel.trim(),
+        host: observed.host,
+        port: observed.port,
+        username,
+        ...inlineAuth(),
+      });
+      const item = response.data.credential;
+      setCredentials(items => [...items.filter(existing => existing.id !== item.id), item]);
+      setCredentialId(item.id);
+      setCredentialLabel("");
+      resetTransferView();
+      setMessage("已加密儲存並選取憑證。儲存不代表遠端登入已驗證；可讀取 SFTP 目錄或建立 SSH 終端機確認。");
+    } catch (error) {
+      setMessage(vaultError(error));
+    } finally {
+      clearInlineSecrets();
+      setBusy(false);
+    }
+  };
+
+  const deleteCredential = async (item: SavedCredential) => {
+    if (!window.confirm("確定刪除此加密憑證「" + item.label + "」？已建立的 SSH 連線不會因此中斷。")) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      requireSafeTransport();
+      const response = await axios.delete<{ deleted: boolean }>("/api/ssh/credentials/" + encodeURIComponent(item.id));
+      if (!response.data.deleted) throw new Error("Credential deletion not confirmed");
+      setCredentials(items => items.filter(existing => existing.id !== item.id));
+      if (credentialId === item.id) {
+        setCredentialId("");
+        resetTransferView();
+      }
+      setMessage("已刪除加密憑證，後續請重新選取或輸入登入資料。");
+    } catch (error) {
+      setMessage(vaultError(error));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const probe = async () => {
@@ -135,7 +271,7 @@ export default function RustSSHPanel({ onConnect }: Props) {
 
   const connect = async () => {
     if (!observed || observed.trust !== "trusted" || !username ||
-        (authType === "password" ? !password : !privateKey)) {
+        !hasAuth()) {
       setMessage("請先信任主機金鑰，並提供登入帳號與所選認證方式的憑證。");
       return;
     }
@@ -149,10 +285,7 @@ export default function RustSSHPanel({ onConnect }: Props) {
         host: observed.host,
         port: observed.port,
         username,
-        auth_type: authType,
-        ...(authType === "password"
-          ? { password }
-          : { private_key: privateKey, passphrase: passphrase || undefined }),
+        ...sshAuth(),
         cols: 80,
         rows: 24,
       });
@@ -160,10 +293,7 @@ export default function RustSSHPanel({ onConnect }: Props) {
       if (response.data.session_id !== sessionId || !/^conn-[0-9a-f]{32}$/.test(connectionId)) {
         throw new Error("Invalid SSH session capability returned by backend");
       }
-      setPassword("");
-      setPrivateKey("");
-      setPassphrase("");
-      setKeyFileName("");
+      clearInlineSecrets();
       onConnect({
         id: connectionId,
         sessionId,
@@ -175,17 +305,14 @@ export default function RustSSHPanel({ onConnect }: Props) {
     } finally {
       // JS heap memory cannot be guaranteed to be zeroized immediately, so
       // never persist credentials and clear the React fields after each try.
-      setPassword("");
-      setPrivateKey("");
-      setPassphrase("");
-      setKeyFileName("");
+      clearInlineSecrets();
       setBusy(false);
     }
   };
 
   const listSftp = async () => {
     if (!observed || observed.trust !== "trusted" || !username ||
-        (authType === "password" ? !password : !privateKey)) {
+        !hasAuth()) {
       setMessage("請先驗證 SSH 主機並提供登入憑證。");
       return;
     }
@@ -198,13 +325,11 @@ export default function RustSSHPanel({ onConnect }: Props) {
         host: observed.host,
         port: observed.port,
         username,
-        auth_type: authType,
-        ...(authType === "password"
-          ? { password }
-          : { private_key: privateKey, passphrase: passphrase || undefined }),
+        ...sshAuth(),
         path: remotePath || ".",
       });
       setListing(response.data.directory);
+      if (credentialId) setMessage("已使用儲存的憑證完成 SSH 認證並讀取 SFTP 目錄。");
     } catch {
       setMessage("讀取 SFTP 目錄失敗，請確認相對路徑仍位於 SSH 帳號家目錄內。");
     } finally {
@@ -214,18 +339,15 @@ export default function RustSSHPanel({ onConnect }: Props) {
 
   const readyForTransfer = () =>
     observed?.trust === "trusted" && username.trim().length > 0 &&
-    (authType === "password" ? password.length > 0 : privateKey.length > 0);
+    hasAuth();
 
   const transferAuth = () => {
-    if (!observed) throw new Error("SSH host has not been verified");
+    if (!observed || !hasAuth()) throw new Error("SSH host or credential has not been verified");
     return {
       host: observed.host,
       port: observed.port,
       username,
-      auth_type: authType,
-      ...(authType === "password"
-        ? { password }
-        : { private_key: privateKey, passphrase: passphrase || undefined }),
+      ...sshAuth(),
     };
   };
 
@@ -581,11 +703,9 @@ export default function RustSSHPanel({ onConnect }: Props) {
   };
 
   const clearSecrets = () => {
-    setPassword("");
-    setPrivateKey("");
-    setPassphrase("");
-    setKeyFileName("");
-    setListing(null);
+    clearInlineSecrets();
+    setCredentialId("");
+    resetTransferView();
   };
 
   const loadPrivateKey = async (file: File | undefined) => {
@@ -596,6 +716,7 @@ export default function RustSSHPanel({ onConnect }: Props) {
       setMessage("私鑰超過 64 KiB 上限。");
       return;
     }
+    setBusy(true);
     try {
       const value = await file.text();
       if (!value.includes("-----BEGIN ") || !value.includes("PRIVATE KEY-----")) {
@@ -607,6 +728,8 @@ export default function RustSSHPanel({ onConnect }: Props) {
       setMessage("已在瀏覽器記憶體讀取私鑰，尚未傳送到伺服器。");
     } catch {
       setMessage("無法讀取所選私鑰檔案。");
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -614,17 +737,37 @@ export default function RustSSHPanel({ onConnect }: Props) {
     <section aria-label="Rust SSH 測試面板"
       style={{ padding: 16, display: "grid", gap: 12 }}>
       <h3>Rust SSH — Alpha</h3>
-      <p>僅供 Alpha 測試。密碼或私鑰僅用於當次認證，不儲存到 Rust 資料庫。遠端 API 需要 HTTPS。</p>
+      <p>僅供 Alpha 測試。臨時登入資料不會儲存；只有明確儲存到憑證庫時才會由 Rust 後端加密保存。遠端 API 需要 HTTPS。</p>
+      <div style={{ display: "grid", gap: 8 }}>
+        <h4>加密 SSH 憑證庫</h4>
+        <button disabled={busy} onClick={() => void refreshCredentials()}>重新整理我的憑證</button>
+        {vaultAvailable && <p>已儲存 {credentials.length} / 12 筆；只顯示目前登入帳號的憑證資料。</p>}
+        {credentials.length > 0 && (
+          <ul>
+            {credentials.map(item => (
+              <li key={item.id}>
+                <span>{item.label} — {item.username}@{item.host}:{item.port}（{item.auth_type === "key" ? "私鑰" : "密碼"}）</span>
+                <button disabled={busy} onClick={() => selectCredential(item)}>選取</button>
+                <button disabled={busy} onClick={() => void deleteCredential(item)}>刪除</button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {selectedCredential && (
+          <p>已選取：{selectedCredential.label} <button disabled={busy}
+            onClick={clearSecrets}>取消選取</button></p>
+        )}
+      </div>
       <label>
         SSH 主機
         <input value={host} disabled={busy}
-          onChange={(e) => { setHost(e.target.value); invalidateKey(); }}
+          onChange={(e) => { setCredentialId(""); clearInlineSecrets(); setHost(e.target.value); invalidateKey(); }}
           placeholder="server.example" />
       </label>
       <label>
         Port
         <input type="number" min={1} max={65535} value={port} disabled={busy}
-          onChange={(e) => { setPort(Number(e.target.value)); invalidateKey(); }} />
+          onChange={(e) => { setCredentialId(""); clearInlineSecrets(); setPort(Number(e.target.value)); invalidateKey(); }} />
       </label>
       <button disabled={busy || !host.trim()} onClick={() => void probe()}>
         檢查 SSH 主機指紋
@@ -655,17 +798,19 @@ export default function RustSSHPanel({ onConnect }: Props) {
               <label>
                 使用者名稱
                 <input autoComplete="username" value={username} disabled={busy}
-                  onChange={(e) => setUsername(e.target.value)} />
+                  onChange={(e) => { setCredentialId(""); clearInlineSecrets(); resetTransferView(); setUsername(e.target.value); }} />
               </label>
+              {credentialId ? (
+                <p>使用已選取的加密憑證，不會重新傳送 SSH 密碼或私鑰。</p>
+              ) : (
+              <>
               <label>
                 認證方式
                 <select value={authType} disabled={busy}
                   onChange={(e) => {
                     setAuthType(e.target.value as "password" | "key");
-                    setPassword("");
-                    setPrivateKey("");
-                    setPassphrase("");
-                    setKeyFileName("");
+                    clearInlineSecrets();
+                    resetTransferView();
                   }}>
                   <option value="password">SSH 密碼</option>
                   <option value="key">PEM 私鑰（僅此連線使用）</option>
@@ -680,8 +825,8 @@ export default function RustSSHPanel({ onConnect }: Props) {
               ) : (
                 <>
                   <label>
-                    選擇 PEM 私鑰檔案（不會保存到 Rust 資料庫）
-                    <input type="file" accept=".pem,.key,.rsa,.txt"
+                    選擇 PEM 私鑰檔案（預設不保存）
+                    <input key={keyPickerVersion} type="file" accept=".pem,.key,.rsa,.txt"
                       disabled={busy}
                       onChange={(e) => void loadPrivateKey(e.target.files?.[0])} />
                   </label>
@@ -693,8 +838,22 @@ export default function RustSSHPanel({ onConnect }: Props) {
                   </label>
                 </>
               )}
+              {vaultAvailable && (
+                <>
+                  <label>
+                    憑證名稱
+                    <input value={credentialLabel} maxLength={80} disabled={busy}
+                      onChange={(e) => setCredentialLabel(e.target.value)} />
+                  </label>
+                  <button disabled={busy || !username.trim() || !credentialLabel.trim()
+                    || !hasInlineAuth() || credentials.length >= 12}
+                    onClick={() => void saveCredential()}>加密儲存並選取登入憑證</button>
+                </>
+              )}
+              </>
+              )}
               <button disabled={busy || !username ||
-                (authType === "password" ? !password : !privateKey)}
+                !hasAuth()}
                 onClick={() => void connect()}>建立 Rust SSH 終端機</button>
               <div style={{ display: "grid", gap: 8 }}>
                 <h4>SFTP 目錄與檔案下載</h4>
@@ -706,8 +865,8 @@ export default function RustSSHPanel({ onConnect }: Props) {
                     onChange={(e) => { setRemotePath(e.target.value); setListing(null); }} />
                 </label>
                 <button disabled={busy || !username ||
-                  (authType === "password" ? !password : !privateKey)}
-                  onClick={() => void listSftp()}>讀取 SFTP 目錄</button>
+                  !hasAuth()}
+                  onClick={() => void listSftp()}>{credentialId ? "驗證憑證並讀取 SFTP 目錄" : "讀取 SFTP 目錄"}</button>
                 <button disabled={busy} onClick={clearSecrets}>清除登入憑證</button>
                 {listing && (
                   <div>
@@ -757,7 +916,7 @@ export default function RustSSHPanel({ onConnect }: Props) {
                     uploadFile.size === 0 || uploadFile.size > 1024 * 1024}
                     onClick={() => void uploadSelected()}>上傳新檔案（1 MiB 內）</button>
                   <h4>找回或清理未完成上傳</h4>
-                  <p>重新輸入 SSH 憑證後，可搜尋本帳號的上傳紀錄；不會儲存憑證。</p>
+                  <p>重新輸入或選取 SSH 憑證後，可搜尋本帳號的上傳紀錄。</p>
                   <button disabled={busy || !readyForTransfer()}
                     onClick={() => void listPendingUploads()}>
                     查看本 SSH 帳號的未完成上傳
@@ -778,7 +937,7 @@ export default function RustSSHPanel({ onConnect }: Props) {
                     </ul>
                   )}
                   <h4>SFTP 分段上傳（最多 32 MiB）</h4>
-                  <p>每塊 256 KiB。Rust 重啟後可從 SQLite 找回進度；仍需重新輸入 SSH 憑證。</p>
+                  <p>每塊 256 KiB。Rust 重啟後可從 SQLite 找回進度；仍需重新輸入或選取 SSH 憑證。</p>
                   {chunkUpload && (
                     <p>暫存上傳：{chunkUpload.path}，已確認 {chunkProgress}%</p>
                   )}
