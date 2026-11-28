@@ -62,12 +62,17 @@ impl Upload {
         }
     }
 
-    fn check_identity(&self, target: &SshTarget, username: &str) -> Result<()> {
-        if self.started.elapsed() >= UPLOAD_LIFETIME {
-            bail!("Upload session expired; remote staging file may require cleanup");
-        }
+    fn check_owner(&self, target: &SshTarget, username: &str) -> Result<()> {
         if self.host != target.canonical_host() || self.port != target.port || self.username != username {
             bail!("SSH upload target identity mismatch");
+        }
+        Ok(())
+    }
+
+    fn check_identity(&self, target: &SshTarget, username: &str) -> Result<()> {
+        self.check_owner(target, username)?;
+        if self.started.elapsed() >= UPLOAD_LIFETIME {
+            bail!("Upload session expired; use authenticated abort for staged-file cleanup");
         }
         Ok(())
     }
@@ -278,7 +283,8 @@ impl UploadRegistry {
         credential.validate()?;
         let session = self.get(id)?;
         let upload = session.lock().map_err(|_| anyhow!("Upload session poisoned"))?;
-        upload.check_identity(&target, &username)?;
+        // Even an expired session can be aborted to remove its remote stage.
+        upload.check_owner(&target, &username)?;
         let ssh = connect(&target, &username, &credential, store)?;
         let sftp = ssh.open_sftp()?;
         let stage = checked_remote_stage(&sftp, &upload)?;

@@ -10,7 +10,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use ssh2::{ErrorCode, OpenFlags, OpenType};
-use std::{io::{Read, Write}, path::{Path, PathBuf}};
+use std::{io::{Read, Seek, Write}, path::{Path, PathBuf}};
 
 const MAX_ENTRIES: usize = 200;
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
