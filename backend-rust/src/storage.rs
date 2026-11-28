@@ -44,6 +44,7 @@ impl ModelRoute {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UploadCheckpoint {
     pub id: String,
+    pub owner_id: String,
     pub host: String,
     pub port: u16,
     pub username: String,
@@ -95,6 +96,7 @@ impl Store {
              );
              CREATE TABLE IF NOT EXISTS sftp_upload_checkpoints (
                id TEXT PRIMARY KEY NOT NULL,
+               owner_id TEXT NOT NULL DEFAULT 'legacy-admin',
                host TEXT NOT NULL,
                port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
                username TEXT NOT NULL,
@@ -112,6 +114,19 @@ impl Store {
                outcome TEXT NOT NULL
              );",
         )?;
+        // In-place migration of Alpha databases created before multi-user
+        // RBAC. Old rows are quarantined under a reserved owner identity
+        // that is not provisionable as an ordinary RBAC user.
+        let owner_exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sftp_upload_checkpoints') WHERE name='owner_id')",
+            [], |row| row.get(0),
+        )?;
+        if !owner_exists {
+            db.execute_batch(
+                "ALTER TABLE sftp_upload_checkpoints
+                 ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'legacy-admin';"
+            )?;
+        }
         Ok(Self { db: Mutex::new(db) })
     }
 
@@ -119,11 +134,11 @@ impl Store {
         let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
         db.execute(
             "INSERT INTO sftp_upload_checkpoints(
-                id,host,port,username,relative_path,remote_stage_name,
+                id,owner_id,host,port,username,relative_path,remote_stage_name,
                 total_bytes,expected_sha256,offset,created_at_secs
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             params![
-                state.id, state.host, state.port, state.username,
+                state.id, state.owner_id, state.host, state.port, state.username,
                 state.relative_path, state.remote_stage_name,
                 state.total_bytes as i64, state.expected_sha256,
                 state.offset as i64, state.created_at_secs as i64,
@@ -159,22 +174,23 @@ impl Store {
     pub fn list_upload_checkpoints(&self) -> Result<Vec<UploadCheckpoint>> {
         let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
         let mut stmt = db.prepare(
-            "SELECT id,host,port,username,relative_path,remote_stage_name,
+            "SELECT id,owner_id,host,port,username,relative_path,remote_stage_name,
                     total_bytes,expected_sha256,offset,created_at_secs
              FROM sftp_upload_checkpoints ORDER BY created_at_secs,id",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(UploadCheckpoint {
                 id: row.get(0)?,
-                host: row.get(1)?,
-                port: row.get(2)?,
-                username: row.get(3)?,
-                relative_path: row.get(4)?,
-                remote_stage_name: row.get(5)?,
-                total_bytes: row.get(6)?,
-                expected_sha256: row.get(7)?,
-                offset: row.get(8)?,
-                created_at_secs: row.get(9)?,
+                owner_id: row.get(1)?,
+                host: row.get(2)?,
+                port: row.get(3)?,
+                username: row.get(4)?,
+                relative_path: row.get(5)?,
+                remote_stage_name: row.get(6)?,
+                total_bytes: row.get(7)?,
+                expected_sha256: row.get(8)?,
+                offset: row.get(9)?,
+                created_at_secs: row.get(10)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -291,6 +307,77 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn upgrades_existing_upload_rows_to_reserved_legacy_owner_without_losing_progress() {
+        let dir = std::env::temp_dir().join(format!("winkterm-owner-migration-{}.db", uuid::Uuid::new_v4()));
+        {
+            let db = Connection::open(&dir).unwrap();
+            db.execute_batch(
+                "CREATE TABLE sftp_upload_checkpoints (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    host TEXT NOT NULL,
+                    port INTEGER NOT NULL,
+                    username TEXT NOT NULL,
+                    relative_path TEXT NOT NULL,
+                    remote_stage_name TEXT NOT NULL,
+                    total_bytes INTEGER NOT NULL,
+                    expected_sha256 TEXT NOT NULL,
+                    offset INTEGER NOT NULL,
+                    created_at_secs INTEGER NOT NULL
+                );
+                INSERT INTO sftp_upload_checkpoints VALUES (
+                    '11111111-1111-4111-8111-111111111111',
+                    'example.org', 22, 'alice', 'docs/report.bin',
+                    '.winkterm-upload-11111111-1111-4111-8111-111111111111.part',
+                    1024, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                    512, 1700000000
+                );"
+            ).unwrap();
+        }
+        {
+            let store = Store::open(&dir).unwrap();
+            let rows = store.list_upload_checkpoints().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].owner_id, "legacy-admin");
+            assert_eq!(rows[0].offset, 512);
+            assert_eq!(rows[0].total_bytes, 1024);
+        }
+        // Reopening must not re-apply ALTER TABLE or modify old data.
+        {
+            let store = Store::open(&dir).unwrap();
+            assert_eq!(store.list_upload_checkpoints().unwrap()[0].owner_id, "legacy-admin");
+        }
+        let _ = std::fs::remove_file(dir);
+    }
+
+    #[test]
+    fn owner_checkpoint_survives_database_reopen() {
+        let dbfile = std::env::temp_dir().join(format!("winkterm-owner-{}.db", uuid::Uuid::new_v4()));
+        let checkpoint = UploadCheckpoint {
+            id: uuid::Uuid::new_v4().to_string(),
+            owner_id: "alice".into(),
+            host: "example.org".into(),
+            port: 22,
+            username: "remote".into(),
+            relative_path: "notes.txt".into(),
+            remote_stage_name: "stage.part".into(),
+            total_bytes: 100,
+            expected_sha256: "a".repeat(64),
+            offset: 0,
+            created_at_secs: 1700000000,
+        };
+        {
+            let store = Store::open(&dbfile).unwrap();
+            store.save_upload_checkpoint(&checkpoint).unwrap();
+        }
+        {
+            let store = Store::open(&dbfile).unwrap();
+            assert_eq!(store.list_upload_checkpoints().unwrap(), vec![checkpoint]);
+        }
+        let _ = std::fs::remove_file(dbfile);
+    }
 
     #[test]
     fn route_persistence_and_validation() {
