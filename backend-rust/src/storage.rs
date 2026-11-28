@@ -39,6 +39,22 @@ impl ModelRoute {
     }
 }
 
+/// Only non-secret transfer checkpoints are durable. SSH passwords,
+/// private keys and passphrases must never appear in this structure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadCheckpoint {
+    pub id: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub relative_path: String,
+    pub remote_stage_name: String,
+    pub total_bytes: u64,
+    pub expected_sha256: String,
+    pub offset: u64,
+    pub created_at_secs: u64,
+}
+
 pub struct Store {
     db: Mutex<Connection>,
 }
@@ -77,6 +93,18 @@ impl Store {
                confirmed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
                PRIMARY KEY(host, port)
              );
+             CREATE TABLE IF NOT EXISTS sftp_upload_checkpoints (
+               id TEXT PRIMARY KEY NOT NULL,
+               host TEXT NOT NULL,
+               port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
+               username TEXT NOT NULL,
+               relative_path TEXT NOT NULL,
+               remote_stage_name TEXT NOT NULL,
+               total_bytes INTEGER NOT NULL CHECK(total_bytes BETWEEN 1 AND 33554432),
+               expected_sha256 TEXT NOT NULL,
+               offset INTEGER NOT NULL CHECK(offset >= 0 AND offset <= total_bytes),
+               created_at_secs INTEGER NOT NULL CHECK(created_at_secs > 0)
+             );
              CREATE TABLE IF NOT EXISTS audit_log (
                id INTEGER PRIMARY KEY AUTOINCREMENT,
                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
@@ -85,6 +113,71 @@ impl Store {
              );",
         )?;
         Ok(Self { db: Mutex::new(db) })
+    }
+
+    pub fn save_upload_checkpoint(&self, state: &UploadCheckpoint) -> Result<()> {
+        let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        db.execute(
+            "INSERT INTO sftp_upload_checkpoints(
+                id,host,port,username,relative_path,remote_stage_name,
+                total_bytes,expected_sha256,offset,created_at_secs
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                state.id, state.host, state.port, state.username,
+                state.relative_path, state.remote_stage_name,
+                state.total_bytes as i64, state.expected_sha256,
+                state.offset as i64, state.created_at_secs as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Compare-and-set avoids acknowledging a remote chunk unless its
+    /// verified length can also be made durable in SQLite.
+    pub fn advance_upload_checkpoint(&self, id: &str, old: u64, new: u64) -> Result<()> {
+        if new <= old || new > 32 * 1024 * 1024 {
+            bail!("Invalid persisted upload offset advancement");
+        }
+        let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let updated = db.execute(
+            "UPDATE sftp_upload_checkpoints SET offset=?1
+             WHERE id=?2 AND offset=?3 AND total_bytes>=?1",
+            params![new as i64, id, old as i64],
+        )?;
+        if updated != 1 {
+            bail!("Upload checkpoint was changed or removed");
+        }
+        Ok(())
+    }
+
+    pub fn remove_upload_checkpoint(&self, id: &str) -> Result<()> {
+        let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        db.execute("DELETE FROM sftp_upload_checkpoints WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    pub fn list_upload_checkpoints(&self) -> Result<Vec<UploadCheckpoint>> {
+        let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let mut stmt = db.prepare(
+            "SELECT id,host,port,username,relative_path,remote_stage_name,
+                    total_bytes,expected_sha256,offset,created_at_secs
+             FROM sftp_upload_checkpoints ORDER BY created_at_secs,id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(UploadCheckpoint {
+                id: row.get(0)?,
+                host: row.get(1)?,
+                port: row.get(2)?,
+                username: row.get(3)?,
+                relative_path: row.get(4)?,
+                remote_stage_name: row.get(5)?,
+                total_bytes: row.get(6)?,
+                expected_sha256: row.get(7)?,
+                offset: row.get(8)?,
+                created_at_secs: row.get(9)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn list_routes(&self) -> Result<Vec<ModelRoute>> {
