@@ -293,8 +293,76 @@ async fn verified_openssh_shell_and_sftp_work() {
         remote.open(Path::new(&format!("/home/winktermtest/{durable_name}")))
             .unwrap().read_to_end(&mut verified).unwrap();
         assert_eq!(verified, durable_payload);
+
+        // Crash window: the remote stage contains a complete block, but
+        // SQLite still has offset=0. After restarting the registry, replay
+        // must compare the exact remote bytes, then persist the offset.
+        let crash_bytes = b"this whole chunk landed before SQLite acknowledged it";
+        let crash_sha = format!("{:x}", Sha256::digest(crash_bytes));
+        let crash_name = format!("crash-offset-{}.txt", uuid::Uuid::new_v4());
+        let crash = resumed.start(
+            chunk_target.clone(), "winktermtest".into(), password(),
+            crash_name.clone(), crash_bytes.len() as u64, crash_sha.clone(), &chunk_store,
+        ).unwrap();
+        let stage_path = format!("/home/winktermtest/.winkterm-upload-{}.part", crash.upload_id);
+        {
+            use std::io::Write;
+            let mut remote_writer = remote.open_mode(
+                Path::new(&stage_path), ssh2::OpenFlags::WRITE, 0o600, ssh2::OpenType::File,
+            ).unwrap();
+            remote_writer.write_all(crash_bytes).unwrap();
+            remote_writer.flush().unwrap();
+        }
+        assert_eq!(db_after.list_upload_checkpoints().unwrap()[0].offset, 0);
         drop(resumed);
         drop(db_after);
+
+        let db_restarted = std::sync::Arc::new(Store::open(&dbfile).unwrap());
+        let registry_after_crash = UploadRegistry::persistent(db_restarted.clone()).unwrap();
+        assert_eq!(registry_after_crash.status(
+            &crash.upload_id, &chunk_target, "winktermtest",
+        ).unwrap().offset, 0);
+        let retried = registry_after_crash.write(
+            &crash.upload_id, chunk_target.clone(), "winktermtest".into(), password(),
+            0, &STANDARD.encode(crash_bytes), &crash_sha, &chunk_store,
+        ).unwrap();
+        assert_eq!(retried.offset, crash_bytes.len() as u64);
+        assert_eq!(db_restarted.list_upload_checkpoints().unwrap()[0].offset,
+            crash_bytes.len() as u64);
+        registry_after_crash.finish(
+            &crash.upload_id, chunk_target.clone(), "winktermtest".into(),
+            password(), &chunk_store,
+        ).unwrap();
+        assert!(db_restarted.list_upload_checkpoints().unwrap().is_empty());
+
+        // A *partial* remote write is not equivalent to an acknowledged
+        // chunk. The next retry must fail closed and explicit abort must
+        // remove its stage (not the final destination).
+        let partial_name = format!("partial-offset-{}.txt", uuid::Uuid::new_v4());
+        let partial = registry_after_crash.start(
+            chunk_target.clone(), "winktermtest".into(), password(),
+            partial_name.clone(), crash_bytes.len() as u64, crash_sha.clone(), &chunk_store,
+        ).unwrap();
+        let partial_stage = format!("/home/winktermtest/.winkterm-upload-{}.part", partial.upload_id);
+        {
+            use std::io::Write;
+            let mut remote_writer = remote.open_mode(
+                Path::new(&partial_stage), ssh2::OpenFlags::WRITE, 0o600, ssh2::OpenType::File,
+            ).unwrap();
+            remote_writer.write_all(&crash_bytes[..5]).unwrap();
+            remote_writer.flush().unwrap();
+        }
+        assert!(registry_after_crash.write(
+            &partial.upload_id, chunk_target.clone(), "winktermtest".into(),
+            password(), 0, &STANDARD.encode(crash_bytes), &crash_sha, &chunk_store
+        ).is_err(), "Partially-written data must never be silently adopted");
+        assert!(registry_after_crash.abort(
+            &partial.upload_id, chunk_target.clone(), "winktermtest".into(),
+            password(), &chunk_store
+        ).unwrap());
+        assert!(db_restarted.list_upload_checkpoints().unwrap().is_empty());
+        drop(registry_after_crash);
+        drop(db_restarted);
         let _ = std::fs::remove_file(&dbfile);
         let _ = std::fs::remove_file(dbfile.with_extension("sqlite3-wal"));
         let _ = std::fs::remove_file(dbfile.with_extension("sqlite3-shm"));
