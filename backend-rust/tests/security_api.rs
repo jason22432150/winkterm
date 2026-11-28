@@ -10,6 +10,7 @@ use winkterm_rust::{
     ssh_terminal::RemoteSessions,
     sftp_chunk::{UploadRegistry, UploadActor},
     tickets::Tickets,
+    vault::VaultKey,
 };
 
 fn test_app() -> axum::Router {
@@ -877,4 +878,103 @@ async fn rotating_a_token_terminates_previous_connection_reservation() {
     let json: serde_json::Value = serde_json::from_slice(&result).unwrap();
     assert_eq!(json["ssh_sessions_closed"], 1);
     assert_eq!(json["cleanup_complete"], true);
+}
+
+
+fn encrypted_vault_api() -> axum::Router {
+    let store = Arc::new(Store::in_memory().unwrap());
+    store.enable_vault(VaultKey::from_bytes([0x73; 32])).unwrap();
+    router(AppState {
+        config: Arc::new(rbac_test_config()),
+        sessions: Arc::new(Sessions::default()),
+        ssh_sessions: Arc::new(RemoteSessions::default()),
+        upload_sessions: Arc::new(UploadRegistry::default()),
+        tickets: Arc::new(Tickets::default()),
+        store,
+    })
+}
+
+#[tokio::test]
+async fn ssh_vault_encrypts_owner_credentials_and_never_lists_secrets() {
+    let api = encrypted_vault_api();
+    let secret = "test-ssh-passphrase-do-not-display";
+    let request = serde_json::json!({
+        "label":"Private server", "host":"example.org", "port":22,
+        "username":"remote", "auth_type":"password", "password":secret,
+    }).to_string();
+    let saved = api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/credentials")
+        .header("content-type","application/json")
+        .header("x-access-key","B".repeat(40))
+        .body(Body::from(request)).unwrap()).await.unwrap();
+    assert_eq!(saved.status(), StatusCode::CREATED);
+    assert_eq!(saved.headers()["cache-control"], "no-store");
+    let saved_bytes = axum::body::to_bytes(saved.into_body(), 16384).await.unwrap();
+    assert!(!String::from_utf8_lossy(&saved_bytes).contains(secret));
+    let saved_json: serde_json::Value = serde_json::from_slice(&saved_bytes).unwrap();
+    let id = saved_json["credential"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(saved_json["credential"]["owner_id"], "alice");
+
+    let alice_list = api.clone().oneshot(Request::builder()
+        .uri("/api/ssh/credentials").header("x-access-key","B".repeat(40))
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(alice_list.status(), StatusCode::OK);
+    let alice_bytes = axum::body::to_bytes(alice_list.into_body(), 16384).await.unwrap();
+    assert!(!String::from_utf8_lossy(&alice_bytes).contains(secret));
+    assert!(String::from_utf8_lossy(&alice_bytes).contains(&id));
+
+    let bob_list = api.clone().oneshot(Request::builder()
+        .uri("/api/ssh/credentials").header("x-access-key","C".repeat(40))
+        .body(Body::empty()).unwrap()).await.unwrap();
+    let bob_bytes = axum::body::to_bytes(bob_list.into_body(), 16384).await.unwrap();
+    assert!(!String::from_utf8_lossy(&bob_bytes).contains(&id));
+    let viewer_list = api.clone().oneshot(Request::builder()
+        .uri("/api/ssh/credentials").header("x-access-key","D".repeat(40))
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(viewer_list.status(), StatusCode::FORBIDDEN);
+    let bob_delete = api.clone().oneshot(Request::builder()
+        .method("DELETE").uri(format!("/api/ssh/credentials/{id}"))
+        .header("x-access-key","C".repeat(40))
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(bob_delete.status(), StatusCode::NOT_FOUND);
+    let deleted = api.clone().oneshot(Request::builder()
+        .method("DELETE").uri(format!("/api/ssh/credentials/{id}"))
+        .header("x-access-key","B".repeat(40))
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(deleted.status(), StatusCode::OK);
+    let deleted_again = api.oneshot(Request::builder()
+        .method("DELETE").uri(format!("/api/ssh/credentials/{id}"))
+        .header("x-access-key","B".repeat(40))
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(deleted_again.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn vault_fails_closed_when_disabled_and_rejects_owner_injection() {
+    let api = rbac_test_app(Arc::new(RemoteSessions::default()));
+    let disabled = api.clone().oneshot(Request::builder()
+        .uri("/api/ssh/credentials").header("x-access-key","B".repeat(40))
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(disabled.status(), StatusCode::FORBIDDEN);
+    let alice = encrypted_vault_api();
+    let injected = alice.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/credentials")
+        .header("content-type","application/json")
+        .header("x-access-key","B".repeat(40))
+        .body(Body::from(serde_json::json!({
+            "label":"Wrong owner", "host":"example.org", "port":22,
+            "username":"remote", "auth_type":"password", "password":"foo",
+            "owner_id":"bob"
+        }).to_string())).unwrap()).await.unwrap();
+    assert_eq!(injected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let conflicting = alice.oneshot(Request::builder()
+        .method("POST").uri("/api/ssh/credentials")
+        .header("content-type","application/json")
+        .header("x-access-key","B".repeat(40))
+        .body(Body::from(serde_json::json!({
+            "label":"Bad auth", "host":"example.org", "port":22,
+            "username":"remote", "auth_type":"password", "password":"foo",
+            "private_key":"private-data"
+        }).to_string())).unwrap()).await.unwrap();
+    assert_eq!(conflicting.status(), StatusCode::BAD_REQUEST);
 }
