@@ -231,11 +231,17 @@ export default function SplitLayout({ aiPanel }: LayoutProps) {
 
   // Tab close: notify backend to close session first, then remove local tab (backend close also broadcasts; idempotent on frontend)
   const handleTabClose = useCallback((paneId: string, tabId: string) => {
+    // Find the SSH connection capability before clearing the local tab.
+    // Never put it in the URL; only the specific closing request carries it.
+    const tab = panes.find((pane) => pane.id === paneId)?.tabs.find((t) => t.id === tabId);
+    const sshConnectionId = tab?.type === "ssh" ? tab.sshConnectionId : undefined;
     closeTab(paneId, tabId);
     import("@/lib/axios").then(({ default: axios }) => {
-      axios.delete(`/api/sessions/${encodeURIComponent(tabId)}`).catch(() => {});
+      axios.delete(\`/api/sessions/\${encodeURIComponent(tabId)}\`, {
+        headers: sshConnectionId ? { "x-ssh-connection-id": sshConnectionId } : {},
+      }).catch(() => {});
     });
-  }, [closeTab]);
+  }, [closeTab, panes]);
 
   // Handle SSH connection — add to first pane
   const handleSSHConnect = (conn: { id: string; sessionId?: string; title: string; host: string; color?: string }) => {

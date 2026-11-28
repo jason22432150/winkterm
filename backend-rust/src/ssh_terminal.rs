@@ -256,7 +256,7 @@ fn run_actor(
 }
 
 enum Slot {
-    Connecting,
+    Connecting { connection_id: String },
     Ready(Arc<RemoteTerminal>),
 }
 
@@ -277,27 +277,31 @@ impl RemoteSessions {
         if slots.len() >= MAX_SSH_SESSIONS {
             bail!("Too many SSH sessions");
         }
-        slots.insert(id.to_owned(), Slot::Connecting);
+        slots.insert(id.to_owned(), Slot::Connecting { connection_id: connection_id.to_owned() });
         Ok(())
     }
 
     pub fn finish(&self, id: &str, terminal: Arc<RemoteTerminal>) -> Result<()> {
         let mut slots = self.slots.lock().map_err(|_| anyhow!("SSH registry poisoned"))?;
-        match slots.get_mut(id) {
-            Some(slot @ Slot::Connecting) => {
-                *slot = Slot::Ready(terminal);
-                Ok(())
-            }
-            _ => {
-                terminal.stop();
-                bail!("SSH session creation was cancelled")
-            }
+        // A previous slow SSH connect must not occupy a newer reservation
+        // that happens to reuse the same externally supplied session ID.
+        let matches_reservation = matches!(slots.get(id),
+            Some(Slot::Connecting { connection_id }) if connection_id == &terminal.connection_id
+        );
+        if matches_reservation {
+            slots.insert(id.to_owned(), Slot::Ready(terminal));
+            Ok(())
+        } else {
+            terminal.stop();
+            bail!("SSH session reservation was replaced or cancelled")
         }
     }
 
-    pub fn cancel(&self, id: &str) {
+    pub fn cancel(&self, id: &str, connection_id: &str) {
         if let Ok(mut slots) = self.slots.lock() {
-            if matches!(slots.get(id), Some(Slot::Connecting)) {
+            if matches!(slots.get(id),
+                Some(Slot::Connecting { connection_id: pending }) if pending == connection_id
+            ) {
                 slots.remove(id);
             }
         }
@@ -321,9 +325,26 @@ impl RemoteSessions {
         self.slots.lock().map(|slots| {
             slots.iter().filter_map(|(id, slot)| match slot {
                 Slot::Ready(terminal) => Some((id.clone(), terminal.connection_id.clone())),
-                Slot::Connecting => None,
+                Slot::Connecting { .. } => None,
             }).collect()
         }).unwrap_or_default()
+    }
+
+    /// Remote PTY teardown requires the original connection capability,
+    /// not just the public session ID and the shared HTTP access key.
+    pub fn close_with_connection_id(&self, id: &str, connection_id: &str) -> bool {
+        let slot = self.slots.lock().ok().and_then(|mut slots| {
+            let belongs = match slots.get(id) {
+                Some(Slot::Connecting { connection_id: pending }) => pending == connection_id,
+                Some(Slot::Ready(terminal)) => terminal.connection_id == connection_id,
+                None => false,
+            };
+            if belongs { slots.remove(id) } else { None }
+        });
+        if let Some(Slot::Ready(terminal)) = &slot {
+            terminal.stop();
+        }
+        slot.is_some()
     }
 
     pub fn close(&self, id: &str) -> bool {
@@ -361,6 +382,29 @@ mod tests {
         assert!(sessions.has_id("ssh-1"));
         assert!(sessions.close("ssh-1"));
         assert!(!sessions.close("ssh-1"));
+    }
+
+    #[test]
+    fn stale_connect_attempt_cannot_cancel_new_reservation() {
+        let sessions = RemoteSessions::default();
+        sessions.reserve("ssh-1", "old-conn").unwrap();
+        sessions.cancel("ssh-1", "old-conn");
+        sessions.reserve("ssh-1", "new-conn").unwrap();
+        sessions.cancel("ssh-1", "old-conn");
+        assert!(sessions.has_id("ssh-1"));
+        assert!(!sessions.close_with_connection_id("ssh-1", "old-conn"));
+        assert!(sessions.has_id("ssh-1"));
+        assert!(sessions.close_with_connection_id("ssh-1", "new-conn"));
+    }
+
+    #[test]
+    fn shared_access_key_alone_cannot_close_other_ssh_reservations() {
+        let sessions = RemoteSessions::default();
+        sessions.reserve("ssh-test", "private-connection-id").unwrap();
+        assert!(!sessions.close_with_connection_id("ssh-test", ""));
+        assert!(!sessions.close_with_connection_id("ssh-test", "incorrect"));
+        assert!(sessions.has_id("ssh-test"));
+        assert!(sessions.close_with_connection_id("ssh-test", "private-connection-id"));
     }
 
     #[test]

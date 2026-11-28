@@ -142,6 +142,14 @@ async fn issue_ws_ticket(
     if !authorized(&headers, None, &state.config) {
         return unauthorized();
     }
+    // Do not mint reusable-looking tickets for guessed or stale SSH
+    // connection IDs; only a live matching connection may attach.
+    if body.terminal_type == "ssh" {
+        let cid = body.connection_id.as_deref().unwrap_or("");
+        if state.ssh_sessions.get(&body.session_id, cid).is_none() {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+    }
     match state.tickets.issue(&body.session_id, &body.terminal_type, body.connection_id.as_deref()) {
         Ok(ticket) => Json(json!({"ticket":ticket,"expires_in_seconds":30})).into_response(),
         Err(_) => (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid WebSocket ticket scope"}))).into_response(),
@@ -241,7 +249,7 @@ async fn start_ssh_session(
             }))).into_response(),
         },
         Ok(Err(_)) | Err(_) => {
-            registry.cancel(&session_id);
+            registry.cancel(&session_id, &connection_id);
             // Never put authentication details or server strings in HTTP errors.
             (StatusCode::BAD_GATEWAY, Json(json!({
                 "detail":"SSH host validation, authentication or shell startup failed"
@@ -652,8 +660,10 @@ async fn list_sessions(State(state): State<AppState>, headers: HeaderMap) -> Res
             let mut sessions = ids.into_iter().map(|id| {
                 json!({"session_id":id,"id":id,"type":"local","user_visible":true})
             }).collect::<Vec<_>>();
-            sessions.extend(state.ssh_sessions.list().into_iter().map(|(id, connection_id)| {
-                json!({"session_id":id,"id":id,"type":"ssh","connection_id":connection_id,"user_visible":true})
+            // The connection ID is an attachment capability and must not be
+            // published in a globally accessible session listing.
+            sessions.extend(state.ssh_sessions.list().into_iter().map(|(id, _)| {
+                json!({"session_id":id,"id":id,"type":"ssh","user_visible":true})
             }));
             Json(json!({"sessions":sessions})).into_response()
         }
@@ -669,7 +679,18 @@ async fn close_session(
     if !authorized(&headers, None, &state.config) {
         return unauthorized();
     }
-    let remote_closed = state.ssh_sessions.close(&id);
+    // An SSH session may be listed by ID, but only the client holding its
+    // connection ID may terminate it. Local PTY closing remains unchanged.
+    let remote_closed = if state.ssh_sessions.has_id(&id) {
+        let connection_id = headers.get("x-ssh-connection-id")
+            .and_then(|value| value.to_str().ok()).unwrap_or("");
+        if !state.ssh_sessions.close_with_connection_id(&id, connection_id) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        true
+    } else {
+        false
+    };
     match state.sessions.close(&id) {
         Ok(local_closed) if local_closed || remote_closed =>
             Json(json!({"ok":true,"session_id":id})).into_response(),

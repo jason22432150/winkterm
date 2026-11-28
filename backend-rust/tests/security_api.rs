@@ -379,3 +379,24 @@ async fn resumable_sftp_list_does_not_accept_untrusted_queries() {
         )).unwrap();
     assert_eq!(test_app().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
 }
+
+
+#[tokio::test]
+async fn unknown_ssh_connection_cannot_issue_a_websocket_ticket() {
+    let req = Request::builder()
+        .method("POST").uri("/api/auth/ws-ticket")
+        .header("x-access-key", "test-secret-over-16-bytes")
+        .header("content-type","application/json")
+        .body(Body::from(r#"{"session_id":"ssh-unknown","terminal_type":"ssh","connection_id":"conn-guessed"}"#))
+        .unwrap();
+    assert_eq!(test_app().oneshot(req).await.unwrap().status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn ssh_session_without_owning_connection_cannot_be_closed() {
+    let req = Request::builder()
+        .method("DELETE").uri("/api/sessions/ssh-unknown")
+        .header("x-access-key", "test-secret-over-16-bytes")
+        .body(Body::empty()).unwrap();
+    assert_eq!(test_app().oneshot(req).await.unwrap().status(), StatusCode::NOT_FOUND);
+}
