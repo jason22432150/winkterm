@@ -1,6 +1,6 @@
 use crate::{
     auth::{origin_allowed, live_principal, principal_for_key_live,
-        principal_for_digest_live, token_digest_from_header, Principal},
+        principal_for_digest_live, token_digest_from_header, ApiLease, Principal},
     config::Role,
     config::Config,
     storage::{ModelRoute, Store},
@@ -68,6 +68,22 @@ fn require_role(headers: &HeaderMap, state: &AppState, required: Role) -> Result
         Some(identity) if identity.role.permits(required) => Ok(identity),
         Some(_) => Err(forbidden("Insufficient role for this API")),
     }
+}
+
+/// Authenticate the initial request and capture its exact non-secret
+/// credential digest. A user rotated to a different key cannot borrow
+/// the newer token to complete an operation that used the old one.
+fn require_transfer_lease(
+    headers: &HeaderMap, state: &AppState,
+) -> Result<(Principal, ApiLease), Response> {
+    let principal = require_role(headers, state, Role::Operator)?;
+    let digest = token_digest_from_header(headers).ok_or_else(unauthorized)?;
+    let lease = ApiLease::new(
+        state.config.clone(), state.store.clone(),
+        &principal, digest, Role::Operator,
+    );
+    lease.check().map_err(|_| unauthorized())?;
+    Ok((principal, lease))
 }
 
 pub fn router(state: AppState) -> Router {
@@ -412,9 +428,10 @@ async fn list_sftp_directory(
     headers: HeaderMap,
     Json(request): Json<SftpListRequest>,
 ) -> Response {
-    if let Err(response) = require_role(&headers, &state, Role::Operator) {
-        return response;
-    }
+    let (_, lease) = match require_transfer_lease(&headers, &state) {
+        Ok(authorized) => authorized,
+        Err(response) => return response,
+    };
     let password = request.password.map(Zeroizing::new);
     let private_key = request.private_key.map(Zeroizing::new);
     let passphrase = request.passphrase.map(Zeroizing::new);
@@ -437,9 +454,15 @@ async fn list_sftp_directory(
         return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SFTP credentials"}))).into_response();
     }
     let store = state.store.clone();
-    match tokio::task::spawn_blocking(move || {
-        sftp::list_directory(target, request.username, credential, path, &store)
-    }).await {
+    let work_lease = lease.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        sftp::list_directory_checked(
+            target, request.username, credential, path, &store,
+            &|| work_lease.check(),
+        )
+    }).await;
+    if lease.check().is_err() { return unauthorized(); }
+    match result {
         Ok(Ok(listing)) => Json(json!({"directory":listing})).into_response(),
         Ok(Err(_)) => (StatusCode::BAD_GATEWAY, Json(json!({
             "detail":"SFTP request failed; check host trust, credentials and directory access"
@@ -486,9 +509,10 @@ async fn download_sftp_range(
     headers: HeaderMap,
     Json(request): Json<SftpFileRequest>,
 ) -> Response {
-    if let Err(response) = require_role(&headers, &state, Role::Operator) {
-        return response;
-    }
+    let (_, lease) = match require_transfer_lease(&headers, &state) {
+        Ok(authorized) => authorized,
+        Err(response) => return response,
+    };
     let target = SshTarget { host: request.host, port: request.port };
     if target.validate().is_err() || sftp::validate_relative_path(&request.path).is_err()
         || request.path == "." || request.username.trim().is_empty()
@@ -515,10 +539,14 @@ async fn download_sftp_range(
         return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SFTP credentials"}))).into_response();
     }
     let store = state.store.clone();
-    match tokio::task::spawn_blocking(move || sftp::download_range(
+    let work_lease = lease.clone();
+    let result = tokio::task::spawn_blocking(move || sftp::download_range_checked(
         target, request.username, credential, request.path,
-        offset, request.expected_total, request.expected_modified, &store
-    )).await {
+        offset, request.expected_total, request.expected_modified, &store,
+        &|| work_lease.check(),
+    )).await;
+    if lease.check().is_err() { return unauthorized(); }
+    match result {
         Ok(Ok(range)) => Json(json!({"range":range})).into_response(),
         Ok(Err(_)) => (StatusCode::CONFLICT, Json(json!({
             "detail":"SFTP range failed, file changed or exceeded 32 MiB"
@@ -549,9 +577,10 @@ async fn transfer_sftp_file(
     request: SftpFileRequest,
     action: FileAction,
 ) -> Response {
-    if let Err(response) = require_role(&headers, &state, Role::Operator) {
-        return response;
-    }
+    let (_, lease) = match require_transfer_lease(&headers, &state) {
+        Ok(authorized) => authorized,
+        Err(response) => return response,
+    };
     let target = SshTarget { host: request.host, port: request.port };
     if target.validate().is_err() || sftp::validate_relative_path(&request.path).is_err()
         || request.path == "." || request.username.trim().is_empty()
@@ -593,14 +622,18 @@ async fn transfer_sftp_file(
         return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SFTP credentials"}))).into_response();
     }
     let store = state.store.clone();
+    let work_lease = lease.clone();
     let result = tokio::task::spawn_blocking(move || match upload {
-        Some((data, hash)) => sftp::upload_file(
-            target, request.username, credential, request.path, data, hash, &store
+        Some((data, hash)) => sftp::upload_file_checked(
+            target, request.username, credential, request.path, data, hash, &store,
+            &|| work_lease.check(),
         ).map(|file| json!({"file":file})),
-        None => sftp::download_file(
-            target, request.username, credential, request.path, &store
+        None => sftp::download_file_checked(
+            target, request.username, credential, request.path, &store,
+            &|| work_lease.check(),
         ).map(|file| json!({"file":file})),
     }).await;
+    if lease.check().is_err() { return unauthorized(); }
     match result {
         Ok(Ok(value)) => Json(value).into_response(),
         Ok(Err(_)) => (StatusCode::BAD_GATEWAY, Json(json!({
@@ -672,8 +705,8 @@ async fn abort_chunk_upload(State(state): State<AppState>, headers: HeaderMap, J
 async fn chunk_upload(
     state: AppState, headers: HeaderMap, body: ChunkUploadRequest, action: ChunkAction,
 ) -> Response {
-    let caller = match require_role(&headers, &state, Role::Operator) {
-        Ok(identity) => identity,
+    let (caller, lease) = match require_transfer_lease(&headers, &state) {
+        Ok(authorized) => authorized,
         Err(response) => return response,
     };
     let target = SshTarget { host: body.host, port: body.port };
@@ -729,25 +762,28 @@ async fn chunk_upload(
 
     let registry = state.upload_sessions.clone();
     let store = state.store.clone();
+    let work_lease = lease.clone();
     let result = tokio::task::spawn_blocking(move || {
+        let check = || work_lease.check();
+        check()?;
         // Authenticated caller is captured from the access-key authorization
         // check, never read from an untrusted JSON owner_id field.
         let actor = UploadActor { id: &caller.id, is_admin: caller.role == Role::Admin };
         let value = match action {
-            ChunkAction::Start => registry.start_owned(
+            ChunkAction::Start => registry.start_owned_checked(
                 target, username, credential.ok_or_else(|| anyhow::anyhow!("SSH credential required"))?,
                 path.ok_or_else(|| anyhow::anyhow!("Upload path required"))?,
                 total_bytes.ok_or_else(|| anyhow::anyhow!("Upload total size required"))?,
                 sha256.ok_or_else(|| anyhow::anyhow!("Upload SHA256 required"))?,
-                &store, &caller.id,
+                &store, &caller.id, &check,
             ).map(|upload| json!({"upload":upload})),
-            ChunkAction::Write => registry.write_as(
+            ChunkAction::Write => registry.write_as_checked(
                 upload_id.as_deref().ok_or_else(|| anyhow::anyhow!("Upload ID required"))?,
                 target, username, credential.ok_or_else(|| anyhow::anyhow!("SSH credential required"))?,
                 offset.ok_or_else(|| anyhow::anyhow!("Upload offset required"))?,
                 data_base64.as_deref().ok_or_else(|| anyhow::anyhow!("Chunk data required"))?,
                 sha256.as_deref().ok_or_else(|| anyhow::anyhow!("Chunk digest required"))?,
-                &store, actor,
+                &store, actor, &check,
             ).map(|upload| json!({"upload":upload})),
             ChunkAction::Status => {
                 // A shared WinkTerm access key and guessed UUID are not
@@ -756,6 +792,7 @@ async fn chunk_upload(
                 let credential = credential.ok_or_else(|| anyhow::anyhow!("SSH credential required"))?;
                 let ssh = ssh::VerifiedSshSession::connect(target.clone(), &store)?;
                 ssh.authenticate(&username, &credential)?;
+                check()?;
                 drop(credential);
                 registry.status_as(
                     upload_id.as_deref().ok_or_else(|| anyhow::anyhow!("Upload ID required"))?,
@@ -766,23 +803,26 @@ async fn chunk_upload(
                 let credential = credential.ok_or_else(|| anyhow::anyhow!("SSH credential required"))?;
                 let ssh = ssh::VerifiedSshSession::connect(target.clone(), &store)?;
                 ssh.authenticate(&username, &credential)?;
+                check()?;
                 drop(credential);
                 registry.list_for_actor(&target, &username, actor)
                     .map(|uploads| json!({"uploads":uploads}))
             },
-            ChunkAction::Finish => registry.finish_as(
+            ChunkAction::Finish => registry.finish_as_checked(
                 upload_id.as_deref().ok_or_else(|| anyhow::anyhow!("Upload ID required"))?,
                 target, username, credential.ok_or_else(|| anyhow::anyhow!("SSH credential required"))?,
-                &store, actor,
+                &store, actor, &check,
             ).map(|upload| json!({"upload":upload, "completed":true})),
-            ChunkAction::Abort => registry.abort_as(
+            ChunkAction::Abort => registry.abort_as_checked(
                 upload_id.as_deref().ok_or_else(|| anyhow::anyhow!("Upload ID required"))?,
                 target, username, credential.ok_or_else(|| anyhow::anyhow!("SSH credential required"))?,
-                &store, actor,
+                &store, actor, &check,
             ).map(|aborted| json!({"aborted":aborted})),
         };
+        check()?;
         value
     }).await;
+    if lease.check().is_err() { return unauthorized(); }
     match result {
         Ok(Ok(data)) => Json(data).into_response(),
         Ok(Err(_)) => (StatusCode::CONFLICT, Json(json!({
