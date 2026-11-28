@@ -118,7 +118,7 @@ impl VaultKey {
         }
         // Read through the SAME opened descriptor that was validated.
         // Never check permissions and then independently re-open by path.
-        let mut file = std::fs::File::open(path)
+        let file = std::fs::File::open(path)
             .context("Cannot open SSH vault key file")?;
         let actual = file.metadata().context("Cannot inspect SSH vault key file")?;
         if !actual.is_file() || actual.len() != 32 {
