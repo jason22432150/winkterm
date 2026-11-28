@@ -38,7 +38,8 @@ Rust axum gateway (auth, Origin validation, ACL, audit)
 - [x] Preliminary Rust test suite; GitHub Actions CI build/test workflow.
 - [ ] CI green / compile verification. No local toolchain available when authored.
 - [ ] Integration test with existing React terminal in Chrome.
-- [ ] Explicitly provision short-lived WS tickets; remove long-lived query keys.
+- [x] Short-lived single-use tickets on the Rust WebSocket transport.
+- [ ] Remove long-lived query keys from legacy Python WebSocket transport.
 - [ ] Stronger session ownership and reconnect semantics.
 
 ### M1 Security gate
@@ -83,7 +84,7 @@ Rust axum gateway (auth, Origin validation, ACL, audit)
 
 ## Known limitations in initial Rust code
 
-- Static Web access key is still query-string compatible for the existing WS client.
+- Legacy Python WebSocket still accepts permanent query keys; Rust rejects them.
 - PTY output uses lossy UTF-8 conversion per chunk and may corrupt split Unicode.
 - Reconnect replay may duplicate or reorder output near an active reconnect.
 - Session ACL is global to the access key; no user-level identities yet.

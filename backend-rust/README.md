@@ -9,6 +9,7 @@ Use the isolated `rewrite/rust-backend-modernization` branch to validate migrati
 - Axum HTTP + local PTY WebSocket using the existing raw xterm.js protocol.
 - Local session reattachment with a bounded 256 KiB replay and a maximum of 16 sessions.
 - Access-key-required auth on local and remote requests; explicit Origin validation for WebSockets.
+- Short-lived, one-use WebSocket tickets returned only after HTTP header authentication.
 - First-visitor-wins key setup is disabled. Key is supplied from host environment.
 - SQLite WAL storage, AI provider routing *configuration* and simple audit records.
 - Read-only / Ask / Deny approval policy schema, with **automatic tool execution disabled**.
@@ -18,7 +19,7 @@ Use the isolated `rewrite/rust-backend-modernization` branch to validate migrati
 
 SSH host-key pinning and SSH session transport; SFTP; VNC; AI inference; Codex
 OAuth; Agent tools; chat history migration; SSE session events; encrypted secret
-vault; short-lived WebSocket tickets; web UI parity; desktop/android packaging.
+vault; web UI parity; desktop/android packaging.
 These features still require the legacy Python service. Never direct production
 traffic to this experimental service.
 
@@ -49,8 +50,9 @@ Environment:
 - `WINKTERM_DB_PATH`: default `winkterm-rust.sqlite3`.
 
 Do not put the key in Git, command-line arguments or a URL you share. The
-legacy browser WebSocket temporarily uses `?key=`, which may appear in proxy
-access logs; replace this with ephemeral tickets before public deployment.
+the Rust backend now uses one-time tickets, while the original Python backend
+still accepts a legacy `?key=` parameter; do not expose the old backend without
+TLS, origin restrictions and a trusted reverse proxy.
 
 ## API (partial)
 
@@ -61,7 +63,8 @@ access logs; replace this with ephemeral tickets before public deployment.
 - `GET /api/sessions` / `DELETE /api/sessions/:id` (X-Access-Key)
 - `GET /api/ai/routes` (X-Access-Key)
 - `PUT /api/ai/routes/:mode` (X-Access-Key)
-- `GET /ws/terminal/:id?key=...` (WebSocket upgrade; legacy transport)
+- `POST /api/auth/ws-ticket` (X-Access-Key header; ticket expires in 30 seconds)
+- `GET /ws/terminal/:id?ticket=...` (single-use WebSocket upgrade)
 
 Model route body example:
 ```json
