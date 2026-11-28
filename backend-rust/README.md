@@ -665,8 +665,8 @@ separation and real OpenSSH authentication with a saved credential.
 
 ### Limitations
 
-- Saved credential IDs are not yet supported across every SFTP endpoint;
-  this stage connects them to SSH terminal sessions first.
+- Saved credential IDs are supported across all Rust SFTP endpoints.
+  The current React client does not yet have a credential manager UI.
 - Native macOS Keychain / Linux Secret Service, hardware-bound master
   keys, key rotation, secure export/recovery and React credential
   manager UI remain future development.
@@ -674,3 +674,62 @@ separation and real OpenSSH authentication with a saved credential.
   erasure from backups, WAL pages, snapshots or SSD copies.
 - Saving a secret does not prove that the remote credentials are valid
   or bypass host-key trust checks.
+
+
+## M1.12 — Saved SSH credentials across all SFTP endpoints
+
+Each Rust SFTP API accepts an optional `credential_id` instead of
+inline `password`, `private_key`, `passphrase` and `auth_type`.
+This works with `POST /api/ssh/sftp/list`, `download`, `download/range`,
+`upload` and the six `/chunk/*` operations (start, write, status, list,
+finish and abort). The existing transient-password/private-key request
+formats still work unchanged.
+
+Provide the **same host, port and SSH username** originally associated
+with the saved credential. For example, after saving an SSH credential
+for `example.org:22` and SSH user `operator`:
+
+```json
+{
+  "host": "example.org",
+  "port": 22,
+  "username": "operator",
+  "credential_id": "<your-credential-uuid>",
+  "path": "."
+}
+```
+
+Send this JSON to `POST /api/ssh/sftp/list` using the active WinkTerm
+`X-Access-Key` over HTTPS. For SFTP uploads, downloads and chunk
+operations, retain the normal operation-specific fields (path,
+checksums, data, upload ID, offsets) while replacing only the
+transient SSH authentication fields with `credential_id`.
+
+**Ownership and validation:** a saved credential can be used only
+by the currently authenticated WinkTerm account, including for
+administrators. A valid but foreign UUID, an unknown UUID or a
+mismatching SSH host/port/username returns HTTP 404, without
+disclosing whether another account owns it. If the encrypted vault
+is disabled, saved-credential requests are rejected. A request mixing
+`credential_id` with any inline authentication field is rejected
+even when the values would otherwise appear compatible.
+
+The existing SSH host-key pin and trust checks remain mandatory.
+The Rust backend decrypts the saved credential only while handling
+the request, never returns it over HTTP, and retains the
+revocation-aware `ApiLease` checks for long-running SFTP work.
+
+The CI suite tests cross-user access and conflicting authentication
+fields on all ten SFTP routes. A disposable OpenSSH server validates
+real credential-ID use for directory listing, one-shot file upload,
+full and ranged download, resumable upload start/status/list/write/
+finish, and explicit staging-file abort.
+
+**Lifecycle limit:** deleting a saved credential prevents *new*
+requests using its UUID. It does **not** retroactively cancel an SSH
+session or SFTP request that has already decrypted a copy of the
+secret. API token revocation/rotation provides separate request
+cancellation checks. Saved credentials are bound to the individual
+WinkTerm user but are still the actual remote SSH account's
+authentication material; avoid sharing remote accounts when file
+isolation is required.

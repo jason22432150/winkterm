@@ -213,6 +213,25 @@ Keep this project on its rewrite branch until the above items are addressed.
       sessions, while rejecting mixed inline credentials.
 - [x] Include crypto, SQLite persistence, HTTP ownership and
       live OpenSSH integration tests.
-- [ ] Saved credential references for every SFTP route.
+- [x] Saved credential references for every SFTP route, including
+      per-chunk status/list/finish/abort and ranged/full file transfers.
+- [x] Enforce owner and remote-target binding; reject mixed inline
+      secrets or disabled vaults before attempting remote SSH.
+- [x] Test all SFTP routes for foreign UUID denial and verify full
+      saved-credential SFTP lifecycle on a real OpenSSH fixture.
 - [ ] Native Keychain/Secret Service integration and React UI.
 - [ ] Master-key rotation and robust recovery/backup workflow.
+
+
+## M1.12 — Saved credentials in SFTP APIs
+
+- [x] Single shared credential resolver for all ten SFTP endpoints.
+- [x] Preserve backwards-compatible inline password/PEM behavior.
+- [x] Never allow a foreign vault entry or mixing reference and
+      raw authentication data; enforce exact host/port/username.
+- [x] Continue token-lease revocation checks and SSH pinned-host checks.
+- [x] API isolation tests and live OpenSSH transfer/continuation tests.
+- [ ] Saved-credential selector, create/delete forms and explicit
+      secret-handling UX in experimental React frontend.
+- [ ] Ensure server-side access audit, rate limits and full client E2E
+      before production use.
