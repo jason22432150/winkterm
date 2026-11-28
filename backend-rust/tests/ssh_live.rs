@@ -104,6 +104,94 @@ async fn verified_openssh_shell_and_sftp_work() {
         ).is_err());
     }).await.unwrap();
 
+    // Resume a multi-MiB transfer over several independently authenticated
+    // SSH requests. The registry retains offsets, not passwords/private keys.
+    let chunk_target = target.clone();
+    let chunk_store = store.clone();
+    tokio::task::spawn_blocking(move || {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        use winkterm_rust::sftp_chunk::{UploadRegistry, MAX_CHUNK_BYTES};
+
+        let registry = UploadRegistry::default();
+        let bytes: Vec<u8> = (0..(1024 * 1024 + 12345)).map(|index| (index % 251) as u8).collect();
+        let checksum = format!("{:x}", Sha256::digest(&bytes));
+        let filename = format!("large-upload-{}.bin", uuid::Uuid::new_v4());
+        let password = || SshCredential::Password(Zeroizing::new("winkterm-ci-password".to_owned()));
+        let started = registry.start(
+            chunk_target.clone(), "winktermtest".to_owned(), password(),
+            filename.clone(), bytes.len() as u64, checksum.clone(), &chunk_store,
+        ).unwrap();
+        assert_eq!(started.offset, 0);
+        assert!(registry.status(
+            &started.upload_id, &chunk_target, "unknown-user",
+        ).is_err());
+
+        let mut offset = 0usize;
+        let mut index = 0;
+        while offset < bytes.len() {
+            let end = (offset + MAX_CHUNK_BYTES).min(bytes.len());
+            let chunk = &bytes[offset..end];
+            let part_digest = format!("{:x}", Sha256::digest(chunk));
+            let encoded = STANDARD.encode(chunk);
+            let status = registry.write(
+                &started.upload_id, chunk_target.clone(), "winktermtest".into(), password(),
+                offset as u64, &encoded, &part_digest, &chunk_store,
+            ).unwrap();
+            assert_eq!(status.offset as usize, end);
+            if index == 1 {
+                // Simulate the HTTP response being lost: replaying accepted
+                // bytes must not corrupt or duplicate the remote stage.
+                let retry = registry.write(
+                    &started.upload_id, chunk_target.clone(), "winktermtest".into(), password(),
+                    offset as u64, &encoded, &part_digest, &chunk_store,
+                ).unwrap();
+                assert_eq!(retry.offset as usize, end);
+                assert_eq!(registry.status(
+                    &started.upload_id, &chunk_target, "winktermtest",
+                ).unwrap().offset as usize, end);
+            }
+            offset = end;
+            index += 1;
+        }
+        let done = registry.finish(
+            &started.upload_id, chunk_target.clone(), "winktermtest".into(), password(),
+            &chunk_store,
+        ).unwrap();
+        assert_eq!(done.offset as usize, bytes.len());
+        assert!(registry.status(
+            &started.upload_id, &chunk_target, "winktermtest",
+        ).is_err());
+
+        // Read more than the legacy 1 MiB API permits, via a direct SFTP
+        // handle in this integration fixture. Verify the full SHA-256.
+        let ssh = VerifiedSshSession::connect(chunk_target.clone(), &chunk_store).unwrap();
+        ssh.authenticate_password("winktermtest", "winkterm-ci-password").unwrap();
+        let sftp = ssh.open_sftp().unwrap();
+        let mut file = sftp.open(Path::new(&format!("/home/winktermtest/{filename}"))).unwrap();
+        let mut downloaded = Vec::new();
+        file.read_to_end(&mut downloaded).unwrap();
+        assert_eq!(downloaded, bytes);
+        assert_eq!(format!("{:x}", Sha256::digest(&downloaded)), checksum);
+        assert!(registry.start(
+            chunk_target.clone(), "winktermtest".into(), password(),
+            filename, bytes.len() as u64, checksum, &chunk_store,
+        ).is_err(), "Existing target file must not be replaced");
+
+        // An unfinished session can be explicitly aborted; temporary file
+        // must disappear without ever exposing a final filename.
+        let cancel_name = format!("cancel-upload-{}.bin", uuid::Uuid::new_v4());
+        let cancel = registry.start(
+            chunk_target.clone(), "winktermtest".into(), password(),
+            cancel_name.clone(), 10, "0".repeat(64), &chunk_store,
+        ).unwrap();
+        assert!(registry.abort(
+            &cancel.upload_id, chunk_target.clone(), "winktermtest".into(), password(), &chunk_store
+        ).unwrap());
+        assert!(sftp.lstat(Path::new(&format!("/home/winktermtest/{cancel_name}"))).is_err());
+    }).await.unwrap();
+
     let worker = tokio::task::spawn_blocking(move || {
         RemoteTerminal::connect(
             target,
