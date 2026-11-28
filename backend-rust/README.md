@@ -17,16 +17,16 @@ Draft PR: https://github.com/jason22432150/winkterm/pull/1
 - SQLite WAL metadata, AI model routing *settings* and basic audit events.
 - SSH host-key probe and independent-fingerprint confirmation; unknown and
   changed host keys are rejected before any SSH credentials are sent.
-- Native ssh2 password/key-file authentication, PTY and SFTP library primitives.
+- Native ssh2 password, in-memory PEM private key, and key-file authentication, PTY and SFTP library primitives.
 - Rust SSH HTTP session creation with password or transient in-memory PEM private key, and reconnectable WebSocket PTY transport.
-- An optional React Alpha SSH form that probes/pins keys and opens a terminal.
+- An optional React Alpha SSH form that probes/pins keys, logs in with passwords or transient PEM keys, opens a terminal and browses SFTP home folders.
 - GitHub Actions Rust/React/Docker jobs and a real loopback OpenSSH fixture
   covering host-key trust, password auth, remote Shell, resize and SFTP.
 
 ## Not implemented / not ready for production
 
 - Existing saved SSH connection list and encrypted credentials vault (Alpha UI accepts transient PEM private keys only).
-- Complete SFTP upload/download and VNC frontend/backend implementations.
+- Full SFTP upload/download and VNC frontend/backend implementations.
 - AI inference, Agent tools, Codex, encrypted secrets vault and session RBAC.
 - Multi-user isolation, PTY output sequence/replay consistency under load,
   secure reverse-proxy session authentication and complete E2E/browser testing.
@@ -83,6 +83,7 @@ flash firmware, overwrite the Python backend or modify existing user data.
      "port": 22,
      "username": "alice",
      "auth_type": "password",
+     "auth_type": "password",
      "password": "YOUR_PASSWORD_NOT_SAVED",
      "cols": 80,
      "rows": 24
@@ -134,3 +135,15 @@ server still does and must not be confused with the experimental Rust backend.
 - A separate SQLite database is used; keep your original data untouched.
 
 CI now tests in-memory RSA private-key authentication against its disposable loopback OpenSSH server, in addition to password auth and SFTP. No private keys are committed.
+
+## Read-only SFTP directory listing (Alpha)
+
+`POST /api/ssh/sftp/list` requires `X-Access-Key`, a pinned SSH host key, and credentials supplied with the request. Use `host`, `port`, `username`, `auth_type`, either `password` or a PEM `private_key` with optional `passphrase`, and `path` (default `.`). For example:
+
+```json
+{"host":"server.example","port":22,"username":"alice","auth_type":"password","password":"TEMPORARY_SECRET","path":"Documents"}
+```
+
+Only home-relative directory paths are accepted. Absolute paths, `..`, control characters and symlinks resolving outside the authenticated user's canonical SFTP home are refused. Responses contain up to **200 directory entries**, plus a `truncated` flag. There is no upload, download, overwrite or deletion operation in this Alpha. The experimental React SSH form can show folder names and sizes.
+
+Both passwords and PEM private keys are transient and are not stored in SQLite. A browser cannot guarantee immediate zeroization of secrets held in JavaScript memory, so avoid sensitive long-term keys until a native credential vault is available. OpenSSH CI uses disposable test credentials to validate private-key authentication, directory browsing and symlink escapes.

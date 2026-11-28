@@ -73,3 +73,12 @@ isolated database, ports, Dockerfile and Compose stack.
 5. The legacy Python WebSocket retains permanent query-string key behavior.
 
 Keep this project on its rewrite branch until the above items are addressed.
+
+## Current incremental milestone — SSH credential and SFTP groundwork
+
+- [x] Accept password or transient in-memory PEM private-key authentication via Rust HTTP SSH session startup.
+- [x] Allow the opt-in React Alpha panel to load a chosen PEM key file without saving it to SQLite.
+- [x] Add authenticated **read-only** SFTP directory listing with 200-entry limit, canonical home boundary and symlink escape checks.
+- [x] Add disposable OpenSSH key-auth and SFTP path-traversal integration fixtures (CI outcome must be confirmed on latest commit).
+- [ ] Complete secure SFTP upload/download with size controls, checksums and atomic updates.
+- [ ] Replace browser-managed secrets with OS keychain / server-side encrypted vault and add per-user ACLs.
