@@ -6,7 +6,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use ssh2::Session;
+use ssh2::{Channel, Session, Sftp};
+use crate::{storage::Store, ssh::HostTrust};
+use std::path::Path;
 use std::{
     net::{TcpStream, ToSocketAddrs},
     time::Duration,
@@ -74,7 +76,7 @@ impl ObservedHostKey {
 }
 
 /// Do the handshake, but never run authentication or commands in the probe.
-pub fn probe_host(target: SshTarget) -> Result<ObservedHostKey> {
+fn handshake(target: SshTarget) -> Result<(Session, ObservedHostKey)> {
     target.validate()?;
     let host = target.canonical_host();
     let addrs = (host.as_str(), target.port)
@@ -99,12 +101,100 @@ pub fn probe_host(target: SshTarget) -> Result<ObservedHostKey> {
     if raw_key.is_empty() {
         bail!("SSH host key was empty");
     }
-    Ok(ObservedHostKey::from_key(
+    let observed = ObservedHostKey::from_key(
         host,
         target.port,
         format!("{key_type:?}"),
         raw_key.to_vec(),
-    ))
+    );
+    Ok((session, observed))
+}
+
+/// Read a fingerprint without trying to authenticate.
+pub fn probe_host(target: SshTarget) -> Result<ObservedHostKey> {
+    let (_, observed) = handshake(target)?;
+    Ok(observed)
+}
+
+/// Fail closed for unknown or changed host keys before any credentials are sent.
+pub fn require_trusted_host(store: &Store, observed: &ObservedHostKey) -> Result<()> {
+    match store.check_ssh_host_key(observed)? {
+        HostTrust::Trusted => Ok(()),
+        HostTrust::Unknown => bail!("Untrusted SSH host: confirm the host-key fingerprint first"),
+        HostTrust::Changed => bail!("SSH host key changed: connection refused"),
+    }
+}
+
+/// Native SSH transport; the object cannot be created until the host key has
+/// been freshly validated against the pinned SQLite key.
+pub struct VerifiedSshSession {
+    session: Session,
+}
+
+impl VerifiedSshSession {
+    pub fn connect(target: SshTarget, store: &Store) -> Result<Self> {
+        let (session, observed) = handshake(target)?;
+        require_trusted_host(store, &observed)?;
+        Ok(Self { session })
+    }
+
+    pub fn authenticate_password(&self, username: &str, password: &str) -> Result<()> {
+        validate_username(username)?;
+        if password.is_empty() {
+            bail!("SSH password cannot be empty");
+        }
+        self.session.userauth_password(username, password)
+            .context("SSH password authentication failed")?;
+        if !self.session.authenticated() {
+            bail!("SSH authentication incomplete");
+        }
+        Ok(())
+    }
+
+    pub fn authenticate_key_file(
+        &self,
+        username: &str,
+        private_key: &Path,
+        passphrase: Option<&str>,
+    ) -> Result<()> {
+        validate_username(username)?;
+        self.session.userauth_pubkey_file(username, None, private_key, passphrase)
+            .context("SSH public key authentication failed")?;
+        if !self.session.authenticated() {
+            bail!("SSH authentication incomplete");
+        }
+        Ok(())
+    }
+
+    pub fn open_shell(&self, cols: u16, rows: u16) -> Result<Channel> {
+        if !self.session.authenticated() {
+            bail!("SSH authentication required before starting a shell");
+        }
+        if !(20..=500).contains(&cols) || !(5..=200).contains(&rows) {
+            bail!("Invalid remote terminal dimensions");
+        }
+        let mut channel = self.session.channel_session()?;
+        channel.request_pty("xterm-256color", None, Some((cols.into(), rows.into(), 0, 0)))?;
+        channel.shell()?;
+        Ok(channel)
+    }
+
+    pub fn open_sftp(&self) -> Result<Sftp> {
+        if !self.session.authenticated() {
+            bail!("SSH authentication required before opening SFTP");
+        }
+        self.session.sftp().context("Unable to open SFTP subsystem")
+    }
+}
+
+fn validate_username(username: &str) -> Result<()> {
+    if username.is_empty() || username.len() > 128
+        || username.trim() != username || username.contains('\0')
+        || username.contains('\r') || username.contains('\n')
+    {
+        bail!("Invalid SSH username");
+    }
+    Ok(())
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
@@ -126,6 +216,7 @@ pub enum PinResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssh::PinResult;
 
     #[test]
     fn rejects_invalid_hostnames() {
@@ -135,6 +226,29 @@ mod tests {
         assert!(SshTarget {host: "::1".into(), port: 22}.validate().is_ok());
         assert!(SshTarget {host: "server.internal".into(), port: 2222}.validate().is_ok());
         assert!(SshTarget {host: "server".into(), port: 0}.validate().is_err());
+    }
+
+    #[test]
+    fn untrusted_or_changed_keys_cannot_be_used_for_authentication() {
+        let store = Store::in_memory().unwrap();
+        let valid = ObservedHostKey::from_key(
+            "server.example".into(), 22, "Ed25519".into(), b"legitimate".to_vec(),
+        );
+        let attacker = ObservedHostKey::from_key(
+            "server.example".into(), 22, "Ed25519".into(), b"intercepted".to_vec(),
+        );
+        assert!(require_trusted_host(&store, &valid).is_err());
+        assert_eq!(store.pin_ssh_host_key(&valid).unwrap(), PinResult::Added);
+        assert!(require_trusted_host(&store, &valid).is_ok());
+        assert!(require_trusted_host(&store, &attacker).is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_usernames_before_ssh_auth() {
+        for username in ["", " user", "alice\nbob"] {
+            assert!(validate_username(username).is_err());
+        }
+        assert!(validate_username("alice@example.test").is_ok());
     }
 
     #[test]

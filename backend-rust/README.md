@@ -15,10 +15,11 @@ Use the isolated `rewrite/rust-backend-modernization` branch to validate migrati
 - Read-only / Ask / Deny approval policy schema, with **automatic tool execution disabled**.
 - Minimal health, auth, terminal session and model-route endpoints.
 - Rust SSH host-key probe and fingerprint-confirmed pinning backed by SQLite; changes fail closed.
+- Native ssh2 verified-connection primitive with password/key authentication, PTY and SFTP access (library only; not yet exposed in the UI).
 
 ## Not implemented yet
 
-SSH interactive session transport; SFTP; VNC; AI inference; Codex
+SSH WebSocket session lifecycle / UI integration, SFTP file transfer API; VNC; AI inference; Codex
 OAuth; Agent tools; chat history migration; SSE session events; encrypted secret
 vault; web UI parity; desktop/android packaging.
 These features still require the legacy Python service. Never direct production
@@ -99,3 +100,7 @@ No legacy secret is imported automatically. Keep a backup before any future migr
 
 No private key, SSH password or shell command is used by these endpoints.
 Host keys live in the Rust SQLite database, not in the original Python config.
+
+## Native SSH library API
+
+`VerifiedSshSession::connect()` performs a fresh SSH handshake and checks the received raw host key against the SQLite pin **before** any credential is sent. After successful verification, `authenticate_password()` or `authenticate_key_file()` may be called, followed by `open_shell()` or `open_sftp()`. These are Rust-only primitives; remote WebSocket and file transfer routes remain disabled until session lifecycle tests are complete.
