@@ -4,6 +4,7 @@ use crate::{
     storage::{ModelRoute, Store},
     ssh::{self, HostTrust, PinResult, SshCredential, SshTarget},
     ssh_terminal::{RemoteSessions, RemoteTerminal},
+    sftp,
     terminal::{parse_input, ClientInput, Sessions, Terminal},
     tickets::Tickets,
 };
@@ -82,6 +83,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ssh/host-key/probe", post(probe_ssh_host))
         .route("/api/ssh/host-key/trust", post(trust_ssh_host))
         .route("/api/ssh/sessions", post(start_ssh_session))
+        .route("/api/ssh/sftp/list", post(list_sftp_directory))
         .route("/api/ai/routes/{mode}", put(save_route))
         .route("/ws/terminal/{id}", get(terminal_ws))
         .with_state(state)
@@ -233,6 +235,66 @@ async fn start_ssh_session(
                 "detail":"SSH host validation, authentication or shell startup failed"
             }))).into_response()
         }
+    }
+}
+
+#[derive(Deserialize)]
+struct SftpListRequest {
+    host: String,
+    #[serde(default = "default_ssh_port_for_api")]
+    port: u16,
+    username: String,
+    #[serde(default)]
+    auth_type: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    private_key: Option<String>,
+    #[serde(default)]
+    passphrase: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+/// Read-only SFTP list. No credentials or remote paths are retained.
+async fn list_sftp_directory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<SftpListRequest>,
+) -> Response {
+    if !authorized(&headers, None, &state.config) {
+        return unauthorized();
+    }
+    let password = request.password.map(Zeroizing::new);
+    let private_key = request.private_key.map(Zeroizing::new);
+    let passphrase = request.passphrase.map(Zeroizing::new);
+    let target = SshTarget { host: request.host, port: request.port };
+    let path = request.path.unwrap_or_else(|| ".".to_owned());
+    if target.validate().is_err() || sftp::validate_relative_path(&path).is_err()
+        || request.username.trim().is_empty() || request.username.len() > 128
+        || request.username.contains('\r') || request.username.contains('\n')
+    {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SFTP request"}))).into_response();
+    }
+    let credential = match (
+        request.auth_type.as_deref().unwrap_or("password"), password, private_key, passphrase,
+    ) {
+        ("password", Some(p), None, None) => SshCredential::Password(p),
+        ("key", None, Some(pem), passphrase) => SshCredential::PrivateKey { pem, passphrase },
+        _ => return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SFTP credentials"}))).into_response(),
+    };
+    if credential.validate().is_err() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SFTP credentials"}))).into_response();
+    }
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || {
+        sftp::list_directory(target, request.username, credential, path, &store)
+    }).await {
+        Ok(Ok(listing)) => Json(json!({"directory":listing})).into_response(),
+        Ok(Err(_)) => (StatusCode::BAD_GATEWAY, Json(json!({
+            "detail":"SFTP request failed; check host trust, credentials and directory access"
+        }))).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 

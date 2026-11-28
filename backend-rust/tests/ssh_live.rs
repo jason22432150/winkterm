@@ -48,6 +48,25 @@ async fn verified_openssh_shell_and_sftp_work() {
         ssh.open_sftp().unwrap().stat(Path::new("/home/winktermtest")).unwrap();
     }).await.unwrap();
 
+    // Bounded listing must stay in the authenticated account's home and
+    // reject a symlink that points outside that home.
+    let list_store = store.clone();
+    let list_target = target.clone();
+    let list_pass = Zeroizing::new(password.clone());
+    tokio::task::spawn_blocking(move || {
+        let listing = winkterm_rust::sftp::list_directory(
+            list_target.clone(), "winktermtest".into(),
+            SshCredential::Password(list_pass), ".".into(), &list_store,
+        ).unwrap();
+        assert!(listing.entries.iter().any(|entry| entry.name == "ci-test-file.txt"));
+        let escaped = winkterm_rust::sftp::list_directory(
+            list_target, "winktermtest".into(),
+            SshCredential::Password(Zeroizing::new("winkterm-ci-password".into())),
+            "escape-external".into(), &list_store,
+        );
+        assert!(escaped.is_err(), "SFTP symlink escaped the account's home");
+    }).await.unwrap();
+
     let worker = tokio::task::spawn_blocking(move || {
         RemoteTerminal::connect(
             target,

@@ -4,6 +4,8 @@ sudo apt-get update -qq
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server
 sudo useradd --create-home --shell /bin/bash winktermtest
 echo 'winktermtest:winkterm-ci-password' | sudo chpasswd
+sudo -u winktermtest sh -c 'printf "hello from CI\n" > /home/winktermtest/ci-test-file.txt'
+sudo -u winktermtest ln -s /etc /home/winktermtest/escape-external
 ssh-keygen -q -t rsa -b 3072 -m PEM -N "" -f "$RUNNER_TEMP/winkterm_ci_client"
 sudo install -d -m 0700 -o winktermtest -g winktermtest /home/winktermtest/.ssh
 sudo install -m 0600 -o winktermtest -g winktermtest "$RUNNER_TEMP/winkterm_ci_client.pub" /home/winktermtest/.ssh/authorized_keys

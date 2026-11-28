@@ -258,3 +258,25 @@ async fn mixed_password_and_private_key_are_rejected() {
         .unwrap();
     assert_eq!(test_app().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
 }
+
+
+#[tokio::test]
+async fn sftp_listing_requires_authentication() {
+    let req = Request::builder()
+        .method("POST").uri("/api/ssh/sftp/list")
+        .header("content-type","application/json")
+        .body(Body::from(r#"{"host":"valid.example","username":"user","password":"secret","path":"."}"#))
+        .unwrap();
+    assert_eq!(test_app().oneshot(req).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn sftp_listing_rejects_path_traversal_before_connecting() {
+    let req = Request::builder()
+        .method("POST").uri("/api/ssh/sftp/list")
+        .header("x-access-key","test-secret-over-16-bytes")
+        .header("content-type","application/json")
+        .body(Body::from(r#"{"host":"valid.example","username":"user","password":"secret","path":"../../etc"}"#))
+        .unwrap();
+    assert_eq!(test_app().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+}
