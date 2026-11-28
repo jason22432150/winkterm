@@ -309,12 +309,25 @@ impl UploadRegistry {
         relative_path: String, total_bytes: u64, expected_sha256: String,
         store: &Store, owner_id: &str,
     ) -> Result<UploadStatus> {
+        self.start_owned_checked(
+            target, username, credential, relative_path, total_bytes,
+            expected_sha256, store, owner_id, &|| Ok(()),
+        )
+    }
+
+    pub fn start_owned_checked(
+        &self, target: SshTarget, username: String, credential: SshCredential,
+        relative_path: String, total_bytes: u64, expected_sha256: String,
+        store: &Store, owner_id: &str, check: &dyn Fn() -> Result<()>,
+    ) -> Result<UploadStatus> {
+        check()?;
         credential.validate()?;
         let (id, upload) = self.reserve_owned(
             &target, &username, &relative_path, total_bytes, &expected_sha256, owner_id
         )?;
         let result = (|| -> Result<()> {
             let ssh = connect(&target, &username, &credential, store)?;
+            check()?;
             let sftp = ssh.open_sftp()?;
             let final_path = resolve_new_file_parent(&sftp, &relative_path)?;
             if sftp.lstat(&final_path).is_ok() {
@@ -322,6 +335,7 @@ impl UploadRegistry {
             }
             let remote_stage = final_path.with_file_name(&upload.lock()
                 .map_err(|_| anyhow!("Upload session poisoned"))?.remote_stage_name);
+            check()?;
             let mut stage = sftp.open_mode(
                 &remote_stage,
                 OpenFlags::WRITE | OpenFlags::EXCLUSIVE,
@@ -330,6 +344,12 @@ impl UploadRegistry {
             ).context("Unable to create exclusive SFTP stage file")?;
             stage.flush()?;
             drop(stage);
+            if let Err(err) = check() {
+                // No SQLite checkpoint exists yet; only unlink our own
+                // exclusively created staging file.
+                let _ = sftp.unlink(&remote_stage);
+                return Err(err);
+            }
             // Save only metadata after remote exclusive creation. If SQLite
             // fails, best-effort remove the stage instead of acknowledging it.
             let checkpoint = upload.lock()
@@ -362,6 +382,18 @@ impl UploadRegistry {
         &self, id: &str, target: SshTarget, username: String, credential: SshCredential,
         offset: u64, encoded: &str, chunk_sha256: &str, store: &Store, actor: UploadActor<'_>,
     ) -> Result<UploadStatus> {
+        self.write_as_checked(
+            id, target, username, credential, offset, encoded, chunk_sha256,
+            store, actor, &|| Ok(()),
+        )
+    }
+
+    pub fn write_as_checked(
+        &self, id: &str, target: SshTarget, username: String, credential: SshCredential,
+        offset: u64, encoded: &str, chunk_sha256: &str, store: &Store, actor: UploadActor<'_>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<UploadStatus> {
+        check()?;
         credential.validate()?;
         let bytes = decode_chunk(encoded, chunk_sha256)?;
         let session = self.get(id)?;
@@ -377,6 +409,7 @@ impl UploadRegistry {
             bail!("Out-of-order SFTP chunk");
         }
         let ssh = connect(&target, &username, &credential, store)?;
+        check()?;
         let sftp = ssh.open_sftp()?;
         let stage_path = checked_remote_stage(&sftp, &upload)?;
         let stat = sftp.stat(&stage_path)?;
@@ -393,6 +426,7 @@ impl UploadRegistry {
                 let mut remote = vec![0; bytes.len()];
                 file.read_exact(&mut remote)?;
                 if remote == bytes {
+                    check()?;
                     self.advance(&upload.id, upload.offset, upload.offset + bytes.len() as u64)?;
                     upload.offset += bytes.len() as u64;
                     return Ok(upload.status());
@@ -418,7 +452,14 @@ impl UploadRegistry {
             bail!("Remote staging file changed");
         }
         writer.seek(SeekFrom::Start(offset))?;
-        writer.write_all(&bytes)?;
+        // A large remote write may span multiple blocking libssh2 calls.
+        // Recheck before every bounded write rather than accepting an
+        // entire 256 KiB chunk after a token is revoked.
+        for part in bytes.chunks(16 * 1024) {
+            check()?;
+            writer.write_all(part)?;
+        }
+        check()?;
         writer.flush()?;
         drop(writer);
         let mut reader = sftp.open(&stage_path)?;
@@ -428,6 +469,7 @@ impl UploadRegistry {
         if verified != bytes || sftp.stat(&stage_path)?.size != Some(offset + bytes.len() as u64) {
             bail!("Chunk verification failed; staged file may need to be aborted");
         }
+        check()?;
         self.advance(&upload.id, upload.offset, upload.offset + bytes.len() as u64)?;
         upload.offset += bytes.len() as u64;
         Ok(upload.status())
@@ -444,6 +486,15 @@ impl UploadRegistry {
         &self, id: &str, target: SshTarget, username: String,
         credential: SshCredential, store: &Store, actor: UploadActor<'_>,
     ) -> Result<UploadStatus> {
+        self.finish_as_checked(id, target, username, credential, store, actor, &|| Ok(()))
+    }
+
+    pub fn finish_as_checked(
+        &self, id: &str, target: SshTarget, username: String,
+        credential: SshCredential, store: &Store, actor: UploadActor<'_>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<UploadStatus> {
+        check()?;
         credential.validate()?;
         let session = self.get(id)?;
         let upload = session.lock().map_err(|_| anyhow!("Upload session poisoned"))?;
@@ -453,6 +504,7 @@ impl UploadRegistry {
             bail!("Upload is incomplete");
         }
         let ssh = connect(&target, &username, &credential, store)?;
+        check()?;
         let sftp = ssh.open_sftp()?;
         let stage = checked_remote_stage(&sftp, &upload)?;
         if sftp.stat(&stage)?.size != Some(upload.total_bytes) {
@@ -463,6 +515,7 @@ impl UploadRegistry {
         let mut total = 0u64;
         let mut buffer = [0u8; 32 * 1024];
         loop {
+            check()?;
             let n = input.read(&mut buffer)?;
             if n == 0 { break; }
             total += n as u64;
@@ -478,6 +531,11 @@ impl UploadRegistry {
         if sftp.lstat(&final_path).is_ok() {
             bail!("Destination file already exists");
         }
+        // Critical authorization boundary: never promote a staging file
+        // after the key that initiated this request was revoked/rotated.
+        // A revocation racing with the individual server-side rename
+        // remains non-atomic and is documented as a residual limitation.
+        check()?;
         // Important: None *defaults to OVERWRITE* in libssh2. Explicitly
         // pass no OVERWRITE flag; compliant SFTP servers refuse collisions.
         // This is NOT a guaranteed atomic no-replace operation on all servers.
@@ -499,6 +557,15 @@ impl UploadRegistry {
         &self, id: &str, target: SshTarget, username: String,
         credential: SshCredential, store: &Store, actor: UploadActor<'_>,
     ) -> Result<bool> {
+        self.abort_as_checked(id, target, username, credential, store, actor, &|| Ok(()))
+    }
+
+    pub fn abort_as_checked(
+        &self, id: &str, target: SshTarget, username: String,
+        credential: SshCredential, store: &Store, actor: UploadActor<'_>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<bool> {
+        check()?;
         credential.validate()?;
         let session = self.get(id)?;
         let upload = session.lock().map_err(|_| anyhow!("Upload session poisoned"))?;
@@ -506,6 +573,7 @@ impl UploadRegistry {
         // Even an expired session can be aborted to remove its remote stage.
         upload.check_owner(&target, &username)?;
         let ssh = connect(&target, &username, &credential, store)?;
+        check()?;
         let sftp = ssh.open_sftp()?;
         let remote_final = resolve_new_file_parent(&sftp, &upload.relative_path)?;
         let stage = remote_final.with_file_name(&upload.remote_stage_name);
@@ -516,6 +584,7 @@ impl UploadRegistry {
             Err(err) => return Err(err.into()),
             Ok(_) => {
                 let checked = checked_remote_stage(&sftp, &upload)?;
+                check()?;
                 sftp.unlink(&checked)?;
             }
         }
