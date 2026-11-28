@@ -4,6 +4,7 @@ use crate::{
     config::Role,
     config::Config,
     storage::{ModelRoute, Store},
+    vault::CredentialInfo,
     ssh::{self, HostTrust, PinResult, SshCredential, SshTarget},
     ssh_terminal::{RemoteSessions, RemoteTerminal},
     sftp,
@@ -119,6 +120,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ssh/host-key/probe", post(probe_ssh_host))
         .route("/api/ssh/host-key/trust", post(trust_ssh_host))
         .route("/api/ssh/sessions", post(start_ssh_session))
+        .route("/api/ssh/credentials", get(list_saved_ssh_credentials)
+            .post(save_ssh_credential))
+        .route("/api/ssh/credentials/{id}", axum::routing::delete(delete_ssh_credential))
         .route("/api/ssh/sftp/list", post(list_sftp_directory))
         .route("/api/ssh/sftp/download", post(download_sftp_file))
         .route("/api/ssh/sftp/download/range", post(download_sftp_range))
@@ -289,9 +293,112 @@ async fn auth_setup_disabled() -> Response {
     forbidden("Bootstrap is restricted to WINKTERM_WEB_ACCESS_KEY on the host")
 }
 
+/// Saving SSH credentials is explicitly opt-in, requires a server-side
+/// 32-byte encryption key, and is available only to individual RBAC users.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveSshCredentialRequest {
+    label: String,
+    host: String,
+    #[serde(default = "default_ssh_port_for_api")]
+    port: u16,
+    username: String,
+    auth_type: String,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    private_key: Option<String>,
+    #[serde(default)]
+    passphrase: Option<String>,
+}
+
+async fn save_ssh_credential(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<SaveSshCredentialRequest>,
+) -> Response {
+    let caller = match require_role(&headers, &state, Role::Operator) {
+        Ok(p) => p, Err(response) => return response,
+    };
+    if state.config.rbac_accounts.is_none() || !state.store.vault_enabled() {
+        return forbidden("Encrypted SSH vault requires RBAC and a configured master-key file");
+    }
+    let info = CredentialInfo {
+        id: uuid::Uuid::new_v4().to_string(), owner_id: caller.id,
+        label: request.label, host: request.host.to_ascii_lowercase(),
+        port: request.port, username: request.username, auth_type: request.auth_type.clone(),
+    };
+    if info.validate().is_err() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SSH credential metadata"})))
+            .into_response();
+    }
+    let credential = match (
+        request.auth_type.as_str(),
+        request.password.map(Zeroizing::new),
+        request.private_key.map(Zeroizing::new),
+        request.passphrase.map(Zeroizing::new),
+    ) {
+        ("password", Some(password), None, None) => SshCredential::Password(password),
+        ("key", None, Some(pem), passphrase) => SshCredential::PrivateKey { pem, passphrase },
+        _ => return (StatusCode::BAD_REQUEST, Json(json!({
+            "detail":"Choose exactly one supported SSH authentication method"
+        }))).into_response(),
+    };
+    if credential.validate().is_err() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SSH secret"}))).into_response();
+    }
+    match state.store.save_ssh_credential(&info, &credential) {
+        Ok(()) => {
+            let mut response = (StatusCode::CREATED, Json(json!({"credential":info}))).into_response();
+            response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }
+        Err(_) => (StatusCode::CONFLICT, Json(json!({
+            "detail":"Cannot save encrypted SSH credential or account limit reached"
+        }))).into_response(),
+    }
+}
+
+async fn list_saved_ssh_credentials(
+    State(state): State<AppState>, headers: HeaderMap,
+) -> Response {
+    let caller = match require_role(&headers, &state, Role::Operator) {
+        Ok(p) => p, Err(response) => return response,
+    };
+    if state.config.rbac_accounts.is_none() || !state.store.vault_enabled() {
+        return forbidden("Encrypted SSH vault is disabled");
+    }
+    match state.store.list_ssh_credentials(&caller.id) {
+        Ok(credentials) => {
+            let mut response = Json(json!({"credentials":credentials})).into_response();
+            response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn delete_ssh_credential(
+    State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap,
+) -> Response {
+    let caller = match require_role(&headers, &state, Role::Operator) {
+        Ok(p) => p, Err(response) => return response,
+    };
+    if state.config.rbac_accounts.is_none() || !state.store.vault_enabled() {
+        return forbidden("Encrypted SSH vault is disabled");
+    }
+    match state.store.delete_ssh_credential(&caller.id, &id) {
+        Ok(true) => Json(json!({"deleted":true,"credential_id":id})).into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 #[derive(Deserialize)]
 struct StartSshSession {
     session_id: String,
+    #[serde(default)]
+    credential_id: Option<String>,
     host: String,
     #[serde(default = "default_ssh_port_for_api")]
     port: u16,
@@ -337,14 +444,38 @@ async fn start_ssh_session(
     {
         return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SSH username"}))).into_response();
     }
-    let credential = match (
-        request.auth_type.as_deref().unwrap_or("password"), password, private_key, passphrase,
-    ) {
-        ("password", Some(password), None, None) => SshCredential::Password(password),
-        ("key", None, Some(pem), passphrase) => SshCredential::PrivateKey { pem, passphrase },
-        _ => return (StatusCode::BAD_REQUEST, Json(json!({
-            "detail":"Choose password OR in-memory private key authentication"
-        }))).into_response(),
+    let credential = if let Some(saved_id) = request.credential_id.as_deref() {
+        // A saved credential is exclusive with inline authentication fields.
+        // ID enumeration never discloses foreign account credentials.
+        if request.auth_type.is_some() || password.is_some()
+            || private_key.is_some() || passphrase.is_some()
+        {
+            return (StatusCode::BAD_REQUEST, Json(json!({
+                "detail":"Do not combine a saved credential ID with inline secrets"
+            }))).into_response();
+        }
+        if state.config.rbac_accounts.is_none() || !state.store.vault_enabled() {
+            return forbidden("Encrypted SSH vault is disabled");
+        }
+        match state.store.load_ssh_credential(
+            &caller.id, saved_id, &target, &request.username
+        ) {
+            Ok(Some(credential)) => credential,
+            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+            Err(_) => return (StatusCode::BAD_REQUEST, Json(json!({
+                "detail":"Saved SSH credential could not be decrypted"
+            }))).into_response(),
+        }
+    } else {
+        match (request.auth_type.as_deref().unwrap_or("password"),
+            password, private_key, passphrase)
+        {
+            ("password", Some(password), None, None) => SshCredential::Password(password),
+            ("key", None, Some(pem), passphrase) => SshCredential::PrivateKey { pem, passphrase },
+            _ => return (StatusCode::BAD_REQUEST, Json(json!({
+                "detail":"Choose password, private key or saved credential ID"
+            }))).into_response(),
+        }
     };
     if credential.validate().is_err() {
         return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SSH credentials"}))).into_response();
