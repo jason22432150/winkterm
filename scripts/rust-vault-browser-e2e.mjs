@@ -57,16 +57,23 @@ async function field(page, title, value) {
   const el = handle.asElement();
   assert.ok(el, "Expected input: " + title);
   await el.click();
-  await page.keyboard.press("Control+a");
+  // Puppeteer accepts a single key per press, unlike Playwright shortcuts.
+  await page.keyboard.down("Control");
+  try {
+    await page.keyboard.press("a");
+  } finally {
+    await page.keyboard.up("Control");
+  }
   await page.keyboard.press("Backspace");
   await el.type(value);
+  const entered = await el.evaluate(input => input.value);
+  assert.ok(entered === value, "Input did not retain expected value: " + title);
   await handle.dispose();
 }
 async function request(page, path, method, action, expected = 200) {
   const responsePromise = page.waitForResponse(r =>
     r.url() === api + path && r.request().method() === method, { timeout });
-  await action();
-  const response = await responsePromise;
+  const [response] = await Promise.all([responsePromise, action()]);
   assert.equal(response.status(), expected, method + " " + path + " failed");
   return response;
 }
@@ -122,6 +129,7 @@ async function assertNotPersisted(page) {
 }
 
 try {
+  console.log("E2E: administrator host-key pin");
   // Only an administrator may establish a new host-key pin.
   const admin = await openPanel(process.env.E2E_ADMIN_TOKEN);
   await field(admin.page, "SSH 主機", "127.0.0.1");
@@ -129,6 +137,7 @@ try {
   await probe(admin.page, true);
   await admin.context.close();
 
+  console.log("E2E: operator password credential and SFTP");
   const { context, page } = await openPanel(process.env.E2E_OPERATOR_TOKEN);
   await listSaved(page);
   await text(page, "已儲存 0 / 12");
@@ -141,6 +150,7 @@ try {
   await verify(page, id);
   await assertNotPersisted(page);
 
+  console.log("E2E: owner isolation and viewer denial");
   const other = await openPanel(process.env.E2E_ADMIN_TOKEN);
   const otherList = await listSaved(other.page);
   assert.equal((await otherList.json()).credentials.length, 0, "Admin saw another owner's credential");
@@ -151,6 +161,7 @@ try {
   await text(viewer.page, "憑證庫未啟用，或目前帳號沒有使用權限");
   await viewer.context.close();
 
+  console.log("E2E: reload, saved selection and deletion");
   // Reselect after reload: host trust must be re-probed before saved use.
   await page.reload({ waitUntil: "domcontentloaded" });
   await page.waitForSelector('.activity-item[title="SSH / File Transfer"]', { visible: true });
@@ -167,6 +178,7 @@ try {
   const remaining = await listSaved(page);
   assert.equal((await remaining.json()).credentials.length, 0);
 
+  console.log("E2E: PEM credential and SSH session");
   await page.select(panel + " select", "key");
   const pem = await page.$(panel + ' input[type="file"][accept=".pem,.key,.rsa,.txt"]');
   assert.ok(pem, "PEM picker unavailable");
