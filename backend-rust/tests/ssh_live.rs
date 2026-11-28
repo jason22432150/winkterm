@@ -301,6 +301,30 @@ async fn verified_openssh_shell_and_sftp_work() {
     ).await.unwrap();
     assert_eq!(owner_finish.status(), StatusCode::OK);
 
+    // Real shell resources must be reclaimed when the issuing API token
+    // rotates. Two web identities deliberately use the same SSH account.
+    // Alice's PTY should stop; Bob's must remain available.
+    let owned_session = format!("ssh-revoke-{}", uuid::Uuid::new_v4().simple());
+    let other_session = format!("ssh-survive-{}", uuid::Uuid::new_v4().simple());
+    let mut connection_ids = Vec::new();
+    for (owner_key, sid) in [("B".repeat(40), owned_session.clone()),
+                              ("C".repeat(40), other_session.clone())] {
+        let created = rbac_api.clone().oneshot(Request::builder()
+            .method("POST").uri("/api/ssh/sessions")
+            .header("x-access-key",owner_key)
+            .header("content-type","application/json")
+            .body(Body::from(serde_json::json!({
+                "session_id":sid, "host":"127.0.0.1", "port":23222,
+                "username":"winktermtest", "password":password.clone()
+            }).to_string())).unwrap()
+        ).await.unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let result: serde_json::Value = serde_json::from_slice(
+            &to_bytes(created.into_body(), 8192).await.unwrap()
+        ).unwrap();
+        connection_ids.push(result["connection_id"].as_str().unwrap().to_owned());
+    }
+
     // Token rotation must affect the real SFTP HTTP entrypoint immediately,
     // without requiring an API restart or changing the SSH account.
     let rotate = rbac_api.clone().oneshot(Request::builder()
@@ -313,6 +337,35 @@ async fn verified_openssh_shell_and_sftp_work() {
         &to_bytes(rotate.into_body(), 8192).await.unwrap()
     ).unwrap();
     let new_token = rotated["token"].as_str().unwrap().to_owned();
+    assert_eq!(rotated["ssh_sessions_closed"], 1);
+    assert_eq!(rotated["cleanup_complete"], true);
+    let revoked_ticket = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/auth/ws-ticket")
+        .header("x-access-key",new_token.clone())
+        .header("content-type","application/json")
+        .body(Body::from(serde_json::json!({
+            "session_id":owned_session, "terminal_type":"ssh",
+            "connection_id":connection_ids[0]
+        }).to_string())).unwrap()
+    ).await.unwrap();
+    assert_eq!(revoked_ticket.status(), StatusCode::NOT_FOUND);
+    let other_ticket = rbac_api.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/auth/ws-ticket")
+        .header("x-access-key","C".repeat(40))
+        .header("content-type","application/json")
+        .body(Body::from(serde_json::json!({
+            "session_id":other_session, "terminal_type":"ssh",
+            "connection_id":connection_ids[1]
+        }).to_string())).unwrap()
+    ).await.unwrap();
+    assert_eq!(other_ticket.status(), StatusCode::OK);
+    let other_close = rbac_api.clone().oneshot(Request::builder()
+        .method("DELETE").uri(format!("/api/sessions/{other_session}"))
+        .header("x-access-key","C".repeat(40))
+        .header("x-ssh-connection-id",connection_ids[1].clone())
+        .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(other_close.status(), StatusCode::OK);
     let list_body = serde_json::json!({
         "host":"127.0.0.1", "port":23222,
         "username":"winktermtest", "password":password.clone(),
