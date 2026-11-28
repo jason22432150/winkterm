@@ -3,6 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use crate::ssh::{HostTrust, ObservedHostKey, PinResult};
+use crate::config::{Config, Role};
 use std::{path::Path, sync::Mutex};
 
 /// AI providers are configured independently per task.
@@ -56,6 +57,21 @@ pub struct UploadCheckpoint {
     pub created_at_secs: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApiTokenOverride {
+    pub user_id: String,
+    pub token_hash: Option<[u8; 32]>,
+    pub revoked: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct AccountStatus {
+    pub user_id: String,
+    pub role: &'static str,
+    pub revoked: bool,
+    pub rotated: bool,
+}
+
 pub struct Store {
     db: Mutex<Connection>,
 }
@@ -107,6 +123,12 @@ impl Store {
                offset INTEGER NOT NULL CHECK(offset >= 0 AND offset <= total_bytes),
                created_at_secs INTEGER NOT NULL CHECK(created_at_secs > 0)
              );
+             CREATE TABLE IF NOT EXISTS api_token_overrides (
+               user_id TEXT PRIMARY KEY NOT NULL,
+               token_sha256 BLOB,
+               revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0, 1)),
+               CHECK(token_sha256 IS NULL OR length(token_sha256) = 32)
+             );
              CREATE TABLE IF NOT EXISTS audit_log (
                id INTEGER PRIMARY KEY AUTOINCREMENT,
                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
@@ -128,6 +150,97 @@ impl Store {
             )?;
         }
         Ok(Self { db: Mutex::new(db) })
+    }
+
+    /// Retrieve only digests and flags, never plaintext tokens. A database
+    /// failure causes callers to fail closed.
+    pub fn list_api_token_overrides(&self) -> Result<Vec<ApiTokenOverride>> {
+        let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let mut stmt = db.prepare(
+            "SELECT user_id, token_sha256, revoked FROM api_token_overrides ORDER BY user_id"
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let digest: Option<Vec<u8>> = row.get(1)?;
+            let digest = digest.map(|bytes| {
+                <[u8; 32]>::try_from(bytes).map_err(|_| rusqlite::Error::InvalidQuery)
+            }).transpose()?;
+            Ok(ApiTokenOverride {
+                user_id: row.get(0)?,
+                token_hash: digest,
+                revoked: row.get::<_, i64>(2)? != 0,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn list_api_accounts(&self, cfg: &Config) -> Result<Vec<AccountStatus>> {
+        let accounts = cfg.rbac_accounts.as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Multiuser token management is not enabled"))?;
+        let overrides = self.list_api_token_overrides()?;
+        Ok(accounts.iter().map(|account| {
+            let override_state = overrides.iter().find(|r| r.user_id == account.id);
+            AccountStatus {
+                user_id: account.id.clone(),
+                role: account.role.as_str(),
+                revoked: override_state.is_some_and(|r| r.revoked),
+                rotated: override_state.is_some_and(|r| r.token_hash.is_some()),
+            }
+        }).collect())
+    }
+
+    /// Replacing the token digest supersedes the startup-configured key and
+    /// re-enables a revoked user. The plaintext new token never reaches SQLite.
+    pub fn rotate_api_token(
+        &self, cfg: &Config, user_id: &str, digest: [u8; 32],
+    ) -> Result<()> {
+        let accounts = cfg.rbac_accounts.as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Multiuser token management disabled"))?;
+        if !accounts.iter().any(|a| a.id == user_id) {
+            bail!("Unknown API account");
+        }
+        let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        db.execute(
+            "INSERT INTO api_token_overrides(user_id,token_sha256,revoked)
+             VALUES (?1,?2,0)
+             ON CONFLICT(user_id) DO UPDATE SET token_sha256=excluded.token_sha256, revoked=0",
+            params![user_id, &digest[..]],
+        )?;
+        Ok(())
+    }
+
+    /// Revoke immediately without requiring backend restart. Prevent
+    /// accidentally disabling the final active admin in one transaction.
+    pub fn revoke_api_token(&self, cfg: &Config, user_id: &str) -> Result<()> {
+        let accounts = cfg.rbac_accounts.as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Multiuser token management disabled"))?;
+        let current = accounts.iter().find(|a| a.id == user_id)
+            .ok_or_else(|| anyhow::anyhow!("Unknown API account"))?;
+        let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = db.unchecked_transaction()?;
+        if current.role == Role::Admin {
+            let mut remaining = false;
+            for account in accounts.iter().filter(|a| a.role == Role::Admin && a.id != user_id) {
+                let revoked: Option<i64> = tx.query_row(
+                    "SELECT revoked FROM api_token_overrides WHERE user_id=?1",
+                    [&account.id], |row| row.get(0),
+                ).optional()?;
+                if revoked != Some(1) {
+                    remaining = true;
+                    break;
+                }
+            }
+            if !remaining {
+                bail!("Cannot revoke the final active administrator");
+            }
+        }
+        tx.execute(
+            "INSERT INTO api_token_overrides(user_id,token_sha256,revoked)
+             VALUES (?1,NULL,1)
+             ON CONFLICT(user_id) DO UPDATE SET revoked=1",
+            [user_id],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn save_upload_checkpoint(&self, state: &UploadCheckpoint) -> Result<()> {
@@ -420,5 +533,63 @@ mod tests {
             approval: "auto".into(),
         };
         assert!(bad.validate().is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod api_token_tests {
+    use super::*;
+    use crate::config::{parse_rbac_accounts, Config};
+
+    fn setup() -> (Store, Config) {
+        let cfg = Config {
+            bind: "127.0.0.1:8000".parse().unwrap(),
+            access_key: "old-global-key-123456".into(),
+            allowed_origins: vec!["http://localhost:3000".into()],
+            database_path: ":memory:".into(),
+            rbac_accounts: Some(parse_rbac_accounts(&serde_json::json!([
+                {"id":"root","role":"admin","token":"A".repeat(40)},
+                {"id":"backup","role":"admin","token":"B".repeat(40)},
+                {"id":"alice","role":"operator","token":"C".repeat(40)}
+            ]).to_string()).unwrap()),
+        };
+        (Store::in_memory().unwrap(), cfg)
+    }
+
+    #[test]
+    fn rotation_persists_only_digest_and_revocation_is_idempotent() {
+        let (store, cfg) = setup();
+        let hash = [0x37; 32];
+        store.rotate_api_token(&cfg, "alice", hash).unwrap();
+        let state = store.list_api_token_overrides().unwrap();
+        assert_eq!(state.len(), 1);
+        assert_eq!(state[0].token_hash, Some(hash));
+        assert!(!state[0].revoked);
+        store.revoke_api_token(&cfg, "alice").unwrap();
+        store.revoke_api_token(&cfg, "alice").unwrap();
+        assert!(store.list_api_token_overrides().unwrap()[0].revoked);
+        store.rotate_api_token(&cfg, "alice", [0x42; 32]).unwrap();
+        let state = store.list_api_token_overrides().unwrap();
+        assert_eq!(state[0].token_hash, Some([0x42; 32]));
+        assert!(!state[0].revoked);
+    }
+
+    #[test]
+    fn last_active_admin_cannot_be_revoked() {
+        let (store, cfg) = setup();
+        store.revoke_api_token(&cfg, "backup").unwrap();
+        assert!(store.revoke_api_token(&cfg, "root").is_err());
+        let accounts = store.list_api_accounts(&cfg).unwrap();
+        assert!(!accounts.iter().find(|a| a.user_id == "root").unwrap().revoked);
+    }
+
+    #[test]
+    fn legacy_single_key_mode_cannot_manage_users() {
+        let (store, mut cfg) = setup();
+        cfg.rbac_accounts = None;
+        assert!(store.revoke_api_token(&cfg, "alice").is_err());
+        assert!(store.rotate_api_token(&cfg, "alice", [0; 32]).is_err());
+        assert!(store.list_api_accounts(&cfg).is_err());
     }
 }
