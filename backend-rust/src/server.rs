@@ -1,5 +1,6 @@
 use crate::{
-    auth::{authorized, origin_allowed},
+    auth::{authorized, origin_allowed, principal as resolve_principal, principal_for_key, Principal},
+    config::Role,
     config::Config,
     storage::{ModelRoute, Store},
     ssh::{self, HostTrust, PinResult, SshCredential, SshTarget},
@@ -59,6 +60,14 @@ fn unauthorized() -> Response {
     (StatusCode::UNAUTHORIZED, Json(json!({"detail":"AUTH_REQUIRED"}))).into_response()
 }
 
+fn require_role(headers: &HeaderMap, cfg: &Config, required: Role) -> Result<Principal, Response> {
+    match resolve_principal(headers, cfg) {
+        None => Err(unauthorized()),
+        Some(identity) if identity.role.permits(required) => Ok(identity),
+        Some(_) => Err(forbidden("Insufficient role for this API")),
+    }
+}
+
 pub fn router(state: AppState) -> Router {
     // Explicit browser origins for the separate React dev server and desktop UI.
     // Keep this aligned with the WebSocket Origin allowlist.
@@ -116,18 +125,22 @@ async fn health() -> Json<Value> {
 }
 
 async fn auth_status(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
-    let authenticated = authorized(&headers, None, &state.config);
-    Json(json!({"local":false,"configured":true,"authenticated":authenticated}))
+    let caller = resolve_principal(&headers, &state.config);
+    Json(json!({
+        "local":false, "configured":true, "authenticated":caller.is_some(),
+        "rbac_enabled":state.config.rbac_accounts.is_some(),
+        "user_id":caller.as_ref().map(|p| p.id.as_str()),
+        "role":caller.map(|p| p.role.as_str()),
+    }))
 }
 
 async fn auth_login(
     State(state): State<AppState>,
     Json(body): Json<KeyRequest>,
 ) -> Response {
-    if crate::auth::key_matches(&state.config.access_key, &body.key) {
-        Json(json!({"success":true})).into_response()
-    } else {
-        unauthorized()
+    match principal_for_key(&body.key, &state.config) {
+        Some(p) => Json(json!({"success":true,"user_id":p.id,"role":p.role.as_str()})).into_response(),
+        None => unauthorized(),
     }
 }
 
@@ -143,14 +156,20 @@ async fn issue_ws_ticket(
     headers: HeaderMap,
     Json(body): Json<WsTicketRequest>,
 ) -> Response {
-    if !authorized(&headers, None, &state.config) {
-        return unauthorized();
+    let caller = match require_role(&headers, &state.config, Role::Operator) {
+        Ok(p) => p,
+        Err(response) => return response,
+    };
+    // Ticket issuance must verify both terminal kind and owner; the ticket
+    // becomes a one-time short-lived capability at websocket upgrade.
+    if body.terminal_type == "local" && caller.role != Role::Admin {
+        return forbidden("Only admin may create or attach a local PTY");
     }
-    // Do not mint reusable-looking tickets for guessed or stale SSH
-    // connection IDs; only a live matching connection may attach.
     if body.terminal_type == "ssh" {
         let cid = body.connection_id.as_deref().unwrap_or("");
-        if state.ssh_sessions.get(&body.session_id, cid).is_none() {
+        if state.ssh_sessions.get_owned(
+            &body.session_id, cid, &caller.id, caller.role == Role::Admin
+        ).is_none() {
             return StatusCode::NOT_FOUND.into_response();
         }
     }
@@ -193,9 +212,10 @@ async fn start_ssh_session(
     headers: HeaderMap,
     Json(request): Json<StartSshSession>,
 ) -> Response {
-    if !authorized(&headers, None, &state.config) {
-        return unauthorized();
-    }
+    let caller = match require_role(&headers, &state.config, Role::Operator) {
+        Ok(p) => p,
+        Err(response) => return response,
+    };
     let password = request.password.map(Zeroizing::new);
     let private_key = request.private_key.map(Zeroizing::new);
     let passphrase = request.passphrase.map(Zeroizing::new);
@@ -231,7 +251,7 @@ async fn start_ssh_session(
     // Attachment capabilities are minted by the trusted Rust server. A
     // client-selected connection ID might be predictable or reused.
     let connection_id = format!("conn-{}", uuid::Uuid::new_v4().simple());
-    if let Err(err) = state.ssh_sessions.reserve(&request.session_id, &connection_id) {
+    if let Err(err) = state.ssh_sessions.reserve_owned(&request.session_id, &connection_id, &caller.id) {
         return (StatusCode::CONFLICT, Json(json!({"detail":err.to_string()}))).into_response();
     }
 
@@ -664,17 +684,24 @@ async fn chunk_upload(
 }
 
 async fn list_sessions(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !authorized(&headers, None, &state.config) {
-        return unauthorized();
-    }
-    match state.sessions.list_ids() {
+    let caller = match require_role(&headers, &state.config, Role::Operator) {
+        Ok(p) => p,
+        Err(response) => return response,
+    };
+    let visible_local = if caller.role == Role::Admin {
+        state.sessions.list_ids()
+    } else {
+        Ok(Vec::new())
+    };
+    match visible_local {
         Ok(ids) => {
             let mut sessions = ids.into_iter().map(|id| {
                 json!({"session_id":id,"id":id,"type":"local","user_visible":true})
             }).collect::<Vec<_>>();
-            // The connection ID is an attachment capability and must not be
-            // published in a globally accessible session listing.
-            sessions.extend(state.ssh_sessions.list().into_iter().map(|(id, _)| {
+            // Never return another user's SSH sessions or attachment ID.
+            sessions.extend(state.ssh_sessions.list_visible(
+                &caller.id, caller.role == Role::Admin
+            ).into_iter().map(|(id, _)| {
                 json!({"session_id":id,"id":id,"type":"ssh","user_visible":true})
             }));
             Json(json!({"sessions":sessions})).into_response()
@@ -688,15 +715,21 @@ async fn close_session(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !authorized(&headers, None, &state.config) {
-        return unauthorized();
+    let caller = match require_role(&headers, &state.config, Role::Operator) {
+        Ok(p) => p,
+        Err(response) => return response,
+    };
+    // A non-admin is not permitted to tear down a local PTY, and cannot
+    // discover whether another user's SSH ID exists through this endpoint.
+    if caller.role != Role::Admin && !state.ssh_sessions.owns(&id, &caller.id, false) {
+        return StatusCode::NOT_FOUND.into_response();
     }
-    // An SSH session may be listed by ID, but only the client holding its
-    // connection ID may terminate it. Local PTY closing remains unchanged.
     let remote_closed = if state.ssh_sessions.has_id(&id) {
         let connection_id = headers.get("x-ssh-connection-id")
             .and_then(|value| value.to_str().ok()).unwrap_or("");
-        if !state.ssh_sessions.close_with_connection_id(&id, connection_id) {
+        if !state.ssh_sessions.close_owned(
+            &id, connection_id, &caller.id, caller.role == Role::Admin
+        ) {
             return StatusCode::FORBIDDEN.into_response();
         }
         true
@@ -720,8 +753,8 @@ async fn probe_ssh_host(
     headers: HeaderMap,
     Json(target): Json<SshTarget>,
 ) -> Response {
-    if !authorized(&headers, None, &state.config) {
-        return unauthorized();
+    if let Err(response) = require_role(&headers, &state.config, Role::Operator) {
+        return response;
     }
     if let Err(err) = target.validate() {
         return (StatusCode::BAD_REQUEST, Json(json!({"detail":err.to_string()}))).into_response();
@@ -804,8 +837,8 @@ async fn trust_ssh_host(
 }
 
 async fn list_routes(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !authorized(&headers, None, &state.config) {
-        return unauthorized();
+    if let Err(response) = require_role(&headers, &state.config, Role::Viewer) {
+        return response;
     }
     match state.store.list_routes() {
         Ok(routes) => Json(json!({"routes":routes})).into_response(),
