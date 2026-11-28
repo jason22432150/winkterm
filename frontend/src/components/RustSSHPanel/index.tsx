@@ -23,6 +23,15 @@ interface TransferResult {
   created?: boolean;
   data_base64?: string;
 }
+interface DownloadRange {
+  relative_path: string;
+  offset: number;
+  total_bytes: number;
+  modified: number | null;
+  length: number;
+  sha256: string;
+  data_base64: string;
+}
 interface ChunkUploadStatus {
   upload_id: string;
   relative_path: string;
@@ -72,6 +81,7 @@ export default function RustSSHPanel({ onConnect }: Props) {
     uploadId: string; size: number; fullSha256: string; path: string; fileName: string;
   } | null>(null);
   const [chunkProgress, setChunkProgress] = useState(0);
+  const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
 
   const invalidateKey = () => {
     setObserved(null);
@@ -304,6 +314,72 @@ export default function RustSSHPanel({ onConnect }: Props) {
     }
   };
 
+  const downloadByRanges = async (path: string) => {
+    if (!readyForTransfer()) {
+      setMessage("分段下載前請先提供有效的 SSH 認證憑證。");
+      return;
+    }
+    setBusy(true);
+    setMessage("");
+    setDownloadProgress(0);
+    try {
+      requireSafeTransport();
+      let offset = 0;
+      let total: number | null = null;
+      let modified: number | null = null;
+      let content: Uint8Array<ArrayBuffer> | null = null;
+      while (total === null || offset < total) {
+        const result = await axios.post<{ range: DownloadRange }>("/api/ssh/sftp/download/range", {
+          ...transferAuth(),
+          path, offset,
+          ...(total === null ? {} : { expected_total: total }),
+          ...(modified === null ? {} : { expected_modified: modified }),
+        });
+        const range = result.data.range;
+        if (!Number.isSafeInteger(range.total_bytes) || range.total_bytes <= 0 ||
+            range.total_bytes > 32 * 1024 * 1024 || range.offset !== offset ||
+            range.length <= 0 || range.length > 256 * 1024 ||
+            offset + range.length > range.total_bytes ||
+            (total !== null && total !== range.total_bytes) ||
+            (total !== null && modified !== range.modified)) {
+          throw new Error("Remote SFTP metadata changed or violated limits");
+        }
+        if (total === null) {
+          total = range.total_bytes;
+          modified = range.modified;
+          content = new Uint8Array(new ArrayBuffer(total));
+        }
+        const binary = atob(range.data_base64);
+        const part = new Uint8Array(new ArrayBuffer(binary.length));
+        for (let i = 0; i < binary.length; i += 1) {
+          part[i] = binary.charCodeAt(i);
+        }
+        if (part.length !== range.length || await digestHex(part.buffer) !== range.sha256) {
+          throw new Error("SFTP chunk integrity validation failed");
+        }
+        content?.set(part, offset);
+        offset += part.length;
+        setDownloadProgress(Math.floor(offset * 100 / range.total_bytes));
+      }
+      if (!content || !total || offset !== total) throw new Error("Incomplete SFTP download");
+      const blob = new Blob([content.buffer], { type: "application/octet-stream" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = path.split("/").pop() || "download.bin";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 15000);
+      setMessage("分段下載完成：全部區塊 SHA-256 校驗通過。");
+    } catch {
+      setMessage("分段下載失敗。可能是連線中斷、權限不足或遠端檔案已變動。");
+    } finally {
+      setBusy(false);
+      setDownloadProgress(null);
+    }
+  };
+
   const uploadByChunks = async () => {
     if (!readyForTransfer() || !uploadFile || !uploadPath.trim() ||
         uploadFile.size === 0 || uploadFile.size > 32 * 1024 * 1024) {
@@ -521,8 +597,9 @@ export default function RustSSHPanel({ onConnect }: Props) {
                 (authType === "password" ? !password : !privateKey)}
                 onClick={() => void connect()}>建立 Rust SSH 終端機</button>
               <div style={{ display: "grid", gap: 8 }}>
-                <h4>SFTP 目錄瀏覽（唯讀）</h4>
-                <p>僅允許家目錄內的相對路徑。支援單檔最多 1 MiB 的下載與不覆蓋上傳；不支援刪除。</p>
+                <h4>SFTP 目錄與檔案下載</h4>
+                {downloadProgress !== null && <p>下載進度：{downloadProgress}%</p>}
+                <p>僅允許家目錄內的相對路徑。上傳／下載支援最多 32 MiB（分段）；不支援刪除。</p>
                 <label>
                   相對路徑（. 表示家目錄）
                   <input value={remotePath} disabled={busy}
@@ -542,12 +619,17 @@ export default function RustSSHPanel({ onConnect }: Props) {
                           {entry.is_dir ? "📁" : "📄"} {entry.name}
                           {typeof entry.size === "number" ? " (" + entry.size + " bytes)" : ""}
                           {!entry.is_dir && (
-                            <button disabled={busy || !readyForTransfer()}
-                              onClick={() => void downloadFile(
-                                listing.relative_path === "."
-                                  ? entry.name
-                                  : listing.relative_path + "/" + entry.name
-                              )}>下載（最多 1 MiB）</button>
+                            <button disabled={busy || !readyForTransfer() ||
+                              (typeof entry.size === "number" && entry.size > 32 * 1024 * 1024)}
+                              onClick={() => {
+                                const path = listing.relative_path === "."
+                                  ? entry.name : listing.relative_path + "/" + entry.name;
+                                if (typeof entry.size === "number" && entry.size > 1024 * 1024) {
+                                  void downloadByRanges(path);
+                                } else {
+                                  void downloadFile(path);
+                                }
+                              }}>下載（最多 32 MiB）</button>
                           )}
                         </li>
                       ))}
