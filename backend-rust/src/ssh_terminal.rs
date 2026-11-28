@@ -256,8 +256,16 @@ fn run_actor(
 }
 
 enum Slot {
-    Connecting { connection_id: String },
-    Ready(Arc<RemoteTerminal>),
+    Connecting { connection_id: String, owner_id: String },
+    Ready { terminal: Arc<RemoteTerminal>, owner_id: String },
+}
+
+impl Slot {
+    fn owner_id(&self) -> &str {
+        match self {
+            Slot::Connecting { owner_id, .. } | Slot::Ready { owner_id, .. } => owner_id,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -267,7 +275,13 @@ pub struct RemoteSessions {
 
 impl RemoteSessions {
     pub fn reserve(&self, id: &str, connection_id: &str) -> Result<()> {
-        if !valid_session_id(id) || !valid_session_id(connection_id) {
+        self.reserve_owned(id, connection_id, "legacy-admin")
+    }
+
+    pub fn reserve_owned(&self, id: &str, connection_id: &str, owner_id: &str) -> Result<()> {
+        if !valid_session_id(id) || !valid_session_id(connection_id)
+            || owner_id.is_empty() || owner_id.len() > 64
+        {
             bail!("Invalid SSH session or connection ID");
         }
         let mut slots = self.slots.lock().map_err(|_| anyhow!("SSH registry poisoned"))?;
@@ -277,7 +291,7 @@ impl RemoteSessions {
         if slots.len() >= MAX_SSH_SESSIONS {
             bail!("Too many SSH sessions");
         }
-        slots.insert(id.to_owned(), Slot::Connecting { connection_id: connection_id.to_owned() });
+        slots.insert(id.to_owned(), Slot::Connecting { connection_id: connection_id.to_owned(), owner_id: owner_id.to_owned() });
         Ok(())
     }
 
@@ -285,11 +299,13 @@ impl RemoteSessions {
         let mut slots = self.slots.lock().map_err(|_| anyhow!("SSH registry poisoned"))?;
         // A previous slow SSH connect must not occupy a newer reservation
         // that happens to reuse the same externally supplied session ID.
-        let matches_reservation = matches!(slots.get(id),
-            Some(Slot::Connecting { connection_id }) if connection_id == &terminal.connection_id
-        );
-        if matches_reservation {
-            slots.insert(id.to_owned(), Slot::Ready(terminal));
+        let owner_id = match slots.get(id) {
+            Some(Slot::Connecting { connection_id, owner_id })
+                if connection_id == &terminal.connection_id => Some(owner_id.clone()),
+            _ => None,
+        };
+        if let Some(owner_id) = owner_id {
+            slots.insert(id.to_owned(), Slot::Ready { terminal, owner_id });
             Ok(())
         } else {
             terminal.stop();
@@ -300,7 +316,7 @@ impl RemoteSessions {
     pub fn cancel(&self, id: &str, connection_id: &str) {
         if let Ok(mut slots) = self.slots.lock() {
             if matches!(slots.get(id),
-                Some(Slot::Connecting { connection_id: pending }) if pending == connection_id
+                Some(Slot::Connecting { connection_id: pending, .. }) if pending == connection_id
             ) {
                 slots.remove(id);
             }
@@ -310,11 +326,28 @@ impl RemoteSessions {
     pub fn get(&self, id: &str, connection_id: &str) -> Option<Arc<RemoteTerminal>> {
         self.slots.lock().ok().and_then(|slots| {
             match slots.get(id) {
-                Some(Slot::Ready(terminal)) if terminal.connection_id == connection_id
+                Some(Slot::Ready { terminal, .. }) if terminal.connection_id == connection_id
                     && terminal.is_alive() => Some(terminal.clone()),
                 _ => None,
             }
         })
+    }
+
+    pub fn get_owned(
+        &self, id: &str, connection_id: &str, principal: &str, admin: bool,
+    ) -> Option<Arc<RemoteTerminal>> {
+        self.slots.lock().ok().and_then(|slots| match slots.get(id) {
+            Some(Slot::Ready { terminal, owner_id })
+                if (admin || owner_id == principal)
+                    && terminal.connection_id == connection_id && terminal.is_alive() =>
+                    Some(terminal.clone()),
+            _ => None,
+        })
+    }
+
+    pub fn owns(&self, id: &str, principal: &str, admin: bool) -> bool {
+        self.slots.lock().is_ok_and(|slots| slots.get(id)
+            .is_some_and(|slot| admin || slot.owner_id() == principal))
     }
 
     pub fn has_id(&self, id: &str) -> bool {
@@ -322,26 +355,35 @@ impl RemoteSessions {
     }
 
     pub fn list(&self) -> Vec<(String, String)> {
-        self.slots.lock().map(|slots| {
-            slots.iter().filter_map(|(id, slot)| match slot {
-                Slot::Ready(terminal) => Some((id.clone(), terminal.connection_id.clone())),
-                Slot::Connecting { .. } => None,
-            }).collect()
-        }).unwrap_or_default()
+        self.list_visible("legacy-admin", true)
+    }
+
+    pub fn list_visible(&self, principal: &str, admin: bool) -> Vec<(String, String)> {
+        self.slots.lock().map(|slots| slots.iter().filter_map(|(id, slot)| match slot {
+            Slot::Ready { terminal, owner_id } if admin || owner_id == principal =>
+                Some((id.clone(), terminal.connection_id.clone())),
+            _ => None,
+        }).collect()).unwrap_or_default()
     }
 
     /// Remote PTY teardown requires the original connection capability,
     /// not just the public session ID and the shared HTTP access key.
     pub fn close_with_connection_id(&self, id: &str, connection_id: &str) -> bool {
+        self.close_owned(id, connection_id, "legacy-admin", true)
+    }
+
+    pub fn close_owned(&self, id: &str, connection_id: &str, principal: &str, admin: bool) -> bool {
         let slot = self.slots.lock().ok().and_then(|mut slots| {
-            let belongs = match slots.get(id) {
-                Some(Slot::Connecting { connection_id: pending }) => pending == connection_id,
-                Some(Slot::Ready(terminal)) => terminal.connection_id == connection_id,
-                None => false,
-            };
-            if belongs { slots.remove(id) } else { None }
+            let permitted = slots.get(id).is_some_and(|slot| {
+                if !(admin || slot.owner_id() == principal) { return false; }
+                match slot {
+                    Slot::Connecting { connection_id: pending, .. } => pending == connection_id,
+                    Slot::Ready { terminal, .. } => terminal.connection_id == connection_id,
+                }
+            });
+            if permitted { slots.remove(id) } else { None }
         });
-        if let Some(Slot::Ready(terminal)) = &slot {
+        if let Some(Slot::Ready { terminal, .. }) = &slot {
             terminal.stop();
         }
         slot.is_some()
@@ -349,7 +391,7 @@ impl RemoteSessions {
 
     pub fn close(&self, id: &str) -> bool {
         let slot = self.slots.lock().ok().and_then(|mut slots| slots.remove(id));
-        if let Some(Slot::Ready(terminal)) = &slot {
+        if let Some(Slot::Ready { terminal, .. }) = &slot {
             terminal.stop();
         }
         slot.is_some()
@@ -360,7 +402,7 @@ impl Drop for RemoteSessions {
     fn drop(&mut self) {
         if let Ok(slots) = self.slots.get_mut() {
             for slot in slots.values() {
-                if let Slot::Ready(terminal) = slot {
+                if let Slot::Ready { terminal, .. } = slot {
                     terminal.stop();
                 }
             }
@@ -445,5 +487,24 @@ mod tests {
         let mut resize = None;
         assert!(process_command(Command::Input(vec![0; MAX_PENDING_WRITE]), &mut queue, &mut resize).unwrap());
         assert!(process_command(Command::Input(vec![1]), &mut queue, &mut resize).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod rbac_owner_tests {
+    use super::*;
+    #[test]
+    fn operators_only_see_and_close_owned_ssh_reservations() {
+        let sessions = RemoteSessions::default();
+        sessions.reserve_owned("ssh-alice", "conn-alice", "alice").unwrap();
+        sessions.reserve_owned("ssh-bob", "conn-bob", "bob").unwrap();
+        assert!(sessions.owns("ssh-alice", "alice", false));
+        assert!(!sessions.owns("ssh-alice", "bob", false));
+        assert!(sessions.owns("ssh-alice", "root", true));
+        assert!(!sessions.close_owned("ssh-alice", "conn-alice", "bob", false));
+        assert!(sessions.has_id("ssh-alice"));
+        assert!(sessions.close_owned("ssh-alice", "conn-alice", "alice", false));
+        assert!(sessions.close_owned("ssh-bob", "conn-bob", "root", true));
     }
 }
