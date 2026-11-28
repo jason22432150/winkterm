@@ -1,0 +1,84 @@
+use axum::{body::Body, http::{Request, StatusCode}};
+use std::{path::PathBuf, sync::Arc};
+use tower::ServiceExt;
+use winkterm_rust::{
+    config::Config,
+    server::{router, AppState},
+    storage::Store,
+    terminal::Sessions,
+};
+
+fn test_app() -> axum::Router {
+    let config = Config {
+        bind: "127.0.0.1:8000".parse().unwrap(),
+        access_key: "test-secret-over-16-bytes".to_owned(),
+        allowed_origins: vec!["http://localhost:3000".to_owned()],
+        database_path: PathBuf::from(":memory:"),
+    };
+    router(AppState {
+        config: Arc::new(config),
+        sessions: Arc::new(Sessions::default()),
+        store: Arc::new(Store::in_memory().unwrap()),
+    })
+}
+
+#[tokio::test]
+async fn unauthenticated_bootstrap_is_disabled() {
+    let response = test_app()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/setup")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn sessions_are_not_available_without_an_access_key() {
+    let response = test_app()
+        .oneshot(
+            Request::builder()
+                .uri("/api/sessions")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn authorized_client_can_read_ai_routing_settings() {
+    let response = test_app()
+        .oneshot(
+            Request::builder()
+                .uri("/api/ai/routes")
+                .header("x-access-key", "test-secret-over-16-bytes")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn auto_execution_policy_is_not_available_in_alpha() {
+    let response = test_app()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/ai/routes/craft")
+                .header("x-access-key", "test-secret-over-16-bytes")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"mode":"craft","provider":"ollama","model":"qwen3","approval":"auto"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}

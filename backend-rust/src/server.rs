@@ -176,9 +176,67 @@ async fn terminal_ws(
         .into_response()
 }
 
+/// Reassemble UTF-8 sequences split across PTY read boundaries.
+/// Incomplete trailing code points are kept until the next read.
+#[derive(Default)]
+struct Utf8Decoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8Decoder {
+    fn feed(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut output = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    output.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(error) => {
+                    let good = error.valid_up_to();
+                    if good > 0 {
+                        output.push_str(std::str::from_utf8(&self.pending[..good]).unwrap_or(""));
+                        self.pending.drain(..good);
+                    }
+                    match error.error_len() {
+                        Some(len) => {
+                            output.push('\u{fffd}');
+                            self.pending.drain(..len);
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        output
+    }
+}
+
+#[cfg(test)]
+mod decoder_tests {
+    use super::Utf8Decoder;
+
+    #[test]
+    fn utf8_split_across_frames_is_preserved() {
+        let mut decoder = Utf8Decoder::default();
+        assert_eq!(decoder.feed(&[0xe4, 0xb8]), "");
+        assert_eq!(decoder.feed(&[0xad, b'!']), "中!");
+        assert_eq!(decoder.feed(b"hello"), "hello");
+    }
+
+    #[test]
+    fn malformed_utf8_is_replaced_without_discarding_following_text() {
+        let mut decoder = Utf8Decoder::default();
+        assert_eq!(decoder.feed(&[0xff, b'a']), "\u{fffd}a");
+    }
+}
+
 async fn terminal_socket(socket: WebSocket, session: Arc<Terminal>) {
     let (mut sender, mut receiver) = socket.split();
     let mut output = session.output.subscribe();
+    let mut decoder = Utf8Decoder::default();
     let replay = session.replay();
     if !replay.is_empty()
         && sender.send(Message::Text(String::from_utf8_lossy(&replay).into_owned().into())).await.is_err()
@@ -208,12 +266,14 @@ async fn terminal_socket(socket: WebSocket, session: Arc<Terminal>) {
             next = output.recv() => match next {
                 Ok(bytes) => {
                     // Initial alpha uses text frames to match the existing xterm.js client.
-                    if sender.send(Message::Text(String::from_utf8_lossy(&bytes).into_owned().into())).await.is_err() {
+                    let text = decoder.feed(&bytes);
+                    if !text.is_empty() && sender.send(Message::Text(text.into())).await.is_err() {
                         break;
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     // Never grow an unbounded per-client queue.
+                    decoder = Utf8Decoder::default();
                     let snapshot = session.replay();
                     if sender.send(Message::Text(String::from_utf8_lossy(&snapshot).into_owned().into())).await.is_err() {
                         break;
