@@ -110,21 +110,33 @@ impl VaultKey {
     /// Reject insecure permissions instead of silently trusting a secret
     /// readable by other local users. On Linux/macOS require <= 0600.
     pub fn from_file(path: &Path) -> Result<Self> {
-        let meta = std::fs::symlink_metadata(path).context("Cannot access SSH vault key file")?;
-        if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+        use std::io::Read;
+        let expected = std::fs::symlink_metadata(path)
+            .context("Cannot access SSH vault key file")?;
+        if !expected.file_type().is_file() || expected.file_type().is_symlink() {
             bail!("SSH vault key must be a regular non-symlink file");
+        }
+        // Read through the SAME opened descriptor that was validated.
+        // Never check permissions and then independently re-open by path.
+        let mut file = std::fs::File::open(path)
+            .context("Cannot open SSH vault key file")?;
+        let actual = file.metadata().context("Cannot inspect SSH vault key file")?;
+        if !actual.is_file() || actual.len() != 32 {
+            bail!("SSH vault key must be exactly 32 raw bytes in a regular file");
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o077 != 0 {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if actual.permissions().mode() & 0o077 != 0 {
                 bail!("SSH vault key file must not be readable by group or others");
             }
+            if actual.dev() != expected.dev() || actual.ino() != expected.ino() {
+                bail!("SSH vault key path changed between validation and open");
+            }
         }
-        if meta.len() != 32 { bail!("SSH vault key must be exactly 32 raw bytes"); }
-        let bytes = Zeroizing::new(
-            std::fs::read(path).context("Cannot read SSH vault key file")?
-        );
+        let mut bytes = Zeroizing::new(Vec::with_capacity(33));
+        file.take(33).read_to_end(&mut bytes)
+            .context("Cannot read SSH vault key file")?;
         let arr: [u8; 32] = bytes.as_slice().try_into()
             .map_err(|_| anyhow!("SSH vault key must be exactly 32 raw bytes"))?;
         Ok(Self::from_bytes(arr))
