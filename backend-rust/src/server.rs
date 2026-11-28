@@ -178,7 +178,13 @@ async fn issue_ws_ticket(
             return StatusCode::NOT_FOUND.into_response();
         }
     }
-    match state.tickets.issue(&body.session_id, &body.terminal_type, body.connection_id.as_deref()) {
+    let Some(digest) = token_digest_from_header(&headers) else {
+        return unauthorized();
+    };
+    match state.tickets.issue_for(
+        &body.session_id, &body.terminal_type, body.connection_id.as_deref(),
+        &caller.id, digest,
+    ) {
         Ok(ticket) => Json(json!({"ticket":ticket,"expires_in_seconds":30})).into_response(),
         Err(_) => (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid WebSocket ticket scope"}))).into_response(),
     }
@@ -982,16 +988,30 @@ async fn terminal_ws(
     }
     // Always authenticate the exact terminal before spawning a local shell
     // or reading a remote SSH session from the registry.
-    if !state.tickets.consume(
+    let Some(ticket) = state.tickets.consume_for(
         args.ticket.as_deref().unwrap_or(""),
         &id,
         args.r#type.as_deref().unwrap_or("local"),
         args.connection_id.as_deref(),
-    ) {
+    ) else {
+        return unauthorized();
+    };
+    // Tokens remain valid only while their original digest is active.
+    // This prevents a revoked or rotated account using an outstanding
+    // single-use ticket for up to its 30-second TTL.
+    let Some(caller) = principal_for_digest_live(
+        &ticket.credential_digest, &state.config, &state.store
+    ) else {
+        return unauthorized();
+    };
+    if caller.id != ticket.owner_id || !caller.role.permits(Role::Operator) {
         return unauthorized();
     }
     let terminal = match args.r#type.as_deref().unwrap_or("local") {
         "local" => {
+            if caller.role != Role::Admin {
+                return forbidden("Local terminal requires administrator role");
+            }
             if state.ssh_sessions.has_id(&id) {
                 return (StatusCode::CONFLICT, Json(json!({"detail":"Session ID belongs to SSH"}))).into_response();
             }
@@ -1002,7 +1022,9 @@ async fn terminal_ws(
         }
         "ssh" => {
             let connection_id = args.connection_id.as_deref().unwrap_or("");
-            match state.ssh_sessions.get(&id, connection_id) {
+            match state.ssh_sessions.get_owned(
+                &id, connection_id, &caller.id, caller.role == Role::Admin
+            ) {
                 Some(session) => AttachedTerminal::Ssh(session),
                 None => return (StatusCode::NOT_FOUND, Json(json!({
                     "detail":"SSH session not ready, closed or connection ID mismatched"
@@ -1012,8 +1034,10 @@ async fn terminal_ws(
         _ => return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Unsupported terminal type"}))).into_response(),
     };
     info!(session = %id, terminal_type = ?args.r#type, "terminal websocket attached");
+    let config = state.config.clone();
+    let store = state.store.clone();
     ws.max_message_size(64 * 1024)
-        .on_upgrade(move |socket| terminal_socket(socket, terminal))
+        .on_upgrade(move |socket| terminal_socket(socket, terminal, ticket, config, store))
         .into_response()
 }
 
@@ -1074,8 +1098,26 @@ mod decoder_tests {
     }
 }
 
-async fn terminal_socket(socket: WebSocket, session: AttachedTerminal) {
+async fn terminal_socket(
+    socket: WebSocket, session: AttachedTerminal,
+    ticket: crate::tickets::TicketClaim,
+    config: Arc<Config>, store: Arc<Store>,
+) {
+    let required = if matches!(&session, AttachedTerminal::Local(_)) {
+        Role::Admin
+    } else {
+        Role::Operator
+    };
+    // Recheck before sending the buffered terminal replay. Never leak
+    // old output to a credential revoked in the upgrade race window.
+    let still_authorized = |ticket: &crate::tickets::TicketClaim| {
+        principal_for_digest_live(&ticket.credential_digest, &config, &store)
+            .is_some_and(|p| p.id == ticket.owner_id && p.role.permits(required))
+    };
+    if !still_authorized(&ticket) { return; }
     let (mut sender, mut receiver) = socket.split();
+    let mut recheck = tokio::time::interval(std::time::Duration::from_secs(1));
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut output = session.subscribe();
     let mut decoder = Utf8Decoder::default();
     let replay = session.replay();
@@ -1087,6 +1129,12 @@ async fn terminal_socket(socket: WebSocket, session: AttachedTerminal) {
     loop {
         if !session.is_alive() { break; }
         tokio::select! {
+            _ = recheck.tick() => {
+                // Rotation or revocation disconnects existing sockets
+                // within approximately one second. SSH PTY process may
+                // remain running until explicitly closed.
+                if !still_authorized(&ticket) { break; }
+            },
             next = receiver.next() => match next {
                 Some(Ok(Message::Text(data))) => {
                     match parse_input(data.as_str()) {
