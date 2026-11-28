@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use crate::ssh::{HostTrust, ObservedHostKey, PinResult};
 use crate::config::{Config, Role};
+use crate::ssh::{SshCredential, SshTarget};
+use crate::vault::{CredentialInfo, VaultKey};
+use std::sync::Arc;
 use std::{path::Path, sync::Mutex};
 
 /// AI providers are configured independently per task.
@@ -74,6 +77,7 @@ pub struct AccountStatus {
 
 pub struct Store {
     db: Mutex<Connection>,
+    vault: Mutex<Option<Arc<VaultKey>>>,
 }
 
 impl Store {
@@ -123,6 +127,19 @@ impl Store {
                offset INTEGER NOT NULL CHECK(offset >= 0 AND offset <= total_bytes),
                created_at_secs INTEGER NOT NULL CHECK(created_at_secs > 0)
              );
+             CREATE TABLE IF NOT EXISTS ssh_saved_credentials (
+               id TEXT PRIMARY KEY NOT NULL,
+               owner_id TEXT NOT NULL,
+               label TEXT NOT NULL,
+               host TEXT NOT NULL,
+               port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
+               username TEXT NOT NULL,
+               auth_type TEXT NOT NULL CHECK(auth_type IN ('password','key')),
+               nonce BLOB NOT NULL CHECK(length(nonce) = 12),
+               ciphertext BLOB NOT NULL CHECK(length(ciphertext) BETWEEN 17 AND 81920)
+             );
+             CREATE INDEX IF NOT EXISTS idx_ssh_credentials_owner
+               ON ssh_saved_credentials(owner_id, label, id);
              CREATE TABLE IF NOT EXISTS api_token_overrides (
                user_id TEXT PRIMARY KEY NOT NULL,
                token_sha256 BLOB,
@@ -149,7 +166,118 @@ impl Store {
                  ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'legacy-admin';"
             )?;
         }
-        Ok(Self { db: Mutex::new(db) })
+        Ok(Self { db: Mutex::new(db), vault: Mutex::new(None) })
+    }
+
+    /// Called once by the server bootstrap, before accepting requests.
+    /// An absent master key leaves saved-credential operations disabled.
+    pub fn enable_vault(&self, key: VaultKey) -> Result<()> {
+        let mut lock = self.vault.lock()
+            .map_err(|_| anyhow::anyhow!("Vault key lock poisoned"))?;
+        if lock.is_some() { bail!("SSH vault key is already configured"); }
+        *lock = Some(Arc::new(key));
+        Ok(())
+    }
+
+    pub fn vault_enabled(&self) -> bool {
+        self.vault.lock().is_ok_and(|key| key.is_some())
+    }
+
+    fn require_vault(&self) -> Result<Arc<VaultKey>> {
+        self.vault.lock()
+            .map_err(|_| anyhow::anyhow!("Vault key lock poisoned"))?
+            .as_ref().cloned()
+            .ok_or_else(|| anyhow::anyhow!("SSH vault is disabled; configure WINKTERM_VAULT_KEY_FILE"))
+    }
+
+    /// Credential payload is authenticated against all metadata, including
+    /// owner and remote SSH target. Never return the plaintext from HTTP.
+    pub fn save_ssh_credential(
+        &self, info: &CredentialInfo, secret: &SshCredential,
+    ) -> Result<()> {
+        let key = self.require_vault()?;
+        let (nonce, ciphertext) = key.seal(info, secret)?;
+        let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let count: i64 = db.query_row(
+            "SELECT COUNT(*) FROM ssh_saved_credentials WHERE owner_id=?1",
+            [&info.owner_id], |row| row.get(0),
+        )?;
+        if count >= 12 { bail!("Too many saved SSH credentials for this user"); }
+        db.execute(
+            "INSERT INTO ssh_saved_credentials
+                (id,owner_id,label,host,port,username,auth_type,nonce,ciphertext)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                info.id, info.owner_id, info.label, info.host,
+                info.port, info.username, info.auth_type,
+                &nonce[..], ciphertext
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_ssh_credentials(&self, owner_id: &str) -> Result<Vec<CredentialInfo>> {
+        self.require_vault()?;
+        let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let mut stmt = db.prepare(
+            "SELECT id,owner_id,label,host,port,username,auth_type
+             FROM ssh_saved_credentials WHERE owner_id=?1
+             ORDER BY label,id"
+        )?;
+        let rows = stmt.query_map([owner_id], |row| Ok(CredentialInfo {
+            id: row.get(0)?, owner_id: row.get(1)?,
+            label: row.get(2)?, host: row.get(3)?,
+            port: row.get(4)?, username: row.get(5)?,
+            auth_type: row.get(6)?,
+        }))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Only the owner may decrypt, including when an administrator knows
+    /// another user's UUID. SSH target/username must match exactly, and
+    /// AES-GCM authenticates all stored metadata against row substitution.
+    pub fn load_ssh_credential(
+        &self, owner_id: &str, id: &str, target: &SshTarget,
+        username: &str,
+    ) -> Result<Option<SshCredential>> {
+        if uuid::Uuid::parse_str(id).is_err() { return Ok(None); }
+        let key = self.require_vault()?;
+        let item = {
+            let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+            db.query_row(
+                "SELECT id,owner_id,label,host,port,username,auth_type,nonce,ciphertext
+                 FROM ssh_saved_credentials WHERE id=?1 AND owner_id=?2",
+                params![id, owner_id],
+                |row| {
+                    let info = CredentialInfo {
+                        id: row.get(0)?, owner_id: row.get(1)?,
+                        label: row.get(2)?, host: row.get(3)?,
+                        port: row.get(4)?, username: row.get(5)?,
+                        auth_type: row.get(6)?,
+                    };
+                    let nonce: Vec<u8> = row.get(7)?;
+                    let ciphertext: Vec<u8> = row.get(8)?;
+                    Ok((info,nonce,ciphertext))
+                },
+            ).optional()?
+        };
+        let Some((info,nonce,ciphertext)) = item else { return Ok(None); };
+        if !info.matches_target(&target.canonical_host(), target.port, username) {
+            return Ok(None);
+        }
+        Ok(Some(key.open(&info, &nonce, &ciphertext)?))
+    }
+
+    /// Deleting a foreign credential is indistinguishable from a missing
+    /// identifier, and it never returns the underlying credential secret.
+    pub fn delete_ssh_credential(&self, owner_id: &str, id: &str) -> Result<bool> {
+        self.require_vault()?;
+        if uuid::Uuid::parse_str(id).is_err() { return Ok(false); }
+        let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        Ok(db.execute(
+            "DELETE FROM ssh_saved_credentials WHERE id=?1 AND owner_id=?2",
+            params![id, owner_id],
+        )? == 1)
     }
 
     /// Retrieve only digests and flags, never plaintext tokens. A database
@@ -622,5 +750,78 @@ mod api_token_tests {
         assert!(store.revoke_api_token(&cfg, "alice").is_err());
         assert!(store.rotate_api_token(&cfg, "alice", [0; 32]).is_err());
         assert!(store.list_api_accounts(&cfg).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod vault_storage_tests {
+    use super::*;
+    use zeroize::Zeroizing;
+
+    fn meta(user: &str) -> CredentialInfo {
+        CredentialInfo {
+            id: uuid::Uuid::new_v4().to_string(), owner_id: user.into(),
+            label: "Lab host".into(), host: "example.org".into(),
+            port: 22, username: "remote".into(), auth_type: "password".into(),
+        }
+    }
+
+    #[test]
+    fn encrypted_credentials_are_owner_scoped_and_secret_free_on_list() {
+        let store = Store::in_memory().unwrap();
+        let info = meta("alice");
+        let secret = SshCredential::Password(Zeroizing::new("Never log this password".into()));
+        assert!(store.save_ssh_credential(&info, &secret).is_err());
+        store.enable_vault(VaultKey::from_bytes([9; 32])).unwrap();
+        store.save_ssh_credential(&info, &secret).unwrap();
+        let alice = store.list_ssh_credentials("alice").unwrap();
+        assert_eq!(alice.len(), 1);
+        assert!(store.list_ssh_credentials("bob").unwrap().is_empty());
+        assert!(!serde_json::to_string(&alice).unwrap().contains("Never log"));
+        let target = SshTarget { host: "example.org".into(), port: 22 };
+        assert!(store.load_ssh_credential("bob", &info.id, &target, "remote").unwrap().is_none());
+        assert!(store.load_ssh_credential("alice", &info.id, &target, "root").unwrap().is_none());
+        match store.load_ssh_credential("alice", &info.id, &target, "remote").unwrap().unwrap() {
+            SshCredential::Password(password) => assert_eq!(password.as_str(), "Never log this password"),
+            _ => panic!("Wrong saved credential type"),
+        }
+        let db = store.db.lock().unwrap();
+        let raw: Vec<u8> = db.query_row(
+            "SELECT ciphertext FROM ssh_saved_credentials WHERE id=?1",
+            [&info.id], |row| row.get(0),
+        ).unwrap();
+        assert!(!raw.windows(b"Never log".len()).any(|b| b == b"Never log"));
+        drop(db);
+        assert!(!store.delete_ssh_credential("bob", &info.id).unwrap());
+        assert!(store.delete_ssh_credential("alice", &info.id).unwrap());
+        assert!(!store.delete_ssh_credential("alice", &info.id).unwrap());
+    }
+
+    #[test]
+    fn saved_ciphertext_survives_restart_but_wrong_key_cannot_unlock() {
+        let file = std::env::temp_dir().join(
+            format!("winkterm-ssh-vault-{}.sqlite3", uuid::Uuid::new_v4())
+        );
+        let info = meta("alice");
+        {
+            let store = Store::open(&file).unwrap();
+            store.enable_vault(VaultKey::from_bytes([8; 32])).unwrap();
+            store.save_ssh_credential(&info, &SshCredential::Password(
+                Zeroizing::new("persisted secret".into())
+            )).unwrap();
+        }
+        let target = SshTarget { host: "example.org".into(), port: 22 };
+        {
+            let store = Store::open(&file).unwrap();
+            store.enable_vault(VaultKey::from_bytes([2; 32])).unwrap();
+            assert!(store.load_ssh_credential("alice", &info.id, &target, "remote").is_err());
+        }
+        {
+            let store = Store::open(&file).unwrap();
+            store.enable_vault(VaultKey::from_bytes([8; 32])).unwrap();
+            assert!(store.load_ssh_credential("alice", &info.id, &target, "remote").unwrap().is_some());
+        }
+        let _ = std::fs::remove_file(file);
     }
 }
