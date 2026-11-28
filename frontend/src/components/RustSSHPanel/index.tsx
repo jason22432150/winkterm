@@ -4,7 +4,7 @@ import { useState } from "react";
 import { isAxiosError } from "axios";
 import axios from "@/lib/axios";
 import { getApiBaseUrl } from "@/lib/config";
-import { buildSshAuth, inlineSshAuth, assertSafeTransport } from "./credentialAuth";
+import { buildSshAuth, inlineSshAuth, assertSafeTransport, parseSshPort } from "./credentialAuth";
 
 interface SavedCredential {
   id: string;
@@ -79,7 +79,8 @@ function newId(prefix: string): string {
 
 export default function RustSSHPanel({ onConnect }: Props) {
   const [host, setHost] = useState("");
-  const [port, setPort] = useState(22);
+  const [portInput, setPortInput] = useState("22");
+  const port = parseSshPort(portInput);
   const [username, setUsername] = useState("");
   const [credentials, setCredentials] = useState<SavedCredential[]>([]);
   const [vaultAvailable, setVaultAvailable] = useState(false);
@@ -168,7 +169,7 @@ export default function RustSSHPanel({ onConnect }: Props) {
   const selectCredential = (item: SavedCredential) => {
     clearInlineSecrets();
     setHost(item.host);
-    setPort(item.port);
+    setPortInput(String(item.port));
     setUsername(item.username);
     setCredentialId(item.id);
     invalidateKey();
@@ -227,6 +228,10 @@ export default function RustSSHPanel({ onConnect }: Props) {
   };
 
   const probe = async () => {
+    if (!host.trim() || port === null) {
+      setMessage("請輸入有效的 SSH 主機與 1–65535 的連接埠。");
+      return;
+    }
     setBusy(true);
     setMessage("");
     try {
@@ -765,10 +770,12 @@ export default function RustSSHPanel({ onConnect }: Props) {
       </label>
       <label>
         Port
-        <input type="number" min={1} max={65535} value={port} disabled={busy}
-          onChange={(e) => { setCredentialId(""); clearInlineSecrets(); setPort(Number(e.target.value)); invalidateKey(); }} />
+        <input type="number" min={1} max={65535} step={1} value={portInput} disabled={busy}
+          aria-invalid={port === null}
+          onChange={(e) => { setCredentialId(""); clearInlineSecrets(); setPortInput(e.target.value); invalidateKey(); }} />
       </label>
-      <button disabled={busy || !host.trim()} onClick={() => void probe()}>
+      {port === null && <p role="status">連接埠必須是 1–65535 的整數。</p>}
+      <button disabled={busy || !host.trim() || port === null} onClick={() => void probe()}>
         檢查 SSH 主機指紋
       </button>
       {observed && (

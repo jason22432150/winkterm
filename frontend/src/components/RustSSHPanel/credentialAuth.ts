@@ -49,3 +49,11 @@ export function assertSafeTransport(pageHref: string, configuredBase: string, ac
     throw new Error("SSH credentials require HTTPS or local HTTP development");
   }
 }
+
+// Preserve the user's editable string (including an empty field) until a
+// request is made. Never coerce an empty field to port zero.
+export function parseSshPort(value: string): number | null {
+  if (!/^\d+$/.test(value)) return null;
+  const port = Number(value);
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+}

@@ -65,6 +65,12 @@ async function field(page, title, value) {
     await page.keyboard.up("Control");
   }
   await page.keyboard.press("Backspace");
+  assert.ok(await el.evaluate(input => input.value === ""), "Input could not be cleared: " + title);
+  if (title === "Port") {
+    assert.equal(await el.evaluate(input => input.getAttribute("aria-invalid")), "true");
+    assert.equal(await page.evaluate(selector => [...document.querySelectorAll(selector + " button")]
+      .find(button => button.textContent.trim() === "檢查 SSH 主機指紋")?.disabled, panel), true);
+  }
   await el.type(value);
   const entered = await el.evaluate(input => input.value);
   assert.ok(entered === value, "Input did not retain expected value: " + title);

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildSshAuth, inlineSshAuth, assertSafeTransport } from "../src/components/RustSSHPanel/credentialAuth.ts";
+import { buildSshAuth, inlineSshAuth, assertSafeTransport, parseSshPort } from "../src/components/RustSSHPanel/credentialAuth.ts";
 
 const target = { host: "Lab.Example", port: 22, trust: "trusted" };
 const saved = { id: "test-id", host: "lab.example", port: 22, username: "alice" };
@@ -41,4 +41,13 @@ test("transport permits matching HTTPS and explicitly local HTTP only", () => {
   assert.throws(() => assertSafeTransport("http://app.example/", "https://api.example", "https://api.example"));
   assert.throws(() => assertSafeTransport("https://app.example/", "ftp://localhost", "ftp://localhost"));
   assert.throws(() => assertSafeTransport("https://app.example/", "https://user:pass@api.example", "https://user:pass@api.example"));
+});
+
+test("SSH port editing and request validation never coerce empty or invalid input", () => {
+  for (const [input, expected] of [["1", 1], ["22", 22], ["23222", 23222], ["65535", 65535]]) {
+    assert.equal(parseSshPort(input), expected);
+  }
+  for (const input of ["", " ", "0", "-1", "65536", "1.5", "2e2", "0x16", "Infinity", "22 ", "abc"]) {
+    assert.equal(parseSshPort(input), null);
+  }
 });
