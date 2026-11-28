@@ -329,13 +329,13 @@ export default function RustSSHPanel({ onConnect }: Props) {
       let modified: number | null = null;
       let content: Uint8Array<ArrayBuffer> | null = null;
       while (total === null || offset < total) {
-        const result = await axios.post<{ range: DownloadRange }>("/api/ssh/sftp/download/range", {
+        const result: { data: { range: DownloadRange } } = await axios.post<{ range: DownloadRange }>("/api/ssh/sftp/download/range", {
           ...transferAuth(),
           path, offset,
           ...(total === null ? {} : { expected_total: total }),
           ...(modified === null ? {} : { expected_modified: modified }),
         });
-        const range = result.data.range;
+        const range: DownloadRange = result.data.range;
         if (!Number.isSafeInteger(range.total_bytes) || range.total_bytes <= 0 ||
             range.total_bytes > 32 * 1024 * 1024 || range.offset !== offset ||
             range.length <= 0 || range.length > 256 * 1024 ||
@@ -347,7 +347,7 @@ export default function RustSSHPanel({ onConnect }: Props) {
         if (total === null) {
           total = range.total_bytes;
           modified = range.modified;
-          content = new Uint8Array(new ArrayBuffer(total));
+          content = new Uint8Array(new ArrayBuffer(range.total_bytes));
         }
         const binary = atob(range.data_base64);
         const part = new Uint8Array(new ArrayBuffer(binary.length));
