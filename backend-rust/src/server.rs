@@ -1,0 +1,226 @@
+use crate::{
+    auth::{authorized, origin_allowed},
+    config::Config,
+    storage::{ModelRoute, Store},
+    terminal::{parse_input, ClientInput, Sessions, Terminal},
+};
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Path, Query, State,
+    },
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post, put},
+    Json, Router,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tracing::{info, warn};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<Config>,
+    pub sessions: Arc<Sessions>,
+    pub store: Arc<Store>,
+}
+
+#[derive(Debug, Deserialize)]
+struct KeyRequest {
+    key: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WsArgs {
+    key: Option<String>,
+    #[serde(default)]
+    r#type: Option<String>,
+}
+
+fn forbidden(message: &'static str) -> Response {
+    (StatusCode::FORBIDDEN, Json(json!({"detail":message}))).into_response()
+}
+
+fn unauthorized() -> Response {
+    (StatusCode::UNAUTHORIZED, Json(json!({"detail":"AUTH_REQUIRED"}))).into_response()
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/", get(root))
+        .route("/health", get(health))
+        .route("/api/auth/status", get(auth_status))
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/setup", post(auth_setup_disabled))
+        .route("/api/sessions", get(list_sessions))
+        .route("/api/sessions/{id}", axum::routing::delete(close_session))
+        .route("/api/ai/routes", get(list_routes))
+        .route("/api/ai/routes/{mode}", put(save_route))
+        .route("/ws/terminal/{id}", get(terminal_ws))
+        .with_state(state)
+}
+
+async fn root() -> Json<Value> {
+    Json(json!({"name":"WinkTerm Rust migration", "status":"alpha",
+        "note":"Legacy Python backend remains the default until API/SSH/AI parity passes."}))
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({"status":"ok","version":"0.5.0-alpha.1","engine":"rust"}))
+}
+
+async fn auth_status(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
+    let authenticated = authorized(&headers, None, &state.config);
+    Json(json!({"local":false,"configured":true,"authenticated":authenticated}))
+}
+
+async fn auth_login(
+    State(state): State<AppState>,
+    Json(body): Json<KeyRequest>,
+) -> Response {
+    if crate::auth::key_matches(&state.config.access_key, &body.key) {
+        Json(json!({"success":true})).into_response()
+    } else {
+        unauthorized()
+    }
+}
+
+async fn auth_setup_disabled() -> Response {
+    // Never expose unauthenticated first-visitor-wins setup on the network.
+    forbidden("Bootstrap is restricted to WINKTERM_WEB_ACCESS_KEY on the host")
+}
+
+async fn list_sessions(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, None, &state.config) {
+        return unauthorized();
+    }
+    match state.sessions.list_ids() {
+        Ok(ids) => {
+            let sessions = ids.into_iter().map(|id| {
+                json!({"session_id":id,"id":id,"type":"local","user_visible":true})
+            }).collect::<Vec<_>>();
+            Json(json!({"sessions":sessions})).into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn close_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !authorized(&headers, None, &state.config) {
+        return unauthorized();
+    }
+    match state.sessions.close(&id) {
+        Ok(true) => Json(json!({"ok":true,"session_id":id})).into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn list_routes(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, None, &state.config) {
+        return unauthorized();
+    }
+    match state.store.list_routes() {
+        Ok(routes) => Json(json!({"routes":routes})).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn save_route(
+    State(state): State<AppState>,
+    Path(mode): Path<String>,
+    headers: HeaderMap,
+    Json(route): Json<ModelRoute>,
+) -> Response {
+    if !authorized(&headers, None, &state.config) {
+        return unauthorized();
+    }
+    if mode != route.mode {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Mode does not match path"}))).into_response();
+    }
+    match state.store.save_route(&route) {
+        Ok(()) => Json(json!({"saved":true,"route":route})).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({"detail":err.to_string()}))).into_response(),
+    }
+}
+
+async fn terminal_ws(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(args): Query<WsArgs>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !origin_allowed(&headers, &state.config) {
+        return forbidden("WebSocket Origin is not allowed");
+    }
+    if !authorized(&headers, args.key.as_deref(), &state.config) {
+        return unauthorized();
+    }
+    if args.r#type.as_deref().unwrap_or("local") != "local" {
+        return (StatusCode::NOT_IMPLEMENTED, Json(json!({"detail":"SSH PTY migration is pending"}))).into_response();
+    }
+    let session = match state.sessions.get_or_create(&id) {
+        Ok(session) => session,
+        Err(err) => return (StatusCode::BAD_REQUEST, Json(json!({"detail":err.to_string()}))).into_response(),
+    };
+    info!(session = %id, "terminal websocket attached");
+    ws.max_message_size(64 * 1024)
+        .on_upgrade(move |socket| terminal_socket(socket, session))
+        .into_response()
+}
+
+async fn terminal_socket(socket: WebSocket, session: Arc<Terminal>) {
+    let (mut sender, mut receiver) = socket.split();
+    let mut output = session.output.subscribe();
+    let replay = session.replay();
+    if !replay.is_empty()
+        && sender.send(Message::Text(String::from_utf8_lossy(&replay).into_owned().into())).await.is_err()
+    {
+        return;
+    }
+    loop {
+        tokio::select! {
+            next = receiver.next() => match next {
+                Some(Ok(Message::Text(data))) => {
+                    match parse_input(data.as_str()) {
+                        ClientInput::Resize { rows, cols } => {
+                            let _ = session.resize(cols, rows);
+                        }
+                        ClientInput::Ignore => {}
+                        ClientInput::Data(input) => {
+                            if let Err(err) = session.write(input.as_bytes()) {
+                                warn!(error = %err, "PTY write failed");
+                                break;
+                            }
+                        }
+                    }
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                _ => {}
+            },
+            next = output.recv() => match next {
+                Ok(bytes) => {
+                    // Initial alpha uses text frames to match the existing xterm.js client.
+                    if sender.send(Message::Text(String::from_utf8_lossy(&bytes).into_owned().into())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    // Never grow an unbounded per-client queue.
+                    let snapshot = session.replay();
+                    if sender.send(Message::Text(String::from_utf8_lossy(&snapshot).into_owned().into())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
+}

@@ -1,0 +1,76 @@
+# WinkTerm Rust backend (experimental)
+
+This is **not yet a drop-in replacement** for the Python backend.
+The original backend remains the default, and no files have been deleted.
+Use the isolated \`rewrite/rust-backend-modernization\` branch to validate migration.
+
+## Implemented in alpha.1
+
+- Axum HTTP + local PTY WebSocket using the existing raw xterm.js protocol.
+- Local session reattachment with a bounded 256 KiB replay and a maximum of 16 sessions.
+- Access-key-required auth on local and remote requests; explicit Origin validation for WebSockets.
+- First-visitor-wins key setup is disabled. Key is supplied from host environment.
+- SQLite WAL storage, AI provider routing *configuration* and simple audit records.
+- Read-only / Ask / Deny approval policy schema, with **automatic tool execution disabled**.
+- Minimal health, auth, terminal session and model-route endpoints.
+
+## Not implemented yet
+
+SSH host-key pinning and SSH session transport; SFTP; VNC; AI inference; Codex
+OAuth; Agent tools; chat history migration; SSE session events; encrypted secret
+vault; short-lived WebSocket tickets; web UI parity; desktop/android packaging.
+These features still require the legacy Python service. Never direct production
+traffic to this experimental service.
+
+## Local development
+
+Requires a recent Rust stable toolchain, Cargo, a shell, and SQLite bundled C build tools.
+
+1. Create a strong random access key (>=16 characters), then set
+   \`WINKTERM_WEB_ACCESS_KEY\` in your **local shell only**.
+   **Why:** the Rust service refuses unauthenticated startup; this key lets
+   you authenticate API and WebSocket connections.
+2. From \`backend-rust/\`, run \`cargo run\`.
+   **Why:** this builds and starts the experimental Axum backend, on
+   \`127.0.0.1:8000\` by default, with no external exposure.
+3. Run \`cargo test\`, \`cargo fmt --check\`, \`cargo clippy --all-targets\`.
+   **Why:** these verify regression tests, formatting and static diagnostics.
+4. For frontend tests, set \`NEXT_PUBLIC_API_URL\` to
+   \`http://127.0.0.1:8000\` and
+   \`NEXT_PUBLIC_WS_URL\` to \`ws://127.0.0.1:8000/ws/terminal\`.
+   **Why:** this points the existing React terminal at the Rust service.
+   Only the local terminal subset works at this stage.
+
+Environment:
+- \`WINKTERM_BIND\`: default \`127.0.0.1:8000\`.
+- \`WINKTERM_WEB_ACCESS_KEY\`: required, >=16 chars.
+- \`WINKTERM_ALLOWED_ORIGINS\`: comma-separated WebSocket browser origins;
+  defaults to localhost and 127.0.0.1 on ports 3000 and 8000.
+- \`WINKTERM_DB_PATH\`: default \`winkterm-rust.sqlite3\`.
+
+Do not put the key in Git, command-line arguments or a URL you share. The
+legacy browser WebSocket temporarily uses \`?key=\`, which may appear in proxy
+access logs; replace this with ephemeral tickets before public deployment.
+
+## API (partial)
+
+- \`GET /health\` (public)
+- \`GET /api/auth/status\` (public)
+- \`POST /api/auth/login\` with \`{"key":"..."}\` (public validation)
+- \`POST /api/auth/setup\` always fails closed (403)
+- \`GET /api/sessions\` / \`DELETE /api/sessions/:id\` (X-Access-Key)
+- \`GET /api/ai/routes\` (X-Access-Key)
+- \`PUT /api/ai/routes/:mode\` (X-Access-Key)
+- \`GET /ws/terminal/:id?key=...\` (WebSocket upgrade; legacy transport)
+
+Model route body example:
+\`\`\`json
+{"mode":"reviewer","provider":"ollama","model":"qwen3","approval":"read_only"}
+\`\`\`
+
+This persists only the routing choice. It does not connect to the model.
+
+## Data safety
+
+The new SQLite database is independent from \`~/.winkterm/config.json\`.
+No legacy secret is imported automatically. Keep a backup before any future migration.
