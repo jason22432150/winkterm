@@ -1,9 +1,16 @@
 //! Integration test for a deliberately isolated OpenSSH fixture on loopback.
 //! Disabled unless the CI job opts in.
 use std::{env, path::Path, sync::Arc, time::Duration};
+use axum::{body::{to_bytes, Body}, http::{Request, StatusCode}};
+use tower::ServiceExt;
 use winkterm_rust::{
     ssh::{probe_host, require_trusted_host, HostTrust, PinResult, SshCredential, SshTarget, VerifiedSshSession},
-    ssh_terminal::RemoteTerminal,
+    ssh_terminal::{RemoteTerminal, RemoteSessions},
+    sftp_chunk::UploadRegistry,
+    server::{router, AppState},
+    config::Config,
+    terminal::Sessions,
+    tickets::Tickets,
     storage::Store,
 };
 use zeroize::Zeroizing;
@@ -24,6 +31,89 @@ async fn verified_openssh_shell_and_sftp_work() {
     assert!(VerifiedSshSession::connect(target.clone(), &store).is_err());
     assert!(require_trusted_host(&store, &observed).is_err());
     assert_eq!(store.pin_ssh_host_key(&observed).unwrap(), PinResult::Added);
+
+
+    // Exercise the actual Rust HTTP boundary with disposable OpenSSH:
+    // attachment credentials must be created by the backend, never
+    // leaked through listing or accepted from a caller-chosen value.
+    let api_session = format!("ssh-api-{}", uuid::Uuid::new_v4().simple());
+    let api = router(AppState {
+        store: store.clone(),
+        sessions: Arc::new(Sessions::default()),
+        ssh_sessions: Arc::new(RemoteSessions::default()),
+        upload_sessions: Arc::new(UploadRegistry::default()),
+        tickets: Arc::new(Tickets::default()),
+        config: Arc::new(Config {
+            bind: "127.0.0.1:8000".parse().unwrap(),
+            access_key: "test-secret-over-16-bytes".into(),
+            allowed_origins: vec!["http://localhost:3000".into()],
+            database_path: ":memory:".into(),
+        }),
+    });
+    let started = api.clone().oneshot(
+        Request::builder().method("POST").uri("/api/ssh/sessions")
+            .header("x-access-key", "test-secret-over-16-bytes")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::json!({
+                "session_id":api_session, "connection_id":"predictable-id",
+                "host":"127.0.0.1", "port":23222,
+                "username":"winktermtest", "password":password.clone(),
+            }).to_string())).unwrap()
+    ).await.unwrap();
+    assert_eq!(started.status(), StatusCode::CREATED);
+    let started_body = to_bytes(started.into_body(), 16 * 1024).await.unwrap();
+    let started_json: serde_json::Value = serde_json::from_slice(&started_body).unwrap();
+    let connection_id = started_json["connection_id"].as_str().unwrap().to_owned();
+    assert!(connection_id.starts_with("conn-") && connection_id.len() == 37);
+    assert_ne!(connection_id, "predictable-id");
+
+    let listing = api.clone().oneshot(
+        Request::builder().uri("/api/sessions")
+            .header("x-access-key", "test-secret-over-16-bytes")
+            .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(listing.status(), StatusCode::OK);
+    let listing_body = to_bytes(listing.into_body(), 16 * 1024).await.unwrap();
+    assert!(!String::from_utf8_lossy(&listing_body).contains(&connection_id));
+
+    for guessed in ["predictable-id", "wrong-conn"] {
+        let ticket = api.clone().oneshot(
+            Request::builder().method("POST").uri("/api/auth/ws-ticket")
+                .header("x-access-key", "test-secret-over-16-bytes")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::json!({
+                    "session_id":api_session, "terminal_type":"ssh",
+                    "connection_id":guessed,
+                }).to_string())).unwrap()
+        ).await.unwrap();
+        assert_eq!(ticket.status(), StatusCode::NOT_FOUND);
+    }
+    let valid_ticket = api.clone().oneshot(
+        Request::builder().method("POST").uri("/api/auth/ws-ticket")
+            .header("x-access-key", "test-secret-over-16-bytes")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::json!({
+                "session_id":api_session, "terminal_type":"ssh",
+                "connection_id":connection_id,
+            }).to_string())).unwrap()
+    ).await.unwrap();
+    assert_eq!(valid_ticket.status(), StatusCode::OK);
+
+    let rejected_close = api.clone().oneshot(
+        Request::builder().method("DELETE")
+            .uri(format!("/api/sessions/{api_session}"))
+            .header("x-access-key", "test-secret-over-16-bytes")
+            .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(rejected_close.status(), StatusCode::FORBIDDEN);
+    let closed = api.clone().oneshot(
+        Request::builder().method("DELETE")
+            .uri(format!("/api/sessions/{api_session}"))
+            .header("x-access-key", "test-secret-over-16-bytes")
+            .header("x-ssh-connection-id", connection_id)
+            .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(closed.status(), StatusCode::OK);
 
     let verify_store = store.clone();
     let verify_target = target.clone();

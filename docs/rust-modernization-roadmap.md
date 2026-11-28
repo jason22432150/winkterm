@@ -120,3 +120,12 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Require fresh verified SSH authentication for SFTP progress queries.
 - [ ] Distinct web identities and per-user role/ownership authorization.
 - [ ] Revocation, browser E2E and robust credential vault integration.
+
+
+## M1.6 integration checkpoint
+
+- [x] Mint SSH connection IDs on the server using fresh random UUID v4
+      instead of trusting user-supplied attachment capabilities.
+- [x] Add live OpenSSH HTTP regression tests: creation, listing capability
+      redaction, incorrect WebSocket ticket rejection, valid ticket issuance,
+      missing close-capability refusal and capability-bound shutdown.
