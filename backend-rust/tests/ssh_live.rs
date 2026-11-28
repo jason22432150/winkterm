@@ -202,6 +202,101 @@ async fn verified_openssh_shell_and_sftp_work() {
     ).await.unwrap();
     assert_eq!(close_saved.status(), StatusCode::OK);
 
+    // All SFTP API modes use the exact same encrypted credential UUID.
+    // No SFTP request below contains the SSH password or a PEM key.
+    let saved_sftp_request = |endpoint: &str, extra: serde_json::Value| {
+        let mut body = serde_json::json!({
+            "host":"127.0.0.1", "port":23222,
+            "username":"winktermtest", "credential_id":credential_id,
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        rbac_api.clone().oneshot(Request::builder()
+            .method("POST").uri(endpoint)
+            .header("content-type","application/json")
+            .header("x-access-key","B".repeat(40))
+            .body(Body::from(body.to_string())).unwrap())
+    };
+    let saved_list = saved_sftp_request(
+        "/api/ssh/sftp/list",serde_json::json!({"path":"."})
+    ).await.unwrap();
+    assert_eq!(saved_list.status(),StatusCode::OK);
+
+    let bytes = b"saved-credential-sftp-upload";
+    let filename = format!("vault-file-{}.txt",uuid::Uuid::new_v4());
+    let digest = format!("{:x}", sha2::Sha256::digest(bytes));
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let sent = saved_sftp_request("/api/ssh/sftp/upload",serde_json::json!({
+        "path":filename,"data_base64":encoded,"sha256":digest
+    })).await.unwrap();
+    assert_eq!(sent.status(),StatusCode::OK);
+    let downloaded = saved_sftp_request("/api/ssh/sftp/download",serde_json::json!({
+        "path":filename
+    })).await.unwrap();
+    assert_eq!(downloaded.status(),StatusCode::OK);
+    let file_body: serde_json::Value = serde_json::from_slice(
+        &to_bytes(downloaded.into_body(),65536).await.unwrap()
+    ).unwrap();
+    assert_eq!(file_body["file"]["data_base64"],encoded);
+
+    let ranged = saved_sftp_request("/api/ssh/sftp/download/range",serde_json::json!({
+        "path":filename,"offset":0
+    })).await.unwrap();
+    assert_eq!(ranged.status(),StatusCode::OK);
+
+    let chunk_bytes = b"vault-resumable-chunk";
+    let chunk_digest = format!("{:x}",sha2::Sha256::digest(chunk_bytes));
+    let chunk_path = format!("vault-chunk-{}.txt",uuid::Uuid::new_v4());
+    let started = saved_sftp_request("/api/ssh/sftp/chunk/start",serde_json::json!({
+        "path":chunk_path,"total_bytes":chunk_bytes.len(),"sha256":chunk_digest
+    })).await.unwrap();
+    assert_eq!(started.status(),StatusCode::OK);
+    let started_json: serde_json::Value = serde_json::from_slice(
+        &to_bytes(started.into_body(),16384).await.unwrap()
+    ).unwrap();
+    let upload_id = started_json["upload"]["upload_id"].as_str().unwrap().to_owned();
+    assert_eq!(started_json["upload"]["owner_id"],"alice");
+
+    let pending = saved_sftp_request("/api/ssh/sftp/chunk/status",serde_json::json!({
+        "upload_id":upload_id
+    })).await.unwrap();
+    assert_eq!(pending.status(),StatusCode::OK);
+    let listing = saved_sftp_request("/api/ssh/sftp/chunk/list",serde_json::json!({}))
+        .await.unwrap();
+    assert_eq!(listing.status(),StatusCode::OK);
+    let listed: serde_json::Value = serde_json::from_slice(
+        &to_bytes(listing.into_body(),16384).await.unwrap()
+    ).unwrap();
+    assert!(listed["uploads"].as_array().unwrap().iter()
+        .any(|item| item["upload_id"] == upload_id));
+
+    let written = saved_sftp_request("/api/ssh/sftp/chunk/write",serde_json::json!({
+        "upload_id":upload_id,"offset":0,
+        "data_base64":base64::engine::general_purpose::STANDARD.encode(chunk_bytes),
+        "sha256":chunk_digest
+    })).await.unwrap();
+    assert_eq!(written.status(),StatusCode::OK);
+    let finished = saved_sftp_request("/api/ssh/sftp/chunk/finish",serde_json::json!({
+        "upload_id":upload_id
+    })).await.unwrap();
+    assert_eq!(finished.status(),StatusCode::OK);
+
+    // Explicitly abort an uncommitted stage using only the vault reference.
+    let interrupted = saved_sftp_request("/api/ssh/sftp/chunk/start",serde_json::json!({
+        "path":format!("vault-abort-{}.txt",uuid::Uuid::new_v4()),
+        "total_bytes":1,"sha256":format!("{:x}",sha2::Sha256::digest(b"q"))
+    })).await.unwrap();
+    assert_eq!(interrupted.status(),StatusCode::OK);
+    let partial: serde_json::Value = serde_json::from_slice(
+        &to_bytes(interrupted.into_body(),16384).await.unwrap()
+    ).unwrap();
+    let abort_id = partial["upload"]["upload_id"].as_str().unwrap().to_owned();
+    let aborted = saved_sftp_request("/api/ssh/sftp/chunk/abort",serde_json::json!({
+        "upload_id":abort_id
+    })).await.unwrap();
+    assert_eq!(aborted.status(),StatusCode::OK);
+
     let saved_delete_bob = rbac_api.clone().oneshot(Request::builder()
         .method("DELETE").uri(format!("/api/ssh/credentials/{credential_id}"))
         .header("x-access-key","C".repeat(40))
