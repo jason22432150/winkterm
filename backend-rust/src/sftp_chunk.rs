@@ -25,6 +25,9 @@ use uuid::Uuid;
 pub const MAX_UPLOAD_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_CHUNK_BYTES: usize = 256 * 1024;
 const MAX_ACTIVE_UPLOADS: usize = 4;
+/// Includes unacknowledged and restored upload sessions; caps one
+/// account's ability to exhaust the global SFTP staging registry.
+const MAX_UPLOADS_PER_OWNER: usize = 2;
 const UPLOAD_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Serialize)]
@@ -118,7 +121,9 @@ impl UploadActor<'_> {
 
 #[derive(Default)]
 pub struct UploadRegistry {
-    uploads: Mutex<HashMap<String, Arc<Mutex<Upload>>>>,
+    // Keep owner ID alongside the inner lock so quota checks are atomic
+    // without taking an Upload mutex while holding the registry lock.
+    uploads: Mutex<HashMap<String, (String, Arc<Mutex<Upload>>)>>,
     persistence: Option<Arc<Store>>,
 }
 
@@ -167,7 +172,7 @@ impl UploadRegistry {
                 started,
                 created_at_secs: entry.created_at_secs,
             };
-            uploads.insert(upload.id.clone(), Arc::new(Mutex::new(upload)));
+            uploads.insert(upload.id.clone(), (upload.owner_id.clone(), Arc::new(Mutex::new(upload))));
         }
         Ok(Self { uploads: Mutex::new(uploads), persistence: Some(store) })
     }
@@ -216,6 +221,10 @@ impl UploadRegistry {
         if uploads.len() >= MAX_ACTIVE_UPLOADS {
             bail!("Too many active SFTP uploads; abort one before starting another");
         }
+        if uploads.values().filter(|(owner, _)| owner == owner_id).count()
+            >= MAX_UPLOADS_PER_OWNER {
+            bail!("This WinkTerm account has reached its SFTP upload limit");
+        }
         let id = Uuid::new_v4().to_string();
         let upload = Arc::new(Mutex::new(Upload {
             id: id.clone(),
@@ -231,7 +240,7 @@ impl UploadRegistry {
             started: Instant::now(),
             created_at_secs: unix_secs()?,
         }));
-        uploads.insert(id.clone(), upload.clone());
+        uploads.insert(id.clone(), (owner_id.into(), upload.clone()));
         Ok((id, upload))
     }
 
@@ -240,7 +249,8 @@ impl UploadRegistry {
             bail!("Invalid upload identifier");
         }
         self.uploads.lock().map_err(|_| anyhow!("Upload registry poisoned"))?
-            .get(id).cloned().ok_or_else(|| anyhow!("Upload session not found"))
+            .get(id).map(|(_, upload)| upload.clone())
+            .ok_or_else(|| anyhow!("Upload session not found"))
     }
 
     fn remove(&self, id: &str) {
@@ -262,7 +272,7 @@ impl UploadRegistry {
         target.validate()?;
         let items = self.uploads.lock()
             .map_err(|_| anyhow!("Upload registry poisoned"))?
-            .values().cloned().collect::<Vec<_>>();
+            .values().map(|(_, upload)| upload.clone()).collect::<Vec<_>>();
         let mut statuses = Vec::new();
         for item in items {
             let upload = item.lock().map_err(|_| anyhow!("Upload session poisoned"))?;
@@ -639,5 +649,31 @@ mod owner_access_tests {
         assert!(registry.status_as(
             &id, &ssh, "remote", UploadActor { id: "root", is_admin: true },
         ).is_ok());
+    }
+}
+
+
+#[cfg(test)]
+mod per_owner_quota_tests {
+    use super::*;
+    #[test]
+    fn individual_upload_quota_cannot_exhaust_shared_capacity() {
+        let registry = UploadRegistry::default();
+        let target = SshTarget { host: "example.org".into(), port: 22 };
+        let create = |owner: &str, filename: &str| {
+            registry.reserve_owned(
+                &target, "shared-remote", filename, 16, &"a".repeat(64), owner
+            )
+        };
+        let (a1, _) = create("alice", "a1.txt").unwrap();
+        let (a2, _) = create("alice", "a2.txt").unwrap();
+        assert!(create("alice", "a3.txt").is_err());
+        let (_, _) = create("bob", "b1.txt").unwrap();
+        let (_, _) = create("bob", "b2.txt").unwrap();
+        assert!(create("charlie", "c1.txt").is_err(), "Global cap must also apply");
+        registry.remove(&a1);
+        let (_, _) = create("charlie", "c1.txt").unwrap();
+        assert!(registry.status_as(&a2, &target, "shared-remote",
+            UploadActor { id: "alice", is_admin: false }).is_ok());
     }
 }
