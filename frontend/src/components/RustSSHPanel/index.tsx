@@ -11,6 +11,11 @@ interface ObservedHost {
   fingerprint_sha256: string;
   trust: "unknown" | "trusted" | "changed";
 }
+interface SftpListing {
+  relative_path: string;
+  entries: Array<{ name: string; is_dir: boolean; size?: number | null }>;
+  truncated: boolean;
+}
 interface Props {
   onConnect: (conn: { id: string; sessionId: string; title: string; host: string }) => void;
 }
@@ -40,10 +45,13 @@ export default function RustSSHPanel({ onConnect }: Props) {
   const [observed, setObserved] = useState<ObservedHost | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+  const [remotePath, setRemotePath] = useState(".");
+  const [listing, setListing] = useState<SftpListing | null>(null);
 
   const invalidateKey = () => {
     setObserved(null);
     setManualFingerprint("");
+    setListing(null);
     setMessage("");
   };
 
@@ -133,6 +141,43 @@ export default function RustSSHPanel({ onConnect }: Props) {
       setKeyFileName("");
       setBusy(false);
     }
+  };
+
+  const listSftp = async () => {
+    if (!observed || observed.trust !== "trusted" || !username ||
+        (authType === "password" ? !password : !privateKey)) {
+      setMessage("請先驗證 SSH 主機並提供登入憑證。");
+      return;
+    }
+    setBusy(true);
+    setListing(null);
+    setMessage("");
+    try {
+      requireSafeTransport();
+      const response = await axios.post<{ directory: SftpListing }>("/api/ssh/sftp/list", {
+        host: observed.host,
+        port: observed.port,
+        username,
+        auth_type: authType,
+        ...(authType === "password"
+          ? { password }
+          : { private_key: privateKey, passphrase: passphrase || undefined }),
+        path: remotePath || ".",
+      });
+      setListing(response.data.directory);
+    } catch {
+      setMessage("讀取 SFTP 目錄失敗，請確認相對路徑仍位於 SSH 帳號家目錄內。");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const clearSecrets = () => {
+    setPassword("");
+    setPrivateKey("");
+    setPassphrase("");
+    setKeyFileName("");
+    setListing(null);
   };
 
   const loadPrivateKey = async (file: File | undefined) => {
@@ -243,6 +288,33 @@ export default function RustSSHPanel({ onConnect }: Props) {
               <button disabled={busy || !username ||
                 (authType === "password" ? !password : !privateKey)}
                 onClick={() => void connect()}>建立 Rust SSH 終端機</button>
+              <div style={{ display: "grid", gap: 8 }}>
+                <h4>SFTP 目錄瀏覽（唯讀）</h4>
+                <p>僅允許家目錄內的相對路徑；不支援下載、刪除或上傳。</p>
+                <label>
+                  相對路徑（. 表示家目錄）
+                  <input value={remotePath} disabled={busy}
+                    onChange={(e) => { setRemotePath(e.target.value); setListing(null); }} />
+                </label>
+                <button disabled={busy || !username ||
+                  (authType === "password" ? !password : !privateKey)}
+                  onClick={() => void listSftp()}>讀取 SFTP 目錄</button>
+                <button disabled={busy} onClick={clearSecrets}>清除登入憑證</button>
+                {listing && (
+                  <div>
+                    <p>目錄：{listing.relative_path}（{listing.entries.length} 項）</p>
+                    {listing.truncated && <p>資料超過 200 項，只顯示部分結果。</p>}
+                    <ul>
+                      {listing.entries.map((entry) => (
+                        <li key={entry.name}>
+                          {entry.is_dir ? "📁" : "📄"} {entry.name}
+                          {typeof entry.size === "number" ? " (" + entry.size + " bytes)" : ""}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
             </>
           )}
         </>
