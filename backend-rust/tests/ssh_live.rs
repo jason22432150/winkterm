@@ -6,7 +6,7 @@ use tower::ServiceExt;
 use winkterm_rust::{
     ssh::{probe_host, require_trusted_host, HostTrust, PinResult, SshCredential, SshTarget, VerifiedSshSession},
     ssh_terminal::{RemoteTerminal, RemoteSessions},
-    sftp_chunk::UploadRegistry,
+    sftp_chunk::{UploadRegistry, UploadActor},
     server::{router, AppState},
     config::{Config, parse_rbac_accounts},
     terminal::Sessions,
@@ -490,6 +490,59 @@ async fn verified_openssh_shell_and_sftp_work() {
         .body(Body::from(abort_body)).unwrap()
     ).await.unwrap();
     assert_eq!(admin_abort.status(), StatusCode::OK);
+
+    // Deterministically simulate revocation after one 16 KiB part of a
+    // 32 KiB chunk has been sent over real OpenSSH. A canceled request
+    // must not advance SQLite acknowledgement or finalize the target;
+    // authorized cleanup removes the possibly partial staging file.
+    let cancel_store = store.clone();
+    let cancel_password = password.clone();
+    let cancel_target = target.clone();
+    tokio::task::spawn_blocking(move || {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let registry = UploadRegistry::default();
+        let bytes = vec![0x71; 32 * 1024];
+        let digest = format!("{:x}", sha2::Sha256::digest(&bytes));
+        let path = format!("interrupted-{}.txt", uuid::Uuid::new_v4());
+        let status = registry.start_owned_checked(
+            cancel_target.clone(), "winktermtest".into(),
+            SshCredential::Password(Zeroizing::new(cancel_password.clone())),
+            path, bytes.len() as u64, digest.clone(), &cancel_store,
+            "alice", &|| Ok(()),
+        ).unwrap();
+        let counter = AtomicUsize::new(0);
+        let gate = || -> anyhow::Result<()> {
+            // first check = before connect; second = after SSH auth;
+            // third = before first 16 KiB; fourth = before second 16 KiB.
+            let count = counter.fetch_add(1, Ordering::SeqCst);
+            if count >= 3 { anyhow::bail!("simulated account revocation") }
+            Ok(())
+        };
+        let canceled = registry.write_as_checked(
+            &status.upload_id, cancel_target.clone(), "winktermtest".into(),
+            SshCredential::Password(Zeroizing::new(cancel_password.clone())),
+            0, &base64::engine::general_purpose::STANDARD.encode(&bytes),
+            &digest, &cancel_store, UploadActor { id: "alice", is_admin: false },
+            &gate,
+        );
+        assert!(canceled.is_err());
+        assert!(counter.load(Ordering::SeqCst) >= 4);
+        let checkpoint = registry.status_as(
+            &status.upload_id, &cancel_target, "winktermtest",
+            UploadActor { id: "alice", is_admin: false },
+        ).unwrap();
+        assert_eq!(checkpoint.offset, 0, "A partially written chunk must never be acknowledged");
+        assert!(registry.abort_as_checked(
+            &status.upload_id, cancel_target.clone(), "winktermtest".into(),
+            SshCredential::Password(Zeroizing::new(cancel_password)),
+            &cancel_store, UploadActor { id: "root", is_admin: true },
+            &|| Ok(()),
+        ).unwrap());
+        assert!(registry.status_as(
+            &status.upload_id, &cancel_target, "winktermtest",
+            UploadActor { id: "root", is_admin: true },
+        ).is_err());
+    }).await.unwrap();
 
     let verify_store = store.clone();
     let verify_target = target.clone();
