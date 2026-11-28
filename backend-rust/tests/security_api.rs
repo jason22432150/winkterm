@@ -141,3 +141,54 @@ async fn cors_allows_configured_origin_and_rejects_others() {
         );
     }
 }
+
+
+#[tokio::test]
+async fn unauthenticated_client_cannot_probe_ssh_hosts() {
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/ssh/host-key/probe")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"host":"127.0.0.1","port":22}"#))
+        .unwrap();
+    let response = test_app().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn unauthenticated_client_cannot_pin_ssh_hosts() {
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/ssh/host-key/trust")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"host":"127.0.0.1","port":22,"expected_fingerprint_sha256":"SHA256:0000000000000000000000000000000000000000000"}"#))
+        .unwrap();
+    let response = test_app().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn invalid_ssh_host_is_rejected_before_any_network_request() {
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/ssh/host-key/probe")
+        .header("x-access-key", "test-secret-over-16-bytes")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"host":"-oProxyCommand=cat /etc/passwd","port":22}"#))
+        .unwrap();
+    let response = test_app().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn malformed_ssh_fingerprint_is_rejected_without_network_request() {
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/ssh/host-key/trust")
+        .header("x-access-key", "test-secret-over-16-bytes")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"host":"valid.example","expected_fingerprint_sha256":"MD5:weak"}"#))
+        .unwrap();
+    let response = test_app().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
