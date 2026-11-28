@@ -56,7 +56,8 @@ async function field(page, title, value) {
     )?.querySelector("input:not([disabled])"), {}, panel, title);
   const el = handle.asElement();
   assert.ok(el, "Expected input: " + title);
-  await el.click({ clickCount: 3 });
+  await el.click();
+  await page.keyboard.press("Control+a");
   await page.keyboard.press("Backspace");
   await el.type(value);
   await handle.dispose();
@@ -121,12 +122,19 @@ async function assertNotPersisted(page) {
 }
 
 try {
+  // Only an administrator may establish a new host-key pin.
+  const admin = await openPanel(process.env.E2E_ADMIN_TOKEN);
+  await field(admin.page, "SSH 主機", "127.0.0.1");
+  await field(admin.page, "Port", "23222");
+  await probe(admin.page, true);
+  await admin.context.close();
+
   const { context, page } = await openPanel(process.env.E2E_OPERATOR_TOKEN);
   await listSaved(page);
   await text(page, "已儲存 0 / 12");
   await field(page, "SSH 主機", "127.0.0.1");
   await field(page, "Port", "23222");
-  await probe(page, true);
+  await probe(page);
   await field(page, "使用者名稱", "winktermtest");
   await field(page, "SSH 密碼", password);
   const id = await save(page, "CI password");
@@ -169,7 +177,7 @@ try {
   await assertNotPersisted(page);
 
   const shell = await request(page, "/api/ssh/sessions", "POST",
-    () => button(page, "建立 Rust SSH 終端機"), 200);
+    () => button(page, "建立 Rust SSH 終端機"), 201);
   assertReference(shell, keyId);
   assert.ok((await shell.json()).connection_id);
   await context.close();
