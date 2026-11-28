@@ -7,7 +7,7 @@ use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ssh2::{Channel, Session, Sftp};
-use crate::{storage::Store, ssh::HostTrust};
+use crate::storage::Store;
 use std::path::Path;
 use std::{
     net::{TcpStream, ToSocketAddrs},
@@ -216,7 +216,6 @@ pub enum PinResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ssh::PinResult;
 
     #[test]
     fn rejects_invalid_hostnames() {
