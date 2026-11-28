@@ -1,129 +1,128 @@
-# WinkTerm Rust backend (experimental)
+# WinkTerm Rust backend — experimental Alpha
 
-This is **not yet a drop-in replacement** for the Python backend.
-The original backend remains the default, and no files have been deleted.
-Use the isolated `rewrite/rust-backend-modernization` branch to validate migration.
+> **Not a drop-in replacement for the Python backend.** The original
+> deployment and master branch remain untouched. This implementation must
+> not be exposed directly to the public Internet or merged until it reaches
+> feature parity and passes a security review.
 
-## Implemented in alpha.1
+Branch: `rewrite/rust-backend-modernization`  
+Draft PR: https://github.com/jason22432150/winkterm/pull/1
 
-- Axum HTTP + local PTY WebSocket using the existing raw xterm.js protocol.
-- Local session reattachment with a bounded 256 KiB replay and a maximum of 16 sessions.
-- Access-key-required auth on local and remote requests; explicit Origin validation for WebSockets.
-- Short-lived, one-use WebSocket tickets returned only after HTTP header authentication.
-- First-visitor-wins key setup is disabled. Key is supplied from host environment.
-- SQLite WAL storage, AI provider routing *configuration* and simple audit records.
-- Read-only / Ask / Deny approval policy schema, with **automatic tool execution disabled**.
-- Minimal health, auth, terminal session and model-route endpoints.
-- Rust SSH host-key probe and fingerprint-confirmed pinning backed by SQLite; changes fail closed.
-- Native ssh2 verified-connection primitive with password/key authentication, PTY and SFTP access (library only; not yet exposed in the UI).
+## What works
 
-## Not implemented yet
+- Rust Axum HTTP service and local PTY, with xterm-compatible raw text WebSocket.
+- Explicit WebSocket Origin and browser CORS allowlists.
+- Mandatory access key, 30-second **single-use session-scoped** WebSocket tickets.
+- Bounded terminal session counts, output replay, input queues and SSH worker loops.
+- SQLite WAL metadata, AI model routing *settings* and basic audit events.
+- SSH host-key probe and independent-fingerprint confirmation; unknown and
+  changed host keys are rejected before any SSH credentials are sent.
+- Native ssh2 password/key-file authentication, PTY and SFTP library primitives.
+- Rust SSH HTTP session creation and reconnectable WebSocket PTY transport
+  (password authentication only in the HTTP API).
+- An optional React Alpha SSH form that probes/pins keys and opens a terminal.
+- GitHub Actions Rust/React/Docker jobs and a real loopback OpenSSH fixture
+  covering host-key trust, password auth, remote Shell, resize and SFTP.
 
-SSH WebSocket session lifecycle / UI integration, SFTP file transfer API; VNC; AI inference; Codex
-OAuth; Agent tools; chat history migration; SSE session events; encrypted secret
-vault; web UI parity; desktop/android packaging.
-These features still require the legacy Python service. Never direct production
-traffic to this experimental service.
+## Not implemented / not ready for production
 
-## Local development
+- Existing saved SSH connection list, its secrets and key-file preferences.
+- Complete SFTP upload/download and VNC frontend/backend implementations.
+- AI inference, Agent tools, Codex, encrypted secrets vault and session RBAC.
+- Multi-user isolation, PTY output sequence/replay consistency under load,
+  secure reverse-proxy session authentication and complete E2E/browser testing.
+- Windows/macOS packaging, Android parity, configuration migration and releases.
 
-Requires a recent Rust stable toolchain, Cargo, a shell, and SQLite bundled C build tools.
+## Development
 
-1. Create a strong random access key (>=16 characters), then set
-   `WINKTERM_WEB_ACCESS_KEY` in your **local shell only**.
-   **Why:** the Rust service refuses unauthenticated startup; this key lets
-   you authenticate API and WebSocket connections.
-2. From `backend-rust/`, run `cargo run`.
-   **Why:** this builds and starts the experimental Axum backend, on
-   `127.0.0.1:8000` by default, with no external exposure.
-3. Run `cargo test`, `cargo fmt --check`, `cargo clippy --all-targets`.
-   **Why:** these verify regression tests, formatting and static diagnostics.
-4. For frontend tests, set `NEXT_PUBLIC_API_URL` to
-   `http://127.0.0.1:8000` and
-   `NEXT_PUBLIC_WS_URL` to `ws://127.0.0.1:8000/ws/terminal`.
-   **Why:** this points the existing React terminal at the Rust service.
-   Only the local terminal subset works at this stage.
+**Why these steps?** They start the *isolated* Rust service, use a random
+authentication key, and point the experimental React UI to it. They do **not**
+flash firmware, overwrite the Python backend or modify existing user data.
 
-Environment:
-- `WINKTERM_BIND`: default `127.0.0.1:8000`.
-- `WINKTERM_WEB_ACCESS_KEY`: required, >=16 chars.
-- `WINKTERM_ALLOWED_ORIGINS`: comma-separated WebSocket browser origins;
-  defaults to localhost and 127.0.0.1 on ports 3000 and 8000.
-- `WINKTERM_DB_PATH`: default `winkterm-rust.sqlite3`.
+1. Generate a random key in the local shell and export it to the Rust process:
+   `export WINKTERM_WEB_ACCESS_KEY="$(openssl rand -hex 32)"`.
+   This key is used to authorize protected APIs; do not put it in Git.
+2. Inside `backend-rust/`, run:
+   `WINKTERM_BIND=127.0.0.1:8001 cargo run`.
+   This compiles the Rust app and binds it only to localhost, on an independent
+   port from the original Python backend.
+3. For the React frontend, set these variables **before starting the
+   development server or creating a static production build**:
 
-Do not put the key in Git, command-line arguments or a URL you share. The
-the Rust backend now uses one-time tickets, while the original Python backend
-still accepts a legacy `?key=` parameter; do not expose the old backend without
-TLS, origin restrictions and a trusted reverse proxy.
+   ```dotenv
+   NEXT_PUBLIC_API_URL=http://127.0.0.1:8001
+   NEXT_PUBLIC_WS_URL=ws://127.0.0.1:8001/ws/terminal
+   NEXT_PUBLIC_EXPERIMENTAL_RUST_SSH=1
+   ```
 
-## API (partial)
+   The last variable replaces the SSH sidebar *only in this test build*.
+   Existing Python deployments continue using the original SSH panel.
+4. Run `cargo test --all-targets` from `backend-rust/` to verify local unit
+   and HTTP API tests. The OpenSSH E2E test runs automatically inside CI using
+   its own disposable SSH host/user.
 
-- `GET /health` (public)
-- `GET /api/auth/status` (public)
-- `POST /api/auth/login` with `{"key":"..."}` (public validation)
-- `POST /api/auth/setup` always fails closed (403)
-- `GET /api/sessions` / `DELETE /api/sessions/:id` (X-Access-Key)
-- `POST /api/ssh/host-key/probe` (X-Access-Key; host and optional port)
-- `POST /api/ssh/host-key/trust` (X-Access-Key; explicit fingerprint confirmation)
-- `GET /api/ai/routes` (X-Access-Key)
-- `PUT /api/ai/routes/:mode` (X-Access-Key)
-- `POST /api/auth/ws-ticket` (X-Access-Key header; ticket expires in 30 seconds)
-- `GET /ws/terminal/:id?ticket=...` (single-use WebSocket upgrade)
+> SSH passwords entered in the Alpha form are used for connection setup and
+> are not written to the Rust SQLite database. They still transit the browser
+> and API, so HTTPS/WSS is mandatory away from loopback. The frontend rejects
+> plain HTTP to remote addresses, but a trusted TLS reverse proxy is still
+> needed for real network access.
 
-Model route body example:
-```json
-{"mode":"reviewer","provider":"ollama","model":"qwen3","approval":"read_only"}
-```
+## SSH connection flow
 
-This persists only the routing choice. It does not connect to the model.
+1. `POST /api/ssh/host-key/probe` with `{"host":"server.example","port":22}`.
+   Observe the server's SHA-256 fingerprint. **Do not trust this result
+   alone:** verify against a trusted server console or its administrator.
+2. `POST /api/ssh/host-key/trust` with the host, port and
+   `"expected_fingerprint_sha256":"SHA256:..."`. The server re-checks the
+   fingerprint, and can only insert a new pin; changed keys fail closed.
+3. `POST /api/ssh/sessions` with an HTTP `X-Access-Key` header and JSON:
+   ```json
+   {
+     "session_id": "ssh-test1",
+     "connection_id": "conn-test1",
+     "host": "server.example",
+     "port": 22,
+     "username": "alice",
+     "password": "YOUR_PASSWORD_NOT_SAVED",
+     "cols": 80,
+     "rows": 24
+   }
+   ```
+   This authenticates and starts the SSH PTY in its own worker.
+4. `POST /api/auth/ws-ticket` with `X-Access-Key` and:
+   ```json
+   {
+     "session_id": "ssh-test1",
+     "terminal_type": "ssh",
+     "connection_id": "conn-test1"
+   }
+   ```
+   The token expires in 30 seconds, works once and is bound to these IDs.
+5. Connect to
+   `/ws/terminal/ssh-test1?type=ssh&connection_id=conn-test1&ticket=<ticket>`.
+   Text is PTY input/output, and `ESC[8;rows;colst` resizes the terminal.
+   A disconnected browser can reattach using a **new** ticket.
+6. `DELETE /api/sessions/ssh-test1` closes the SSH worker. Avoid retaining
+   sensitive terminal content in browser logs or screenshots.
 
-## Data safety
+All protected HTTP calls require `X-Access-Key`. The Rust server **never**
+accepts long-lived WebSocket query-string access keys. The legacy Python
+server still does and must not be confused with the experimental Rust backend.
 
-The new SQLite database is independent from `~/.winkterm/config.json`.
-No legacy secret is imported automatically. Keep a backup before any future migration.
+## Runtime configuration
 
-## SSH trust workflow (host key only; remote PTY not yet wired)
+- `WINKTERM_BIND`: `127.0.0.1:8000` by default.
+- `WINKTERM_WEB_ACCESS_KEY`: mandatory, at least 16 characters.
+- `WINKTERM_ALLOWED_ORIGINS`: comma-separated list of exact browser Origins.
+- `WINKTERM_DB_PATH`: `winkterm-rust.sqlite3` by default.
+- `docker-compose.rust.yml`: isolated non-root container on
+  `127.0.0.1:8001`, requiring an externally provided access key.
 
-1. Call \`POST /api/ssh/host-key/probe\` with \`{"host":"host.example","port":22}\`.
-   **Why:** receive the SSH server key fingerprint without authenticating or
-   running remote commands. An unknown key is never trusted automatically.
-2. Independently verify the fingerprint with the server administrator or a
-   trusted console. **Why:** an attacker may intercept a first-time SSH
-   connection and present a false fingerprint.
-3. Call \`POST /api/ssh/host-key/trust\` with
-   \`{"host":"host.example","port":22,"expected_fingerprint_sha256":"SHA256:..."}\`.
-   **Why:** a fresh SSH handshake must yield the exact verified fingerprint
-   before the key is pinned. Existing keys cannot be silently replaced.
-4. If a later probe returns \`"trust":"changed"\`, investigate a possible
-   host replacement or MITM attack. There is deliberately no automatic
-   "accept changed key" mechanism.
+## Security constraints
 
-No private key, SSH password or shell command is used by these endpoints.
-Host keys live in the Rust SQLite database, not in the original Python config.
-
-## Native SSH library API
-
-`VerifiedSshSession::connect()` performs a fresh SSH handshake and checks the received raw host key against the SQLite pin **before** any credential is sent. After successful verification, `authenticate_password()` or `authenticate_key_file()` may be called, followed by `open_shell()` or `open_sftp()`. These are Rust-only primitives; remote WebSocket and file transfer routes remain disabled until session lifecycle tests are complete.
-
-
-## Experimental SSH interactive session (password authentication)
-
-This is a separate API for Rust-only test clients, **not yet wired into the
-existing saved-connection UI**. Verify and pin the host fingerprint first.
-
-- \`POST /api/ssh/sessions\` (X-Access-Key, JSON), with
-  \`{"session_id":"ssh-1","connection_id":"conn-1","host":"server.example","port":22,"username":"alice","password":"<your-password>","cols":80,"rows":24}\`.
-  It opens a verified shell, without saving the password or private keys.
-- Get an ephemeral WS ticket from \`POST /api/auth/ws-ticket\`, then connect
-  \`/ws/terminal/ssh-1?type=ssh&connection_id=conn-1&ticket=<ticket>\`.
-  The wire protocol matches the existing xterm.js raw-text format.
-- \`DELETE /api/sessions/ssh-1\` stops its SSH worker. WebSocket disconnect
-  **does not** close the remote shell; a new valid ticket can reattach.
-- At most 8 active/pending SSH sessions, 16 KiB input per message, 128 queued
-  commands, 256 KiB pending input and 256 KiB bounded replay per session.
-
-Credentials are transmitted only in an authenticated HTTP request and must
-be protected by HTTPS if the API is not reached exclusively through a trusted
-loopback tunnel. Existing keys are never replaced on mismatch. SSH key-file
-authentication is supported in the Rust library but not yet accepted in this
-HTTP endpoint to avoid arbitrary server-side private-key path access.
+- Unrecognized, altered or spoofed SSH host keys cannot be used.
+- The backend does not automatically overwrite trust pins.
+- At most 8 SSH sessions and 16 local PTYs; SSH input and replay are bounded.
+- No automatic AI tool execution, no implicit trust for localhost, and no
+  automatic migration of existing Python credentials or configuration.
+- A separate SQLite database is used; keep your original data untouched.

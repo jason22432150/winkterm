@@ -1,100 +1,74 @@
-# WinkTerm Rust rewrite and modernization plan
+# WinkTerm Rust rewrite — delivery roadmap
 
-**Branch:** `rewrite/rust-backend-modernization` (do not merge until parity and security gates pass)
+Branch: `rewrite/rust-backend-modernization`  
+Source: `master` @ `5ce85168d6a04863193c9de872cdc2c601bbcdc4`  
+Merge policy: **Draft PR until parity, security review and platform validation.**
 
-**Baseline:** `5ce85168d6a04863193c9de872cdc2c601bbcdc4` on `master`
+## Target architecture
 
-## Strategy
+React/xterm.js UI (Vite spike planned) + desktop/mobile shells
+→ Rust Axum API + access-key auth + scoped WebSocket tickets
+→ local PTY and SSH actor/session registry
+→ SQLite WAL, approval engine and AI model provider adapters
+→ VNC, SFTP, secure credential vault and native installers
 
-Rebuild the runtime in Rust, keeping the existing React UI and public-facing
-wire protocol during transition. The existing Python backend and production
-Dockerfile are untouched. Experimental Rust builds use separate ports and
-a separate SQLite database. Nothing should silently migrate private credentials.
+The existing Python runtime is still the default. The Rust service uses an
+isolated database, ports, Dockerfile and Compose stack.
 
-### Intended architecture
+## M0 — backend foundations (implemented and CI validated)
 
-```
-React (Vite migration later) / Desktop WebView / Capacitor Android
-       │ HTTP + WebSocket (TLS/WSS at external edge)
-       ▼
-Rust axum gateway (auth, Origin validation, ACL, audit)
-       ├── Session lifecycle / PTY runner (portable-pty)
-       ├── SSH host-key trust / SFTP / VNC tunnel (not implemented)
-       ├── AI provider adapters (not implemented)
-       │    ├── OpenAI / Anthropic / Ollama / compatible endpoints
-       │    └── Codex integration (official supported auth only)
-       ├── Permission engine (deny/read-only/ask; future scoped approvals)
-       └── SQLite WAL persistence + secrets vault (vault pending)
-```
+- [x] Rust Axum HTTP + local terminal and WebSocket protocol.
+- [x] 30-second single-use WebSocket tickets scoped to session, terminal type
+      and SSH connection ID.
+- [x] Mandatory access keys, explicit Origin/CORS rules, no public key setup.
+- [x] Bounded local PTY and SSH session resources, replay and worker queues.
+- [x] SQLite WAL foundation, initial audit and per-task AI routing configuration.
+- [x] Rust unit/API tests, React build and Docker release image CI.
+- [ ] Per-user session ownership and role-based access control.
+- [ ] Browser E2E, sequence-consistent PTY replay and memory/performance tests.
 
-## Delivery gates
+## M1 — SSH parity (in progress)
 
-### M0 (current prototype)
-- [x] Branch from master, isolate code.
-- [x] Axum API + WebSocket local PTY protocol compatibility.
-- [x] Bounded session replay, reconnect, 16-PTY resource cap.
-- [x] Mandatory access key and WS Origin policy; disable unauthenticated setup.
-- [x] SQLite model routing configuration and audit table.
-- [x] Preliminary Rust test suite; GitHub Actions CI build/test workflow.
-- [ ] CI green / compile verification. No local toolchain available when authored.
-- [ ] Integration test with existing React terminal in Chrome.
-- [x] Short-lived single-use tickets on the Rust WebSocket transport.
-- [ ] Remove long-lived query keys from legacy Python WebSocket transport.
-- [ ] Stronger session ownership and reconnect semantics.
+- [x] Probe SHA-256 host fingerprints without authenticating.
+- [x] Confirm host keys independently; changed keys cannot overwrite pins.
+- [x] Revalidate host keys before every Rust SSH authentication.
+- [x] Native ssh2 password/key-file, Shell PTY and SFTP library primitives.
+- [x] Dedicated SSH worker, bounded command queue, PTY resize and reconnect.
+- [x] Authenticated SSH Session POST and scoped WebSocket connection.
+- [x] Live loopback OpenSSH CI: host-key check, password, Shell, resize, SFTP.
+- [x] Feature-flagged React Alpha form for key trust and SSH shell.
+- [ ] Migrate the original saved-connection UI and secure its secrets.
+- [ ] Implement full SFTP file transfers with path and size checks.
+- [ ] Add SSH private-key authentication to the HTTP/UI transport securely.
+- [ ] Handle session output backpressure/ordering with bounded snapshots.
+- [ ] Test Windows/macOS PTY and real-world SSH server compatibility.
 
-### M1 Security gate
-- [x] Rust host-key probe + independently verified fingerprint confirmation with immutable SQLite pin.
-- [x] Add Rust native verified-session, password/key auth, PTY and SFTP library primitives.
-- [x] Implement Rust SSH actor with bounded input, replay, resize, reconnect and explicit cancellation.
-- [x] Add authenticated HTTP SSH-session startup and WebSocket attachment using the existing xterm protocol.
-- [ ] Integrate with the saved SSH connection UI and compare behavior against real OpenSSH servers.
-- [ ] Scope WebSocket tickets to session/type/connection identity and add per-user ACLs.
-- [ ] Expose authenticated SFTP transfer API with path controls and size limits.
-- [ ] Use OS credential stores for Desktop and encrypted host-keystore for Docker.
-- [ ] RBAC / session ACL and per-tool scoped approvals with timeout/deny-by-default.
-- [ ] Protect local desktop process from DNS rebinding and browser cross-origin attacks.
-- [ ] Structured audit stream without credentials or raw secret-bearing commands.
-- [ ] Signed/verified update artifacts, supply-chain scanning and dependency lockfiles.
+## M2 — security and functional parity
 
-### M2 Functional parity
-- [ ] Existing chat/Craft/Ask workflows, streaming, queue/resume.
-- [ ] Model provider abstraction, streaming and reasoning/tool result formats.
-- [ ] Codex auth integration without spoofing unsupported client protocol versions.
-- [ ] SSH, SFTP, VNC, file transfer, tab sync and API contract parity.
-- [ ] Import chat history/config via explicit reversible migrations.
-- [ ] Windows ConPTY + macOS + Linux integration tests.
+- [ ] Encrypted secret vault / OS credential store and reversible migrations.
+- [ ] Per-user RBAC and per-tool permission policy with time-bound approvals.
+- [ ] VNC, desktop integrations, tabs, file transfer and session event parity.
+- [ ] AI Chat/Craft/Ask execution with streaming and trusted tool calls.
+- [ ] Provider-specific model selection (OpenAI, Anthropic, Ollama, custom)
+      plus Reviewer and Codex integration with supported auth methods.
+- [ ] Audit/usage metrics and deployment rollback.
 
-### M3 Modern frontend
-- [ ] Evaluate Vite/React/TypeScript vs Next.js with a small functional spike.
-- [ ] ESLint 9, React 19 and updated frontend dependencies.
-- [ ] Web, Windows/macOS Desktop, Android distribution from shared UI.
-- [ ] Terminal UTF-8 streaming decoder, backpressure and resize stabilization.
-- [ ] Benchmark memory, WS throughput, PTY process lifecycle, startup.
+## M3 — frontend and delivery modernization
 
-### M4 AI orchestration & release
-- [ ] Independent provider/model per chat, Craft, terminal and Reviewer.
-- [ ] Read-only, ask, auto (only with scoped authorization), deny tool policies.
-- [ ] External Agent events, context budget, usage/cost metrics and Reviewer.
-- [ ] Parallel agents, terminal recording/replay, tmux/Kubernetes integrations.
-- [ ] Signed release pipeline, SBOM, threat model and upgrade/rollback tests.
+- [ ] Evaluate Vite + React + TS vs supported Next.js versions.
+- [ ] Refresh ESLint/React/dependencies and complete API contract tests.
+- [ ] Harden TLS/mixed-content policies for Android.
+- [ ] Native Windows/macOS/Linux and Android packaging and smoke tests.
+- [ ] Signed releases, SBOM, dependency and image security scanning.
 
-## Acceptance / safety
+## Current risk register
 
-1. No regression of terminal typing, resize, tab persistence, SSH host verification,
-   VNC, transfer, AI streaming, OAuth and original platform integrations.
-2. All high-risk operations require a trusted scope and explicit approval.
-3. Require CI build/test/security scans; protect default branch; no direct deploy
-   from an unreviewed commit.
-4. Cross-platform install and upgrades must preserve data and offer rollback.
-5. Do not use the experimental Rust container as a general internet-exposed terminal.
+1. Rust Alpha is **not** a replacement for Python's complete AI, VNC,
+   SFTP and saved connection APIs.
+2. Reconnect replay is bounded but may duplicate bytes at attachment
+   boundaries; UTF-8 chunking during replay remains imperfect.
+3. One shared web access key has no per-user session ownership semantics.
+4. SSH credentials are transient but still require TLS if sent remotely.
+5. The legacy Python WebSocket retains permanent query-string key behavior.
 
-## Known limitations in initial Rust code
-
-- Legacy Python WebSocket still accepts permanent query keys; Rust rejects them.
-- PTY output uses lossy UTF-8 conversion per chunk and may corrupt split Unicode.
-- Reconnect replay may duplicate or reorder output near an active reconnect.
-- Session ACL is global to the access key; no user-level identities yet.
-- Agent model routing persists a policy but inference and approvals are not wired.
-- SQLite WAL file contains non-secret routing config; vault support is pending.
-
-All of these must be addressed before enabling the Rust backend in production.
+Keep this project on its rewrite branch until the above items are addressed.
