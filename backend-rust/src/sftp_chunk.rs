@@ -603,8 +603,13 @@ mod tests {
     fn session_limits_and_host_binding() {
         let reg = UploadRegistry::default();
         let target = SshTarget { host: "example.org".into(), port: 22 };
-        for _ in 0..MAX_ACTIVE_UPLOADS {
-            let (id, upload) = reg.reserve(&target, "alice", "folder/file", 1234, &"0".repeat(64)).unwrap();
+        // Distinct WinkTerm owners fill the global cap without violating
+        // the per-owner quota, even while sharing one remote SSH login.
+        for i in 0..MAX_ACTIVE_UPLOADS {
+            let owner = format!("operator-{i}");
+            let (id, upload) = reg.reserve_owned(
+                &target, "alice", "folder/file", 1234, &"0".repeat(64), &owner
+            ).unwrap();
             assert!(upload.lock().unwrap().check_identity(&target, "alice").is_ok());
             assert!(reg.status(&id, &target, "bob").is_err());
         }
