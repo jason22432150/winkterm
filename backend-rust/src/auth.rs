@@ -1,7 +1,7 @@
 use axum::http::HeaderMap;
 use subtle::ConstantTimeEq;
 
-use crate::config::{Config, Role};
+use crate::{config::{Config, Role}, storage::Store};
 use sha2::{Digest, Sha256};
 
 /// Compare supplied credentials without byte-by-byte short-circuiting.
@@ -31,6 +31,55 @@ pub fn principal_for_key(key: &str, cfg: &Config) -> Option<Principal> {
 pub fn principal(headers: &HeaderMap, cfg: &Config) -> Option<Principal> {
     headers.get("x-access-key").and_then(|v| v.to_str().ok())
         .and_then(|key| principal_for_key(key, cfg))
+}
+
+/// On every authenticated request consult SQLite to ensure a rotated or
+/// revoked key is never accepted from its original environment configuration.
+/// A database error fails closed rather than silently using stale config.
+pub fn principal_for_digest_live(digest: &[u8; 32], cfg: &Config, store: &Store) -> Option<Principal> {
+    if let Some(accounts) = &cfg.rbac_accounts {
+        let overrides = store.list_api_token_overrides().ok()?;
+        let mut found = None;
+        for account in accounts {
+            let override_state = overrides.iter().find(|r| r.user_id == account.id);
+            if override_state.is_some_and(|r| r.revoked) {
+                continue;
+            }
+            let effective = override_state
+                .and_then(|r| r.token_hash.as_ref())
+                .unwrap_or(&account.token_hash);
+            if bool::from(effective.ct_eq(digest)) {
+                found = Some(Principal { id: account.id.clone(), role: account.role });
+            }
+        }
+        found
+    } else {
+        let expected: [u8; 32] = Sha256::digest(cfg.access_key.as_bytes()).into();
+        if !cfg.access_key.is_empty() && bool::from(expected.ct_eq(digest)) {
+            Some(Principal { id: "legacy-admin".into(), role: Role::Admin })
+        } else {
+            None
+        }
+    }
+}
+
+pub fn principal_for_key_live(key: &str, cfg: &Config, store: &Store) -> Option<Principal> {
+    if cfg.rbac_accounts.is_some() && !(32..=256).contains(&key.len()) {
+        return None;
+    }
+    let digest: [u8; 32] = Sha256::digest(key.as_bytes()).into();
+    principal_for_digest_live(&digest, cfg, store)
+}
+
+pub fn live_principal(headers: &HeaderMap, cfg: &Config, store: &Store) -> Option<Principal> {
+    headers.get("x-access-key")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|key| principal_for_key_live(key, cfg, store))
+}
+
+pub fn token_digest_from_header(headers: &HeaderMap) -> Option<[u8; 32]> {
+    let token = headers.get("x-access-key")?.to_str().ok()?;
+    Some(Sha256::digest(token.as_bytes()).into())
 }
 
 /// Legacy clients may send the access key as a WebSocket query parameter.
@@ -116,5 +165,34 @@ mod identity_tests {
         assert!(!authorized(&headers, None, &cfg));
         headers.insert("x-access-key", admin.parse().unwrap());
         assert!(authorized(&headers, None, &cfg));
+    }
+}
+
+
+#[cfg(test)]
+mod live_token_tests {
+    use super::*;
+    use crate::config::parse_rbac_accounts;
+
+    #[test]
+    fn rotating_and_revoking_tokens_invalidates_old_keys_immediately() {
+        let mut cfg = super::tests::cfg();
+        cfg.rbac_accounts = Some(parse_rbac_accounts(&serde_json::json!([
+            {"id":"root","role":"admin","token":"A".repeat(40)},
+            {"id":"alice","role":"operator","token":"B".repeat(40)}
+        ]).to_string()).unwrap());
+        let store = Store::in_memory().unwrap();
+        assert_eq!(
+            principal_for_key_live(&"B".repeat(40), &cfg, &store).unwrap().id, "alice"
+        );
+        let new_key = "C".repeat(40);
+        store.rotate_api_token(&cfg, "alice", Sha256::digest(new_key.as_bytes()).into()).unwrap();
+        assert!(principal_for_key_live(&"B".repeat(40), &cfg, &store).is_none());
+        assert_eq!(principal_for_key_live(&new_key, &cfg, &store).unwrap().id, "alice");
+        store.revoke_api_token(&cfg, "alice").unwrap();
+        assert!(principal_for_key_live(&new_key, &cfg, &store).is_none());
+        let digest: [u8; 32] = Sha256::digest(new_key.as_bytes()).into();
+        assert!(principal_for_digest_live(&digest, &cfg, &store).is_none());
+        assert_eq!(principal_for_key_live(&"A".repeat(40), &cfg, &store).unwrap().id, "root");
     }
 }
