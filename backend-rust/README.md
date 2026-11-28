@@ -761,3 +761,11 @@ HTTPS; HTTP is restricted to loopback development, and the configured API
 base must match the actual Axios base. The existing browser access-key
 storage policy is unchanged. This is still Alpha; browser E2E and security
 review remain required.
+
+The Rust CI workflow also includes a headless Chrome test against a real
+loopback Rust server and disposable OpenSSH fixture, using the existing
+Puppeteer lockfile. It exercises password and PEM credential creation,
+owner isolation, viewer denial, deletion, re-selection, host trust, SFTP
+listing and SSH session creation. Browser-wide secret erasure and full
+file-transfer UI parity are outside this test. The CI result must be
+checked before marking this gate passed.

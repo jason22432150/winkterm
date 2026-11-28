@@ -1,0 +1,179 @@
+import assert from "node:assert/strict";
+import puppeteer from "puppeteer-core";
+
+// All credentials and the SSH server are disposable, loopback-only CI fixtures.
+const web = "http://127.0.0.1:3000/";
+const api = "http://127.0.0.1:8001";
+const password = process.env.WINKTERM_SSH_E2E_PASSWORD;
+const fingerprint = process.env.WINKTERM_SSH_E2E_FINGERPRINT;
+const keyFile = process.env.WINKTERM_SSH_E2E_CLIENT_KEY;
+for (const value of [password, fingerprint, keyFile, process.env.CHROME_PATH,
+  process.env.E2E_ADMIN_TOKEN, process.env.E2E_OPERATOR_TOKEN, process.env.E2E_VIEWER_TOKEN]) {
+  assert.ok(value, "Missing disposable browser fixture configuration");
+}
+
+const panel = 'section[aria-label="Rust SSH 測試面板"]';
+const timeout = 45000;
+const browser = await puppeteer.launch({
+  executablePath: process.env.CHROME_PATH,
+  headless: true,
+  args: ["--no-sandbox", "--disable-dev-shm-usage"],
+  defaultViewport: { width: 1500, height: 1000 },
+});
+async function openPanel(token) {
+  const context = await browser.createBrowserContext();
+  const page = await context.newPage();
+  page.setDefaultTimeout(timeout);
+  await page.evaluateOnNewDocument((key) => {
+    localStorage.setItem("winkterm-access-key", key);
+    localStorage.setItem("winkterm-language", "en");
+    localStorage.setItem("winkterm-theme", "dark");
+  }, token);
+  await page.goto(web, { waitUntil: "domcontentloaded" });
+  await page.waitForSelector('.activity-item[title="SSH / File Transfer"]', { visible: true });
+  await page.click('.activity-item[title="SSH / File Transfer"]');
+  await page.waitForSelector(panel, { visible: true });
+  return { context, page };
+}
+async function button(page, title) {
+  const handle = await page.waitForFunction((selector, label) =>
+    [...document.querySelectorAll(selector + " button")].find(
+      el => el.textContent.trim() === label && !el.disabled
+    ), {}, panel, title);
+  const el = handle.asElement();
+  assert.ok(el, "Expected enabled button: " + title);
+  await el.click();
+  await handle.dispose();
+}
+async function text(page, expected) {
+  await page.waitForFunction((selector, value) =>
+    document.querySelector(selector)?.textContent.includes(value), {}, panel, expected);
+}
+async function field(page, title, value) {
+  const handle = await page.waitForFunction((selector, label) =>
+    [...document.querySelectorAll(selector + " label")].find(
+      el => el.textContent.trim() === label
+    )?.querySelector("input:not([disabled])"), {}, panel, title);
+  const el = handle.asElement();
+  assert.ok(el, "Expected input: " + title);
+  await el.click({ clickCount: 3 });
+  await page.keyboard.press("Backspace");
+  await el.type(value);
+  await handle.dispose();
+}
+async function request(page, path, method, action, expected = 200) {
+  const responsePromise = page.waitForResponse(r =>
+    r.url() === api + path && r.request().method() === method, { timeout });
+  await action();
+  const response = await responsePromise;
+  assert.equal(response.status(), expected, method + " " + path + " failed");
+  return response;
+}
+async function probe(page, initial = false) {
+  await request(page, "/api/ssh/host-key/probe", "POST", () => button(page, "檢查 SSH 主機指紋"));
+  if (initial) {
+    await field(page, "已核對的完整 SHA-256 指紋", fingerprint);
+    await request(page, "/api/ssh/host-key/trust", "POST", () => button(page, "確認並信任主機"));
+  }
+  await text(page, "已信任此 SSH 主機");
+}
+async function listSaved(page, expected = 200) {
+  return request(page, "/api/ssh/credentials", "GET", () => button(page, "重新整理我的憑證"), expected);
+}
+function assertReference(response, id) {
+  const data = JSON.parse(response.request().postData());
+  assert.equal(data.credential_id, id);
+  for (const name of ["auth_type", "password", "private_key", "passphrase"]) {
+    assert.equal(Object.hasOwn(data, name), false, "Saved request contains inline authentication");
+  }
+}
+async function save(page, name) {
+  await field(page, "憑證名稱", name);
+  const response = await request(page, "/api/ssh/credentials", "POST",
+    () => button(page, "加密儲存並選取登入憑證"), 201);
+  const item = (await response.json()).credential;
+  assert.ok(item.id);
+  for (const name of ["password", "private_key", "passphrase"]) {
+    assert.equal(Object.hasOwn(item, name), false, "Vault returned a secret");
+  }
+  await text(page, "已選取：" + name);
+  assert.equal(await page.$(panel + ' input[type="password"]'), null);
+  return item.id;
+}
+async function verify(page, id) {
+  const response = await request(page, "/api/ssh/sftp/list", "POST",
+    () => button(page, "驗證憑證並讀取 SFTP 目錄"));
+  assertReference(response, id);
+  await text(page, "ci-test-file.txt");
+}
+async function remove(page, id) {
+  page.once("dialog", dialog => void dialog.accept());
+  await request(page, "/api/ssh/credentials/" + id, "DELETE", () => button(page, "刪除"));
+  await text(page, "已刪除加密憑證");
+}
+async function assertNotPersisted(page) {
+  const leaked = await page.evaluate((secret) => {
+    const stores = [localStorage, sessionStorage];
+    return stores.some(store => Object.values(store).some(value => value.includes(secret) ||
+      value.includes("PRIVATE KEY-----")));
+  }, password);
+  assert.equal(leaked, false, "SSH secret persisted in browser storage");
+}
+
+try {
+  const { context, page } = await openPanel(process.env.E2E_OPERATOR_TOKEN);
+  await listSaved(page);
+  await text(page, "已儲存 0 / 12");
+  await field(page, "SSH 主機", "127.0.0.1");
+  await field(page, "Port", "23222");
+  await probe(page, true);
+  await field(page, "使用者名稱", "winktermtest");
+  await field(page, "SSH 密碼", password);
+  const id = await save(page, "CI password");
+  await verify(page, id);
+  await assertNotPersisted(page);
+
+  const other = await openPanel(process.env.E2E_ADMIN_TOKEN);
+  const otherList = await listSaved(other.page);
+  assert.equal((await otherList.json()).credentials.length, 0, "Admin saw another owner's credential");
+  await other.context.close();
+
+  const viewer = await openPanel(process.env.E2E_VIEWER_TOKEN);
+  await listSaved(viewer.page, 403);
+  await text(viewer.page, "憑證庫未啟用，或目前帳號沒有使用權限");
+  await viewer.context.close();
+
+  // Reselect after reload: host trust must be re-probed before saved use.
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.waitForSelector('.activity-item[title="SSH / File Transfer"]', { visible: true });
+  await page.click('.activity-item[title="SSH / File Transfer"]');
+  await listSaved(page);
+  await button(page, "選取");
+  assert.equal(await page.evaluate(selector =>
+    [...document.querySelectorAll(selector + " button")].some(el =>
+      el.textContent.trim() === "建立 Rust SSH 終端機"), panel), false);
+  await probe(page);
+  await verify(page, id);
+  await remove(page, id);
+  assert.equal(await page.$(panel + ' input[type="password"]') !== null, true);
+  const remaining = await listSaved(page);
+  assert.equal((await remaining.json()).credentials.length, 0);
+
+  await page.select(panel + " select", "key");
+  const pem = await page.$(panel + ' input[type="file"][accept=".pem,.key,.rsa,.txt"]');
+  assert.ok(pem, "PEM picker unavailable");
+  await pem.uploadFile(keyFile);
+  await text(page, "已在瀏覽器記憶體讀取私鑰");
+  const keyId = await save(page, "CI PEM");
+  await verify(page, keyId);
+  await assertNotPersisted(page);
+
+  const shell = await request(page, "/api/ssh/sessions", "POST",
+    () => button(page, "建立 Rust SSH 終端機"), 200);
+  assertReference(shell, keyId);
+  assert.ok((await shell.json()).connection_id);
+  await context.close();
+  console.log("PASS: browser vault password/PEM, host trust, ownership, viewer denial, deletion, SFTP and SSH session");
+} finally {
+  await browser.close();
+}

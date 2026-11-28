@@ -246,5 +246,6 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Verify remote authentication through the existing SFTP list or SSH session API.
 - [x] Add request-boundary regression tests for host trust, exact target binding,
       authentication exclusivity and configured/actual API transport agreement.
-- [ ] Confirm new CI regression gate and browser E2E with real Rust backend.
+- [x] Request-boundary regression gate passed in GitHub Actions.
+- [ ] Confirm browser E2E with real Rust backend and disposable OpenSSH fixture.
 - [ ] Native secret-store support and master-key lifecycle (M1.14/M1.15).

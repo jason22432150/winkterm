@@ -2,7 +2,7 @@ name: Rust backend CI
 
 on:
   pull_request:
-    paths: ["backend-rust/**", "frontend/**", ".github/workflows/rust-ci.yml", "Dockerfile.rust", "docker-compose.rust.yml"]
+    paths: ["backend-rust/**", "frontend/**", ".github/workflows/rust-ci.yml", "Dockerfile.rust", "docker-compose.rust.yml", "scripts/rust-vault-browser-e2e.mjs", "scripts/package*.json", ".github/scripts/setup-sshd-test.sh"]
   workflow_dispatch:
 
 permissions:
@@ -16,7 +16,7 @@ jobs:
   rust:
     name: Compile and test (Linux)
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -42,6 +42,54 @@ jobs:
           WINKTERM_SSH_E2E: "1"
           WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
         run: cargo test --test ssh_live -- --nocapture
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            scripts/package-lock.json
+      - name: Install browser test dependencies
+        run: |
+          npm --prefix frontend ci --no-audit --no-fund
+          npm --prefix scripts ci --no-audit --no-fund
+      - name: Browser credential vault E2E (real Rust and OpenSSH)
+        env:
+          NEXT_PUBLIC_EXPERIMENTAL_RUST_SSH: "1"
+          NEXT_PUBLIC_API_URL: "http://127.0.0.1:8001"
+          NEXT_PUBLIC_WS_URL: "ws://127.0.0.1:8001/ws/terminal"
+          WINKTERM_BIND: "127.0.0.1:8001"
+          WINKTERM_ALLOWED_ORIGINS: "http://127.0.0.1:3000"
+          WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
+        run: |
+          set -euo pipefail
+          umask 077
+          export WINKTERM_DB_PATH="$RUNNER_TEMP/browser-vault.sqlite3"
+          export WINKTERM_VAULT_KEY_FILE="$RUNNER_TEMP/browser-vault.key"
+          openssl rand -out "$WINKTERM_VAULT_KEY_FILE" 32
+          export E2E_ADMIN_TOKEN="$(openssl rand -hex 32)"
+          export E2E_OPERATOR_TOKEN="$(openssl rand -hex 32)"
+          export E2E_VIEWER_TOKEN="$(openssl rand -hex 32)"
+          echo "::add-mask::$E2E_ADMIN_TOKEN"
+          echo "::add-mask::$E2E_OPERATOR_TOKEN"
+          echo "::add-mask::$E2E_VIEWER_TOKEN"
+          export WINKTERM_RBAC_USERS_JSON="$(node -e 'console.log(JSON.stringify([{id:"admin",role:"admin",token:process.env.E2E_ADMIN_TOKEN},{id:"operator",role:"operator",token:process.env.E2E_OPERATOR_TOKEN},{id:"viewer",role:"viewer",token:process.env.E2E_VIEWER_TOKEN}]))')"
+          cargo build --manifest-path backend-rust/Cargo.toml
+          backend-rust/target/debug/winkterm-rust > "$RUNNER_TEMP/browser-rust.log" 2>&1 &
+          rust_pid=$!
+          (cd frontend && exec ./node_modules/.bin/next dev --hostname 127.0.0.1 --port 3000) > "$RUNNER_TEMP/browser-next.log" 2>&1 &
+          next_pid=$!
+          trap 'kill "$next_pid" "$rust_pid" 2>/dev/null || true; rm -f "$WINKTERM_VAULT_KEY_FILE"' EXIT
+          for url in http://127.0.0.1:8001/health http://127.0.0.1:3000/; do
+            ready=0
+            for attempt in $(seq 1 90); do
+              if curl -fsS --max-time 10 "$url" >/dev/null 2>&1; then ready=1; break; fi
+              sleep 2
+            done
+            test "$ready" = 1
+          done
+          export CHROME_PATH="$(command -v google-chrome || command -v chromium)"
+          node scripts/rust-vault-browser-e2e.mjs
   container:
     name: Build experimental container
     runs-on: ubuntu-latest
