@@ -48,16 +48,23 @@ pub fn validate_relative_path(value: &str) -> Result<()> {
 }
 
 pub fn list_directory(
-    target: SshTarget,
-    username: String,
-    credential: SshCredential,
-    relative_path: String,
-    store: &Store,
+    target: SshTarget, username: String, credential: SshCredential,
+    relative_path: String, store: &Store,
 ) -> Result<DirectoryListing> {
+    list_directory_checked(target, username, credential, relative_path, store, &|| Ok(()))
+}
+
+pub fn list_directory_checked(
+    target: SshTarget, username: String, credential: SshCredential,
+    relative_path: String, store: &Store, check: &dyn Fn() -> Result<()>,
+) -> Result<DirectoryListing> {
+    check()?;
     validate_relative_path(&relative_path)?;
     credential.validate()?;
     let ssh = VerifiedSshSession::connect(target, store)?;
+    check()?;
     ssh.authenticate(&username, &credential)?;
+    check()?;
     drop(credential);
     let sftp = ssh.open_sftp()?;
     let home = sftp.realpath(Path::new("."))?;
@@ -79,6 +86,7 @@ pub fn list_directory(
     let mut entries = Vec::new();
     let mut truncated = false;
     loop {
+        check()?;
         match handle.readdir() {
             Ok((name, stat)) => {
                 if name == Path::new(".") || name == Path::new("..") {
@@ -100,6 +108,7 @@ pub fn list_directory(
         }
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
+    check()?;
     Ok(DirectoryListing { relative_path, entries, truncated })
 }
 
@@ -202,16 +211,23 @@ pub(crate) fn resolve_new_file_parent(sftp: &ssh2::Sftp, relative_path: &str) ->
 }
 
 pub fn download_file(
-    target: SshTarget,
-    username: String,
-    credential: SshCredential,
-    relative_path: String,
-    store: &Store,
+    target: SshTarget, username: String, credential: SshCredential,
+    relative_path: String, store: &Store,
 ) -> Result<FileDownload> {
+    download_file_checked(target, username, credential, relative_path, store, &|| Ok(()))
+}
+
+pub fn download_file_checked(
+    target: SshTarget, username: String, credential: SshCredential,
+    relative_path: String, store: &Store, check: &dyn Fn() -> Result<()>,
+) -> Result<FileDownload> {
+    check()?;
     validate_relative_path(&relative_path)?;
     credential.validate()?;
     let ssh = VerifiedSshSession::connect(target, store)?;
+    check()?;
     ssh.authenticate(&username, &credential)?;
+    check()?;
     drop(credential);
     let sftp = ssh.open_sftp()?;
     let remote = resolve_existing_file(&sftp, &relative_path)?;
@@ -222,10 +238,17 @@ pub fn download_file(
     let mut source = sftp.open(&remote)?;
     // Bounded even if remote metadata is missing or malicious.
     let mut bytes = Vec::new();
-    source.take((MAX_FILE_BYTES + 1) as u64).read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_FILE_BYTES {
-        bail!("Remote SFTP file exceeds download limit");
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        check()?;
+        let n = source.read(&mut buffer)?;
+        if n == 0 { break; }
+        if bytes.len().saturating_add(n) > MAX_FILE_BYTES {
+            bail!("Remote SFTP file exceeds download limit");
+        }
+        bytes.extend_from_slice(&buffer[..n]);
     }
+    check()?;
     Ok(FileDownload {
         relative_path,
         size: bytes.len(),
@@ -235,14 +258,20 @@ pub fn download_file(
 }
 
 pub fn upload_file(
-    target: SshTarget,
-    username: String,
-    credential: SshCredential,
-    relative_path: String,
-    encoded: String,
-    expected_sha256: String,
+    target: SshTarget, username: String, credential: SshCredential,
+    relative_path: String, encoded: String, expected_sha256: String,
     store: &Store,
 ) -> Result<FileUpload> {
+    upload_file_checked(target, username, credential, relative_path, encoded,
+        expected_sha256, store, &|| Ok(()))
+}
+
+pub fn upload_file_checked(
+    target: SshTarget, username: String, credential: SshCredential,
+    relative_path: String, encoded: String, expected_sha256: String,
+    store: &Store, check: &dyn Fn() -> Result<()>,
+) -> Result<FileUpload> {
+    check()?;
     validate_relative_path(&relative_path)?;
     if relative_path == "." {
         bail!("A destination filename is required");
@@ -250,7 +279,9 @@ pub fn upload_file(
     let bytes = validate_upload_payload(&encoded, &expected_sha256)?;
     credential.validate()?;
     let ssh = VerifiedSshSession::connect(target, store)?;
+    check()?;
     ssh.authenticate(&username, &credential)?;
+    check()?;
     drop(credential);
     let sftp = ssh.open_sftp()?;
     let remote = resolve_new_file_parent(&sftp, &relative_path)?;
@@ -263,11 +294,22 @@ pub fn upload_file(
         0o600,
         OpenType::File,
     ).context("Remote file already exists or cannot be created")?;
-    let result = output.write_all(&bytes).and_then(|()| output.flush());
+    let result = (|| -> Result<()> {
+        for part in bytes.chunks(16 * 1024) {
+            check()?;
+            output.write_all(part)?;
+        }
+        check()?;
+        output.flush()?;
+        check()?;
+        Ok(())
+    })();
     drop(output);
     if let Err(err) = result {
+        // We created the file exclusively; best effort remove only this
+        // partial output, never a preexisting path.
         let _ = sftp.unlink(&remote);
-        return Err(err.into());
+        return Err(err);
     }
     Ok(FileUpload {
         relative_path,
@@ -319,22 +361,30 @@ pub struct FileRange {
 }
 
 pub fn download_range(
-    target: SshTarget,
-    username: String,
-    credential: SshCredential,
-    relative_path: String,
-    offset: u64,
-    expected_total: Option<u64>,
-    expected_modified: Option<u64>,
-    store: &Store,
+    target: SshTarget, username: String, credential: SshCredential,
+    relative_path: String, offset: u64, expected_total: Option<u64>,
+    expected_modified: Option<u64>, store: &Store,
 ) -> Result<FileRange> {
+    download_range_checked(target, username, credential, relative_path, offset,
+        expected_total, expected_modified, store, &|| Ok(()))
+}
+
+pub fn download_range_checked(
+    target: SshTarget, username: String, credential: SshCredential,
+    relative_path: String, offset: u64, expected_total: Option<u64>,
+    expected_modified: Option<u64>, store: &Store,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<FileRange> {
+    check()?;
     validate_relative_path(&relative_path)?;
     if relative_path == "." {
         bail!("A file is required for ranged SFTP download");
     }
     credential.validate()?;
     let ssh = VerifiedSshSession::connect(target, store)?;
+    check()?;
     ssh.authenticate(&username, &credential)?;
+    check()?;
     drop(credential);
     let sftp = ssh.open_sftp()?;
     let remote = resolve_existing_file(&sftp, &relative_path)?;
@@ -355,11 +405,16 @@ pub fn download_range(
     let length = ((size - offset) as usize).min(256 * 1024);
     let mut buffer = vec![0; length];
     file.seek(std::io::SeekFrom::Start(offset))?;
-    file.read_exact(&mut buffer)?;
+    for part in buffer.chunks_mut(16 * 1024) {
+        check()?;
+        file.read_exact(part)?;
+    }
+    check()?;
     let after = file.stat()?;
     if after.size != Some(size) || after.mtime != stat.mtime {
         bail!("Remote file changed during ranged download");
     }
+    check()?;
     Ok(FileRange {
         relative_path, offset, total_bytes: size, modified: stat.mtime,
         length, sha256: sha256_hex(&buffer), data_base64: STANDARD.encode(buffer),
