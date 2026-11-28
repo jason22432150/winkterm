@@ -100,7 +100,11 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Authenticated cancellation, including expired-stage cleanup.
 - [x] 256 KiB ranged downloads with size/mtime and SHA-256 checks.
 - [x] Feature-gated React upload progress/resume/abort and ranged downloads.
-- [ ] Durable resume across Rust process restarts and lost browser sessions.
+- [x] SQLite-backed upload checkpoint restoration across Rust restarts.
+- [x] SSH-authenticated checkpoint discovery after browser reload or lost Upload ID.
+- [x] Remote chunk retry reconciliation when stage bytes landed before database acknowledgement.
+- [x] Explicit authenticated cleanup of registered expired or missing remote stages.
+- [ ] Recover unregistered remote staging files and implement safe garbage collection.
 - [ ] Multi-user ACLs, cryptographic snapshot consistency, universal
       atomic no-clobber and remote path-race hardening.
 - [ ] Streaming 100 MiB+ tests and real browser E2E coverage.

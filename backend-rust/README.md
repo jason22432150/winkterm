@@ -194,13 +194,40 @@ It does not store SSH passwords, private keys or passphrases.
   Deletes the staging file after revalidating SSH host trust. Works on an
   expired but still registered upload so that temporary files can be cleaned.
 
-**Resume scope:** retry after an HTTP/SSH interruption works while the same
-backend process is alive and the client retains its upload ID. Restarting
-the process or losing that ID cannot yet recover the transfer; a hidden
-`.winkterm-upload-*.part` file may be orphaned on the remote machine.
-The user may need to clean it using an independently authenticated SSH
-session. Rename atomicity and no-overwrite behavior depend on the remote
-SFTP server; these APIs **do not yet provide universal atomic guarantees**.
+**Durable resume scope (Alpha):** new uploads store **metadata only**
+(upload UUID, SSH target, username, destination, size, SHA-256, offset and
+creation time) in the isolated SQLite `sftp_upload_checkpoints` table. Rust
+reconstructs the registry on startup using those records. With the same
+SQLite database, remote staging file and original source bytes, a user can
+resume even after a process restart. The Docker Compose example persists
+SQLite in the named `rust-data` volume. Without that volume, container
+recreation may discard the records.
+
+The frontend offers `POST /api/ssh/sftp/chunk/list` and a "search unfinished
+uploads" control. It requires a *fresh SSH authentication* to list the
+requested remote account's checkpoints. The UI will only reattach a file
+whose relative destination path, total size **and whole-file SHA-256**
+match exactly. No credentials are saved. It also offers explicit,
+SSH-authenticated cleanup for registered remote staging files, even when
+the upload has expired or that stage was already removed.
+
+**Crash reconciliation:** if an entire chunk reached the remote staging file
+but SQLite did not acknowledge it, resending the **exact same chunk**
+verifies the remote bytes before the offset can advance. Partial or
+conflicting remote writes fail closed and must be cleaned or investigated.
+
+**Remaining caveat:** a crash between creating the remote temporary file and
+recording its SQLite checkpoint can still leave an **unregistered orphan**
+`.winkterm-upload-*.part`. The backend will not blindly delete unknown
+remote files. Administrators may need to examine them via a trusted SSH
+session. Resume records expire after 30 minutes, but registered expired
+stages remain available for explicit authenticated cleanup; automatic
+garbage collection is not yet enabled. Database access rights must be
+protected because file paths and SSH usernames are metadata. No password,
+private key or passphrase is ever stored there.
+
+Rename atomicity/no-overwrite behavior still depends on the SFTP server
+and does **not** provide a universal atomic transaction guarantee.
 
 ### Chunked download API
 
@@ -220,11 +247,27 @@ digest protocol remains future work.
 
 ### Remaining production blockers
 
-- Durable restart-safe resume, automated cleanup of abandoned staging
-  files, global per-user quotas and identity-bound session ACLs.
+- Automatic garbage collection of unregistered orphan staging files,
+  global per-user quotas and identity-bound session ACLs.
 - Server-independent atomic no-clobber promotion and race-resistant remote
   filesystem checks.
 - Hardened desktop/OS credential store instead of browser-managed PEM
   private keys (JavaScript cannot guarantee immediate secret zeroization).
 - Large-file streaming beyond 32 MiB, load tests, browser E2E,
   Windows/macOS/Android acceptance tests, and signed releases.
+
+
+### Checkpoint recovery tests
+
+GitHub Actions runs an OpenSSH integration scenario that starts a staged
+upload, writes the first 256 KiB chunk, destroys the old Rust
+`UploadRegistry` and SQLite handle, constructs new instances from the same
+database, and then resumes and completes the original upload. It verifies
+that checkpoint rows are removed on successful finalization and that the
+full remotely stored file matches the original bytes. Additional cases
+cover SSH account filtering and missing-stage cleanup.
+
+The SQLite journal and the remote SFTP file are separate systems and
+cannot participate in a single atomic transaction. This Alpha uses
+full-chunk byte comparison to reconcile the most common interrupted write;
+it does not silently infer validity from a staging file's length alone.
