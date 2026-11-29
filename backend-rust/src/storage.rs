@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use crate::ssh::{HostTrust, ObservedHostKey, PinResult};
-use crate::config::{Config, Role};
+use crate::config::{Config, RbacAccount, Role};
 use crate::ssh::{SshCredential, SshTarget};
 use crate::vault::{CredentialInfo, VaultKey};
 use std::sync::Arc;
@@ -73,6 +73,32 @@ pub struct AccountStatus {
     pub role: &'static str,
     pub revoked: bool,
     pub rotated: bool,
+}
+
+// An activated recovery marker disables config-only token fallback forever
+// for this database. Missing marker is the ordinary pre-recovery policy;
+// malformed or pending markers fail closed.
+fn recovery_mode(db: &Connection) -> Result<bool> {
+    let marker: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='vault_recovery_state')",
+        [], |row| row.get(0),
+    )?;
+    if !marker { return Ok(false); }
+    let state: (i64, Option<i64>) = db.query_row(
+        "SELECT COUNT(*), MIN(CASE WHEN singleton=1 THEN pending ELSE -1 END) FROM vault_recovery_state",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if state != (1, Some(0)) {
+        bail!("Restored database is quarantined; complete offline vault recovery activation");
+    }
+    Ok(true)
+}
+
+pub(crate) fn effective_api_token<'a>(account: &'a RbacAccount,
+    override_state: Option<&'a ApiTokenOverride>, recovered: bool) -> Option<&'a [u8; 32]> {
+    if override_state.is_some_and(|r| r.revoked) { return None; }
+    let stored = override_state.and_then(|r| r.token_hash.as_ref());
+    if recovered { stored } else { stored.or(Some(&account.token_hash)) }
 }
 
 pub struct Store {
@@ -174,18 +200,27 @@ impl Store {
     /// databases without a recovery marker keep their existing behavior.
     pub fn ensure_recovery_ready(&self) -> Result<()> {
         let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
-        let marker: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='vault_recovery_state')",
-            [], |row| row.get(0),
-        )?;
-        if marker {
-            let state: (i64, Option<i64>) = db.query_row(
-                "SELECT COUNT(*), MIN(CASE WHEN singleton=1 THEN pending ELSE -1 END) FROM vault_recovery_state",
-                [], |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            if state != (1, Some(0)) {
-                bail!("Restored database is quarantined; complete offline vault recovery activation");
-            }
+        recovery_mode(&db)?;
+        Ok(())
+    }
+
+    /// Before listening, require the vault key and an explicitly active
+    /// persisted admin for a recovered database. No legacy-mode downgrade.
+    pub fn ensure_recovery_authorization(&self, cfg: &Config) -> Result<()> {
+        let (recovered, overrides) = self.api_auth_state()?;
+        if !recovered { return Ok(()); }
+        let accounts = cfg.rbac_accounts.as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Recovered database requires RBAC"))?;
+        if !cfg.access_key.is_empty() {
+            bail!("Recovered database forbids a legacy global key");
+        }
+        if !self.vault_enabled() {
+            bail!("Recovered database requires the vault master key");
+        }
+        if !accounts.iter().any(|account| account.role == Role::Admin
+            && effective_api_token(account,
+                overrides.iter().find(|r| r.user_id == account.id), true).is_some()) {
+            bail!("Recovered database requires an explicitly activated administrator");
         }
         Ok(())
     }
@@ -324,6 +359,15 @@ impl Store {
     /// failure causes callers to fail closed.
     pub fn list_api_token_overrides(&self) -> Result<Vec<ApiTokenOverride>> {
         let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        Self::read_api_token_overrides(&db)
+    }
+
+    pub(crate) fn api_auth_state(&self) -> Result<(bool, Vec<ApiTokenOverride>)> {
+        let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        Ok((recovery_mode(&db)?, Self::read_api_token_overrides(&db)?))
+    }
+
+    fn read_api_token_overrides(db: &Connection) -> Result<Vec<ApiTokenOverride>> {
         let mut stmt = db.prepare(
             "SELECT user_id, token_sha256, revoked FROM api_token_overrides ORDER BY user_id"
         )?;
@@ -344,13 +388,13 @@ impl Store {
     pub fn list_api_accounts(&self, cfg: &Config) -> Result<Vec<AccountStatus>> {
         let accounts = cfg.rbac_accounts.as_ref()
             .ok_or_else(|| anyhow::anyhow!("Multiuser token management is not enabled"))?;
-        let overrides = self.list_api_token_overrides()?;
+        let (recovered, overrides) = self.api_auth_state()?;
         Ok(accounts.iter().map(|account| {
             let override_state = overrides.iter().find(|r| r.user_id == account.id);
             AccountStatus {
                 user_id: account.id.clone(),
                 role: account.role.as_str(),
-                revoked: override_state.is_some_and(|r| r.revoked),
+                revoked: effective_api_token(account, override_state, recovered).is_none(),
                 rotated: override_state.is_some_and(|r| r.token_hash.is_some()),
             }
         }).collect())
@@ -367,6 +411,7 @@ impl Store {
             bail!("Unknown API account");
         }
         let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        recovery_mode(&db)?;
         db.execute(
             "INSERT INTO api_token_overrides(user_id,token_sha256,revoked)
              VALUES (?1,?2,0)
@@ -385,18 +430,12 @@ impl Store {
             .ok_or_else(|| anyhow::anyhow!("Unknown API account"))?;
         let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
         let tx = db.unchecked_transaction()?;
+        let recovered = recovery_mode(&tx)?;
         if current.role == Role::Admin {
-            let mut remaining = false;
-            for account in accounts.iter().filter(|a| a.role == Role::Admin && a.id != user_id) {
-                let revoked: Option<i64> = tx.query_row(
-                    "SELECT revoked FROM api_token_overrides WHERE user_id=?1",
-                    [&account.id], |row| row.get(0),
-                ).optional()?;
-                if revoked != Some(1) {
-                    remaining = true;
-                    break;
-                }
-            }
+            let overrides = Self::read_api_token_overrides(&tx)?;
+            let remaining = accounts.iter().filter(|a| a.role == Role::Admin && a.id != user_id)
+                .any(|account| effective_api_token(account,
+                    overrides.iter().find(|r| r.user_id == account.id), recovered).is_some());
             if !remaining {
                 bail!("Cannot revoke the final active administrator");
             }

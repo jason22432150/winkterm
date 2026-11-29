@@ -500,4 +500,13 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Build optimized release binary with existing Cargo release profile; run identical 16-PTY/32-socket benchmark in the same Linux job.
 - [x] Identify binaries by profile, byte size and SHA-256; compare matched successful reports and emit absolute/percentage changes without division by zero.
 - [x] Upload both raw reports and comparison JSON; preserve structural resource recovery gates and 14-day retention.
-- [ ] Confirm CI and evaluate actual results; blocked input, strict restored-database authorization, SQLite async boundaries and native deployment remain.
+- [x] Paired comparison and all six CI jobs passed (run 46233661516): debug/release binary 81660328/5914288 bytes, peak RSS 21224/15768 KiB, loaded-idle CPU 1.67/1.00% of one core; both recovered threads 54→6 and FDs 94→14.
+
+
+## M1.20.1 — Strict restored-database authorization
+
+- [x] Treat existing activated recovery marker as permanent explicit-token mode; pending/malformed markers fail closed.
+- [x] Forbid legacy or vault-disabled recovery startup and require an explicitly active configured admin.
+- [x] No configured-token fallback in restored mode; account status and last-admin protection use the same effective-token policy.
+- [x] Explicit admin rotation enables configured accounts; real CLI/startup and live auth regression tests for stale/unknown identities and missing keys.
+- [ ] Full cross-platform CI and further security audit (token mutation races, local/SSH input authorization, blocked I/O, deployment).

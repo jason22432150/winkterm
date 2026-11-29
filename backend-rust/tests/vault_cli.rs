@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::mpsc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use winkterm_rust::{
     ssh::{SshCredential, SshTarget},
@@ -111,6 +111,25 @@ fn start_server(fixture: &Fixture) -> Server {
     });
     rx.recv_timeout(Duration::from_secs(20)).expect("Fixture server did not bind");
     child
+}
+
+// A startup regression must not hang the entire cross-platform test job.
+fn bounded_startup_failure(mut command: Command) -> Output {
+    let mut child = Server(command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if child.0.try_wait().unwrap().is_some() {
+            // Child has exited; drain the small startup output.
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            use std::io::Read;
+            child.0.stdout.take().unwrap().read_to_end(&mut stdout).unwrap();
+            child.0.stderr.take().unwrap().read_to_end(&mut stderr).unwrap();
+            return Output { status: child.0.wait().unwrap(), stdout, stderr };
+        }
+        assert!(Instant::now() < deadline, "Server unexpectedly remained running");
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 fn ok(output: Output, expected: &str) {
@@ -340,10 +359,11 @@ fn restore_is_quarantined_until_explicit_recovery_resets_stale_authorization() {
         assert!(store.ensure_recovery_ready().is_err());
     }
     // The actual server must reject before opening a network listener.
-    let rejected = fixture.command(&fixture.old).env("WINKTERM_DB_PATH", &restored)
+    let mut rejected_command = fixture.command(&fixture.old);
+    rejected_command.env("WINKTERM_DB_PATH", &restored)
         .env("WINKTERM_BIND", "127.0.0.1:0")
-        .env("WINKTERM_RBAC_USERS_JSON", config("old-admin", &stale))
-        .output().unwrap();
+        .env("WINKTERM_RBAC_USERS_JSON", config("old-admin", &stale));
+    let rejected = bounded_startup_failure(rejected_command);
     denied(rejected, "Restored database is quarantined");
     let activate = |id: &str, token: &str| fixture.command(&fixture.old)
         .env("WINKTERM_DB_PATH", &restored)
@@ -366,6 +386,55 @@ fn restore_is_quarantined_until_explicit_recovery_resets_stale_authorization() {
     let recovery = overrides.iter().find(|o| o.user_id == "recovery-admin").unwrap();
     assert!(!recovery.revoked);
     assert_eq!(recovery.token_hash.unwrap().as_slice(), Sha256::digest(fresh.as_bytes()).as_slice());
+
+    use winkterm_rust::{auth::principal_for_key_live, config::{Config, parse_rbac_accounts}};
+    let unknown = "u".repeat(40);
+    let stale_configured = "z".repeat(40);
+    let mut cfg = Config {
+        bind: "127.0.0.1:0".parse().unwrap(), access_key: String::new(),
+        allowed_origins: vec![], database_path: restored.clone(),
+        rbac_accounts: Some(parse_rbac_accounts(&serde_json::json!([
+            {"id":"recovery-admin","role":"admin","token":stale_configured},
+            {"id":"unknown-admin","role":"admin","token":unknown},
+            {"id":"old-admin","role":"admin","token":stale}
+        ]).to_string()).unwrap()),
+    };
+    store.ensure_recovery_authorization(&cfg).unwrap();
+    assert_eq!(principal_for_key_live(&fresh, &cfg, &store).unwrap().id, "recovery-admin");
+    for invalid in [&unknown, &stale, &stale_configured] {
+        assert!(principal_for_key_live(invalid, &cfg, &store).is_none());
+    }
+    assert!(store.list_api_accounts(&cfg).unwrap().iter().find(|a| a.user_id == "unknown-admin").unwrap().revoked);
+    assert!(store.revoke_api_token(&cfg, "recovery-admin").is_err(), "Inactive configured admin cannot satisfy last-admin protection");
+    let new_token = "n".repeat(40);
+    store.rotate_api_token(&cfg, "unknown-admin", Sha256::digest(new_token.as_bytes()).into()).unwrap();
+    assert_eq!(principal_for_key_live(&new_token, &cfg, &store).unwrap().id, "unknown-admin");
+    assert!(principal_for_key_live(&unknown, &cfg, &store).is_none());
+    store.revoke_api_token(&cfg, "unknown-admin").unwrap();
+    assert!(principal_for_key_live(&new_token, &cfg, &store).is_none());
+    cfg.access_key = "legacy-recovery-fixture-key".into();
+    assert!(store.ensure_recovery_authorization(&cfg).is_err());
+    assert!(principal_for_key_live(&fresh, &cfg, &store).is_none());
+    cfg.rbac_accounts = None;
+    assert!(principal_for_key_live(&cfg.access_key, &cfg, &store).is_none());
+    drop(store);
+
+    // Exercise the real server bootstrap, including a configuration with
+    // no known active administrator, a missing vault key and legacy mode.
+    let mut no_admin = fixture.command(&fixture.old);
+    no_admin.env("WINKTERM_DB_PATH", &restored).env("WINKTERM_BIND", "127.0.0.1:0")
+        .env("WINKTERM_RBAC_USERS_JSON", config("never-in-snapshot", &unknown));
+    denied(bounded_startup_failure(no_admin), "explicitly activated administrator");
+    let mut no_key = fixture.command(&fixture.old);
+    no_key.env("WINKTERM_DB_PATH", &restored).env("WINKTERM_BIND", "127.0.0.1:0")
+        .env("WINKTERM_RBAC_USERS_JSON", config("recovery-admin", &fresh))
+        .env_remove("WINKTERM_VAULT_KEY_FILE");
+    denied(bounded_startup_failure(no_key), "requires the vault master key");
+    let mut legacy = fixture.command(&fixture.old);
+    legacy.env("WINKTERM_DB_PATH", &restored).env("WINKTERM_BIND", "127.0.0.1:0")
+        .env("WINKTERM_WEB_ACCESS_KEY", "legacy-recovery-fixture-key")
+        .env_remove("WINKTERM_VAULT_KEY_FILE");
+    denied(bounded_startup_failure(legacy), "requires RBAC");
     let db = rusqlite::Connection::open(&restored).unwrap();
     for table in ["ssh_host_keys", "sftp_upload_checkpoints"] {
         let count: i64 = db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap();

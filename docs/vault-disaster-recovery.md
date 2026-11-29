@@ -153,3 +153,21 @@ updated Rust binary checks storage parents, existing database sidecars and
 opened key-file handles; unsafe ACLs fail closed. Do not move a live database
 or automatically change existing permissions. Trusted ancestors, local
 privileged users and deployment ACL validation remain operator responsibilities.
+
+## Strict post-recovery authorization (M1.20.1)
+
+An activated restored database permanently uses explicit stored token
+hashes, not fallback tokens from WINKTERM_RBAC_USERS_JSON. Start with the
+activated recovery administrator and the original vault master key; RBAC
+is mandatory, legacy global keys are forbidden, and at least one configured
+administrator must have an active stored hash. Configuration still defines
+identities and roles. Additional configured accounts are listed as revoked
+until a live administrator explicitly rotates their token; save the newly
+issued token securely. Never reuse historical identities or secrets without
+reviewing ownership and permissions. The final active admin cannot be
+revoked by counting a config-only account as active. This policy also
+covers activated snapshots created by earlier migration builds with the
+same recovery marker. It does not detect historical secrets absent from
+the snapshot, protect against malicious local database edits or downgrade
+to an older binary, or authenticate the configuration's role assignments.
+A normal database without a recovery marker retains its existing policy.

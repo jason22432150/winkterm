@@ -39,6 +39,7 @@ async fn main() -> Result<()> {
         store.enable_vault(source.load()?)?;
         info!("Encrypted SSH credential vault enabled (master key not logged)");
     }
+    store.ensure_recovery_authorization(&config)?;
     let upload_sessions = Arc::new(UploadRegistry::persistent(store.clone())?);
     let state = AppState {
         store,

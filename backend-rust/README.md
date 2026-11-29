@@ -1418,3 +1418,20 @@ statistical benchmark: fixed ordering, compilation/cache effects, shared
 runner scheduling, short CPU sample windows and excluded shell/kernel
 resources can affect results. Release does not replace the default Python
 backend and no release binary is published. Full CI pending.
+
+Paired Debug/Release baseline passed all six CI jobs (run 46233661516).
+Release binary 5914288 bytes vs debug 81660328; sampled peak RSS
+15768 vs 21224 KiB; loaded idle CPU 1.00% vs 1.67% of one core.
+Both recovered to six threads and fourteen descriptors. One paired run.
+
+### Strict post-recovery authorization (M1.20.1)
+
+An activated recovery marker now selects stored-token-only RBAC for that
+database, including earlier activated restores. Startup requires the vault
+master key, RBAC without a legacy global key and an explicitly active
+configured admin. Configuration-only accounts are inactive until explicit
+rotation by an authorized admin; last-admin protection and account status
+use the same policy. Normal unmarked databases retain the old fallback
+policy. This is not protection against hostile local SQLite modifications,
+older binaries, or operator-controlled role changes. See the recovery
+runbook. Cross-platform CI pending.

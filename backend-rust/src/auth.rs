@@ -1,7 +1,7 @@
 use axum::http::HeaderMap;
 use subtle::ConstantTimeEq;
 
-use crate::{config::{Config, Role}, storage::Store};
+use crate::{config::{Config, Role}, storage::{Store, effective_api_token}};
 use std::sync::Arc;
 use anyhow::{bail, Result};
 use sha2::{Digest, Sha256};
@@ -39,17 +39,15 @@ pub fn principal(headers: &HeaderMap, cfg: &Config) -> Option<Principal> {
 /// revoked key is never accepted from its original environment configuration.
 /// A database error fails closed rather than silently using stale config.
 pub fn principal_for_digest_live(digest: &[u8; 32], cfg: &Config, store: &Store) -> Option<Principal> {
+    let (recovered, overrides) = store.api_auth_state().ok()?;
+    if recovered && (cfg.rbac_accounts.is_none() || !cfg.access_key.is_empty() || !store.vault_enabled()) {
+        return None;
+    }
     if let Some(accounts) = &cfg.rbac_accounts {
-        let overrides = store.list_api_token_overrides().ok()?;
         let mut found = None;
         for account in accounts {
             let override_state = overrides.iter().find(|r| r.user_id == account.id);
-            if override_state.is_some_and(|r| r.revoked) {
-                continue;
-            }
-            let effective = override_state
-                .and_then(|r| r.token_hash.as_ref())
-                .unwrap_or(&account.token_hash);
+            let Some(effective) = effective_api_token(account, override_state, recovered) else { continue; };
             if bool::from(effective.ct_eq(digest)) {
                 found = Some(Principal { id: account.id.clone(), role: account.role });
             }
