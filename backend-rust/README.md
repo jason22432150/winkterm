@@ -1139,3 +1139,25 @@ SQLite database. Ancestor directories and local same-identity/privileged
 processes remain part of the trust boundary. This is not continuous ACL
 monitoring. CI validates disposable Windows fixtures; deployment testing
 is still required. New policy is pending CI.
+
+Windows live-storage ACL and all six CI jobs passed in run 46226043346.
+
+### Request admission limits (M1.17.1)
+
+The Rust router now applies per-TCP-peer and aggregate request admission
+before JSON parsing and authentication, with independent 60-second fixed
+windows. Login/setup: 20 per IP / 300 aggregate; auth status: 120 / 1200;
+WebSocket upgrade: 60 / 600; other API: 600 / 6000. These are accepted
+attempts, not successful authentications. Health/root and CORS preflight
+are excluded. Exhaustion returns HTTP 429, Retry-After (whole seconds),
+Cache-Control: no-store and RATE_LIMITED. Each class keeps at most 1024
+peer counters; active counters are not evicted. The real accepted socket
+address is used, with IPv4-mapped IPv6 normalized. Forwarded and
+X-Forwarded-For are deliberately ignored. A reverse proxy therefore shares
+one peer quota across its clients; use independent proxy admission limits
+and plan trusted-proxy support separately. Missing connection metadata
+uses a shared fallback bucket. No tokens or request bodies are retained.
+Limits are fixed Alpha defaults, reset on process restart, and permit bursts
+across window boundaries. They are not a DDoS firewall, do not rate-limit
+WebSocket frames or authenticated identities yet, and are not distributed.
+CI validation is pending.

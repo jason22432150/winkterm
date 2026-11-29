@@ -369,4 +369,15 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Validate opened key/lock handle DACL and existing database/WAL/SHM/journal before opening; recheck after server database initialization.
 - [x] Add Windows-only new private-directory CLI; no automatic ACL mutation of existing storage.
 - [x] Test broad parent and key DACL and unsafe hard-linked WAL refusal with disposable fixtures.
-- [ ] Confirm Windows and full regression CI; actual deployment and ancestor-path trust remain separate.
+- [x] Windows live storage ACL and full regression CI passed (run 46226043346).
+- [ ] Actual deployment and ancestor-path trust remain separate.
+
+
+## M1.17.1 — Bounded pre-authentication request admission
+
+- [x] TCP peer IP and aggregate fixed 60-second windows; separate login, auth-status, WebSocket upgrade and general API budgets.
+- [x] Enforce before JSON extraction and credential lookup; 429 with Retry-After and no-store.
+- [x] Bound each category to 1024 peer entries; expire counters without evicting active peers; normalize IPv4-mapped IPv6.
+- [x] Ignore untrusted proxy forwarding headers; missing ConnectInfo shares one fallback bucket; preserve health checks and CORS.
+- [x] Deterministic counter and middleware regression tests.
+- [ ] Confirm full CI; per-authenticated-identity SSH/SFTP/ticket quotas and bounded concurrency (M1.17.2).

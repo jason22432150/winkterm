@@ -137,6 +137,12 @@ pub fn router(state: AppState) -> Router {
         .route("/ws/terminal/{id}", get(terminal_ws))
         .with_state(state)
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        // Outside handler/body extraction; CORS remains outermost so
+        // browser clients receive CORS headers on rate-limit responses.
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::new(crate::rate_limit::RequestLimiter::default()),
+            crate::rate_limit::limit_requests,
+        ))
         .layer(cors)
 }
 

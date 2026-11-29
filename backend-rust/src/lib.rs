@@ -17,3 +17,5 @@ pub mod vault_maintenance;
 
 #[cfg(windows)]
 mod vault_windows_acl;
+
+mod rate_limit;

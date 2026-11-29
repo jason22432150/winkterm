@@ -50,6 +50,6 @@ async fn main() -> Result<()> {
     };
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     info!(bind = %config.bind, "Rust migration service listening");
-    axum::serve(listener, router(state)).await?;
+    axum::serve(listener, router(state).into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())
 }
