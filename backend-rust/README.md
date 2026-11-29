@@ -1827,3 +1827,14 @@ but has /bin/sh as its shell, with HOME=/data and SHELL=/bin/sh.
 Failure diagnostics are bounded to disposable backend logs. Full CI
 pending; the Windows and Docker diagnoses are not yet verified by rerun.
 No ACL checks or existing test requirements were disabled.
+
+Run 46321385427 passed five of six jobs: macOS and Docker both
+verified actual 30 x 100 Unix PTY dimensions. Windows now starts with
+its protected database directory and attaches a WebSocket but timed out
+on the initial cmd command. The raw Windows fixture now waits for the
+prompt, answers cursor-position queries, ignores common VT formatting
+when matching results, and uses computed arithmetic output rather than
+caret-escaped echo. No terminal payload is logged; failure reports give
+byte/query counts. ConPTY startup handling remains a hypothesis until
+CI confirms it. No production PTY implementation or ACL policy changes
+in this iteration. Windows continued-I/O after resize remains pending.

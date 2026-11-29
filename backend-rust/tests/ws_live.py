@@ -9,6 +9,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import re
 import secrets
 import socket
 import struct
@@ -117,29 +118,70 @@ def send_control(sock, opcode, payload=b""):
     sock.sendall(bytes([0x80 | opcode, 0x80 | len(payload)]) + mask + masked)
 
 
+# The real browser terminal responds to ConPTY cursor-position requests.
+# The bare WebSocket fixture must do that too; match across frame boundaries.
+CURSOR_QUERY = re.compile(rb"\x1b\[\??6n")
+VT_CONTROL = re.compile(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]")
+
+def windows_cursor_replies(sock, received, answered):
+    requests = list(CURSOR_QUERY.finditer(received))
+    for query in requests[answered:]:
+        reply = b"\x1b[?1;1R" if b"?" in query.group() else b"\x1b[1;1R"
+        send_control(sock, 1, reply)
+    return len(requests)
+
+
+def windows_shell_ready(sock):
+    deadline = time.monotonic() + 20
+    received = bytearray()
+    answered = 0
+    try:
+        while not VT_CONTROL.sub(b"", received).rstrip().endswith(b">"):
+            opcode, data = recv_frame(sock, deadline)
+            assert opcode != 8, "Windows PTY closed before initial prompt"
+            if opcode == 9:
+                send_control(sock, 10, data)
+            elif opcode == 1:
+                received.extend(data)
+                assert len(received) <= 1024 * 1024
+                answered = windows_cursor_replies(sock, received, answered)
+    except (TimeoutError, EOFError) as error:
+        raise AssertionError(f"Windows prompt unavailable: bytes={len(received)}, cursor_queries={answered}") from error
+    print(f"PASS: Windows shell prompt ready; cursor_queries={answered}", flush=True)
+
+
 def verify_local_input(sock, expected_size=None):
-    # Split the marker so terminal echo of the command cannot pass the test.
-    marker = ("WINKTERM_" + secrets.token_hex(8)).encode()
+    # The expected result is absent from the literal command, so terminal
+    # echo by itself cannot pass either the Windows or Unix check.
     if os.name == "nt":
-        # portable-pty uses the Windows command interpreter. The caret
-        # separates the marker in echoed input but cmd removes it in output.
-        payload = b"echo WINKTERM_^" + marker[9:] + b"\r"
+        left = 10000000 + secrets.randbelow(10000000)
+        right = 80000000 + secrets.randbelow(10000000)
+        marker = str(left + right).encode("ascii")
+        payload = f"set /a {left}+{right}\r".encode("ascii")
     else:
+        marker = ("WINKTERM_" + secrets.token_hex(8)).encode()
         payload = b"printf '%s%s\\n' 'WINKTERM_' '" + marker[9:] + b"'\r"
     if expected_size is not None:
         assert os.name != "nt"
         payload = b"stty size; " + payload
+    assert marker not in payload
     send_control(sock, 1, payload)
-    deadline = time.monotonic() + 15
+    deadline = time.monotonic() + 20
     received = bytearray()
-    while marker not in received:
-        opcode, data = recv_frame(sock, deadline)
-        assert opcode != 8, "PTY closed before queued command ran"
-        if opcode == 9:
-            send_control(sock, 10, data)
-        elif opcode == 1:
-            received.extend(data)
-            assert len(received) <= 1024 * 1024
+    answered = 0
+    try:
+        while marker not in (VT_CONTROL.sub(b"", received) if os.name == "nt" else received):
+            opcode, data = recv_frame(sock, deadline)
+            assert opcode != 8, "PTY closed before queued command ran"
+            if opcode == 9:
+                send_control(sock, 10, data)
+            elif opcode == 1:
+                received.extend(data)
+                assert len(received) <= 1024 * 1024
+                if os.name == "nt":
+                    answered = windows_cursor_replies(sock, received, answered)
+    except (TimeoutError, EOFError) as error:
+        raise AssertionError(f"PTY command result missing: bytes={len(received)}, cursor_queries={answered}") from error
     if expected_size is not None:
         rows, cols = expected_size
         assert f"{rows} {cols}".encode() in received, "PTY reported unexpected dimensions"
@@ -312,6 +354,8 @@ def exercise_smoke(port, token):
     assert status == 101
     try:
         assert upgrade(port, ticket)[0] == 401, "Ticket was reusable"
+        if os.name == "nt":
+            windows_shell_ready(sock)
         verify_local_input(sock)
         # Send actual ESC, not a literal backslash-x1b string.
         resize = b"\x1b[8;30;100t"
