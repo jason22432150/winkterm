@@ -861,7 +861,7 @@ checks on Windows. The native API lookup is synchronous, not subject to the
 Unix helper-process timeout. Key bytes are held in server process memory;
 OS-managed buffers are released but not guaranteed to be zeroized by Windows.
 The Windows CI uses disposable unique session-only test credentials, not
-personal or deployment credentials. Its result is pending.
+personal or deployment credentials. All six CI jobs passed in run 46217764239.
 
 Windows builds enable ssh2's `vendored-openssl` and `openssl-on-win32`
 features for the existing in-memory PEM authentication API; the default
@@ -872,3 +872,49 @@ temporary files or disable key authentication. Unix build features are
 unchanged. The repository currently ignores Rust Cargo.lock; reproducible
 Rust dependency locking remains a separate release-hardening task.
 Windows runtime SSH authentication still needs a real Windows/OpenSSH E2E.
+
+
+## M1.15 — Offline master-key rotation (Alpha)
+
+Do not use this on your only copy of a real vault. Before rotation, stop
+all servers (including older binaries), make a consistent SQLite backup
+with the old key retained separately, and securely provision an independent
+new 32-byte master key. Keep both key sources until recovery and restart
+have been verified. The program does not modify or delete either source.
+Use the same trusted local database directory and canonical path; do not
+hard-link the database, remove the lock sidecar, or use an untrusted shared
+filesystem. The server and maintenance CLI now use a cooperative OS file
+lock (`.winkterm.lock` suffix, Rust >=1.89). It cannot fence old binaries or
+external SQLite tools; those must be stopped separately. The lock is released
+by the OS when its handle closes; the empty sidecar remains by design.
+
+Set an explicit `WINKTERM_DB_PATH` for the existing database, and the current
+source using the existing WINKTERM_VAULT_* settings. For rotation, set the
+corresponding independent replacement source with the `WINKTERM_VAULT_NEW_`
+prefix (for example `WINKTERM_VAULT_NEW_KEY_FILE`, or NEW_KEYCHAIN_ACCOUNT
+plus NEW_KEYCHAIN_PATH, NEW_SECRET_SERVICE_ACCOUNT, or NEW_WINDOWS_ACCOUNT).
+Only one complete old source and one complete new source are accepted.
+Neither key is supplied in CLI arguments or raw environment values.
+
+From the directory containing the built Rust executable:
+
+- `winkterm-rust vault-verify` authenticates all existing encrypted rows
+  using the configured current key, without running the HTTP server.
+- `winkterm-rust vault-rotate --confirm-offline` requires explicit offline
+  confirmation. It verifies the old key, rejects an identical replacement,
+  re-encrypts every record using fresh nonces and the same metadata, verifies
+  the replacement key against all records and commits together with an audit
+  entry. SQLite rolls back on pre-commit errors; FULL synchronous mode is
+  requested. No key or credential contents are printed.
+- After success, change the **normal** key-source configuration to the new
+  source and run `vault-verify` again before restarting. If interrupted around
+  commit, try verification with the retained old and new sources to determine
+  which key authenticates all rows; do not guess, overwrite a key or re-run
+  rotation blindly. If neither verifies, preserve the DB and restore a known
+  consistent backup with its matching key.
+
+An empty vault cannot prove key identity in the existing schema; verification
+and rotation refuse it. Old encrypted pages, WAL and backups may remain;
+rotation is not secure erasure, and does not change remote SSH passwords or
+keys. Native API and process-lock behavior still require CI verification.
+Automated backups, restore tooling and power-loss process tests remain pending.

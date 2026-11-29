@@ -107,6 +107,11 @@ pub struct VaultKey(Zeroizing<[u8; 32]>);
 impl VaultKey {
     pub fn from_bytes(bytes: [u8; 32]) -> Self { Self(Zeroizing::new(bytes)) }
 
+    pub(crate) fn same_key(&self, other: &Self) -> bool {
+        use subtle::ConstantTimeEq;
+        bool::from(self.0.as_slice().ct_eq(other.0.as_slice()))
+    }
+
     /// Reject insecure permissions instead of silently trusting a secret
     /// readable by other local users. On Linux/macOS require <= 0600.
     pub fn from_file(path: &Path) -> Result<Self> {

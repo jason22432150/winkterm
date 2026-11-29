@@ -15,12 +15,21 @@ pub enum VaultKeySource {
 
 impl VaultKeySource {
     pub fn from_env() -> Result<Option<Self>> {
+        Self::from_prefix("WINKTERM_VAULT_")
+    }
+
+    /// The replacement is separately provisioned and is never written by rotation.
+    pub fn replacement_from_env() -> Result<Option<Self>> {
+        Self::from_prefix("WINKTERM_VAULT_NEW_")
+    }
+
+    fn from_prefix(prefix: &str) -> Result<Option<Self>> {
         Self::from_settings(
-            std::env::var_os("WINKTERM_VAULT_KEY_FILE"),
-            std::env::var_os("WINKTERM_VAULT_KEYCHAIN_ACCOUNT"),
-            std::env::var_os("WINKTERM_VAULT_KEYCHAIN_PATH"),
-            std::env::var_os("WINKTERM_VAULT_SECRET_SERVICE_ACCOUNT"),
-            std::env::var_os("WINKTERM_VAULT_WINDOWS_ACCOUNT"),
+            std::env::var_os(format!("{prefix}KEY_FILE")),
+            std::env::var_os(format!("{prefix}KEYCHAIN_ACCOUNT")),
+            std::env::var_os(format!("{prefix}KEYCHAIN_PATH")),
+            std::env::var_os(format!("{prefix}SECRET_SERVICE_ACCOUNT")),
+            std::env::var_os(format!("{prefix}WINDOWS_ACCOUNT")),
         )
     }
 

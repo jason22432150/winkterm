@@ -220,7 +220,7 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Test all SFTP routes for foreign UUID denial and verify full
       saved-credential SFTP lifecycle on a real OpenSSH fixture.
 - [x] React credential manager and browser E2E (M1.13).
-- [ ] Native Keychain/Secret Service/Credential Manager integration (M1.14).
+- [x] Native Keychain/Secret Service/Credential Manager read-only integration (M1.14).
 - [ ] Master-key rotation and robust recovery/backup workflow.
 
 
@@ -268,6 +268,20 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Strict UTF-16LE hex decoder, unique target and mutually exclusive configuration.
 - [x] Windows runner check and disposable session-only native credential tests.
 - [x] Fix Windows-only ssh2 in-memory PEM feature selection after CI 46217402607 (E0599).
-- [ ] Confirm Windows CI and all platform regression gates.
+- [x] Windows native-store and all platform regression gates passed (run 46217764239).
 - [ ] Exercise real Windows SSH password and PEM sessions (no private-key file fallback).
 - [ ] Native-store provisioning, migration/rotation, recovery and real deployment validation.
+
+
+## M1.15 — Offline vault master-key rotation
+
+- [x] Explicit CLI-only verify and rotation with independently provisioned key sources.
+- [x] Cooperative OS-level database lock held by the server and maintenance CLI.
+- [x] Verify all existing records, reject wrong/same keys and empty unverifiable vaults.
+- [x] Atomic SQLite IMMEDIATE transaction, FULL synchronous mode, fresh nonces,
+      metadata preserved, post-write authentication and audit record in the transaction.
+- [x] Regression tests for owner/PEM/password persistence, injected SQL failure,
+      corrupted records, empty vault and lock contention.
+- [ ] Confirm CI on all three OS platforms; add CLI process/crash E2E.
+- [ ] Safe backup/restore workflow and recovery runbook (M1.16).
+- [ ] Native secret provisioning, Windows file ACLs and multi-process legacy migration.

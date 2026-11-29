@@ -19,7 +19,14 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|_| "winkterm_rust=info".into()))
         .init();
 
+    // Offline maintenance never creates a listener or requires API tokens.
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if !args.is_empty() {
+        return winkterm_rust::vault_maintenance::run_cli(&args);
+    }
     let config = Config::from_env()?;
+    // Hold the process lock until the listener and all state are dropped.
+    let _database_lock = winkterm_rust::vault_maintenance::DatabaseLock::acquire(&config.database_path)?;
     let store = Arc::new(Store::open(&config.database_path)?);
     if let Some(source) = VaultKeySource::from_env()? {
         if config.rbac_accounts.is_none() {

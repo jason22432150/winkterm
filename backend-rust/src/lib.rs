@@ -12,3 +12,5 @@ pub mod sftp_chunk;
 pub mod vault;
 
 pub mod vault_key_source;
+
+pub mod vault_maintenance;
