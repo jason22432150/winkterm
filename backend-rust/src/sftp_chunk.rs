@@ -5,7 +5,7 @@
 //! or deletes remote files. Do not use this Alpha for production data.
 use crate::{
     sftp::{resolve_new_file_parent, validate_relative_path, remote_sibling,
-        checked_regular_stat, open_checked_regular, require_missing},
+        checked_regular_stat, open_checked_regular, require_missing, same_attributes},
     ssh::{SshCredential, SshTarget, VerifiedSshSession},
     storage::{Store, UploadCheckpoint},
 };
@@ -619,6 +619,7 @@ impl UploadRegistry {
             bail!("Remote stage size changed");
         }
         let mut input = open_checked_regular(&sftp, &stage, OpenFlags::READ)?;
+        let verified_stat = input.stat()?;
         let mut digest = Sha256::new();
         let mut total = 0u64;
         let mut buffer = [0u8; 32 * 1024];
@@ -630,6 +631,10 @@ impl UploadRegistry {
             if total > MAX_UPLOAD_BYTES { bail!("Remote stage exceeds maximum size"); }
             digest.update(&buffer[..n]);
         }
+        if !same_attributes(&verified_stat, &input.stat()?)
+            || !same_attributes(&verified_stat, &checked_regular_stat(&sftp, &stage)?) {
+            bail!("Remote stage changed during final verification");
+        }
         drop(input);
         let actual = format!("{:x}", digest.finalize());
         if total != upload.total_bytes || actual != upload.expected_sha256 {
@@ -639,7 +644,9 @@ impl UploadRegistry {
         if remote_sibling(&final_path, &upload.remote_stage_name)?.as_os_str() != stage.as_os_str() {
             bail!("Remote staging parent changed");
         }
-        checked_regular_stat(&sftp, &stage)?;
+        if !same_attributes(&verified_stat, &checked_regular_stat(&sftp, &stage)?) {
+            bail!("Remote stage changed after final verification");
+        }
         require_missing(&sftp, &final_path)?;
         // Critical authorization boundary: never promote a staging file
         // after the key that initiated this request was revoked/rotated.
@@ -652,6 +659,13 @@ impl UploadRegistry {
         let status = upload.status();
         self.begin_terminal(&mut upload)?;
         observe(false);
+        check()?;
+        // Recheck after persisting intent, immediately before the remote
+        // mutation. A remaining SFTP v3 TOCTOU window is unavoidable.
+        if !same_attributes(&verified_stat, &checked_regular_stat(&sftp, &stage)?) {
+            bail!("Remote stage changed before publication");
+        }
+        require_missing(&sftp, &final_path)?;
         check()?;
         sftp.rename(&stage, &final_path, Some(RenameFlags::empty()))
             .context("Remote SFTP rename failed or destination exists")?;
@@ -719,9 +733,14 @@ impl UploadRegistry {
             Err(err) => return Err(err.into()),
             Ok(_) => {
                 let checked = checked_remote_stage(&sftp, &upload)?;
+                let before = checked_regular_stat(&sftp, &checked)?;
                 check()?;
                 self.begin_terminal(&mut upload)?;
                 observe(false);
+                check()?;
+                if !same_attributes(&before, &checked_regular_stat(&sftp, &checked)?) {
+                    bail!("Remote stage changed before abort");
+                }
                 check()?;
                 sftp.unlink(&checked)?;
                 observe(true);
@@ -1072,6 +1091,53 @@ mod terminal_crash_tests {
 
     fn assert_absent(sftp: &ssh2::Sftp, path: &Path) {
         assert!(matches!(sftp.lstat(path), Err(err) if err.code() == ssh2::ErrorCode::SFTP(2)));
+    }
+
+    #[test]
+    fn real_terminal_stage_replacement_is_rejected() {
+        if env::var("WINKTERM_SSH_E2E").ok().as_deref() != Some("1") { return; }
+        let target = SshTarget { host: "127.0.0.1".into(), port: 23222 };
+        let store = Arc::new(Store::in_memory().unwrap());
+        let observed = crate::ssh::probe_host(target.clone()).unwrap();
+        assert_eq!(observed.fingerprint_sha256, env::var("WINKTERM_SSH_E2E_FINGERPRINT").unwrap());
+        store.pin_ssh_host_key(&observed).unwrap();
+        let ssh = connect(&target, USER, &credential(), &store).unwrap();
+        let sftp = ssh.open_sftp().unwrap();
+        let registry = UploadRegistry::persistent(store.clone()).unwrap();
+        let hash = format!("{:x}", Sha256::digest(PAYLOAD));
+        for finish in [true, false] {
+            let name = format!("terminal-replacement-{}.bin", Uuid::new_v4());
+            let status = registry.start(target.clone(), USER.into(), credential(), name.clone(),
+                PAYLOAD.len() as u64, hash.clone(), &store).unwrap();
+            let id = status.upload_id;
+            registry.write(&id, target.clone(), USER.into(), credential(), 0,
+                &STANDARD.encode(PAYLOAD), &hash, &store).unwrap();
+            let stage = std::path::PathBuf::from(format!("/home/{USER}/.winkterm-upload-{id}.part"));
+            let final_path = std::path::PathBuf::from(format!("/home/{USER}/{name}"));
+            let replace = |completed: bool| {
+                assert!(!completed, "unexpected remote mutation");
+                sftp.unlink(&stage).unwrap();
+                let mut file = sftp.open_mode(&stage, OpenFlags::WRITE | OpenFlags::EXCLUSIVE,
+                    0o600, OpenType::File).unwrap();
+                file.write_all(SENTINEL).unwrap();
+                file.flush().unwrap();
+            };
+            let failed = if finish {
+                registry.finish_observed(&id, target.clone(), USER.into(), credential(), &store,
+                    UploadActor::legacy(), &|| Ok(()), &replace).is_err()
+            } else {
+                registry.abort_observed(&id, target.clone(), USER.into(), credential(), &store,
+                    UploadActor::legacy(), &|| Ok(()), &replace).is_err()
+            };
+            assert!(failed);
+            assert_eq!(read_remote(&sftp, &stage), SENTINEL);
+            assert_absent(&sftp, &final_path);
+            assert!(store.list_upload_checkpoint_states().unwrap()[0].1);
+            assert!(registry.abort(&id, target.clone(), USER.into(), credential(), &store).unwrap());
+            assert!(store.list_upload_checkpoints().unwrap().is_empty());
+            assert_eq!(read_remote(&sftp, &stage), SENTINEL);
+            sftp.unlink(&stage).unwrap();
+        }
     }
 
     #[test]

@@ -13,6 +13,8 @@ use ssh2::{ErrorCode, OpenFlags, OpenType};
 use std::{io::{Read, Seek, Write}, path::{Path, PathBuf}};
 
 const MAX_ENTRIES: usize = 200;
+const MAX_SCANNED_ENTRIES: usize = 1024;
+const STAGE_PREFIX: &str = ".winkterm-upload-";
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 
 #[derive(Serialize)]
@@ -33,6 +35,18 @@ pub struct DirectoryListing {
 /// Only relative POSIX paths inside the account's home; never trust an
 /// absolute path or traversal text from the caller.
 pub fn validate_relative_path(value: &str) -> Result<()> {
+    validate_relative_syntax(value)?;
+    if value.split('/').any(reserved_component) {
+        bail!("Reserved internal SFTP staging namespace");
+    }
+    Ok(())
+}
+
+fn reserved_component(name: &str) -> bool {
+    name.get(..STAGE_PREFIX.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(STAGE_PREFIX))
+}
+
+fn validate_relative_syntax(value: &str) -> Result<()> {
     if value == "." {
         return Ok(());
     }
@@ -63,7 +77,9 @@ fn posix_absolute(path: &Path) -> Result<&str> {
 
 fn remote_child(parent: &Path, name: &str) -> Result<PathBuf> {
     let parent = posix_absolute(parent)?;
-    validate_relative_path(name)?;
+    // Internal staging names are allowed only through this private
+    // constructor; public input must pass validate_relative_path first.
+    validate_relative_syntax(name)?;
     if name == "." || name.contains('/') { bail!("Invalid remote path component"); }
     Ok(PathBuf::from(format!("{}/{name}", parent.trim_end_matches('/'))))
 }
@@ -108,7 +124,7 @@ pub(crate) fn checked_regular_stat(sftp: &ssh2::Sftp, path: &Path) -> Result<ssh
 
 // SFTP v3 attributes do not carry inode/device identity. These checks
 // catch visible substitutions, not a malicious concurrent path swap.
-fn same_attributes(a: &ssh2::FileStat, b: &ssh2::FileStat) -> bool {
+pub(crate) fn same_attributes(a: &ssh2::FileStat, b: &ssh2::FileStat) -> bool {
     a.is_file() && b.is_file() && a.size == b.size && a.mtime == b.mtime
         && a.uid == b.uid && a.gid == b.gid && a.perm == b.perm
 }
@@ -157,11 +173,23 @@ pub fn list_directory_checked(
     require_canonical(&sftp, &canonical)?;
     let mut entries = Vec::new();
     let mut truncated = false;
+    let mut scanned = 0;
     loop {
         check()?;
         match handle.readdir() {
             Ok((name, stat)) => {
-                if name == Path::new(".") || name == Path::new("..") {
+                scanned += 1;
+                if scanned > MAX_SCANNED_ENTRIES {
+                    truncated = true;
+                    break;
+                }
+                // Skip internal staging, ambiguous/non-UTF-8 names and
+                // special files. Never normalize an untrusted entry name
+                // using the backend OS's native path semantics.
+                let Some(name) = name.to_str() else { continue; };
+                if name == "." || name == ".." || name.contains('/')
+                    || validate_relative_path(name).is_err()
+                    || !(stat.is_dir() || stat.is_file()) {
                     continue;
                 }
                 if entries.len() == MAX_ENTRIES {
@@ -169,7 +197,7 @@ pub fn list_directory_checked(
                     break;
                 }
                 entries.push(RemoteEntry {
-                    name: name.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                    name: name.to_owned(),
                     is_dir: stat.is_dir(),
                     size: stat.size,
                     modified: stat.mtime,
@@ -197,7 +225,10 @@ mod tests {
         for path in ["C:relative", "folder/D:drive", "a:b", &vec!["a"; 33].join("/")] {
             assert!(validate_relative_path(path).is_err(), "{path}");
         }
-        for path in [".", "folder", "folder/child", ".ssh"] {
+        for path in [".winkterm-upload-x.part", "dir/.WINKTERM-UPLOAD-x.part", ".winkterm-upload-dir/file"] {
+            assert!(validate_relative_path(path).is_err(), "{path}");
+        }
+        for path in [".", "folder", "folder/child", ".ssh", "dir/winkterm-upload-file"] {
             assert!(validate_relative_path(path).is_ok(), "{path}");
         }
     }

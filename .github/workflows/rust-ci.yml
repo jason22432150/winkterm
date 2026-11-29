@@ -80,6 +80,12 @@ jobs:
           WINKTERM_SSH_E2E: "1"
           WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
         run: timeout 150s cargo test --lib sftp_chunk::terminal_crash_tests::real_terminal_crash_recovery -- --exact --nocapture
+      - name: SFTP stage replacement regression
+        working-directory: backend-rust
+        env:
+          WINKTERM_SSH_E2E: "1"
+          WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
+        run: timeout 90s cargo test --lib sftp_chunk::terminal_crash_tests::real_terminal_stage_replacement_is_rejected -- --exact --nocapture
       - uses: actions/setup-node@v7
         with:
           node-version: 22

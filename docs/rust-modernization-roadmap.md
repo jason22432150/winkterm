@@ -604,4 +604,12 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Check regular-file handle and path attributes around opens; require explicit missing destination; compare metadata after reads and direct uploads.
 - [x] Remove unsafe automatic path-based unlink on failed direct upload or staging initialization; leave partial/orphan files for manual inspection.
 - [x] Real OpenSSH fixtures for in-home directory/file links, downloads, range and uploads.
-- [ ] Full CI; SFTP v3 lacks stable inode identity/openat/no-follow primitives. Concurrent replacement, malicious remote server, explicit abort path races and orphan cleanup remain limitations.
+- [x] Strict SFTP paths and all six CI jobs passed (run 46245622953).
+
+
+## M1.20.5d.2 — Reserved staging namespace and terminal rechecks
+
+- [x] Reject reserved staging prefix (ASCII case-insensitive) at every public path component, hide staging entries from listing, bound listing scan even when filtering entries.
+- [x] Compare stage attributes after final checksum and after durable intent before rename/unlink; deny visible substitution, retain cleanup-only intent.
+- [x] Real OpenSSH tests for namespace isolation and deterministic stage replacement at finish/abort observation points.
+- [ ] Full CI; equal-attribute replacement, shared remote accounts, final syscall TOCTOU and orphan cleanup remain unsupported security boundaries.

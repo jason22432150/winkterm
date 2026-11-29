@@ -1661,3 +1661,23 @@ operations: SFTP v3 checks can race a concurrent rename or substitution,
 and a malicious server or shared remote account is not a security boundary.
 Use a dedicated remote account and trusted directories. Explicit staged
 abort remains a path-based remote operation. Full CI pending.
+
+Strict SFTP paths and all six CI jobs passed in run 46245622953.
+
+### Reserved staging namespace and terminal rechecks (M1.20.5d.2)
+
+Public SFTP paths cannot contain a component beginning with
+.winkterm-upload- (ASCII case-insensitive). Directory listing omits
+these names, unsupported special files and ambiguous names, with a
+1024-entry scan limit. Only internal staging helpers may construct
+reserved names. Existing checkpoints whose user-supplied destination
+uses a newly reserved name fail closed at startup; reconcile them with
+a trusted maintenance procedure before upgrading. Finish compares the
+stage attributes before/after hashing and again after durable terminal
+intent, and abort compares attributes before unlink. Detected replacement
+retains cleanup-only intent; metadata-only abort does not touch the path.
+SFTP v3 has no reliable inode identifier: equal-attribute replacements,
+hard links, remote accounts shared outside WinkTerm and races after the
+last check cannot be ruled out. No atomic no-follow or no-replace guarantee
+is claimed. The new real OpenSSH regression replaces a stage with
+visibly different attributes at the terminal observation point. Full CI pending.

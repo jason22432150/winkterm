@@ -839,6 +839,27 @@ async fn verified_openssh_shell_and_sftp_work() {
             filename.clone(), bytes.len() as u64, checksum.clone(), &chunk_store,
         ).unwrap();
         assert_eq!(started.offset, 0);
+        let stage_name = format!(".winkterm-upload-{}.part", started.upload_id);
+        let listing = winkterm_rust::sftp::list_directory(
+            chunk_target.clone(), "winktermtest".into(), password(), ".".into(), &chunk_store,
+        ).unwrap();
+        assert!(!listing.entries.iter().any(|entry| entry.name == stage_name));
+        assert!(winkterm_rust::sftp::download_file(
+            chunk_target.clone(), "winktermtest".into(), password(), stage_name.clone(), &chunk_store,
+        ).is_err());
+        assert!(winkterm_rust::sftp::download_range(
+            chunk_target.clone(), "winktermtest".into(), password(), stage_name.clone(),
+            0, None, None, &chunk_store,
+        ).is_err());
+        let reserved = format!(".WINKTERM-UPLOAD-{}.part", uuid::Uuid::new_v4());
+        assert!(winkterm_rust::sftp::upload_file(
+            chunk_target.clone(), "winktermtest".into(), password(), reserved.clone(),
+            STANDARD.encode(&bytes[..16]), format!("{:x}", Sha256::digest(&bytes[..16])), &chunk_store,
+        ).is_err());
+        assert!(registry.start(
+            chunk_target.clone(), "winktermtest".into(), password(), reserved,
+            bytes.len() as u64, checksum.clone(), &chunk_store,
+        ).is_err());
         assert!(registry.status(
             &started.upload_id, &chunk_target, "unknown-user",
         ).is_err());
