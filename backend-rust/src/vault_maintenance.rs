@@ -269,7 +269,70 @@ fn publish_snapshot(image: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_verified_snapshot(source: &Path, destination: &Path, key: &VaultKey) -> Result<usize> {
+
+fn mark_restored(image: &Path, key: &VaultKey) -> Result<()> {
+    let mut db = Connection::open_with_flags(image, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;")?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS vault_recovery_state (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        pending INTEGER NOT NULL CHECK(pending IN (0,1))
+    );
+    INSERT INTO vault_recovery_state(singleton,pending) VALUES (1,1)
+        ON CONFLICT(singleton) DO UPDATE SET pending=1;")?;
+    tx.execute("INSERT INTO audit_log(action,outcome) VALUES ('vault.restore','quarantined')", [])?;
+    tx.commit()?;
+    drop(db);
+    standalone_snapshot(image, key)?;
+    Ok(())
+}
+
+// Only trusted local operators may acknowledge the recovery policy. A
+// snapshot cannot establish whether a token issued after it was compromised.
+// Require a new admin identity and externally provisioned fresh random token;
+// revoke all known snapshot identities, rather than trusting old overrides.
+fn activate_recovery(path: &Path, key: &VaultKey) -> Result<()> {
+    use crate::config::{Config, Role};
+    let cfg = Config::from_env()?;
+    let accounts = cfg.rbac_accounts.as_ref().context("Recovery requires explicit RBAC configuration")?;
+    if accounts.len() != 1 || accounts[0].role != Role::Admin || !cfg.access_key.is_empty() {
+        bail!("Recovery requires exactly one newly provisioned RBAC administrator and no legacy global key");
+    }
+    let admin = &accounts[0];
+    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    validate_snapshot(&tx, key)?;
+    let state: (i64, Option<i64>) = tx.query_row(
+        "SELECT COUNT(*), MIN(CASE WHEN singleton=1 THEN pending ELSE -1 END) FROM vault_recovery_state",
+        [], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).context("Recovery activation requires a quarantined restored database")?;
+    if state != (1, Some(1)) { bail!("Recovery activation requires a pending restored database"); }
+    let used: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM api_token_overrides WHERE user_id=?1 OR token_sha256=?2)
+          OR EXISTS(SELECT 1 FROM ssh_saved_credentials WHERE owner_id=?1)
+          OR EXISTS(SELECT 1 FROM sftp_upload_checkpoints WHERE owner_id=?1)",
+        params![&admin.id, &admin.token_hash[..]], |r| r.get(0),
+    )?;
+    if used { bail!("Recovery administrator identity or token is already present in the snapshot"); }
+    // Preserve historical owner IDs, encrypted secrets, model routes and
+    // audit records. Invalidate all known old authorization and remote trust.
+    tx.execute_batch("UPDATE api_token_overrides SET revoked=1, token_sha256=NULL;
+        INSERT OR IGNORE INTO api_token_overrides(user_id,token_sha256,revoked)
+            SELECT DISTINCT owner_id,NULL,1 FROM ssh_saved_credentials;
+        INSERT OR IGNORE INTO api_token_overrides(user_id,token_sha256,revoked)
+            SELECT DISTINCT owner_id,NULL,1 FROM sftp_upload_checkpoints;
+        DELETE FROM ssh_host_keys;
+        DELETE FROM sftp_upload_checkpoints;")?;
+    tx.execute("INSERT INTO api_token_overrides(user_id,token_sha256,revoked) VALUES (?1,?2,0)",
+        params![&admin.id, &admin.token_hash[..]])?;
+    tx.execute("UPDATE vault_recovery_state SET pending=0 WHERE singleton=1 AND pending=1", [])?;
+    tx.execute("INSERT INTO audit_log(action,outcome) VALUES ('vault.recovery.activate','success')", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn copy_verified_snapshot(source: &Path, destination: &Path, key: &VaultKey, restoring: bool) -> Result<usize> {
     let destination = destination_path(destination)?;
     if source == destination { bail!("Source and destination must differ"); }
     ensure_new_destination(&destination)?;
@@ -278,6 +341,7 @@ fn copy_verified_snapshot(source: &Path, destination: &Path, key: &VaultKey) -> 
     let stage = new_stage(destination.parent().context("Destination directory required")?)?;
     let image = stage.0.join("snapshot.sqlite3");
     let count = create_snapshot(source, &image, key)?;
+    if restoring { mark_restored(&image, key)?; }
     publish_snapshot(&image, &destination)?;
     Ok(count)
 }
@@ -378,7 +442,10 @@ fn archive_restore(source: &Path, destination: Option<&Path>, key: &VaultKey, ba
     }
     drop(plaintext);
     let count = standalone_snapshot(&image, key)?;
-    if let Some(path) = &destination { publish_snapshot(&image, path)?; }
+    if let Some(path) = &destination {
+        mark_restored(&image, key)?;
+        publish_snapshot(&image, path)?;
+    }
     Ok(count)
 }
 
@@ -395,14 +462,21 @@ pub fn run_cli(args: &[OsString]) -> Result<()> {
     let sealed_verify = args.len() == 1 && args[0] == OsStr::new("vault-verify-encrypted");
     let sealed_restore = args.len() == 4 && args[0] == OsStr::new("vault-restore-encrypted")
         && args[1] == OsStr::new("--output") && args[3] == OsStr::new("--confirm-offline");
-    if !verify && !rotation && !backup && !restore && !sealed_backup && !sealed_verify && !sealed_restore {
-        bail!("Usage: winkterm-rust [vault-verify | vault-rotate --confirm-offline | vault-backup --output PATH | vault-restore --output PATH --confirm-offline | vault-backup-encrypted --output PATH | vault-verify-encrypted | vault-restore-encrypted --output PATH --confirm-offline]");
+    let activate = args.len() == 2 && args[0] == OsStr::new("vault-recovery-activate")
+        && args[1] == OsStr::new("--confirm-fresh-admin-reset-trust");
+    if !verify && !rotation && !backup && !restore && !sealed_backup && !sealed_verify && !sealed_restore && !activate {
+        bail!("Usage: winkterm-rust [vault-verify | vault-rotate --confirm-offline | vault-backup --output PATH | vault-restore --output PATH --confirm-offline | vault-backup-encrypted --output PATH | vault-verify-encrypted | vault-restore-encrypted --output PATH --confirm-offline | vault-recovery-activate --confirm-fresh-admin-reset-trust]");
     }
     let path = std::env::var_os("WINKTERM_DB_PATH")
         .context("Maintenance requires explicit WINKTERM_DB_PATH")?;
     let path = existing_database(Path::new(&path))?;
     let _lock = DatabaseLock::acquire(&path)?;
     let old = VaultKeySource::from_env()?.context("Configure the current master key source")?.load()?;
+    if activate {
+        activate_recovery(&path, &old)?;
+        println!("Vault recovery activated; old known accounts revoked, host trust and upload checkpoints reset");
+        return Ok(());
+    }
     if sealed_backup || sealed_verify || sealed_restore {
         let archive_key = VaultKeySource::backup_from_env()?
             .context("Configure a dedicated backup key source")?.load()?;
@@ -414,7 +488,7 @@ pub fn run_cli(args: &[OsString]) -> Result<()> {
             let destination = if sealed_restore { Some(Path::new(&args[2])) } else { None };
             let count = archive_restore(&path, destination, &old, &archive_key)?;
             if sealed_restore {
-                println!("Encrypted vault restored to new database: {count} credential(s)");
+                println!("Encrypted vault restored to new database: {count} credential(s); recovery quarantined");
             } else {
                 println!("Encrypted vault verification succeeded: {count} credential(s)");
             }
@@ -428,11 +502,11 @@ pub fn run_cli(args: &[OsString]) -> Result<()> {
         return Ok(());
     }
     if backup || restore {
-        let count = copy_verified_snapshot(&path, Path::new(&args[2]), &old)?;
+        let count = copy_verified_snapshot(&path, Path::new(&args[2]), &old, restore)?;
         if backup {
             println!("Vault backup created: {count} credential(s)");
         } else {
-            println!("Vault restored to new database: {count} credential(s)");
+            println!("Vault restored to new database: {count} credential(s); recovery quarantined");
         }
         return Ok(());
     }

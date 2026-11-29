@@ -169,6 +169,27 @@ impl Store {
         Ok(Self { db: Mutex::new(db), vault: Mutex::new(None) })
     }
 
+    /// Restored databases cannot serve until the offline recovery ceremony
+    /// explicitly resets stale authorization and remote trust. Legacy live
+    /// databases without a recovery marker keep their existing behavior.
+    pub fn ensure_recovery_ready(&self) -> Result<()> {
+        let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let marker: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='vault_recovery_state')",
+            [], |row| row.get(0),
+        )?;
+        if marker {
+            let state: (i64, Option<i64>) = db.query_row(
+                "SELECT COUNT(*), MIN(CASE WHEN singleton=1 THEN pending ELSE -1 END) FROM vault_recovery_state",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if state != (1, Some(0)) {
+                bail!("Restored database is quarantined; complete offline vault recovery activation");
+            }
+        }
+        Ok(())
+    }
+
     /// Called once by the server bootstrap, before accepting requests.
     /// An absent master key leaves saved-credential operations disabled.
     pub fn enable_vault(&self, key: VaultKey) -> Result<()> {

@@ -1022,3 +1022,40 @@ is pending. The archive authenticates bytes to holders of the backup key,
 not backup freshness or origin identity; a valid older archive can restore
 revoked authorization state. Review restored tokens, host pins and upload
 checkpoints before starting a server. All new tests are pending CI.
+
+Encrypted backup tests and all six CI jobs passed in run 46222035495.
+
+### Restore quarantine and recovery activation (M1.16.3)
+
+Both restore commands now publish a quarantined database. The Rust server
+refuses to start with that database until the offline recovery activation
+succeeds. Backups and verification do not activate it. This is a new Alpha
+restore policy; already-created older raw database copies are not retroactively
+marked, and older binaries do not honor the guard.
+
+Keep the original archive and old database offline. Set WINKTERM_DB_PATH to
+the NEW restored database and the matching master key source. Replace the
+startup RBAC configuration with exactly one new administrator identity and a
+fresh random token; leave WINKTERM_WEB_ACCESS_KEY unset or empty. Never reuse
+an old token or identity. With all services stopped, run:
+
+`winkterm-rust vault-recovery-activate --confirm-fresh-admin-reset-trust`
+
+This verifies the vault, checks the pending marker, rejects an admin identity
+or token digest already present in the relevant snapshot records, and in one
+transaction revokes all old stored token overrides and known credential/upload
+owners, resets SSH host pins and discards SFTP upload checkpoints, records the
+new admin digest and clears the pending marker. Existing encrypted SSH secrets,
+owner identifiers, model routing and audit history are retained. This does not
+remove any remote staged SFTP file; inspect and clean such files manually after
+verifying remote host identity. It cannot detect historical tokens or accounts
+absent from the snapshot or prove token freshness; use only newly generated
+tokens and reconstruct the current account allowlist from trusted records.
+Keep the new recovery admin as the only configured account initially, then
+explicitly re-provision approved users with fresh tokens and verify host keys
+again. Do not import an old RBAC configuration wholesale. A revoked known
+owner remains revoked even if reintroduced in configuration, until explicitly
+rotated by the administrator. Do not reassign old owner IDs to different people.
+These changes do not affect the original backup. The new recovery activation
+and guard are pending CI. Windows ACLs and interrupted snapshot cleanup remain
+separate tasks.

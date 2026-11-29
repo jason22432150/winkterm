@@ -316,5 +316,16 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Offline encrypted backup, verify and restore commands with no-replace publication.
 - [x] CLI tests for wrong/missing/same keys, modified header/nonce/ciphertext/tag,
       truncation, trailing bytes, repeated nonce generation and existing destination.
-- [ ] Confirm cross-platform CI; interrupted archive tests and recovery runbook.
+- [x] Encrypted backup cross-platform and full browser CI passed (run 46222035495).
+- [ ] Interrupted archive tests and recovery runbook.
 - [ ] Windows ACL enforcement, rollback/revocation review and secure staging review.
+
+
+## M1.16.3 — Recovery authorization quarantine
+
+- [x] Mark raw and encrypted restores pending before publication; block normal server startup.
+- [x] Explicit offline activation with one new RBAC admin and independently provisioned fresh token.
+- [x] Revoke known historical identities, discard old token overrides, host pins and SFTP checkpoints atomically.
+- [x] Preserve encrypted credentials, ownership, historical audit and original backup bytes.
+- [x] CLI regression tests for startup rejection, snapshot identity/token reuse, reset and one-time activation.
+- [ ] Confirm full CI; crash/staging cleanup, Windows ACL hardening and deployment recovery drill.

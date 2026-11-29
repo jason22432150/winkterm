@@ -304,3 +304,65 @@ fn encrypted_backup_authenticates_full_snapshot_and_requires_both_keys() {
     assert_eq!(fs::read(&fixture.old).unwrap(), vec![11u8;32]);
     assert_eq!(fs::read(&fixture.new).unwrap(), vec![22u8;32]);
 }
+
+#[test]
+fn restore_is_quarantined_until_explicit_recovery_resets_stale_authorization() {
+    use sha2::{Digest, Sha256};
+    let fixture = Fixture::new();
+    let backup = fixture.dir.join("old.wkb");
+    let restored = fixture.dir.join("recovery.sqlite3");
+    let db = rusqlite::Connection::open(&fixture.db).unwrap();
+    let stale = "s".repeat(40);
+    let digest = Sha256::digest(stale.as_bytes());
+    db.execute("INSERT INTO api_token_overrides(user_id,token_sha256,revoked) VALUES ('old-admin',?1,0)", [&digest[..]]).unwrap();
+    db.execute("INSERT INTO ssh_host_keys(host,port,algorithm,public_key,fingerprint_sha256) VALUES ('example.org',22,'ssh-ed25519',X'01','fixture')", []).unwrap();
+    db.execute("INSERT INTO sftp_upload_checkpoints(id,owner_id,host,port,username,relative_path,remote_stage_name,total_bytes,expected_sha256,offset,created_at_secs)
+        VALUES ('fixture','upload-owner','example.org',22,'remote','x','stage',1,'fixture',0,1)", []).unwrap();
+    drop(db);
+    let encrypted = |source: &Path, args: &[&str]| fixture.command(&fixture.old)
+        .env("WINKTERM_DB_PATH", source).env("WINKTERM_VAULT_BACKUP_KEY_FILE", &fixture.new)
+        .args(args).output().unwrap();
+    ok(encrypted(&fixture.db, &["vault-backup-encrypted", "--output", backup.to_str().unwrap()]), "Encrypted vault backup created");
+    ok(encrypted(&backup, &["vault-restore-encrypted", "--output", restored.to_str().unwrap(), "--confirm-offline"]), "recovery quarantined");
+    let source_bytes = fs::read(&backup).unwrap();
+    let config = |id: &str, token: &str| serde_json::json!([
+        {"id":id,"role":"admin","token":token}
+    ]).to_string();
+    {
+        let store = Store::open(&restored).unwrap();
+        assert!(store.ensure_recovery_ready().is_err());
+    }
+    // The actual server must reject before opening a network listener.
+    let rejected = fixture.command(&fixture.old).env("WINKTERM_DB_PATH", &restored)
+        .env("WINKTERM_BIND", "127.0.0.1:0")
+        .env("WINKTERM_RBAC_USERS_JSON", config("old-admin", &stale))
+        .output().unwrap();
+    denied(rejected, "Restored database is quarantined");
+    let activate = |id: &str, token: &str| fixture.command(&fixture.old)
+        .env("WINKTERM_DB_PATH", &restored)
+        .env("WINKTERM_RBAC_USERS_JSON", config(id, token))
+        .args(["vault-recovery-activate", "--confirm-fresh-admin-reset-trust"]).output().unwrap();
+    denied(activate("alice", &"f".repeat(40)), "already present in the snapshot");
+    denied(activate("recovery-admin", &stale), "already present in the snapshot");
+    let fresh = "f".repeat(40);
+    ok(activate("recovery-admin", &fresh), "Vault recovery activated");
+    denied(activate("other-admin", &"g".repeat(40)), "pending restored database");
+    let store = Store::open(&restored).unwrap();
+    store.ensure_recovery_ready().unwrap();
+    store.enable_vault(VaultKey::from_bytes([11;32])).unwrap();
+    assert_eq!(store.list_ssh_credentials("alice").unwrap().len(), 1);
+    let overrides = store.list_api_token_overrides().unwrap();
+    for id in ["alice", "old-admin", "upload-owner"] {
+        let item = overrides.iter().find(|o| o.user_id == id).unwrap();
+        assert!(item.revoked && item.token_hash.is_none());
+    }
+    let recovery = overrides.iter().find(|o| o.user_id == "recovery-admin").unwrap();
+    assert!(!recovery.revoked);
+    assert_eq!(recovery.token_hash.unwrap().as_slice(), Sha256::digest(fresh.as_bytes()).as_slice());
+    let db = rusqlite::Connection::open(&restored).unwrap();
+    for table in ["ssh_host_keys", "sftp_upload_checkpoints"] {
+        let count: i64 = db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+    assert_eq!(fs::read(&backup).unwrap(), source_bytes);
+}

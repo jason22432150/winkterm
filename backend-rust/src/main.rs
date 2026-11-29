@@ -28,6 +28,7 @@ async fn main() -> Result<()> {
     // Hold the process lock until the listener and all state are dropped.
     let _database_lock = winkterm_rust::vault_maintenance::DatabaseLock::acquire(&config.database_path)?;
     let store = Arc::new(Store::open(&config.database_path)?);
+    store.ensure_recovery_ready()?;
     if let Some(source) = VaultKeySource::from_env()? {
         if config.rbac_accounts.is_none() {
             bail!("SSH credential vault requires multi-user RBAC mode");
