@@ -612,4 +612,12 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Reject reserved staging prefix (ASCII case-insensitive) at every public path component, hide staging entries from listing, bound listing scan even when filtering entries.
 - [x] Compare stage attributes after final checksum and after durable intent before rename/unlink; deny visible substitution, retain cleanup-only intent.
 - [x] Real OpenSSH tests for namespace isolation and deterministic stage replacement at finish/abort observation points.
-- [ ] Full CI; equal-attribute replacement, shared remote accounts, final syscall TOCTOU and orphan cleanup remain unsupported security boundaries.
+- [x] Reserved staging namespace and terminal rechecks: all six CI jobs passed (run 46247929548). Equal-attribute replacement, shared remote accounts, final syscall TOCTOU and orphan cleanup remain unsupported security boundaries.
+
+
+## M1.20.6a.1 — Build input pinning and lock bootstrap
+
+- [x] Pin the seven direct Rust CI action references to the exact commits recorded in successful run 46247929548; disable checkout credential persistence.
+- [x] Pin native CI Rust toolchain to the tested 1.100.1 and Docker base images to the two digests recorded in the same successful run (Docker compiler remains 1.99).
+- [x] Export CI-generated Cargo.lock with SHA-256 and lossless JSON lines for one-time bootstrap; initial Linux tests and clippy use --locked.
+- [ ] Full CI, commit the actual generated lock and enforce --locked across native jobs and Docker, then remove bootstrap logging. CVE audit and maintenance policy follow.

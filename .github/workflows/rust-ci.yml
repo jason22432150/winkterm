@@ -18,22 +18,38 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: backend-rust
       - name: Check Rust backend
         working-directory: backend-rust
         run: cargo check --all-targets
+      - name: Export tested dependency resolution (one-time lock bootstrap)
+        working-directory: backend-rust
+        run: |
+          # Cargo created this file in the preceding check. Output only
+          # public registry metadata, never configuration or credentials.
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          data = Path("Cargo.lock").read_bytes()
+          print("WINKTERM_LOCK_SHA256:" + hashlib.sha256(data).hexdigest())
+          for line in data.decode("utf-8").splitlines(keepends=True):
+              print("WINKTERM_LOCK_LINE:" + json.dumps(line))
+          PY
       - name: Run backend tests
         working-directory: backend-rust
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
       - name: Clippy warnings
         working-directory: backend-rust
-        run: cargo clippy --all-targets
+        run: cargo clippy --locked --all-targets
       - name: Real WebSocket capacity and heartbeat
         working-directory: backend-rust
         run: |
@@ -57,7 +73,7 @@ jobs:
           python3 tests/ws_compare_metrics.py "$RUNNER_TEMP/winkterm-resource-baseline.json" "$RUNNER_TEMP/winkterm-resource-release.json" "$RUNNER_TEMP/winkterm-resource-comparison.json"
       - name: Upload paired resource baselines
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: winkterm-linux-resource-baseline
           path: |
@@ -86,7 +102,7 @@ jobs:
           WINKTERM_SSH_E2E: "1"
           WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
         run: timeout 90s cargo test --lib sftp_chunk::terminal_crash_tests::real_terminal_stage_replacement_is_rejected -- --exact --nocapture
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 22
           cache: npm
@@ -155,10 +171,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Build and cache without publishing
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: Dockerfile.rust
@@ -174,8 +192,10 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 22
           cache: npm
@@ -194,9 +214,13 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: backend-rust
       - name: Test isolated Keychain and vault startup validation
@@ -224,9 +248,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: backend-rust
       - name: Install isolated Secret Service fixture dependencies
@@ -275,9 +303,13 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: backend-rust
       - name: Verify Windows OpenSSL build prerequisites

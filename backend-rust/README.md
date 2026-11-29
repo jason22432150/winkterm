@@ -1681,3 +1681,19 @@ hard links, remote accounts shared outside WinkTerm and races after the
 last check cannot be ruled out. No atomic no-follow or no-replace guarantee
 is claimed. The new real OpenSSH regression replaces a stage with
 visibly different attributes at the terminal observation point. Full CI pending.
+
+Reserved staging namespace and terminal rechecks passed all six CI jobs in run 46247929548.
+
+### Build input pinning (M1.20.6a.1)
+
+The experimental Rust workflow pins its seven direct action references
+and Docker base images to the exact revisions/digests observed in the
+successful run 46247929548. Checkout no longer persists its token.
+Native CI selects Rust 1.100.1 explicitly; the Docker builder still uses
+the tested 1.99 image. The next CI run emits its Cargo.lock and checksum
+for one-time bootstrap; Linux tests and clippy check that resolution
+with --locked. The lock is not yet committed and other jobs may resolve
+independently. This does not pin transitive action downloads, OS package
+repositories, runner images, or Node patch releases, nor certify that
+these inputs are free of vulnerabilities. The existing Python workflow
+and deployment are unchanged. Full CI pending.
