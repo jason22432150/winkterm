@@ -331,7 +331,10 @@ def main():
                     # metrics module without running main a second time.
                     sys.modules["ws_live"] = sys.modules[__name__]
                     from ws_metrics import exercise_metrics
-                    exercise_metrics(port, tokens, server.pid, sys.argv[sys.argv.index("--metrics") + 1])
+                    profile = sys.argv[sys.argv.index("--profile") + 1] if "--profile" in sys.argv[2:] else "debug"
+                    exercise_metrics(port, tokens, server.pid,
+                                     sys.argv[sys.argv.index("--metrics") + 1],
+                                     binary, profile)
                 elif "--backpressure" in sys.argv[2:]:
                     exercise_backpressure(port, tokens, log_path)
                 else:

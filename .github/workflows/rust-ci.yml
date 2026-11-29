@@ -42,15 +42,28 @@ jobs:
       - name: Real WebSocket slow-reader backpressure
         working-directory: backend-rust
         run: timeout 60s python3 tests/ws_live.py target/debug/winkterm-rust --backpressure
-      - name: Linux PTY and WebSocket resource baseline
+      - name: Linux PTY and WebSocket resource baseline (Debug)
         working-directory: backend-rust
-        run: timeout 120s python3 tests/ws_live.py target/debug/winkterm-rust --metrics "$RUNNER_TEMP/winkterm-resource-baseline.json"
-      - name: Upload resource baseline
+        run: timeout 120s python3 tests/ws_live.py target/debug/winkterm-rust --metrics "$RUNNER_TEMP/winkterm-resource-baseline.json" --profile debug
+      - name: Build optimized Rust backend
+        working-directory: backend-rust
+        run: cargo build --release
+      - name: Linux PTY and WebSocket resource baseline (Release)
+        working-directory: backend-rust
+        run: timeout 120s python3 tests/ws_live.py target/release/winkterm-rust --metrics "$RUNNER_TEMP/winkterm-resource-release.json" --profile release
+      - name: Compare Debug and Release resource baselines
+        working-directory: backend-rust
+        run: |
+          python3 tests/ws_compare_metrics.py "$RUNNER_TEMP/winkterm-resource-baseline.json" "$RUNNER_TEMP/winkterm-resource-release.json" "$RUNNER_TEMP/winkterm-resource-comparison.json"
+      - name: Upload paired resource baselines
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: winkterm-linux-resource-baseline
-          path: ${{ runner.temp }}/winkterm-resource-baseline.json
+          path: |
+            ${{ runner.temp }}/winkterm-resource-baseline.json
+            ${{ runner.temp }}/winkterm-resource-release.json
+            ${{ runner.temp }}/winkterm-resource-comparison.json
           if-no-files-found: warn
           retention-days: 14
       - name: Start isolated loopback OpenSSH fixture

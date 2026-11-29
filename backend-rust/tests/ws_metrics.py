@@ -1,4 +1,5 @@
 """Linux process-only PTY/WS resource baseline. No third-party packages."""
+import hashlib
 import json
 import os
 import pathlib
@@ -92,7 +93,13 @@ class Sampler:
                 self.samples[self.phase].append(snapshot(self.pid))
 
 
-def exercise_metrics(port, tokens, pid, report_path):
+def exercise_metrics(port, tokens, pid, report_path, binary, profile):
+    assert profile in ("debug", "release")
+    executable = pathlib.Path(binary)
+    assert executable.parent.name == profile, "Executable path/profile mismatch"
+    with executable.open("rb") as stream:
+        binary_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+    binary_bytes = executable.stat().st_size
     sampler = Sampler(pid)
     sockets, sessions = [], []
     health, listings, commands, upgrades = [], [], [], []
@@ -166,7 +173,9 @@ def exercise_metrics(port, tokens, pid, report_path):
             report = {
                 "schema_version": 1,
                 "scope": "Linux Rust server process only; excludes PTY children, kernel socket memory and test client",
-                "build_profile": "debug",
+                "build_profile": profile,
+                "binary_bytes": binary_bytes,
+                "binary_sha256": binary_sha256,
                 "platform": platform.system(),
                 "machine": platform.machine(),
                 "logical_cpus_visible": os.cpu_count(),

@@ -492,4 +492,12 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Measure disposable debug server using Linux /proc, 16 real local PTYs and 32 WebSockets across eight admins; phases baseline/opening/loaded idle/interactive/recovery.
 - [x] Report CPU time and one-core utilization, RSS, thread and FD samples, median/p95/max HTTP and terminal latency; no secrets in report.
 - [x] Assert bounded descriptor/thread growth and post-close recovery, upload JSON artifact even on failure if generated.
-- [ ] Confirm CI and record measured numbers; blocked input, recovery authorization hardening, SQLite boundaries and native deployment remain.
+- [x] All six CI jobs passed (run 46233182497): debug baseline RSS 15292 KiB, sampled peak 21628 KiB, recovery 17028 KiB; threads 6/54/6, FDs 14/94/14; loaded-idle CPU 1.67% of one core; terminal median 3.260 ms, p95 3.546 ms; ticket+upgrade median 10.664 ms, p95 30.262 ms.
+
+
+## M1.19.6 — Paired Debug/Release resource comparison
+
+- [x] Build optimized release binary with existing Cargo release profile; run identical 16-PTY/32-socket benchmark in the same Linux job.
+- [x] Identify binaries by profile, byte size and SHA-256; compare matched successful reports and emit absolute/percentage changes without division by zero.
+- [x] Upload both raw reports and comparison JSON; preserve structural resource recovery gates and 14-day retention.
+- [ ] Confirm CI and evaluate actual results; blocked input, strict restored-database authorization, SQLite async boundaries and native deployment remain.

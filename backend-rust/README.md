@@ -1395,3 +1395,26 @@ threads and allocator memory need not return exactly to baseline. Runner
 variation and debug builds prohibit direct production-performance claims.
 The report is retained for 14 days and contains no credentials or terminal
 output. CI pending.
+
+Linux resource baseline and all six CI jobs passed in run 46233182497.
+Debug measured 15292 KiB baseline, 21628 KiB sampled peak and 17028 KiB
+post-recovery RSS; thread and descriptor counts returned to 6 and 14.
+Loaded-idle CPU was 1.67% of one core; terminal roundtrip median/p95
+3.260/3.546 ms; ticket plus upgrade median/p95 10.664/30.262 ms.
+These are one debug run on a four-logical-core Linux runner.
+
+### Paired Debug/Release baseline (M1.19.6)
+
+CI now builds the optimized binary using the existing Cargo release
+profile and runs the same isolated workload sequentially on the same
+runner. Both reports identify their binary size and SHA-256; the comparison
+requires the expected profiles, matching scope/platform/load, complete
+latency sample counts and successful resource recovery. The artifact
+contains the raw debug/release JSON and a comparison JSON with signed
+absolute and percentage changes (null percentage for a zero baseline).
+The existing structural limits still gate both tests. CPU, RSS and latency
+remain observational; no speedup is required. The comparison is not a
+statistical benchmark: fixed ordering, compilation/cache effects, shared
+runner scheduling, short CPU sample windows and excluded shell/kernel
+resources can affect results. Release does not replace the default Python
+backend and no release binary is published. Full CI pending.
