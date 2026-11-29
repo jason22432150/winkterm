@@ -225,8 +225,20 @@ jobs:
           workspaces: backend-rust
       - name: Install isolated Secret Service fixture dependencies
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends dbus gnome-keyring libsecret-tools
+          set -euo pipefail
+          # Keep normal signature verification and repository configuration.
+          # Temporary mirror failures must not silently skip native tests.
+          for attempt in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update -qq &&
+               sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y --no-install-recommends dbus gnome-keyring libsecret-tools; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Secret Service fixture dependencies unavailable after three attempts"
+              exit 1
+            fi
+            sleep "$((attempt * 10))"
+          done
       - name: Test isolated Secret Service and vault startup validation
         shell: bash
         run: |

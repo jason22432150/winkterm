@@ -1632,3 +1632,11 @@ retain the expected remote state and remove only metadata on authenticated
 abort, preserving a deliberately recreated stage and any final file.
 This tests backend process death, not machine power failure or SSH server
 crash. The fixture is Linux loopback only. Full CI pending.
+
+CI run 46244179976 confirmed all four real SFTP SIGKILL cases. Five
+of six jobs passed; the native Linux Secret Service job failed before
+testing because Ubuntu package downloads returned HTTP 503/socket errors.
+The fixture installation now retries at most three times, with bounded
+per-acquisition retries and connection timeouts. Repository signatures
+and mandatory native credential tests remain unchanged. A full rerun is
+required before closing the milestone.

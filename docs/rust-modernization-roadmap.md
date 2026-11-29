@@ -593,4 +593,6 @@ Keep this project on its rewrite branch until the above items are addressed.
 
 - [x] Linux opt-in test executes real OpenSSH finish/abort in a subprocess; observation immediately before/after rename/unlink, after committed intent and before metadata removal.
 - [x] SIGKILL each of four phases, reopen on-disk SQLite, deny write/finish, verify remote contents and metadata-only abort preserves a recreated stage and any published destination.
-- [ ] Full CI; power loss, remote server crash, and arbitrary path substitution remain out of scope.
+- [x] All four real SIGKILL cases passed in Linux CI run 46244179976; five of six jobs passed. Secret Service dependency installation failed on transient Ubuntu mirror errors (HTTP 503 / socket wait).
+- [x] Bound package download retries and preserve mandatory Secret Service validation.
+- [ ] Full CI rerun; power loss, remote server crash, and arbitrary path substitution remain out of scope.
