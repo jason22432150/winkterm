@@ -1504,3 +1504,23 @@ owner preservation; rotation followed by ID reuse and revocation also
 checks the actual replacement digest and its pending ticket. Production
 cleanup matching is unchanged. The helper is not an authentication or
 cross-registry admission boundary. Full CI rerun pending.
+
+Credential-generation cleanup and all six CI jobs passed in run 46237447537.
+
+### Bounded asynchronous authorization reads (M1.20.4a)
+
+Async HTTP and WebSocket credential checks now use a separate per-Store
+64-permit blocking admission budget. There is no admission wait queue;
+a two-second deadline bounds the async wait, not the SQLite operation.
+A cancelled or timed-out waiter does not release the actual worker's
+permit until the closure exits. Initial auth and identity middleware
+return 503 AUTH_UNAVAILABLE on admission/deadline failure; subsequent
+lease rechecks deny the operation or disconnect rather than trust stale
+credentials. No token cache is introduced. Existing database failures
+still fail closed. Dedicated blocking SSH/SFTP/PTY workers retain their
+synchronous checks. At most 64 admitted auth jobs per Store can contend
+for the same SQLite mutex; overload can deny legitimate requests or
+close sockets. Non-authentication SQL and token mutations are not yet
+fully offloaded, and the runtime cannot interrupt a blocked SQL call.
+Authorization remains a point-in-time check, not atomic with unrelated
+remote effects. CI pending.

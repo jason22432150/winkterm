@@ -207,10 +207,15 @@ pub(crate) async fn limit_identity(
         // Do not create counters for guessed or revoked tokens. Preserve
         // handler authentication, role/lease checks and response semantics
         // for invalid credentials; this is admission, not authorization.
-        if let Some(identity) = crate::auth::live_principal(request.headers(), &state.config, &state.store) {
-            if let Err(seconds) = state.limiter.admit(Instant::now(), &identity.id, class) {
-                return rate_limited(seconds);
+        match crate::auth::live_principal_async(request.headers(), &state.config, &state.store).await {
+            Ok(Some(identity)) => {
+                if let Err(seconds) = state.limiter.admit(Instant::now(), &identity.id, class) {
+                    return rate_limited(seconds);
+                }
             }
+            Ok(None) => {}
+            // Never skip admission just because the auth worker is busy.
+            Err(_) => return crate::auth::auth_unavailable_response(),
         }
     }
     next.run(request).await

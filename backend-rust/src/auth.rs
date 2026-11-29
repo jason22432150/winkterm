@@ -87,6 +87,63 @@ pub fn live_principal(headers: &HeaderMap, cfg: &Config, store: &Store) -> Optio
         .and_then(|key| principal_for_key_live(key, cfg, store))
 }
 
+#[derive(Debug)]
+pub(crate) struct AuthUnavailable;
+
+async fn query_auth<T: Send + 'static>(
+    slots: Arc<tokio::sync::Semaphore>,
+    query: impl FnOnce() -> T + Send + 'static,
+) -> std::result::Result<T, AuthUnavailable> {
+    // No waiting queue. The actual blocking closure owns the permit even
+    // when the request is cancelled or the deadline elapses.
+    let permit = slots.try_acquire_owned().map_err(|_| AuthUnavailable)?;
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        query()
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), task).await
+        .map_err(|_| AuthUnavailable)?
+        .map_err(|_| AuthUnavailable)
+}
+
+pub(crate) async fn principal_for_digest_async(
+    digest: &[u8; 32], cfg: &Arc<Config>, store: &Arc<Store>,
+) -> std::result::Result<Option<Principal>, AuthUnavailable> {
+    let digest = *digest;
+    let cfg = cfg.clone();
+    let store = store.clone();
+    query_auth(store.auth_slots.clone(), move || {
+        principal_for_digest_live(&digest, &cfg, &store)
+    }).await
+}
+
+pub(crate) async fn principal_for_key_async(
+    key: &str, cfg: &Arc<Config>, store: &Arc<Store>,
+) -> std::result::Result<Option<Principal>, AuthUnavailable> {
+    if cfg.rbac_accounts.is_some() && !(32..=256).contains(&key.len()) {
+        return Ok(None);
+    }
+    let digest: [u8; 32] = Sha256::digest(key.as_bytes()).into();
+    principal_for_digest_async(&digest, cfg, store).await
+}
+
+pub(crate) async fn live_principal_async(
+    headers: &HeaderMap, cfg: &Arc<Config>, store: &Arc<Store>,
+) -> std::result::Result<Option<Principal>, AuthUnavailable> {
+    match headers.get("x-access-key").and_then(|value| value.to_str().ok()) {
+        Some(key) => principal_for_key_async(key, cfg, store).await,
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn auth_unavailable_response() -> axum::response::Response {
+    use axum::{http::{StatusCode, header, HeaderValue}, response::IntoResponse, Json};
+    let mut response = (StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({"detail":"AUTH_UNAVAILABLE"}))).into_response();
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 pub fn token_digest_from_header(headers: &HeaderMap) -> Option<[u8; 32]> {
     let token = headers.get("x-access-key")?.to_str().ok()?;
     Some(Sha256::digest(token.as_bytes()).into())
@@ -113,6 +170,15 @@ impl ApiLease {
         Self {
             cfg, store, owner_id: principal.id.clone(), credential_digest, required_role,
         }
+    }
+
+    pub(crate) async fn check_async(&self) -> Result<()> {
+        let identity = principal_for_digest_async(&self.credential_digest, &self.cfg, &self.store)
+            .await.map_err(|_| anyhow::anyhow!("Authorization unavailable"))?;
+        if !identity.is_some_and(|p| p.id == self.owner_id && p.role.permits(self.required_role)) {
+            bail!("Request authorization expired or was revoked");
+        }
+        Ok(())
     }
 
     /// Fail closed on database errors and when the original credential
@@ -280,5 +346,46 @@ mod sftp_lease_tests {
         let digest: [u8; 32] = Sha256::digest(cfg.access_key.as_bytes()).into();
         let admin = principal_for_digest_live(&digest, &cfg, &store).unwrap();
         assert!(ApiLease::new(cfg, store, &admin, digest, Role::Operator).check().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod async_auth_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_waiter_does_not_release_running_worker_slot() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let task = tokio::spawn(query_auth(slots.clone(), move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(1), started_rx).await.unwrap().unwrap();
+        // The current-thread runtime remains responsive with the worker blocked.
+        task.abort();
+        let _ = task.await;
+        assert!(query_auth(slots.clone(), || ()).await.is_err());
+        release_tx.send(()).unwrap();
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(1), slots.acquire()).await.unwrap().unwrap();
+        drop(permit);
+        assert!(query_auth(slots, || 7).await.is_ok_and(|n| n == 7));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn async_auth_observes_committed_rotation_without_cache() {
+        use crate::config::parse_rbac_accounts;
+        let mut cfg = super::tests::cfg();
+        cfg.rbac_accounts = Some(parse_rbac_accounts(&serde_json::json!([
+            {"id":"root","role":"admin","token":"A".repeat(40)},
+            {"id":"alice","role":"operator","token":"B".repeat(40)}
+        ]).to_string()).unwrap());
+        let cfg = Arc::new(cfg);
+        let store = Arc::new(Store::in_memory().unwrap());
+        assert_eq!(principal_for_key_async(&"B".repeat(40), &cfg, &store).await.unwrap().unwrap().id, "alice");
+        store.rotate_api_token(&cfg, "alice", Sha256::digest("C".repeat(40).as_bytes()).into()).unwrap();
+        assert!(principal_for_key_async(&"B".repeat(40), &cfg, &store).await.unwrap().is_none());
+        assert_eq!(principal_for_key_async(&"C".repeat(40), &cfg, &store).await.unwrap().unwrap().id, "alice");
     }
 }

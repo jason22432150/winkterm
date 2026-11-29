@@ -114,6 +114,9 @@ impl std::error::Error for StaleAdminAuthorization {}
 pub struct Store {
     db: Mutex<Connection>,
     vault: Mutex<Option<Arc<VaultKey>>>,
+    // Independent from the SSH/SFTP work budget: blocking operations can
+    // themselves perform synchronous live authorization.
+    pub(crate) auth_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl Store {
@@ -202,7 +205,8 @@ impl Store {
                  ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'legacy-admin';"
             )?;
         }
-        Ok(Self { db: Mutex::new(db), vault: Mutex::new(None) })
+        Ok(Self { db: Mutex::new(db), vault: Mutex::new(None),
+            auth_slots: Arc::new(tokio::sync::Semaphore::new(64)) })
     }
 
     /// Restored databases cannot serve until the offline recovery ceremony
@@ -1061,5 +1065,52 @@ mod vault_storage_tests {
             assert!(store.load_ssh_credential("alice", &info.id, &target, "remote").unwrap().is_some());
         }
         let _ = std::fs::remove_file(file);
+    }
+}
+
+#[cfg(test)]
+mod auth_contention_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sqlite_lock_does_not_block_health_or_auth_deadline() {
+        use axum::{body::Body, http::{Request, StatusCode}};
+        use tower::ServiceExt;
+        use crate::{server::{router, AppState}, terminal::Sessions,
+            ssh_terminal::RemoteSessions, sftp_chunk::UploadRegistry, tickets::Tickets};
+        let cfg = Arc::new(Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            access_key: "fixture-secret-over-16".into(), allowed_origins: vec![],
+            database_path: ":memory:".into(), rbac_accounts: None,
+        });
+        let store = Arc::new(Store::in_memory().unwrap());
+        let app = router(AppState {
+            config: cfg, store: store.clone(), sessions: Arc::new(Sessions::default()),
+            ssh_sessions: Arc::new(RemoteSessions::default()),
+            upload_sessions: Arc::new(UploadRegistry::default()), tickets: Arc::new(Tickets::default()),
+        });
+        let held = store.clone();
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _db = held.db.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(8));
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), locked_rx).await.unwrap().unwrap();
+        let auth = tokio::spawn(app.clone().oneshot(Request::builder().uri("/api/auth/status")
+            .header("x-access-key", "fixture-secret-over-16").body(Body::empty()).unwrap()));
+        // Prove the auth worker was admitted before issuing health.
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while store.auth_slots.available_permits() == 64 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let health = tokio::time::timeout(std::time::Duration::from_millis(500),
+            app.oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())).await.unwrap().unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(4), auth).await.unwrap().unwrap().unwrap();
+        assert_eq!(result.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(store.auth_slots.available_permits(), 63);
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
     }
 }

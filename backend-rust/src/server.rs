@@ -1,6 +1,7 @@
 use crate::{
-    auth::{origin_allowed, live_principal, principal_for_key_live,
-        principal_for_digest_live, token_digest_from_header, ApiLease, Principal},
+    auth::{origin_allowed, live_principal_async, principal_for_key_async,
+        principal_for_digest_live, principal_for_digest_async, auth_unavailable_response,
+        token_digest_from_header, ApiLease, Principal},
     config::Role,
     config::Config,
     storage::{ModelRoute, Store, StaleAdminAuthorization},
@@ -65,27 +66,28 @@ fn unauthorized() -> Response {
     (StatusCode::UNAUTHORIZED, Json(json!({"detail":"AUTH_REQUIRED"}))).into_response()
 }
 
-fn require_role(headers: &HeaderMap, state: &AppState, required: Role) -> Result<Principal, Response> {
-    match live_principal(headers, &state.config, &state.store) {
-        None => Err(unauthorized()),
-        Some(identity) if identity.role.permits(required) => Ok(identity),
-        Some(_) => Err(forbidden("Insufficient role for this API")),
+async fn require_role(headers: &HeaderMap, state: &AppState, required: Role) -> Result<Principal, Response> {
+    match live_principal_async(headers, &state.config, &state.store).await {
+        Err(_) => Err(auth_unavailable_response()),
+        Ok(None) => Err(unauthorized()),
+        Ok(Some(identity)) if identity.role.permits(required) => Ok(identity),
+        Ok(Some(_)) => Err(forbidden("Insufficient role for this API")),
     }
 }
 
 /// Authenticate the initial request and capture its exact non-secret
 /// credential digest. A user rotated to a different key cannot borrow
 /// the newer token to complete an operation that used the old one.
-fn require_transfer_lease(
+async fn require_transfer_lease(
     headers: &HeaderMap, state: &AppState,
 ) -> Result<(Principal, ApiLease), Response> {
-    let principal = require_role(headers, state, Role::Operator)?;
+    let principal = require_role(headers, state, Role::Operator).await?;
     let digest = token_digest_from_header(headers).ok_or_else(unauthorized)?;
     let lease = ApiLease::new(
         state.config.clone(), state.store.clone(),
         &principal, digest, Role::Operator,
     );
-    lease.check().map_err(|_| unauthorized())?;
+    lease.check_async().await.map_err(|_| unauthorized())?;
     Ok((principal, lease))
 }
 
@@ -166,23 +168,27 @@ async fn health() -> Json<Value> {
     Json(json!({"status":"ok","version":"0.5.0-alpha.1","engine":"rust"}))
 }
 
-async fn auth_status(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
-    let caller = live_principal(&headers, &state.config, &state.store);
+async fn auth_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let caller = match live_principal_async(&headers, &state.config, &state.store).await {
+        Ok(caller) => caller,
+        Err(_) => return auth_unavailable_response(),
+    };
     Json(json!({
         "local":false, "configured":true, "authenticated":caller.is_some(),
         "rbac_enabled":state.config.rbac_accounts.is_some(),
         "user_id":caller.as_ref().map(|p| p.id.as_str()),
         "role":caller.map(|p| p.role.as_str()),
-    }))
+    })).into_response()
 }
 
 async fn auth_login(
     State(state): State<AppState>,
     Json(body): Json<KeyRequest>,
 ) -> Response {
-    match principal_for_key_live(&body.key, &state.config, &state.store) {
-        Some(p) => Json(json!({"success":true,"user_id":p.id,"role":p.role.as_str()})).into_response(),
-        None => unauthorized(),
+    match principal_for_key_async(&body.key, &state.config, &state.store).await {
+        Ok(Some(p)) => Json(json!({"success":true,"user_id":p.id,"role":p.role.as_str()})).into_response(),
+        Ok(None) => unauthorized(),
+        Err(_) => auth_unavailable_response(),
     }
 }
 
@@ -198,7 +204,7 @@ async fn issue_ws_ticket(
     headers: HeaderMap,
     Json(body): Json<WsTicketRequest>,
 ) -> Response {
-    let caller = match require_role(&headers, &state, Role::Operator) {
+    let caller = match require_role(&headers, &state, Role::Operator).await {
         Ok(p) => p,
         Err(response) => return response,
     };
@@ -225,7 +231,7 @@ async fn issue_ws_ticket(
         Ok(ticket) => {
             // A concurrent rotation can happen between the initial role
             // check and insertion. Do not return a known-stale capability.
-            if !principal_for_digest_live(&digest, &state.config, &state.store)
+            if !principal_for_digest_async(&digest, &state.config, &state.store).await.ok().flatten()
                 .is_some_and(|p| p.id == caller.id && p.role.permits(Role::Operator)
                     && (body.terminal_type != "local" || p.role == Role::Admin))
             {
@@ -248,7 +254,7 @@ async fn issue_ws_ticket(
 
 
 async fn list_api_accounts(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(response) = require_role(&headers, &state, Role::Admin) {
+    if let Err(response) = require_role(&headers, &state, Role::Admin).await {
         return response;
     }
     match state.store.list_api_accounts(&state.config) {
@@ -263,7 +269,7 @@ async fn list_api_accounts(State(state): State<AppState>, headers: HeaderMap) ->
 async fn rotate_api_account(
     State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap,
 ) -> Response {
-    let caller = match require_role(&headers, &state, Role::Admin) {
+    let caller = match require_role(&headers, &state, Role::Admin).await {
         Ok(caller) => caller,
         Err(response) => return response,
     };
@@ -305,7 +311,7 @@ async fn rotate_api_account(
 async fn revoke_api_account(
     State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap,
 ) -> Response {
-    let caller = match require_role(&headers, &state, Role::Admin) {
+    let caller = match require_role(&headers, &state, Role::Admin).await {
         Ok(caller) => caller,
         Err(response) => return response,
     };
@@ -363,7 +369,7 @@ async fn save_ssh_credential(
     headers: HeaderMap,
     Json(request): Json<SaveSshCredentialRequest>,
 ) -> Response {
-    let caller = match require_role(&headers, &state, Role::Operator) {
+    let caller = match require_role(&headers, &state, Role::Operator).await {
         Ok(p) => p, Err(response) => return response,
     };
     if state.config.rbac_accounts.is_none() || !state.store.vault_enabled() {
@@ -408,7 +414,7 @@ async fn save_ssh_credential(
 async fn list_saved_ssh_credentials(
     State(state): State<AppState>, headers: HeaderMap,
 ) -> Response {
-    let caller = match require_role(&headers, &state, Role::Operator) {
+    let caller = match require_role(&headers, &state, Role::Operator).await {
         Ok(p) => p, Err(response) => return response,
     };
     if state.config.rbac_accounts.is_none() || !state.store.vault_enabled() {
@@ -427,7 +433,7 @@ async fn list_saved_ssh_credentials(
 async fn delete_ssh_credential(
     State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap,
 ) -> Response {
-    let caller = match require_role(&headers, &state, Role::Operator) {
+    let caller = match require_role(&headers, &state, Role::Operator).await {
         Ok(p) => p, Err(response) => return response,
     };
     if state.config.rbac_accounts.is_none() || !state.store.vault_enabled() {
@@ -483,7 +489,7 @@ async fn start_ssh_session(
     headers: HeaderMap,
     Json(request): Json<StartSshSession>,
 ) -> Response {
-    let caller = match require_role(&headers, &state, Role::Operator) {
+    let caller = match require_role(&headers, &state, Role::Operator).await {
         Ok(p) => p,
         Err(response) => return response,
     };
@@ -586,9 +592,9 @@ async fn start_ssh_session(
         Ok(Ok(terminal)) => {
             // SSH handshakes may take seconds. Never complete a reservation
             // if its issuing token was rotated/revoked while connecting.
-            let still_authenticated = principal_for_digest_live(
+            let still_authenticated = principal_for_digest_async(
                 &original_digest, &state.config, &state.store
-            ).is_some_and(|p| p.id == caller.id && p.role.permits(Role::Operator));
+            ).await.ok().flatten().is_some_and(|p| p.id == caller.id && p.role.permits(Role::Operator));
             if !still_authenticated {
                 terminal.stop();
                 registry.cancel(&session_id, &connection_id);
@@ -598,7 +604,7 @@ async fn start_ssh_session(
             Ok(()) => {
                 // A stale reservation inserted after a delayed cleanup
                 // must not survive the final publication check.
-                if !principal_for_digest_live(&original_digest, &state.config, &state.store)
+                if !principal_for_digest_async(&original_digest, &state.config, &state.store).await.ok().flatten()
                     .is_some_and(|p| p.id == caller.id && p.role.permits(Role::Operator)) {
                     registry.close_owned(&session_id, &connection_id, &caller.id, false);
                     return unauthorized();
@@ -615,7 +621,7 @@ async fn start_ssh_session(
         },
         Ok(Err(_)) | Err(_) => {
             registry.cancel(&session_id, &connection_id);
-            if !principal_for_digest_live(&original_digest, &state.config, &state.store)
+            if !principal_for_digest_async(&original_digest, &state.config, &state.store).await.ok().flatten()
                 .is_some_and(|p| p.id == caller.id && p.role.permits(Role::Operator)) {
                 return unauthorized();
             }
@@ -703,7 +709,7 @@ async fn list_sftp_directory(
     headers: HeaderMap,
     Json(request): Json<SftpListRequest>,
 ) -> Response {
-    let (caller, lease) = match require_transfer_lease(&headers, &state) {
+    let (caller, lease) = match require_transfer_lease(&headers, &state).await {
         Ok(authorized) => authorized,
         Err(response) => return response,
     };
@@ -734,7 +740,7 @@ async fn list_sftp_directory(
             &|| work_lease.check(),
         )
     }).await;
-    if lease.check().is_err() { return unauthorized(); }
+    if lease.check_async().await.is_err() { return unauthorized(); }
     match result {
         Ok(Ok(listing)) => Json(json!({"directory":listing})).into_response(),
         Ok(Err(_)) => (StatusCode::BAD_GATEWAY, Json(json!({
@@ -785,7 +791,7 @@ async fn download_sftp_range(
     headers: HeaderMap,
     Json(request): Json<SftpFileRequest>,
 ) -> Response {
-    let (caller, lease) = match require_transfer_lease(&headers, &state) {
+    let (caller, lease) = match require_transfer_lease(&headers, &state).await {
         Ok(authorized) => authorized,
         Err(response) => return response,
     };
@@ -821,7 +827,7 @@ async fn download_sftp_range(
         offset, request.expected_total, request.expected_modified, &store,
         &|| work_lease.check(),
     )).await;
-    if lease.check().is_err() { return unauthorized(); }
+    if lease.check_async().await.is_err() { return unauthorized(); }
     match result {
         Ok(Ok(range)) => Json(json!({"range":range})).into_response(),
         Ok(Err(_)) => (StatusCode::CONFLICT, Json(json!({
@@ -856,7 +862,7 @@ async fn transfer_sftp_file(
     request: SftpFileRequest,
     action: FileAction,
 ) -> Response {
-    let (caller, lease) = match require_transfer_lease(&headers, &state) {
+    let (caller, lease) = match require_transfer_lease(&headers, &state).await {
         Ok(authorized) => authorized,
         Err(response) => return response,
     };
@@ -910,7 +916,7 @@ async fn transfer_sftp_file(
             &|| work_lease.check(),
         ).map(|file| json!({"file":file})),
     }).await;
-    if lease.check().is_err() { return unauthorized(); }
+    if lease.check_async().await.is_err() { return unauthorized(); }
     match result {
         Ok(Ok(value)) => Json(value).into_response(),
         Ok(Err(_)) => (StatusCode::BAD_GATEWAY, Json(json!({
@@ -984,7 +990,7 @@ async fn abort_chunk_upload(State(state): State<AppState>, Extension(work): Exte
 async fn chunk_upload(
     state: AppState, work: Arc<WorkLimiter>, headers: HeaderMap, body: ChunkUploadRequest, action: ChunkAction,
 ) -> Response {
-    let (caller, lease) = match require_transfer_lease(&headers, &state) {
+    let (caller, lease) = match require_transfer_lease(&headers, &state).await {
         Ok(authorized) => authorized,
         Err(response) => return response,
     };
@@ -1097,7 +1103,7 @@ async fn chunk_upload(
         check()?;
         value
     }).await;
-    if lease.check().is_err() { return unauthorized(); }
+    if lease.check_async().await.is_err() { return unauthorized(); }
     match result {
         Ok(Ok(data)) => Json(data).into_response(),
         Ok(Err(_)) => (StatusCode::CONFLICT, Json(json!({
@@ -1108,7 +1114,7 @@ async fn chunk_upload(
 }
 
 async fn list_sessions(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let caller = match require_role(&headers, &state, Role::Operator) {
+    let caller = match require_role(&headers, &state, Role::Operator).await {
         Ok(p) => p,
         Err(response) => return response,
     };
@@ -1139,7 +1145,7 @@ async fn close_session(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let caller = match require_role(&headers, &state, Role::Operator) {
+    let caller = match require_role(&headers, &state, Role::Operator).await {
         Ok(p) => p,
         Err(response) => return response,
     };
@@ -1191,7 +1197,7 @@ async fn probe_ssh_host(
     headers: HeaderMap,
     Json(target): Json<SshTarget>,
 ) -> Response {
-    let caller = match require_role(&headers, &state, Role::Operator) {
+    let caller = match require_role(&headers, &state, Role::Operator).await {
         Ok(caller) => caller,
         Err(response) => return response,
     };
@@ -1239,7 +1245,7 @@ async fn trust_ssh_host(
     headers: HeaderMap,
     Json(body): Json<TrustHostRequest>,
 ) -> Response {
-    let caller = match require_role(&headers, &state, Role::Admin) {
+    let caller = match require_role(&headers, &state, Role::Admin).await {
         Ok(caller) => caller,
         Err(response) => return response,
     };
@@ -1286,7 +1292,7 @@ async fn trust_ssh_host(
 }
 
 async fn list_routes(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(response) = require_role(&headers, &state, Role::Viewer) {
+    if let Err(response) = require_role(&headers, &state, Role::Viewer).await {
         return response;
     }
     match state.store.list_routes() {
@@ -1301,7 +1307,7 @@ async fn save_route(
     headers: HeaderMap,
     Json(route): Json<ModelRoute>,
 ) -> Response {
-    if let Err(response) = require_role(&headers, &state, Role::Admin) {
+    if let Err(response) = require_role(&headers, &state, Role::Admin).await {
         return response;
     }
     if mode != route.mode {
@@ -1375,10 +1381,12 @@ async fn terminal_ws(
     // Tokens remain valid only while their original digest is active.
     // This prevents a revoked or rotated account using an outstanding
     // single-use ticket for up to its 30-second TTL.
-    let Some(caller) = principal_for_digest_live(
+    let caller = match principal_for_digest_async(
         &ticket.credential_digest, &state.config, &state.store
-    ) else {
-        return unauthorized();
+    ).await {
+        Ok(Some(caller)) => caller,
+        Ok(None) => return unauthorized(),
+        Err(_) => return auth_unavailable_response(),
     };
     if caller.id != ticket.owner_id || !caller.role.permits(Role::Operator) {
         return unauthorized();
@@ -1419,8 +1427,8 @@ async fn terminal_ws(
                             .is_some_and(|p| p.id == owner && p.role == Role::Admin)
                 }, &|| !remote.has_id(&local_id))
             }).await;
-            if !principal_for_digest_live(&ticket.credential_digest, &state.config, &state.store)
-                .is_some_and(|p| p.id == caller.id && p.role == Role::Admin) {
+            if !principal_for_digest_async(&ticket.credential_digest, &state.config, &state.store)
+                .await.ok().flatten().is_some_and(|p| p.id == caller.id && p.role == Role::Admin) {
                 return unauthorized();
             }
             match result {
@@ -1529,11 +1537,12 @@ async fn terminal_socket(
     };
     // Recheck before sending the buffered terminal replay. Never leak
     // old output to a credential revoked in the upgrade race window.
-    let still_authorized = |ticket: &crate::tickets::TicketClaim| {
-        principal_for_digest_live(&ticket.credential_digest, &config, &store)
+    let still_authorized = || async {
+        principal_for_digest_async(&ticket.credential_digest, &config, &store)
+            .await.ok().flatten()
             .is_some_and(|p| p.id == ticket.owner_id && p.role.permits(required))
     };
-    if !still_authorized(&ticket) { return; }
+    if !still_authorized().await { return; }
     let input_guard = AttachmentInputGuard(Arc::new(std::sync::atomic::AtomicBool::new(true)));
     let input_check: InputCheck = {
         let active = input_guard.0.clone();
@@ -1567,7 +1576,7 @@ async fn terminal_socket(
                 // Rotation or revocation disconnects existing sockets
                 // within approximately one second. SSH PTY process may
                 // remain running until explicitly closed.
-                if !still_authorized(&ticket) { break; }
+                if !still_authorized().await { break; }
                 match heartbeat.poll(std::time::Instant::now()) {
                     HeartbeatAction::Idle => {}
                     HeartbeatAction::Expired => break,

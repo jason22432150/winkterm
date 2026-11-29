@@ -535,4 +535,13 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Recheck live credential and exact reservation around handshake, authentication and shell creation; final publication recheck closes only the original connection.
 - [x] Test delayed cleanup with newer generation, other owner, ready/pending slots, and displaced digest across successive rotations.
 - [x] CI run 46236889110 passed five jobs, but two Linux security API fixtures used unbound trusted-library reservations; update fixtures to bind actual credential digests without weakening cleanup assertions, and verify rotate/reuse/revoke across generations.
-- [ ] Full CI; already-started remote operations, non-atomic publication window, admin access to a stale ready slot and historical digest reuse remain separate concerns.
+- [x] Corrected generation-bound fixtures and all six CI jobs passed (run 46237447537).
+
+
+## M1.20.4a — Bounded asynchronous authorization reads
+
+- [x] Offload async HTTP/WS live credential reads to independent per-store blocking budget (64 admitted queries, two-second waiter deadline, no admission queue).
+- [x] Keep permits in actual blocking closures; no token cache or fallback on overload. Middleware returns 503 rather than bypass identity admission.
+- [x] Route initial and follow-up authorization, SFTP lease checks and WebSocket heartbeat checks through the async path; dedicated SSH/PTY workers retain synchronous checks.
+- [x] Test cancellation, live rotation and actual SQLite mutex contention against a current-thread runtime and health endpoint.
+- [ ] Full CI; non-authentication SQLite reads/writes and mutation handlers still need isolation; no cancellation of in-flight SQLite calls.
