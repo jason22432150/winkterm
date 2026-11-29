@@ -1059,3 +1059,27 @@ rotated by the administrator. Do not reassign old owner IDs to different people.
 These changes do not affect the original backup. The new recovery activation
 and guard are pending CI. Windows ACLs and interrupted snapshot cleanup remain
 separate tasks.
+
+Recovery quarantine and all six CI jobs passed in run 46222495986.
+
+### Memory-only archive snapshot and verification (M1.16.4)
+
+Encrypted backup now copies committed SQLite pages (including WAL) into an
+in-memory database using SQLite's Backup API. A pinned read transaction
+bounds and validates the source before copying. SQLite serialization is
+limited to 64 MiB, and the archive image is validated through a read-only
+in-memory SQLite connection. The SQLite read/write format bytes are normalized
+from WAL to rollback mode if necessary, after copying all committed pages.
+Only the encrypted WINKBK01 file is staged on disk during backup. Encrypted
+verification creates no plaintext database staging file. Existing WINKBK01
+archives remain compatible. Restore authenticates and verifies in memory
+before writing its quarantined database to a private destination staging
+folder; raw backup/restore still stages a database file. No archive format
+change or new crate is introduced; rusqlite backup/serialize features are
+enabled. The size check counts SQLite pages, including free pages, so a
+sparse database that formerly fit after VACUUM may now exceed the limit.
+Peak memory exceeds the 64 MiB snapshot limit. Rust-owned plaintext buffers
+are zeroizing, but SQLite internal allocations, swap, core dumps and OS
+memory are not guaranteed erased or locked. A killed restore can still
+leave a plaintext-metadata staging database; Windows ACL hardening and
+interruption tests remain pending. These changes require CI validation.

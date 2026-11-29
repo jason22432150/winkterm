@@ -328,4 +328,15 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Revoke known historical identities, discard old token overrides, host pins and SFTP checkpoints atomically.
 - [x] Preserve encrypted credentials, ownership, historical audit and original backup bytes.
 - [x] CLI regression tests for startup rejection, snapshot identity/token reuse, reset and one-time activation.
-- [ ] Confirm full CI; crash/staging cleanup, Windows ACL hardening and deployment recovery drill.
+- [x] Recovery quarantine and all six CI jobs passed (run 46222495986).
+- [ ] Crash/staging cleanup, Windows ACL hardening and deployment recovery drill.
+
+
+## M1.16.4 — Minimize plaintext archive staging
+
+- [x] SQLite Backup API into a bounded in-memory database, including committed WAL pages.
+- [x] Authenticate and verify the archive image in memory before SQLite parsing or restore output.
+- [x] Encrypted backup stages ciphertext only; encrypted verification stages no SQLite file.
+- [x] Keep WINKBK01 format compatible and retain atomic quarantined restore publication.
+- [x] WAL and memory snapshot regression tests; enable existing rusqlite backup/serialize features.
+- [ ] Confirm cross-platform CI; interrupted archive publication tests and Windows ACL protection.

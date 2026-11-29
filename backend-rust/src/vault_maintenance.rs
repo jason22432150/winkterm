@@ -346,26 +346,94 @@ fn copy_verified_snapshot(source: &Path, destination: &Path, key: &VaultKey, res
     Ok(count)
 }
 
-fn encrypt_archive(image: &Path, output: &Path, backup_key: &VaultKey) -> Result<()> {
-    use aes_gcm::aead::{Aead, AeadCore, OsRng, Payload};
-    use aes_gcm::Aes256Gcm;
-    use zeroize::Zeroizing;
-    let mut input = File::open(image)?;
-    let size = input.metadata()?.len();
+/// Keep the source read transaction pinned while copying committed pages,
+/// including WAL, into an in-memory database. Check the page count before
+/// allocating the copy; the source must be offline under the process lock.
+fn memory_snapshot(source: &Path, key: &VaultKey) -> Result<(zeroize::Zeroizing<Vec<u8>>, usize)> {
+    use rusqlite::{backup::{Backup, StepResult}, DatabaseName};
+    let source_db = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    source_db.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA trusted_schema=OFF;")?;
+    let tx = source_db.unchecked_transaction()?;
+    let pages: u64 = tx.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    let page_size: u64 = tx.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+    let size = pages.checked_mul(page_size).context("Snapshot size overflow")?;
     if size == 0 || size > MAX_SNAPSHOT_BYTES as u64 {
         bail!("Encrypted backup exceeds the supported 64 MiB snapshot limit or is empty");
     }
-    let mut plaintext = Zeroizing::new(vec![0u8; size as usize]);
-    input.read_exact(&mut plaintext[..])?;
-    let mut extra = [0u8; 1];
-    if input.read(&mut extra)? != 0 { bail!("Snapshot length changed"); }
+    let count = validate_snapshot(&tx, key)?;
+    let mut memory = Connection::open_in_memory()?;
+    memory.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA trusted_schema=OFF;")?;
+    memory.pragma_update(None, "page_size", page_size as i64)?;
+    {
+        let copy = Backup::new(&tx, &mut memory)?;
+        if !matches!(copy.step(-1)?, StepResult::Done) {
+            bail!("Offline SQLite backup did not finish; stop all database writers");
+        }
+    }
+    tx.commit()?;
+    let data = memory.serialize(DatabaseName::Main)?;
+    if data.len() as u64 != size || data.len() < 100 {
+        bail!("Unexpected in-memory SQLite snapshot size");
+    }
+    let mut bytes = zeroize::Zeroizing::new(data.to_vec());
+    drop(data);
+    // SQLite deserialize cannot open a WAL-mode image. Its documented
+    // conversion changes the read/write format bytes to rollback mode;
+    // all committed pages are already included by the Backup API.
+    if bytes[18] == 2 && bytes[19] == 2 {
+        bytes[18] = 1;
+        bytes[19] = 1;
+    }
+    if validate_memory_snapshot(&bytes, key)? != count {
+        bail!("Snapshot credential count changed");
+    }
+    Ok((bytes, count))
+}
+
+/// Validate an authenticated standalone image without writing it to disk.
+/// SQLite borrows a padded, zeroizing buffer until the connection closes.
+fn validate_memory_snapshot(bytes: &[u8], key: &VaultKey) -> Result<usize> {
+    use rusqlite::ffi;
+    if bytes.len() < 100 || bytes.len() > MAX_SNAPSHOT_BYTES
+        || &bytes[..16] != b"SQLite format 3\0" || bytes[18] != 1 || bytes[19] != 1
+    {
+        bail!("Invalid standalone SQLite archive image");
+    }
+    let len = bytes.len();
+    // SQLite recommends padding untrusted images by at least 20 bytes.
+    let mut buffer = zeroize::Zeroizing::new(vec![0u8; len + 32]);
+    buffer[..len].copy_from_slice(bytes);
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA trusted_schema=OFF;")?;
+    // SAFETY: SQLite borrows this allocation with READONLY, without
+    // FREEONCLOSE or RESIZEABLE. The buffer has sufficient initialized
+    // capacity, never moves/resizes, and outlives db (including errors).
+    let rc = unsafe {
+        ffi::sqlite3_deserialize(
+            db.handle(), c"main".as_ptr(), buffer.as_mut_ptr(),
+            len as i64, buffer.len() as i64, ffi::SQLITE_DESERIALIZE_READONLY,
+        )
+    };
+    if rc != ffi::SQLITE_OK { bail!("Cannot open authenticated SQLite archive image"); }
+    let count = validate_snapshot(&db, key)?;
+    drop(db);
+    Ok(count)
+}
+
+fn encrypt_archive(plaintext: &[u8], output: &Path, backup_key: &VaultKey) -> Result<()> {
+    use aes_gcm::aead::{Aead, AeadCore, OsRng, Payload};
+    use aes_gcm::Aes256Gcm;
+    let size = plaintext.len() as u64;
+    if size == 0 || size > MAX_SNAPSHOT_BYTES as u64 {
+        bail!("Encrypted backup exceeds the supported 64 MiB snapshot limit or is empty");
+    }
     let cipher = backup_key.backup_cipher()?;
     let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
     let mut header = [0u8; ARCHIVE_HEADER];
     header[..8].copy_from_slice(ARCHIVE_MAGIC);
     header[8..16].copy_from_slice(&size.to_be_bytes());
     header[16..].copy_from_slice(&nonce);
-    let ciphertext = cipher.encrypt(&nonce, Payload { msg: &plaintext, aad: &header })
+    let ciphertext = cipher.encrypt(&nonce, Payload { msg: plaintext, aad: &header })
         .map_err(|_| anyhow::anyhow!("Backup archive encryption failed"))?;
     let mut file = private_file(output)?;
     file.write_all(&header)?;
@@ -404,19 +472,13 @@ fn archive_backup(source: &Path, destination: &Path, key: &VaultKey, backup_key:
     let _lock = DatabaseLock::acquire(&destination)?;
     ensure_new_destination(&destination)?;
     let stage = new_stage(destination.parent().context("Destination directory required")?)?;
-    let image = stage.0.join("snapshot.sqlite3");
     let archive = stage.0.join("snapshot.wkb");
-    let count = create_snapshot(source, &image, key)?;
+    let (image, count) = memory_snapshot(source, key)?;
     encrypt_archive(&image, &archive, backup_key)?;
-    // Reauthenticate the generated bytes before publication, including the
-    // actual encrypted file header/tag, not only the source snapshot.
+    // Only the encrypted archive is staged on disk.
     let plaintext = decrypt_archive(&archive, backup_key)?;
-    let mut original = File::open(&image)?;
-    let mut comparison = zeroize::Zeroizing::new(vec![0u8; plaintext.len()]);
-    original.read_exact(&mut comparison[..])?;
-    if plaintext.as_slice() != comparison.as_slice() { bail!("Backup archive round-trip mismatch"); }
-    drop(original);
-    drop(comparison);
+    if plaintext.as_slice() != image.as_slice() { bail!("Backup archive round-trip mismatch"); }
+    drop(image);
     drop(plaintext);
     publish_snapshot(&archive, &destination)?;
     Ok(count)
@@ -431,18 +493,18 @@ fn archive_restore(source: &Path, destination: Option<&Path>, key: &VaultKey, ba
         Some(lock)
     } else { None };
     let plaintext = decrypt_archive(source, backup_key)?;
-    let parent = destination.as_deref().unwrap_or(source).parent()
-        .context("Archive directory required")?;
-    let stage = new_stage(parent)?;
-    let image = stage.0.join("snapshot.sqlite3");
-    {
-        let mut file = private_file(&image)?;
-        file.write_all(&plaintext)?;
-        file.sync_all()?;
-    }
-    drop(plaintext);
-    let count = standalone_snapshot(&image, key)?;
+    let count = validate_memory_snapshot(&plaintext, key)?;
+    // Verification needs no plaintext staging directory at all. Only a
+    // requested restore creates the actual quarantined database on disk.
     if let Some(path) = &destination {
+        let stage = new_stage(path.parent().context("Destination directory required")?)?;
+        let image = stage.0.join("snapshot.sqlite3");
+        {
+            let mut file = private_file(&image)?;
+            file.write_all(&plaintext)?;
+            file.sync_all()?;
+        }
+        drop(plaintext);
         mark_restored(&image, key)?;
         publish_snapshot(&image, path)?;
     }
@@ -700,5 +762,28 @@ mod vault_maintenance_tests {
         assert_eq!(audit, 0);
         assert_eq!(rotate(&mut db, &old, &new).unwrap(), 2);
         assert_eq!(verify_records(&db, &new).unwrap(), 2);
+    }
+
+    #[test]
+    fn memory_snapshot_includes_committed_wal_without_plaintext_stage() {
+        let (_fixture, path, _, _) = fixture();
+        let key = VaultKey::from_bytes([11;32]);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+            INSERT INTO audit_log(action,outcome) VALUES ('memory.fixture','success');").unwrap();
+        let (bytes, count) = memory_snapshot(&path, &key).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(validate_memory_snapshot(&bytes, &key).unwrap(), 2);
+        assert!(validate_memory_snapshot(&bytes, &VaultKey::from_bytes([22;32])).is_err());
+        let file = path.with_extension("snapshot");
+        std::fs::write(&file, &bytes[..]).unwrap();
+        let recovered = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let audit: i64 = recovered.query_row("SELECT COUNT(*) FROM audit_log WHERE action='memory.fixture'", [], |r| r.get(0)).unwrap();
+        assert_eq!(audit, 1);
+        drop(recovered);
+        drop(db);
+        let mut malformed = bytes.to_vec();
+        malformed[18] = 2;
+        assert!(validate_memory_snapshot(&malformed, &key).is_err());
     }
 }
