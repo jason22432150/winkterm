@@ -467,4 +467,13 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Reserve exact local creation slot, release registry mutex before OS spawn, reject concurrent same-ID creation and prevent late publication after close.
 - [x] Dedicated child supervisor polls exit, kills and waits outside Tokio; close/Drop signal only; retain worker group capacity through child supervisor exit.
 - [x] Test stale reservation isolation and real cancelled creation cleanup on Unix.
-- [ ] Full CI; cross-registry SSH/local ID arbitration, SQLite async boundaries, slow-peer integration and native deployment remain.
+- [x] PTY creation and supervision and all six CI jobs passed (run 46231571215).
+
+
+## M1.19.4a — Cross-registry session ID admission
+
+- [x] Serialize HTTP SSH and local PTY reservations with a short shared namespace mutex; OS spawn, handshake and authorization checks stay outside the mutex.
+- [x] Preserve exact creation guards; pending local IDs exclude SSH, and pending SSH IDs exclude local creation.
+- [x] Serialize close routing with admission; SSH capability-bearing deletes never fall back to local close, operators never close local PTYs.
+- [x] Tests for both reservation orderings, unrelated ID progress and real router stale-capability rejection.
+- [ ] Full CI; slow-peer network tests, SQLite async boundaries, and native deployment remain.

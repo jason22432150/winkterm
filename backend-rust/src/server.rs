@@ -534,9 +534,6 @@ async fn start_ssh_session(
     if !(20..=500).contains(&cols) || !(5..=200).contains(&rows) {
         return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SSH PTY size"}))).into_response();
     }
-    if state.sessions.contains_id(&request.session_id) {
-        return (StatusCode::CONFLICT, Json(json!({"detail":"Session ID already used by local PTY"}))).into_response();
-    }
     let permit = match work.acquire(&caller.id) {
         Ok(permit) => permit,
         Err(response) => return response,
@@ -544,7 +541,7 @@ async fn start_ssh_session(
     // Attachment capabilities are minted by the trusted Rust server. A
     // client-selected connection ID might be predictable or reused.
     let connection_id = format!("conn-{}", uuid::Uuid::new_v4().simple());
-    if let Err(err) = state.ssh_sessions.reserve_owned(&request.session_id, &connection_id, &caller.id) {
+    if let Err(err) = state.sessions.reserve_remote(&state.ssh_sessions, &request.session_id, &connection_id, &caller.id) {
         return (StatusCode::CONFLICT, Json(json!({"detail":err.to_string()}))).into_response();
     }
 
@@ -1110,29 +1107,42 @@ async fn close_session(
         Ok(p) => p,
         Err(response) => return response,
     };
-    // A non-admin is not permitted to tear down a local PTY, and cannot
-    // discover whether another user's SSH ID exists through this endpoint.
-    if caller.role != Role::Admin && !state.ssh_sessions.owns(&id, &caller.id, false) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let remote_closed = if state.ssh_sessions.has_id(&id) {
-        let connection_id = headers.get("x-ssh-connection-id")
-            .and_then(|value| value.to_str().ok()).unwrap_or("");
-        if !state.ssh_sessions.close_owned(
-            &id, connection_id, &caller.id, caller.role == Role::Admin
-        ) {
-            return StatusCode::FORBIDDEN.into_response();
-        }
-        true
-    } else {
-        false
+    // Serialize route selection and close with both creation paths.
+    // A capability-bearing request is SSH-only even after the old SSH
+    // reservation disappears and its public ID is reused by a local PTY.
+    let _namespace = match state.sessions.lock_namespace() {
+        Ok(guard) => guard,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
+    let admin = caller.role == Role::Admin;
+    if let Some(value) = headers.get("x-ssh-connection-id") {
+        let connection_id = match value.to_str() {
+            Ok(value) if !value.is_empty() => value,
+            _ => return StatusCode::FORBIDDEN.into_response(),
+        };
+        if !state.ssh_sessions.owns(&id, &caller.id, admin) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        return if state.ssh_sessions.close_owned(&id, connection_id, &caller.id, admin) {
+            Json(json!({"ok":true,"session_id":id})).into_response()
+        } else {
+            StatusCode::FORBIDDEN.into_response()
+        };
+    }
+    if !admin {
+        return if state.ssh_sessions.owns(&id, &caller.id, false) {
+            StatusCode::FORBIDDEN.into_response()
+        } else {
+            StatusCode::NOT_FOUND.into_response()
+        };
+    }
+    if state.ssh_sessions.has_id(&id) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     match state.sessions.close(&id) {
-        Ok(local_closed) if local_closed || remote_closed =>
-            Json(json!({"ok":true,"session_id":id})).into_response(),
+        Ok(true) => Json(json!({"ok":true,"session_id":id})).into_response(),
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        Ok(true) => Json(json!({"ok":true,"session_id":id})).into_response(),
     }
 }
 
@@ -1367,12 +1377,11 @@ async fn terminal_ws(
             let digest = ticket.credential_digest;
             let local_id = id.clone();
             let result = permit.spawn(move || {
-                sessions.get_or_create_checked(&local_id, &|| {
+                sessions.get_or_create_guarded(&local_id, &|| {
                     active.load(std::sync::atomic::Ordering::Acquire)
-                        && !remote.has_id(&local_id)
                         && principal_for_digest_live(&digest, &config, &store)
                             .is_some_and(|p| p.id == owner && p.role == Role::Admin)
-                })
+                }, &|| !remote.has_id(&local_id))
             }).await;
             if !principal_for_digest_live(&ticket.credential_digest, &state.config, &state.store)
                 .is_some_and(|p| p.id == caller.id && p.role == Role::Admin) {
@@ -1620,5 +1629,51 @@ mod work_admission_tests {
             .body(Body::from(r#"{"host":"127.0.0.1","port":22}"#)).unwrap()).await.unwrap();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod namespace_close_tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn stale_ssh_capability_and_operator_cannot_close_reused_local_id() {
+        let alice = "a".repeat(40);
+        let bob = "b".repeat(40);
+        let config = Arc::new(Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            access_key: String::new(),
+            allowed_origins: vec![],
+            database_path: std::path::PathBuf::new(),
+            rbac_accounts: Some(crate::config::parse_rbac_accounts(&serde_json::json!([
+                {"id":"alice","role":"admin","token":alice},
+                {"id":"bob","role":"operator","token":bob}
+            ]).to_string()).unwrap()),
+        });
+        let local = Arc::new(Sessions::default());
+        let remote = Arc::new(RemoteSessions::default());
+        local.reserve_remote(&remote, "reused", "old-conn", "bob").unwrap();
+        assert!(remote.close_with_connection_id("reused", "old-conn"));
+        let terminal = local.get_or_create_guarded("reused", &|| true, &|| !remote.has_id("reused")).unwrap();
+        let app = router(AppState {
+            config, store: Arc::new(Store::in_memory().unwrap()),
+            sessions: local.clone(), ssh_sessions: remote,
+            upload_sessions: Arc::new(UploadRegistry::default()), tickets: Arc::new(Tickets::default()),
+        });
+        let request = |token: &str, capability: Option<&str>| {
+            let mut req = Request::delete("/api/sessions/reused").header("x-access-key", token);
+            if let Some(capability) = capability { req = req.header("x-ssh-connection-id", capability); }
+            req.body(Body::empty()).unwrap()
+        };
+        assert_eq!(app.clone().oneshot(request(&alice, Some("old-conn"))).await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert_eq!(app.clone().oneshot(request(&bob, None)).await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert_eq!(app.clone().oneshot(request(&bob, Some("old-conn"))).await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert!(terminal.is_alive());
+        assert!(local.contains_id("reused"));
+        assert_eq!(app.oneshot(request(&alice, None)).await.unwrap().status(), StatusCode::OK);
+        assert!(!local.contains_id("reused"));
+        assert!(!terminal.is_alive());
     }
 }

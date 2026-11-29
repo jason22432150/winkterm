@@ -1341,3 +1341,21 @@ until the existing grace-period sweep, and socket authorization remains
 mandatory. SSH/local registries still do not share an atomic namespace.
 This does not guarantee termination of detached descendants or remove
 synchronous SQLite checks. Unix cancellation tests and full CI pending.
+
+PTY creation and child supervision and all six CI jobs passed in run 46231571215.
+
+### Cross-registry session ID admission (M1.19.4a)
+
+The HTTP service uses the local registry's short namespace mutex for
+both SSH and local ID reservations and close routing. It is released
+before OS spawn, SSH handshake, or await. A dead local slot continues to
+own its ID until removed; pending creations of either kind exclude the
+other. Existing exact reservation checks reject late publication after
+cancellation. DELETE with x-ssh-connection-id is SSH-only, even if the
+old SSH ID has been reused by a local PTY; it never falls back to closing
+local shells. DELETE without the header may close a local PTY only as an
+admin. Local deletes still identify by public ID, not a generation token;
+a delayed admin local-only delete can target a newer local incarnation.
+Direct library callers must use the paired guarded admission methods
+when mixing registries; this is an HTTP service invariant, not a global
+cross-process namespace. CI pending.

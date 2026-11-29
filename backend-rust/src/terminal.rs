@@ -243,6 +243,9 @@ enum LocalSlot {
 
 #[derive(Default)]
 pub struct Sessions {
+    // The HTTP service serializes cross-registry ID admission here.
+    // Never hold this mutex across OS operations or an await.
+    namespace: Mutex<()>,
     sessions: Mutex<HashMap<String, LocalSlot>>,
     workers: Arc<AtomicUsize>,
 }
@@ -264,6 +267,21 @@ impl Drop for Creation<'_> {
 }
 
 impl Sessions {
+    pub(crate) fn lock_namespace(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.namespace.lock().map_err(|_| anyhow!("Terminal namespace poisoned"))
+    }
+
+    pub(crate) fn reserve_remote(&self, remote: &crate::ssh_terminal::RemoteSessions,
+        id: &str, connection_id: &str, owner: &str) -> Result<()> {
+        let _namespace = self.lock_namespace()?;
+        // Even a dead local entry owns its ID until removed. This avoids
+        // ambiguous routing while the reaper is reclaiming the old shell.
+        if self.sessions.lock().map_err(|_| anyhow!("Sessions poisoned"))?.contains_key(id) {
+            bail!("Session ID already used by local PTY");
+        }
+        remote.reserve_owned(id, connection_id, owner)
+    }
+
     pub fn contains_id(&self, id: &str) -> bool {
         self.sessions.lock().is_ok_and(|sessions| match sessions.get(id) {
             Some(LocalSlot::Creating(_)) => true,
@@ -277,9 +295,16 @@ impl Sessions {
     }
 
     pub(crate) fn get_or_create_checked(&self, id: &str, check: &dyn Fn() -> bool) -> Result<Arc<Terminal>> {
+        self.get_or_create_guarded(id, check, &|| true)
+    }
+
+    pub(crate) fn get_or_create_guarded(&self, id: &str, check: &dyn Fn() -> bool,
+        namespace_available: &dyn Fn() -> bool) -> Result<Arc<Terminal>> {
         if !valid_session_id(id) { bail!("Invalid terminal session id"); }
         if !check() { bail!("Local terminal creation authorization expired"); }
         let (creation, worker) = {
+            let _namespace = self.lock_namespace()?;
+            if !namespace_available() { bail!("Session ID already used by SSH"); }
             let mut sessions = self.sessions.lock().map_err(|_| anyhow!("Sessions poisoned"))?;
             match sessions.get(id) {
                 Some(LocalSlot::Ready(session)) if session.is_alive() => {
@@ -508,5 +533,52 @@ mod tests {
             assert!(Instant::now() < deadline, "Local PTY workers did not exit");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn remote_reservation_prevents_local_creation_without_spawning() {
+        let local = Sessions::default();
+        let remote = crate::ssh_terminal::RemoteSessions::default();
+        local.reserve_remote(&remote, "shared", "conn-one", "alice").unwrap();
+        assert!(local.get_or_create_guarded("shared", &|| true, &|| !remote.has_id("shared")).is_err());
+        assert!(!local.contains_id("shared"));
+        assert_eq!(local.workers.load(Ordering::Acquire), 0);
+        assert!(remote.close_with_connection_id("shared", "conn-one"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_pending_reservation_excludes_remote_and_does_not_hold_namespace() {
+        let local = Arc::new(Sessions::default());
+        let remote = Arc::new(crate::ssh_terminal::RemoteSessions::default());
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let worker = {
+            let local = local.clone();
+            let remote = remote.clone();
+            std::thread::spawn(move || {
+                let calls = AtomicUsize::new(0);
+                local.get_or_create_guarded("shared", &|| {
+                    if calls.fetch_add(1, Ordering::AcqRel) == 1 {
+                        ready_tx.send(()).unwrap();
+                        // Pause after reservation but before OS process creation.
+                        let _ = resume_rx.recv_timeout(std::time::Duration::from_secs(5));
+                        return false;
+                    }
+                    true
+                }, &|| !remote.has_id("shared")).is_err()
+            })
+        };
+        ready_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(local.contains_id("shared"));
+        assert!(local.reserve_remote(&remote, "shared", "conn-one", "alice").is_err());
+        // Unrelated IDs must not be blocked by a pending spawn.
+        local.reserve_remote(&remote, "other", "conn-two", "alice").unwrap();
+        assert!(local.close("shared").unwrap());
+        local.reserve_remote(&remote, "shared", "conn-three", "alice").unwrap();
+        resume_tx.send(()).unwrap();
+        assert!(worker.join().unwrap());
+        assert!(remote.has_id("shared"));
+        assert!(!local.contains_id("shared"));
     }
 }
