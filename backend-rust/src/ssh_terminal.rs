@@ -106,13 +106,26 @@ impl RemoteTerminal {
         rows: u16,
         store: Arc<Store>,
     ) -> Result<Arc<Self>> {
+        Self::connect_checked(target, username, credential, connection_id, cols, rows, store, &|| Ok(()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn connect_checked(
+        target: SshTarget, username: String, credential: SshCredential,
+        connection_id: String, cols: u16, rows: u16, store: Arc<Store>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Arc<Self>> {
         validate_dimensions(cols, rows)?;
         credential.validate()?;
+        check()?;
         // Only authenticate after comparing a fresh SSH host key against its pin.
         let ssh = VerifiedSshSession::connect(target, &store)?;
+        check()?;
         ssh.authenticate(&username, &credential)?;
         drop(credential);
+        check()?;
         let channel = ssh.open_shell(cols, rows)?;
+        check()?;
         ssh.set_nonblocking();
 
         let (controls, receiver) = mpsc::sync_channel(INPUT_QUEUE);
@@ -299,8 +312,8 @@ fn run_actor(
 }
 
 enum Slot {
-    Connecting { connection_id: String, owner_id: String },
-    Ready { terminal: Arc<RemoteTerminal>, owner_id: String },
+    Connecting { connection_id: String, owner_id: String, digest: Option<[u8; 32]> },
+    Ready { terminal: Arc<RemoteTerminal>, owner_id: String, digest: Option<[u8; 32]> },
 }
 
 impl Slot {
@@ -322,6 +335,10 @@ impl RemoteSessions {
     }
 
     pub fn reserve_owned(&self, id: &str, connection_id: &str, owner_id: &str) -> Result<()> {
+        self.reserve_bound(id, connection_id, owner_id, None)
+    }
+
+    pub(crate) fn reserve_bound(&self, id: &str, connection_id: &str, owner_id: &str, digest: Option<[u8; 32]>) -> Result<()> {
         if !valid_session_id(id) || !valid_session_id(connection_id)
             || owner_id.is_empty() || owner_id.len() > 64
         {
@@ -338,7 +355,7 @@ impl RemoteSessions {
             >= MAX_SSH_SESSIONS_PER_OWNER {
             bail!("This WinkTerm account has reached its SSH session limit");
         }
-        slots.insert(id.to_owned(), Slot::Connecting { connection_id: connection_id.to_owned(), owner_id: owner_id.to_owned() });
+        slots.insert(id.to_owned(), Slot::Connecting { connection_id: connection_id.to_owned(), owner_id: owner_id.to_owned(), digest });
         Ok(())
     }
 
@@ -346,14 +363,14 @@ impl RemoteSessions {
         let mut slots = self.slots.lock().map_err(|_| anyhow!("SSH registry poisoned"))?;
         // A previous slow SSH connect must not occupy a newer reservation
         // that happens to reuse the same externally supplied session ID.
-        let owner_id = match slots.get(id) {
-            Some(Slot::Connecting { connection_id, owner_id })
-                if connection_id == &terminal.connection_id => Some(owner_id.clone()),
+        let binding = match slots.get(id) {
+            Some(Slot::Connecting { connection_id, owner_id, digest })
+                if connection_id == &terminal.connection_id => Some((owner_id.clone(), *digest)),
             _ => None,
         };
-        if let Some(owner_id) = owner_id {
+        if let Some((owner_id, digest)) = binding {
             terminal.detached.touch();
-            slots.insert(id.to_owned(), Slot::Ready { terminal, owner_id });
+            slots.insert(id.to_owned(), Slot::Ready { terminal, owner_id, digest });
             Ok(())
         } else {
             terminal.stop();
@@ -388,7 +405,7 @@ impl RemoteSessions {
         &self, id: &str, connection_id: &str, principal: &str, admin: bool,
     ) -> Option<Arc<RemoteTerminal>> {
         self.slots.lock().ok().and_then(|slots| match slots.get(id) {
-            Some(Slot::Ready { terminal, owner_id })
+            Some(Slot::Ready { terminal, owner_id, .. })
                 if (admin || owner_id == principal)
                     && terminal.connection_id == connection_id && terminal.is_alive() => {
                     terminal.detached.touch();
@@ -413,7 +430,7 @@ impl RemoteSessions {
 
     pub fn list_visible(&self, principal: &str, admin: bool) -> Vec<(String, String)> {
         self.slots.lock().map(|slots| slots.iter().filter_map(|(id, slot)| match slot {
-            Slot::Ready { terminal, owner_id } if terminal.is_alive() && (admin || owner_id == principal) =>
+            Slot::Ready { terminal, owner_id, .. } if terminal.is_alive() && (admin || owner_id == principal) =>
                 Some((id.clone(), terminal.connection_id.clone())),
             _ => None,
         }).collect()).unwrap_or_default()
@@ -471,13 +488,29 @@ impl RemoteSessions {
     /// connection attempts fail on finish because their slots disappear.
     /// Do not hold the registry mutex while signaling SSH actor workers.
     pub fn close_all_owned(&self, owner: &str) -> Result<usize> {
+        self.close_owned_matching(owner, |_| true)
+    }
+
+    pub(crate) fn close_generation(&self, owner: &str, digest: &[u8; 32]) -> Result<usize> {
+        self.close_owned_matching(owner, |slot| match slot {
+            Slot::Connecting { digest: bound, .. } | Slot::Ready { digest: bound, .. } =>
+                bound.as_ref() == Some(digest),
+        })
+    }
+
+    pub(crate) fn reservation_matches(&self, id: &str, connection: &str) -> bool {
+        self.slots.lock().is_ok_and(|slots| matches!(slots.get(id),
+            Some(Slot::Connecting { connection_id, .. }) if connection_id == connection))
+    }
+
+    fn close_owned_matching(&self, owner: &str, matches_generation: impl Fn(&Slot) -> bool) -> Result<usize> {
         let removed = {
             let mut slots = self.slots.lock()
                 .map_err(|_| anyhow!("SSH registry poisoned"))?;
             let mut terminals = Vec::new();
             let mut removed_count = 0;
             slots.retain(|_, slot| {
-                if slot.owner_id() == owner {
+                if slot.owner_id() == owner && matches_generation(slot) {
                     removed_count += 1;
                     if let Slot::Ready { terminal, .. } = slot {
                         terminals.push(terminal.clone());
@@ -782,5 +815,34 @@ mod lifecycle_tests {
         assert_eq!(registry.reap_at(now + DETACHED_GRACE * 2).unwrap(), 1);
         assert!(registry.has_id("connecting"));
         registry.reserve_owned("replacement", "conn-r", "alice").unwrap();
+    }
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+
+    #[test]
+    fn late_cleanup_removes_only_displaced_generation_including_ready_slots() {
+        let registry = RemoteSessions::default();
+        registry.reserve_bound("old-ready", "conn-old", "alice", Some([1;32])).unwrap();
+        registry.reserve_bound("old-pending", "conn-pending", "alice", Some([1;32])).unwrap();
+        registry.reserve_bound("new", "conn-new", "alice", Some([2;32])).unwrap();
+        registry.reserve_bound("other", "conn-other", "bob", Some([1;32])).unwrap();
+        let (controls, _rx) = mpsc::sync_channel(2);
+        let (output, _) = broadcast::channel(2);
+        let alive = Arc::new(AtomicBool::new(true));
+        let ready = Arc::new(RemoteTerminal {
+            connection_id: "conn-old".into(), controls, output,
+            replay: Arc::new(Mutex::new(VecDeque::new())),
+            alive: alive.clone(), detached: DetachedClock::default(),
+        });
+        registry.finish("old-ready", ready).unwrap();
+        assert_eq!(registry.close_generation("alice", &[1;32]).unwrap(), 2);
+        assert!(!alive.load(Ordering::Acquire));
+        assert!(!registry.reservation_matches("old-pending", "conn-pending"));
+        assert!(registry.reservation_matches("new", "conn-new"));
+        assert!(registry.reservation_matches("other", "conn-other"));
+        assert_eq!(registry.close_generation("alice", &[1;32]).unwrap(), 0);
     }
 }

@@ -277,11 +277,11 @@ async fn rotate_api_account(
         uuid::Uuid::new_v4().simple());
     let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
     match state.store.rotate_api_token_checked(&state.config, &caller.id, &original, &id, digest) {
-        Ok(()) => {
+        Ok(displaced) => {
             // Do this only after SQLite commits the new hash. Otherwise a
             // concurrent request could still be authorized by the old key.
-            let closed = state.ssh_sessions.close_all_owned(&id);
-            let purged = state.tickets.purge_owner(&id);
+            let closed = displaced.as_ref().map_or(Ok(0), |digest| state.ssh_sessions.close_generation(&id, digest));
+            let purged = displaced.as_ref().map_or(Ok(0), |digest| state.tickets.purge_generation(&id, digest));
             let clean = closed.is_ok() && purged.is_ok();
             let mut response = Json(json!({
                 "user_id":id,
@@ -316,9 +316,9 @@ async fn revoke_api_account(
         return forbidden("RBAC account management requires multiuser mode");
     }
     match state.store.revoke_api_token_checked(&state.config, &caller.id, &original, &id) {
-        Ok(()) => {
-            let closed = state.ssh_sessions.close_all_owned(&id);
-            let purged = state.tickets.purge_owner(&id);
+        Ok(displaced) => {
+            let closed = displaced.as_ref().map_or(Ok(0), |digest| state.ssh_sessions.close_generation(&id, digest));
+            let purged = displaced.as_ref().map_or(Ok(0), |digest| state.tickets.purge_generation(&id, digest));
             let clean = closed.is_ok() && purged.is_ok();
             Json(json!({
                 "user_id":id,"revoked":true,
@@ -551,7 +551,7 @@ async fn start_ssh_session(
     // Attachment capabilities are minted by the trusted Rust server. A
     // client-selected connection ID might be predictable or reused.
     let connection_id = format!("conn-{}", uuid::Uuid::new_v4().simple());
-    if let Err(err) = state.sessions.reserve_remote(&state.ssh_sessions, &request.session_id, &connection_id, &caller.id) {
+    if let Err(err) = state.sessions.reserve_remote_bound(&state.ssh_sessions, &request.session_id, &connection_id, &caller.id, Some(original_digest)) {
         return (StatusCode::CONFLICT, Json(json!({"detail":err.to_string()}))).into_response();
     }
 
@@ -565,8 +565,21 @@ async fn start_ssh_session(
     let store = state.store.clone();
     let registry = state.ssh_sessions.clone();
     let cid = connection_id.clone();
+    let pending_id = session_id.clone();
+    let pending_registry = registry.clone();
+    let config = state.config.clone();
+    let owner = caller.id.clone();
     let result = permit.spawn(move || {
-        RemoteTerminal::connect_with_credential(target, request.username, credential, cid, cols, rows, store)
+        let check = || {
+            if !pending_registry.reservation_matches(&pending_id, &cid)
+                || !principal_for_digest_live(&original_digest, &config, &store)
+                    .is_some_and(|p| p.id == owner && p.role.permits(Role::Operator))
+            {
+                anyhow::bail!("SSH creation authorization expired or reservation cancelled");
+            }
+            Ok(())
+        };
+        RemoteTerminal::connect_checked(target, request.username, credential, cid.clone(), cols, rows, store.clone(), &check)
     }).await;
 
     match result {
@@ -582,10 +595,19 @@ async fn start_ssh_session(
                 return unauthorized();
             }
             match registry.finish(&session_id, terminal) {
-            Ok(()) => (StatusCode::CREATED, Json(json!({
-                "session_id":session_id, "connection_id":connection_id,
-                "type":"ssh", "status":"ready"
-            }))).into_response(),
+            Ok(()) => {
+                // A stale reservation inserted after a delayed cleanup
+                // must not survive the final publication check.
+                if !principal_for_digest_live(&original_digest, &state.config, &state.store)
+                    .is_some_and(|p| p.id == caller.id && p.role.permits(Role::Operator)) {
+                    registry.close_owned(&session_id, &connection_id, &caller.id, false);
+                    return unauthorized();
+                }
+                (StatusCode::CREATED, Json(json!({
+                    "session_id":session_id, "connection_id":connection_id,
+                    "type":"ssh", "status":"ready"
+                }))).into_response()
+            },
             Err(_) => (StatusCode::CONFLICT, Json(json!({
                 "detail":"SSH session creation was cancelled"
             }))).into_response(),
@@ -593,6 +615,10 @@ async fn start_ssh_session(
         },
         Ok(Err(_)) | Err(_) => {
             registry.cancel(&session_id, &connection_id);
+            if !principal_for_digest_live(&original_digest, &state.config, &state.store)
+                .is_some_and(|p| p.id == caller.id && p.role.permits(Role::Operator)) {
+                return unauthorized();
+            }
             // Never put authentication details or server strings in HTTP errors.
             (StatusCode::BAD_GATEWAY, Json(json!({
                 "detail":"SSH host validation, authentication or shell startup failed"

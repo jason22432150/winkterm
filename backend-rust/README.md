@@ -1475,3 +1475,22 @@ can reduce burst throughput; full queues reject the submitting socket.
 Public storage/library helpers remain trusted in-process interfaces.
 Cleanup by owner after token mutation, output revocation latency and
 remote effects remain separate concerns. CI pending.
+
+SSH actor authorization and all six CI jobs passed (run 46236072554).
+
+### Exact credential-generation cleanup (M1.20.3b)
+
+Token mutations return the displaced effective SHA-256 digest from the
+committed transaction. HTTP SSH reservations retain their issuing digest
+through publication; post-commit cleanup matches owner and displaced digest
+only. Pending tickets use the same matching rule. A newer credential's
+resources are not removed by delayed cleanup of the previous digest.
+SSH creation checks the exact reservation and live credential before
+connect, authentication and shell creation, and after shell creation;
+publication is checked again and a stale result closes only its original
+connection capability. This cannot interrupt a blocking libssh2 call or
+undo a remote effect. Publication and authorization are not fully atomic;
+a transient stale ready slot may be visible to another authorized admin.
+Trusted direct library reservations without a digest are not subject to
+exact-generation cleanup. No permanent historical digest denylist exists;
+SFTP checkpoints remain owner-scoped. Full CI pending.

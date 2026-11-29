@@ -526,4 +526,12 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Recheck the exact live digest and attachment flag before each actual nonblocking write/resize attempt, including EAGAIN and partial-write retries; discard unstarted stale input, close actor on stale in-flight input.
 - [x] Bound queue to 16 operations of at most 16 KiB plus one in-flight command; FIFO, read servicing, no new dependencies.
 - [x] Tests for queue saturation, independent leases, revocation before execution and during retry, actual SQLite token rotation.
-- [ ] Full CI; exact generation cleanup, blocked-input integration, and residual remote effects remain separate.
+- [x] SSH actor authorization and all six CI jobs passed (run 46236072554).
+
+
+## M1.20.3b — Credential-generation resource cleanup
+
+- [x] Return displaced effective digest from committed token mutation; bind HTTP SSH reservations/ready slots and purge tickets by exact owner/digest.
+- [x] Recheck live credential and exact reservation around handshake, authentication and shell creation; final publication recheck closes only the original connection.
+- [x] Test delayed cleanup with newer generation, other owner, ready/pending slots, and displaced digest across successive rotations.
+- [ ] Full CI; already-started remote operations, non-atomic publication window, admin access to a stale ready slot and historical digest reuse remain separate concerns.

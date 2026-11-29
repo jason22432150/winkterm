@@ -272,15 +272,21 @@ impl Sessions {
         self.namespace.lock().map_err(|_| anyhow!("Terminal namespace poisoned"))
     }
 
+    #[cfg(test)]
     pub(crate) fn reserve_remote(&self, remote: &crate::ssh_terminal::RemoteSessions,
         id: &str, connection_id: &str, owner: &str) -> Result<()> {
+        self.reserve_remote_bound(remote, id, connection_id, owner, None)
+    }
+
+    pub(crate) fn reserve_remote_bound(&self, remote: &crate::ssh_terminal::RemoteSessions,
+        id: &str, connection_id: &str, owner: &str, digest: Option<[u8; 32]>) -> Result<()> {
         let _namespace = self.lock_namespace()?;
         // Even a dead local entry owns its ID until removed. This avoids
         // ambiguous routing while the reaper is reclaiming the old shell.
         if self.sessions.lock().map_err(|_| anyhow!("Sessions poisoned"))?.contains_key(id) {
             bail!("Session ID already used by local PTY");
         }
-        remote.reserve_owned(id, connection_id, owner)
+        remote.reserve_bound(id, connection_id, owner, digest)
     }
 
     pub fn contains_id(&self, id: &str) -> bool {

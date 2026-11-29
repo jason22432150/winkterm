@@ -415,31 +415,31 @@ impl Store {
     pub fn rotate_api_token(
         &self, cfg: &Config, user_id: &str, digest: [u8; 32],
     ) -> Result<()> {
-        self.mutate_api_token(cfg, user_id, Some(digest), None)
+        self.mutate_api_token(cfg, user_id, Some(digest), None).map(|_| ())
     }
 
     /// Trusted in-process maintenance helper, not an authorization boundary.
     pub fn revoke_api_token(&self, cfg: &Config, user_id: &str) -> Result<()> {
-        self.mutate_api_token(cfg, user_id, None, None)
+        self.mutate_api_token(cfg, user_id, None, None).map(|_| ())
     }
 
     pub(crate) fn rotate_api_token_checked(
         &self, cfg: &Config, actor: &str, original: &[u8; 32],
         user_id: &str, digest: [u8; 32],
-    ) -> Result<()> {
+    ) -> Result<Option<[u8; 32]>> {
         self.mutate_api_token(cfg, user_id, Some(digest), Some((actor, original)))
     }
 
     pub(crate) fn revoke_api_token_checked(
         &self, cfg: &Config, actor: &str, original: &[u8; 32], user_id: &str,
-    ) -> Result<()> {
+    ) -> Result<Option<[u8; 32]>> {
         self.mutate_api_token(cfg, user_id, None, Some((actor, original)))
     }
 
     fn mutate_api_token(
         &self, cfg: &Config, user_id: &str, replacement: Option<[u8; 32]>,
         actor: Option<(&str, &[u8; 32])>,
-    ) -> Result<()> {
+    ) -> Result<Option<[u8; 32]>> {
         let accounts = cfg.rbac_accounts.as_ref()
             .ok_or_else(|| anyhow::anyhow!("Multiuser token management disabled"))?;
         // Never acquire the vault lock while holding the database lock.
@@ -459,6 +459,9 @@ impl Store {
         let current = accounts.iter().find(|a| a.id == user_id)
             .ok_or_else(|| anyhow::anyhow!("Unknown API account"))?;
 
+        // Capture the displaced generation within the same transaction.
+        let displaced = effective_api_token(current,
+            overrides.iter().find(|r| r.user_id == user_id), recovered).copied();
         if let Some(digest) = replacement {
             // No intentional token reuse, including currently retained
             // revoked hashes and configured fallback tokens. A random
@@ -494,7 +497,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(displaced)
     }
 
     pub fn save_upload_checkpoint(&self, state: &UploadCheckpoint) -> Result<()> {
@@ -894,6 +897,18 @@ mod api_token_tests {
             .unwrap_err().is::<StaleAdminAuthorization>());
         assert!(store.revoke_api_token_checked(&cfg, "root", &fresh, "root").is_err());
         assert_eq!(crate::auth::principal_for_digest_live(&fresh, &cfg, &store).unwrap().id, "root");
+    }
+
+    #[test]
+    fn mutation_returns_exact_displaced_digest_not_replacement() {
+        let (store, cfg) = setup();
+        let accounts = cfg.rbac_accounts.as_ref().unwrap();
+        let root = accounts[0].token_hash;
+        let original = accounts[2].token_hash;
+        assert_eq!(store.rotate_api_token_checked(&cfg, "root", &root, "alice", [7;32]).unwrap(), Some(original));
+        assert_eq!(store.rotate_api_token_checked(&cfg, "root", &root, "alice", [8;32]).unwrap(), Some([7;32]));
+        assert_eq!(store.revoke_api_token_checked(&cfg, "root", &root, "alice").unwrap(), Some([8;32]));
+        assert_eq!(store.revoke_api_token_checked(&cfg, "root", &root, "alice").unwrap(), None);
     }
 
     #[test]

@@ -128,6 +128,14 @@ impl Tickets {
         Ok(before - pending.len())
     }
 
+    pub(crate) fn purge_generation(&self, owner: &str, digest: &[u8; 32]) -> Result<usize> {
+        let mut pending = self.pending.lock().map_err(|_| anyhow!("Tickets poisoned"))?;
+        let before = pending.len();
+        pending.retain(|_, ticket| !(ticket.owner_id.as_deref() == Some(owner)
+            && ticket.credential_digest.as_ref() == Some(digest)));
+        Ok(before - pending.len())
+    }
+
     /// Remove an exact ticket issued during an authorization-change race.
     /// A failed cleanup never authorizes the ticket: upgrades revalidate
     /// the original credential digest independently.
@@ -360,5 +368,22 @@ mod capacity_tests {
         assert_eq!(app.clone().oneshot(request(&bob)).await.unwrap().status(), StatusCode::OK);
         assert!(tickets.consume_for(&issued[0], "local-1", "local", None).is_some());
         assert_eq!(app.oneshot(request(&alice)).await.unwrap().status(), StatusCode::OK);
+    }
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+
+    #[test]
+    fn delayed_generation_purge_preserves_new_and_other_owner_tickets() {
+        let tickets = Tickets::default();
+        let old = tickets.issue_for("local", "local", None, "alice", [1;32]).unwrap();
+        let new = tickets.issue_for("local", "local", None, "alice", [2;32]).unwrap();
+        let other = tickets.issue_for("local", "local", None, "bob", [1;32]).unwrap();
+        assert_eq!(tickets.purge_generation("alice", &[1;32]).unwrap(), 1);
+        assert!(tickets.consume_for(&old, "local", "local", None).is_none());
+        assert!(tickets.consume_for(&new, "local", "local", None).is_some());
+        assert!(tickets.consume_for(&other, "local", "local", None).is_some());
     }
 }
