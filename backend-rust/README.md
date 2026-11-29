@@ -1542,3 +1542,20 @@ stalled work can exhaust this budget (auth reads have a separate budget).
 Account listing checks the exact lease before and after the query. Vault
 CRUD, saved credential lookup and AI route storage still require isolation.
 Full CI pending.
+
+Administrator storage isolation and all six CI jobs passed in run 46239072517.
+
+### Vault and AI route storage isolation (M1.20.4b.2)
+
+Vault CRUD, saved credential lookup/decryption for SSH and all SFTP paths,
+and AI routing policy reads/writes use the same eight-permit storage
+admission budget. Reads and decryption check the original credential before
+and after storage access; a failed recheck discards results. Vault create,
+delete and AI route updates check the lease inside an immediate SQLite
+transaction using current overrides and the recovery marker, without
+reacquiring the database or vault mutex. Existing trusted library-only
+helpers remain available. No new dependency or schema migration is
+required. This does not cancel admitted mutations on disconnect, revoke
+already returned read results, or atomically authorize remote effects.
+SSH host-key pinning and transaction contention remain separate audit
+items. CI pending.

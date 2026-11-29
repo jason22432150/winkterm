@@ -40,11 +40,20 @@ pub fn principal(headers: &HeaderMap, cfg: &Config) -> Option<Principal> {
 /// A database error fails closed rather than silently using stale config.
 pub fn principal_for_digest_live(digest: &[u8; 32], cfg: &Config, store: &Store) -> Option<Principal> {
     let (recovered, overrides) = store.api_auth_state().ok()?;
-    if recovered && (cfg.rbac_accounts.is_none() || !cfg.access_key.is_empty() || !store.vault_enabled()) {
+    principal_from_auth_state(digest, cfg, &overrides, recovered, !recovered || store.vault_enabled())
+}
+
+// Pure resolution for callers already holding the SQLite transaction.
+// Do not reacquire Store locks from this function.
+fn principal_from_auth_state(
+    digest: &[u8; 32], cfg: &Config, overrides: &[ApiTokenOverride],
+    recovered: bool, has_vault: bool,
+) -> Option<Principal> {
+    if recovered && (cfg.rbac_accounts.is_none() || !cfg.access_key.is_empty() || !has_vault) {
         return None;
     }
     if cfg.rbac_accounts.is_some() {
-        rbac_principal_for_digest(digest, cfg, &overrides, recovered)
+        rbac_principal_for_digest(digest, cfg, overrides, recovered)
     } else {
         let expected: [u8; 32] = Sha256::digest(cfg.access_key.as_bytes()).into();
         if !cfg.access_key.is_empty() && bool::from(expected.ct_eq(digest)) {
@@ -170,6 +179,13 @@ impl ApiLease {
         Self {
             cfg, store, owner_id: principal.id.clone(), credential_digest, required_role,
         }
+    }
+
+    pub(crate) fn matches_snapshot(
+        &self, overrides: &[ApiTokenOverride], recovered: bool, has_vault: bool,
+    ) -> bool {
+        principal_from_auth_state(&self.credential_digest, &self.cfg, overrides, recovered, has_vault)
+            .is_some_and(|p| p.id == self.owner_id && p.role.permits(self.required_role))
     }
 
     pub(crate) async fn check_async(&self) -> Result<()> {

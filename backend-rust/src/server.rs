@@ -4,7 +4,7 @@ use crate::{
         token_digest_from_header, ApiLease, Principal},
     config::Role,
     config::Config,
-    storage::{ModelRoute, Store, StaleAdminAuthorization},
+    storage::{ModelRoute, Store, StaleAdminAuthorization, StaleStorageAuthorization},
     vault::CredentialInfo,
     ssh::{self, HostTrust, PinResult, SshCredential, SshTarget},
     ssh_terminal::{RemoteSessions, RemoteTerminal},
@@ -411,6 +411,8 @@ async fn save_ssh_credential(
     if state.config.rbac_accounts.is_none() || !state.store.vault_enabled() {
         return forbidden("Encrypted SSH vault requires RBAC and a configured master-key file");
     }
+    let Some(digest) = token_digest_from_header(&headers) else { return unauthorized(); };
+    let lease = ApiLease::new(state.config.clone(), state.store.clone(), &caller, digest, Role::Operator);
     let info = CredentialInfo {
         id: uuid::Uuid::new_v4().to_string(), owner_id: caller.id,
         label: request.label, host: request.host.to_ascii_lowercase(),
@@ -435,16 +437,19 @@ async fn save_ssh_credential(
     if credential.validate().is_err() {
         return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SSH secret"}))).into_response();
     }
-    match state.store.save_ssh_credential(&info, &credential) {
+    storage_job(state.store.clone(), move || {
+        match state.store.save_ssh_credential_checked(&info, &credential, &lease) {
         Ok(()) => {
             let mut response = (StatusCode::CREATED, Json(json!({"credential":info}))).into_response();
             response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             response
         }
+        Err(err) if err.is::<StaleStorageAuthorization>() => unauthorized(),
         Err(_) => (StatusCode::CONFLICT, Json(json!({
             "detail":"Cannot save encrypted SSH credential or account limit reached"
         }))).into_response(),
-    }
+        }
+    }).await.unwrap_or_else(|response| response)
 }
 
 async fn list_saved_ssh_credentials(
@@ -456,14 +461,20 @@ async fn list_saved_ssh_credentials(
     if state.config.rbac_accounts.is_none() || !state.store.vault_enabled() {
         return forbidden("Encrypted SSH vault is disabled");
     }
-    match state.store.list_ssh_credentials(&caller.id) {
-        Ok(credentials) => {
+    let Some(digest) = token_digest_from_header(&headers) else { return unauthorized(); };
+    let lease = ApiLease::new(state.config.clone(), state.store.clone(), &caller, digest, Role::Operator);
+    storage_job(state.store.clone(), move || {
+        if lease.check().is_err() { return unauthorized(); }
+        match state.store.list_ssh_credentials(&caller.id) {
+        Ok(credentials) if lease.check().is_ok() => {
             let mut response = Json(json!({"credentials":credentials})).into_response();
             response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             response
         }
+        Ok(_) => unauthorized(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
+        }
+    }).await.unwrap_or_else(|response| response)
 }
 
 async fn delete_ssh_credential(
@@ -475,11 +486,17 @@ async fn delete_ssh_credential(
     if state.config.rbac_accounts.is_none() || !state.store.vault_enabled() {
         return forbidden("Encrypted SSH vault is disabled");
     }
-    match state.store.delete_ssh_credential(&caller.id, &id) {
+    let Some(digest) = token_digest_from_header(&headers) else { return unauthorized(); };
+    let lease = ApiLease::new(state.config.clone(), state.store.clone(), &caller, digest, Role::Operator);
+    storage_job(state.store.clone(), move || {
+        if lease.check().is_err() { return unauthorized(); }
+        match state.store.delete_ssh_credential_checked(&caller.id, &id, &lease) {
         Ok(true) => Json(json!({"deleted":true,"credential_id":id})).into_response(),
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) if err.is::<StaleStorageAuthorization>() => unauthorized(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
+        }
+    }).await.unwrap_or_else(|response| response)
 }
 
 #[derive(Deserialize)]
@@ -558,14 +575,10 @@ async fn start_ssh_session(
         if state.config.rbac_accounts.is_none() || !state.store.vault_enabled() {
             return forbidden("Encrypted SSH vault is disabled");
         }
-        match state.store.load_ssh_credential(
-            &caller.id, saved_id, &target, &request.username
-        ) {
-            Ok(Some(credential)) => credential,
-            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-            Err(_) => return (StatusCode::BAD_REQUEST, Json(json!({
-                "detail":"Saved SSH credential could not be decrypted"
-            }))).into_response(),
+        let lease = ApiLease::new(state.config.clone(), state.store.clone(), &caller, original_digest, Role::Operator);
+        match load_saved_credential(&state, &caller, &target, &request.username, saved_id, &lease).await {
+            Ok(credential) => credential,
+            Err(response) => return response,
         }
     } else {
         match (request.auth_type.as_deref().unwrap_or("password"),
@@ -673,8 +686,33 @@ async fn start_ssh_session(
 /// operations and all resumable chunk actions. A saved UUID is a reference,
 /// never proof of ownership; decrypt only for the authenticated web user and
 /// exact SSH host/port/username. Inline secrets remain transient.
-fn resolve_sftp_credential(
+async fn load_saved_credential(
     state: &AppState, caller: &Principal, target: &SshTarget, username: &str,
+    saved_id: &str, lease: &ApiLease,
+) -> Result<SshCredential, Response> {
+    let store = state.store.clone();
+    let owner = caller.id.clone();
+    let target = target.clone();
+    let username = username.to_owned();
+    let saved_id = saved_id.to_owned();
+    let lease = lease.clone();
+    storage_job(store.clone(), move || {
+        if lease.check().is_err() { return Err(unauthorized()); }
+        let result = store.load_ssh_credential(&owner, &saved_id, &target, &username);
+        if lease.check().is_err() { return Err(unauthorized()); }
+        match result {
+            Ok(Some(secret)) => Ok(secret),
+            Ok(None) => Err(StatusCode::NOT_FOUND.into_response()),
+            Err(_) => Err((StatusCode::BAD_REQUEST, Json(json!({
+                "detail":"Saved SSH credential could not be decrypted"
+            }))).into_response()),
+        }
+    }).await?
+}
+
+async fn resolve_sftp_credential(
+    state: &AppState, caller: &Principal, target: &SshTarget, username: &str,
+    lease: &ApiLease,
     credential_id: Option<String>, auth_type: Option<String>,
     password: Option<String>, private_key: Option<String>, passphrase: Option<String>,
 ) -> Result<SshCredential, Response> {
@@ -692,15 +730,7 @@ fn resolve_sftp_credential(
         if state.config.rbac_accounts.is_none() || !state.store.vault_enabled() {
             return Err(forbidden("Encrypted SSH vault is disabled"));
         }
-        match state.store.load_ssh_credential(
-            &caller.id, &saved_id, target, username,
-        ) {
-            Ok(Some(secret)) => secret,
-            Ok(None) => return Err(StatusCode::NOT_FOUND.into_response()),
-            Err(_) => return Err((StatusCode::BAD_REQUEST, Json(json!({
-                "detail":"Saved SSH credential could not be decrypted"
-            }))).into_response()),
-        }
+        load_saved_credential(state, caller, target, username, &saved_id, lease).await?
     } else {
         match (auth_type.as_deref().unwrap_or("password"), password, private_key, passphrase) {
             ("password", Some(password), None, None) => SshCredential::Password(password),
@@ -758,10 +788,10 @@ async fn list_sftp_directory(
         return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SFTP request"}))).into_response();
     }
     let credential = match resolve_sftp_credential(
-        &state, &caller, &target, &request.username,
+        &state, &caller, &target, &request.username, &lease,
         request.credential_id, request.auth_type, request.password,
         request.private_key, request.passphrase,
-    ) {
+    ).await {
         Ok(secret) => secret, Err(response) => return response,
     };
     let store = state.store.clone();
@@ -846,10 +876,10 @@ async fn download_sftp_range(
         return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Ranged SFTP file exceeds limit"}))).into_response();
     }
     let credential = match resolve_sftp_credential(
-        &state, &caller, &target, &request.username,
+        &state, &caller, &target, &request.username, &lease,
         request.credential_id, request.auth_type, request.password,
         request.private_key, request.passphrase,
-    ) {
+    ).await {
         Ok(secret) => secret, Err(response) => return response,
     };
     let store = state.store.clone();
@@ -930,10 +960,10 @@ async fn transfer_sftp_file(
         }
     };
     let credential = match resolve_sftp_credential(
-        &state, &caller, &target, &request.username,
+        &state, &caller, &target, &request.username, &lease,
         request.credential_id, request.auth_type, request.password,
         request.private_key, request.passphrase,
-    ) {
+    ).await {
         Ok(secret) => secret, Err(response) => return response,
     };
     let store = state.store.clone();
@@ -1044,10 +1074,10 @@ async fn chunk_upload(
     let sha256 = body.sha256;
     let data_base64 = body.data_base64;
     let credential = match resolve_sftp_credential(
-        &state, &caller, &target, &username,
+        &state, &caller, &target, &username, &lease,
         body.credential_id, body.auth_type, body.password,
         body.private_key, body.passphrase,
-    ) {
+    ).await {
         Ok(secret) => Some(secret), Err(response) => return response,
     };
 
@@ -1328,13 +1358,19 @@ async fn trust_ssh_host(
 }
 
 async fn list_routes(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(response) = require_role(&headers, &state, Role::Viewer).await {
-        return response;
-    }
-    match state.store.list_routes() {
-        Ok(routes) => Json(json!({"routes":routes})).into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
+    let caller = match require_role(&headers, &state, Role::Viewer).await {
+        Ok(caller) => caller, Err(response) => return response,
+    };
+    let Some(digest) = token_digest_from_header(&headers) else { return unauthorized(); };
+    let lease = ApiLease::new(state.config.clone(), state.store.clone(), &caller, digest, Role::Viewer);
+    storage_job(state.store.clone(), move || {
+        if lease.check().is_err() { return unauthorized(); }
+        match state.store.list_routes() {
+            Ok(routes) if lease.check().is_ok() => Json(json!({"routes":routes})).into_response(),
+            Ok(_) => unauthorized(),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    }).await.unwrap_or_else(|response| response)
 }
 
 async fn save_route(
@@ -1343,16 +1379,21 @@ async fn save_route(
     headers: HeaderMap,
     Json(route): Json<ModelRoute>,
 ) -> Response {
-    if let Err(response) = require_role(&headers, &state, Role::Admin).await {
-        return response;
-    }
+    let caller = match require_role(&headers, &state, Role::Admin).await {
+        Ok(caller) => caller, Err(response) => return response,
+    };
     if mode != route.mode {
         return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Mode does not match path"}))).into_response();
     }
-    match state.store.save_route(&route) {
-        Ok(()) => Json(json!({"saved":true,"route":route})).into_response(),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({"detail":err.to_string()}))).into_response(),
-    }
+    let Some(digest) = token_digest_from_header(&headers) else { return unauthorized(); };
+    let lease = ApiLease::new(state.config.clone(), state.store.clone(), &caller, digest, Role::Admin);
+    storage_job(state.store.clone(), move || {
+        match state.store.save_route_checked(&route, &lease) {
+            Ok(()) => Json(json!({"saved":true,"route":route})).into_response(),
+            Err(err) if err.is::<StaleStorageAuthorization>() => unauthorized(),
+            Err(err) => (StatusCode::BAD_REQUEST, Json(json!({"detail":err.to_string()}))).into_response(),
+        }
+    }).await.unwrap_or_else(|response| response)
 }
 
 enum AttachedTerminal {

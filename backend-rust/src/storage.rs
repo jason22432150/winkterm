@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use crate::ssh::{HostTrust, ObservedHostKey, PinResult};
 use crate::config::{Config, RbacAccount, Role};
+use crate::auth::ApiLease;
 use crate::ssh::{SshCredential, SshTarget};
 use crate::vault::{CredentialInfo, VaultKey};
 use std::sync::Arc;
@@ -110,6 +111,15 @@ impl std::fmt::Display for StaleAdminAuthorization {
     }
 }
 impl std::error::Error for StaleAdminAuthorization {}
+
+#[derive(Debug)]
+pub(crate) struct StaleStorageAuthorization;
+impl std::fmt::Display for StaleStorageAuthorization {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Storage authorization expired")
+    }
+}
+impl std::error::Error for StaleStorageAuthorization {}
 
 pub struct Store {
     db: Mutex<Connection>,
@@ -286,15 +296,29 @@ impl Store {
     pub fn save_ssh_credential(
         &self, info: &CredentialInfo, secret: &SshCredential,
     ) -> Result<()> {
+        self.save_credential_inner(info, secret, None)
+    }
+
+    pub(crate) fn save_ssh_credential_checked(
+        &self, info: &CredentialInfo, secret: &SshCredential, lease: &ApiLease,
+    ) -> Result<()> {
+        self.save_credential_inner(info, secret, Some(lease))
+    }
+
+    fn save_credential_inner(
+        &self, info: &CredentialInfo, secret: &SshCredential, lease: Option<&ApiLease>,
+    ) -> Result<()> {
         let key = self.require_vault()?;
         let (nonce, ciphertext) = key.seal(info, secret)?;
-        let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
-        let count: i64 = db.query_row(
+        let mut db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::check_storage_lease(&tx, lease, true)?;
+        let count: i64 = tx.query_row(
             "SELECT COUNT(*) FROM ssh_saved_credentials WHERE owner_id=?1",
             [&info.owner_id], |row| row.get(0),
         )?;
         if count >= 12 { bail!("Too many saved SSH credentials for this user"); }
-        db.execute(
+        tx.execute(
             "INSERT INTO ssh_saved_credentials
                 (id,owner_id,label,host,port,username,auth_type,nonce,ciphertext)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
@@ -304,6 +328,7 @@ impl Store {
                 &nonce[..], ciphertext
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -362,13 +387,38 @@ impl Store {
     /// Deleting a foreign credential is indistinguishable from a missing
     /// identifier, and it never returns the underlying credential secret.
     pub fn delete_ssh_credential(&self, owner_id: &str, id: &str) -> Result<bool> {
+        self.delete_credential_inner(owner_id, id, None)
+    }
+
+    pub(crate) fn delete_ssh_credential_checked(
+        &self, owner_id: &str, id: &str, lease: &ApiLease,
+    ) -> Result<bool> {
+        self.delete_credential_inner(owner_id, id, Some(lease))
+    }
+
+    fn delete_credential_inner(&self, owner_id: &str, id: &str, lease: Option<&ApiLease>) -> Result<bool> {
         self.require_vault()?;
         if uuid::Uuid::parse_str(id).is_err() { return Ok(false); }
-        let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
-        Ok(db.execute(
+        let mut db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::check_storage_lease(&tx, lease, true)?;
+        let deleted = tx.execute(
             "DELETE FROM ssh_saved_credentials WHERE id=?1 AND owner_id=?2",
             params![id, owner_id],
-        )? == 1)
+        )? == 1;
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    fn check_storage_lease(db: &Connection, lease: Option<&ApiLease>, has_vault: bool) -> Result<()> {
+        if let Some(lease) = lease {
+            let recovered = recovery_mode(db)?;
+            let overrides = Self::read_api_token_overrides(db)?;
+            if !lease.matches_snapshot(&overrides, recovered, has_vault) {
+                return Err(StaleStorageAuthorization.into());
+            }
+        }
+        Ok(())
     }
 
     /// Retrieve only digests and flags, never plaintext tokens. A database
@@ -587,9 +637,19 @@ impl Store {
     }
 
     pub fn save_route(&self, route: &ModelRoute) -> Result<()> {
+        self.save_route_inner(route, None)
+    }
+
+    pub(crate) fn save_route_checked(&self, route: &ModelRoute, lease: &ApiLease) -> Result<()> {
+        self.save_route_inner(route, Some(lease))
+    }
+
+    fn save_route_inner(&self, route: &ModelRoute, lease: Option<&ApiLease>) -> Result<()> {
         route.validate()?;
-        let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
-        let tx = db.unchecked_transaction()?;
+        let has_vault = self.vault_enabled();
+        let mut db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::check_storage_lease(&tx, lease, has_vault)?;
         tx.execute(
             "INSERT INTO ai_routes (mode,provider,model,approval) VALUES (?1,?2,?3,?4)
              ON CONFLICT(mode) DO UPDATE SET
@@ -1114,5 +1174,58 @@ mod auth_contention_tests {
         assert_eq!(store.auth_slots.available_permits(), 63);
         release_tx.send(()).unwrap();
         holder.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod checked_storage_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use zeroize::Zeroizing;
+
+    #[test]
+    fn stale_lease_cannot_write_vault_or_ai_routes_after_rotation() {
+        let cfg = Arc::new(Config {
+            bind: "127.0.0.1:0".parse().unwrap(), access_key: String::new(),
+            allowed_origins: vec![], database_path: ":memory:".into(),
+            rbac_accounts: Some(crate::config::parse_rbac_accounts(&serde_json::json!([
+                {"id":"root","role":"admin","token":"A".repeat(40)},
+                {"id":"alice","role":"operator","token":"B".repeat(40)}
+            ]).to_string()).unwrap()),
+        });
+        let store = Arc::new(Store::in_memory().unwrap());
+        store.enable_vault(VaultKey::from_bytes([9;32])).unwrap();
+        let digest = |c: &str| -> [u8;32] { Sha256::digest(c.repeat(40).as_bytes()).into() };
+        let lease = |hash: [u8;32], role: Role| {
+            let principal = crate::auth::principal_for_digest_live(&hash, &cfg, &store).unwrap();
+            ApiLease::new(cfg.clone(), store.clone(), &principal, hash, role)
+        };
+        let alice = lease(digest("B"), Role::Operator);
+        let root = lease(digest("A"), Role::Admin);
+        let info = CredentialInfo {
+            id: uuid::Uuid::new_v4().to_string(), owner_id: "alice".into(),
+            label: "fixture".into(), host: "example.org".into(), port: 22,
+            username: "remote".into(), auth_type: "password".into(),
+        };
+        let secret = SshCredential::Password(Zeroizing::new("fixture password".into()));
+        store.save_ssh_credential_checked(&info, &secret, &alice).unwrap();
+        store.rotate_api_token(&cfg, "alice", digest("C")).unwrap();
+        assert!(store.delete_ssh_credential_checked("alice", &info.id, &alice)
+            .unwrap_err().is::<StaleStorageAuthorization>());
+        let mut second = info.clone();
+        second.id = uuid::Uuid::new_v4().to_string();
+        assert!(store.save_ssh_credential_checked(&second, &secret, &alice)
+            .unwrap_err().is::<StaleStorageAuthorization>());
+        assert_eq!(store.list_ssh_credentials("alice").unwrap().len(), 1);
+        let fresh = lease(digest("C"), Role::Operator);
+        assert!(store.delete_ssh_credential_checked("alice", &info.id, &fresh).unwrap());
+        let route = ModelRoute { mode: "chat".into(), provider: "ollama".into(),
+            model: "fixture".into(), approval: "read_only".into() };
+        store.rotate_api_token(&cfg, "root", digest("D")).unwrap();
+        assert!(store.save_route_checked(&route, &root).unwrap_err().is::<StaleStorageAuthorization>());
+        assert!(store.list_routes().unwrap().is_empty());
+        let fresh_root = lease(digest("D"), Role::Admin);
+        store.save_route_checked(&route, &fresh_root).unwrap();
+        assert_eq!(store.list_routes().unwrap(), vec![route]);
     }
 }

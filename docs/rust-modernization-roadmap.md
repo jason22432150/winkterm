@@ -552,4 +552,12 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Separate eight-permit storage budget; offload account listing and token mutation, with no false write timeout.
 - [x] Keep exact-generation cleanup in the same blocking worker as committed rotation/revocation, even when its HTTP waiter is cancelled.
 - [x] Test cancellation retaining admission capacity, actual committed revocation and ticket cleanup; account listing rechecks original credential before and after query.
-- [ ] Full CI; vault CRUD, saved credential lookup, AI routes, transaction contention and actual disconnect integration remain.
+- [x] Administrator storage isolation and all six CI jobs passed (run 46239072517).
+
+
+## M1.20.4b.2 — Vault and AI route storage isolation
+
+- [x] Offload credential CRUD, saved credential decryption for SSH/SFTP, and AI route reads/writes to bounded storage jobs; check original lease around reads/decryption.
+- [x] Check exact credential inside immediate SQLite transactions for vault create/delete and AI route writes; retain trusted storage-only helpers.
+- [x] Test stale lease after token rotation cannot create/delete credentials or update model routes; fresh lease succeeds.
+- [ ] Full CI; SSH host pin authorization and transaction contention/lock ordering audit remain.
