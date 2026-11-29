@@ -448,4 +448,14 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Real HTTP upgrade admission: four per owner, 32 globally, 429/Retry-After, rejected ticket single-use, no unwanted PTY creation.
 - [x] Raw masked WebSocket control frames: matching nonce Pong across two heartbeats, wrong Pong timeout, abrupt TCP close and permit reuse.
 - [x] Bound test deadlines and terminate fixture; standard-library Python, no added runtime dependency.
-- [ ] Confirm Linux live CI; real slow-reader backpressure and cross-platform PTY integration remain.
+- [x] Real WebSocket admission and heartbeat and all six CI jobs passed (run 46230559270).
+- [ ] Real slow-reader backpressure and cross-platform PTY integration remain.
+
+
+## M1.19.2 — Bounded local PTY input worker
+
+- [x] Move local writes/resizes to a dedicated FIFO worker; enqueue without waiting, bound input to 16 KiB and 16 queued operations per PTY.
+- [x] Revalidate exact live credential and attachment lifetime before executing queued input; discard stale operations.
+- [x] Retain worker-group capacity until both threads and terminal handle exit; cap 16 groups including closed-but-blocked workers.
+- [x] Nonblocking child lock polling and worker failure liveness; deterministic queue/revocation/slot tests and real local shell command regression.
+- [ ] Confirm CI; local spawn/kill/wait and SQLite remain synchronous at some async boundaries; actual blocked writer/slow-reader integration remains.

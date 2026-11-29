@@ -112,6 +112,26 @@ def send_control(sock, opcode, payload=b""):
     sock.sendall(bytes([0x80 | opcode, 0x80 | len(payload)]) + mask + masked)
 
 
+def verify_local_input(sock):
+    # Split the marker so terminal echo of the command cannot pass the test.
+    payload = b"printf '%s%s\\n' 'WINKTERM_' 'PTY_OK'\r"
+    mask = secrets.token_bytes(4)
+    masked = bytes(value ^ mask[i % 4] for i, value in enumerate(payload))
+    sock.settimeout(5)
+    sock.sendall(bytes([0x81, 0x80 | len(payload)]) + mask + masked)
+    deadline = time.monotonic() + 10
+    received = bytearray()
+    while b"WINKTERM_PTY_OK" not in received:
+        opcode, data = recv_frame(sock, deadline)
+        assert opcode != 8, "PTY closed before queued command ran"
+        if opcode == 9:
+            send_control(sock, 10, data)
+        elif opcode == 1:
+            received.extend(data)
+            assert len(received) <= 1024 * 1024
+    print("PASS: queued local PTY input executes and returns output", flush=True)
+
+
 def next_ping(sock, timeout):
     deadline = time.monotonic() + timeout
     while True:
@@ -187,6 +207,7 @@ def exercise(port, tokens):
         # sockets on the same PTY; the wrong-Pong test runs concurrently.
         extra = wait_for_socket(port, tokens[0])
         extra.close()
+        verify_local_input(keep)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             tasks = [pool.submit(healthy, keep), pool.submit(wrong_pong, bad)]
             for task in tasks:

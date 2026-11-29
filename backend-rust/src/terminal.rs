@@ -5,19 +5,79 @@
 use anyhow::{anyhow, bail, Result};
 use crate::session_lifecycle::DetachedClock;
 use std::time::Instant;
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, Child, CommandBuilder, PtySize};
 use std::{
     collections::{HashMap, VecDeque},
     io::{Read, Write},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc::{self, Receiver, SyncSender, RecvTimeoutError, TrySendError}},
 };
 use tokio::sync::broadcast;
 
 const MAX_REPLAY_BYTES: usize = 256 * 1024;
+const MAX_LOCAL_SESSIONS: usize = 16;
+const MAX_INPUT_BYTES: usize = 16 * 1024;
+const INPUT_QUEUE: usize = 16;
+
+pub(crate) type InputCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+enum Input {
+    Write(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+}
+
+struct QueuedInput {
+    operation: Input,
+    check: Option<InputCheck>,
+}
+
+// Count worker groups, not just registry entries. A blocked writer/reader
+// retains its slot after close, preventing unbounded replacement threads.
+struct WorkerSlot(Arc<AtomicUsize>);
+impl WorkerSlot {
+    fn reserve(count: &Arc<AtomicUsize>) -> Result<Arc<Self>> {
+        count.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+            |n| (n < MAX_LOCAL_SESSIONS).then_some(n + 1))
+            .map_err(|_| anyhow!("Local PTY worker capacity reached"))?;
+        Ok(Arc::new(Self(count.clone())))
+    }
+}
+impl Drop for WorkerSlot {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+}
+
+struct WorkerExit(Arc<AtomicBool>);
+impl Drop for WorkerExit {
+    fn drop(&mut self) { self.0.store(false, Ordering::Release); }
+}
+
+fn run_input(rx: Receiver<QueuedInput>, alive: &AtomicBool,
+    mut apply: impl FnMut(Input) -> Result<()>) {
+    while alive.load(Ordering::Acquire) {
+        let item = match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(item) => item,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        if !alive.load(Ordering::Acquire) { break; }
+        if item.check.is_some_and(|check| !check()) { continue; }
+        if apply(item.operation).is_err() { break; }
+    }
+}
+
+fn enqueue(sender: &SyncSender<QueuedInput>, alive: &AtomicBool,
+    operation: Input, check: Option<InputCheck>) -> Result<()> {
+    if !alive.load(Ordering::Acquire) { bail!("Local terminal is closed"); }
+    match sender.try_send(QueuedInput { operation, check }) {
+        Ok(()) => Ok(()),
+        Err(TrySendError::Full(_)) => bail!("Local PTY input queue is full"),
+        Err(TrySendError::Disconnected(_)) => bail!("Local PTY input worker stopped"),
+    }
+}
 
 pub struct Terminal {
-    master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    input: SyncSender<QueuedInput>,
+    alive: Arc<AtomicBool>,
+    _worker_slot: Arc<WorkerSlot>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
     pub output: broadcast::Sender<Vec<u8>>,
     replay: Arc<Mutex<VecDeque<u8>>>,
@@ -25,7 +85,7 @@ pub struct Terminal {
 }
 
 impl Terminal {
-    fn spawn() -> Result<Arc<Self>> {
+    fn spawn(slot: Arc<WorkerSlot>) -> Result<Arc<Self>> {
         let system = native_pty_system();
         let pair = system.openpty(PtySize {
             rows: 24,
@@ -35,25 +95,50 @@ impl Terminal {
         })?;
         let mut command = CommandBuilder::new_default_prog();
         command.env("TERM", "xterm-256color");
-        let child = pair.slave.spawn_command(command)?;
         let mut reader = pair.master.try_clone_reader()?;
-        let writer = pair.master.take_writer()?;
+        let mut writer = pair.master.take_writer()?;
+        let child = pair.slave.spawn_command(command)?;
         drop(pair.slave);
 
         let (output, _) = broadcast::channel::<Vec<u8>>(128);
         let replay = Arc::new(Mutex::new(VecDeque::new()));
+        let (input, rx) = mpsc::sync_channel(INPUT_QUEUE);
+        let alive = Arc::new(AtomicBool::new(true));
         let session = Arc::new(Self {
-            master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
+            input, alive: alive.clone(), _worker_slot: slot.clone(),
             child: Mutex::new(child),
             output: output.clone(),
             replay: replay.clone(),
             detached: DetachedClock::default(),
         });
 
+        let master = pair.master;
+        let input_alive = alive.clone();
+        let input_slot = slot.clone();
+        std::thread::Builder::new()
+            .name("winkterm-pty-input".to_owned())
+            .spawn(move || {
+                let _slot = input_slot;
+                let _exit = WorkerExit(input_alive.clone());
+                run_input(rx, &input_alive, |operation| {
+                    match operation {
+                        Input::Write(bytes) => {
+                            writer.write_all(&bytes)?;
+                            writer.flush()?;
+                        }
+                        Input::Resize { cols, rows } => master.resize(PtySize {
+                            rows, cols, pixel_width: 0, pixel_height: 0,
+                        })?,
+                    }
+                    Ok(())
+                });
+            })?;
+
         std::thread::Builder::new()
             .name("winkterm-pty-read".to_owned())
             .spawn(move || {
+                let _slot = slot;
+                let _exit = WorkerExit(alive);
                 let mut buffer = [0u8; 4096];
                 loop {
                     match reader.read(&mut buffer) {
@@ -76,23 +161,23 @@ impl Terminal {
     }
 
     pub fn write(&self, data: &[u8]) -> Result<()> {
-        let mut writer = self.writer.lock().map_err(|_| anyhow!("PTY writer poisoned"))?;
-        writer.write_all(data)?;
-        writer.flush()?;
-        Ok(())
+        self.write_checked(data, None)
+    }
+
+    pub(crate) fn write_checked(&self, data: &[u8], check: Option<InputCheck>) -> Result<()> {
+        if data.len() > MAX_INPUT_BYTES { bail!("Local PTY input exceeds limit"); }
+        enqueue(&self.input, &self.alive, Input::Write(data.to_vec()), check)
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        self.resize_checked(cols, rows, None)
+    }
+
+    pub(crate) fn resize_checked(&self, cols: u16, rows: u16, check: Option<InputCheck>) -> Result<()> {
         if !(20..=500).contains(&cols) || !(5..=200).contains(&rows) {
             bail!("Terminal dimensions outside safe bounds");
         }
-        self.master.lock().map_err(|_| anyhow!("PTY master poisoned"))?.resize(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        })?;
-        Ok(())
+        enqueue(&self.input, &self.alive, Input::Resize { cols, rows }, check)
     }
 
     pub fn replay(&self) -> Vec<u8> {
@@ -103,10 +188,16 @@ impl Terminal {
     }
 
     pub fn is_alive(&self) -> bool {
-        self.child.lock().is_ok_and(|mut child| matches!(child.try_wait(), Ok(None)))
+        if !self.alive.load(Ordering::Acquire) { return false; }
+        match self.child.try_lock() {
+            Ok(mut child) => matches!(child.try_wait(), Ok(None)),
+            Err(std::sync::TryLockError::WouldBlock) => self.alive.load(Ordering::Acquire),
+            Err(std::sync::TryLockError::Poisoned(_)) => false,
+        }
     }
 
     fn stop(&self) {
+        self.alive.store(false, Ordering::Release);
         if let Ok(mut child) = self.child.lock() {
             if matches!(child.try_wait(), Ok(None)) && child.kill().is_ok() {
                 // Reap the killed shell, not just signal it.
@@ -123,6 +214,7 @@ impl Drop for Terminal {
 #[derive(Default)]
 pub struct Sessions {
     sessions: Mutex<HashMap<String, Arc<Terminal>>>,
+    workers: Arc<AtomicUsize>,
 }
 
 impl Sessions {
@@ -144,10 +236,10 @@ impl Sessions {
         // A dead shell cannot be reattached. Its child has been polled.
         sessions.remove(id);
         // Limit PTY count in the alpha service; no unbounded process spawning.
-        if sessions.len() >= 16 {
+        if sessions.len() >= MAX_LOCAL_SESSIONS {
             bail!("Maximum number of terminal sessions reached");
         }
-        let session = Terminal::spawn()?;
+        let session = Terminal::spawn(WorkerSlot::reserve(&self.workers)?)?;
         sessions.insert(id.to_owned(), session.clone());
         Ok(session)
     }
@@ -265,5 +357,50 @@ mod tests {
         drop(terminal);
         assert_eq!(sessions.reap_at(now + DETACHED_GRACE * 2).unwrap(), 1);
         assert!(!sessions.contains_id("fixture-local"));
+    }
+
+    #[test]
+    fn input_queue_is_bounded_and_revoked_commands_are_skipped() {
+        let alive = AtomicBool::new(true);
+        let (tx, rx) = mpsc::sync_channel(INPUT_QUEUE);
+        let allowed = Arc::new(AtomicBool::new(true));
+        let check: InputCheck = {
+            let allowed = allowed.clone();
+            Arc::new(move || allowed.load(Ordering::Acquire))
+        };
+        for _ in 0..INPUT_QUEUE {
+            enqueue(&tx, &alive, Input::Write(vec![0; MAX_INPUT_BYTES]), Some(check.clone())).unwrap();
+        }
+        assert!(enqueue(&tx, &alive, Input::Resize { cols: 80, rows: 24 }, None).is_err());
+        allowed.store(false, Ordering::Release);
+        drop(tx);
+        run_input(rx, &alive, |_| panic!("Revoked queued input must not execute"));
+        let (tx, rx) = mpsc::sync_channel(2);
+        enqueue(&tx, &alive, Input::Write(b"first".to_vec()), None).unwrap();
+        enqueue(&tx, &alive, Input::Resize { cols: 90, rows: 30 }, None).unwrap();
+        drop(tx);
+        let mut seen = Vec::new();
+        run_input(rx, &alive, |operation| {
+            match operation {
+                Input::Write(bytes) => seen.push(String::from_utf8(bytes).unwrap()),
+                Input::Resize { cols, rows } => seen.push(format!("{cols}x{rows}")),
+            }
+            Ok(())
+        });
+        assert_eq!(seen, ["first", "90x30"]);
+    }
+
+    #[test]
+    fn worker_capacity_is_not_released_until_all_handles_exit() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut slots = Vec::new();
+        for _ in 0..MAX_LOCAL_SESSIONS { slots.push(WorkerSlot::reserve(&count).unwrap()); }
+        let held = slots[0].clone();
+        drop(slots.remove(0));
+        assert!(WorkerSlot::reserve(&count).is_err());
+        drop(held);
+        assert!(WorkerSlot::reserve(&count).is_ok());
+        drop(slots);
+        assert_eq!(count.load(Ordering::Acquire), 0);
     }
 }

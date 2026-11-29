@@ -1301,3 +1301,22 @@ capacity. Test deadlines are bounded; the backend is terminated afterward.
 This is a functional capacity regression, not a throughput benchmark or
 real slow-reader/backpressure test. No new production dependencies; full
 CI validation is pending.
+
+Real WebSocket capacity and heartbeat and all six CI jobs passed in run 46230559270.
+
+### Local PTY input isolation (M1.19.2)
+
+Local terminal writes and resizes are enqueued to one dedicated FIFO input
+worker, not executed on the WebSocket task. A queue holds at most 16
+operations, each input at most 16 KiB (256 KiB queued plus one running
+operation). Full/disconnected queue errors close the submitting socket,
+not silently accept new input. For WebSocket commands, the worker checks
+the exact live credential and attachment flag before executing; queued
+commands from closed or revoked sockets are discarded. Already executing
+OS writes cannot be cancelled or rolled back. Worker-group capacity is
+16 including removed sessions whose reader/writer is still blocked; an
+uninterruptible worker consumes capacity rather than permit unbounded
+replacement threads. This change does not guarantee interruptible PTY
+I/O or eliminate synchronous PTY spawn/child kill/wait and SQLite checks
+from every async path. Real blocked-writer/backpressure and cross-platform
+PTY tests remain separate. CI pending.

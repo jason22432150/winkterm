@@ -9,7 +9,7 @@ use crate::{
     ssh_terminal::{RemoteSessions, RemoteTerminal},
     sftp,
     sftp_chunk::{self, UploadActor, UploadRegistry},
-    terminal::{parse_input, ClientInput, Sessions, Terminal},
+    terminal::{parse_input, ClientInput, Sessions, Terminal, InputCheck},
     tickets::Tickets,
     work_limit::WorkLimiter,
     ws_lifecycle::{SocketLimiter, Heartbeat, HeartbeatAction, send_bounded},
@@ -1284,15 +1284,15 @@ impl AttachedTerminal {
             Self::Ssh(terminal) => terminal.replay(),
         }
     }
-    fn write(&self, data: &[u8]) -> anyhow::Result<()> {
+    fn write(&self, data: &[u8], check: &InputCheck) -> anyhow::Result<()> {
         match self {
-            Self::Local(terminal) => terminal.write(data),
+            Self::Local(terminal) => terminal.write_checked(data, Some(check.clone())),
             Self::Ssh(terminal) => terminal.write(data),
         }
     }
-    fn resize(&self, cols: u16, rows: u16) -> anyhow::Result<()> {
+    fn resize(&self, cols: u16, rows: u16, check: &InputCheck) -> anyhow::Result<()> {
         match self {
-            Self::Local(terminal) => terminal.resize(cols, rows),
+            Self::Local(terminal) => terminal.resize_checked(cols, rows, Some(check.clone())),
             Self::Ssh(terminal) => terminal.resize(cols, rows),
         }
     }
@@ -1438,6 +1438,11 @@ mod decoder_tests {
     }
 }
 
+struct AttachmentInputGuard(Arc<std::sync::atomic::AtomicBool>);
+impl Drop for AttachmentInputGuard {
+    fn drop(&mut self) { self.0.store(false, std::sync::atomic::Ordering::Release); }
+}
+
 async fn terminal_socket(
     socket: WebSocket, session: AttachedTerminal,
     ticket: crate::tickets::TicketClaim,
@@ -1455,6 +1460,19 @@ async fn terminal_socket(
             .is_some_and(|p| p.id == ticket.owner_id && p.role.permits(required))
     };
     if !still_authorized(&ticket) { return; }
+    let input_guard = AttachmentInputGuard(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+    let input_check: InputCheck = {
+        let active = input_guard.0.clone();
+        let config = config.clone();
+        let store = store.clone();
+        let owner = ticket.owner_id.clone();
+        let digest = ticket.credential_digest;
+        Arc::new(move || {
+            active.load(std::sync::atomic::Ordering::Acquire)
+                && principal_for_digest_live(&digest, &config, &store)
+                    .is_some_and(|p| p.id == owner && p.role.permits(required))
+        })
+    };
     let (mut sender, mut receiver) = socket.split();
     let mut heartbeat = Heartbeat::new(std::time::Instant::now());
     let mut recheck = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -1490,14 +1508,14 @@ async fn terminal_socket(
                 Some(Ok(Message::Text(data))) => {
                     match parse_input(data.as_str()) {
                         ClientInput::Resize { rows, cols } => {
-                            if session.resize(cols, rows).is_err() {
+                            if session.resize(cols, rows, &input_check).is_err() {
                                 warn!("PTY resize failed");
                                 break;
                             }
                         }
                         ClientInput::Ignore => {}
                         ClientInput::Data(input) => {
-                            if let Err(err) = session.write(input.as_bytes()) {
+                            if let Err(err) = session.write(input.as_bytes(), &input_check) {
                                 warn!(error = %err, "PTY write failed");
                                 break;
                             }
