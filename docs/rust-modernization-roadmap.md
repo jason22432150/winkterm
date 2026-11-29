@@ -299,5 +299,7 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Private staging directory, file sync and no-overwrite publication; reject existing SQLite sidecars.
 - [x] Restore only to a new database path; no automatic key copying or source mutation.
 - [x] CLI regression tests for WAL, wrong key, corrupt/incompatible snapshots and existing targets.
-- [ ] Confirm all three platforms in CI.
+- [x] Backup/restore CLI tests passed on Linux, macOS and Windows (run 46220451284).
+- [ ] Confirm full regression CI after fixing a browser navigation/context failure.
+- [x] Use production static frontend export instead of Next.js dev/HMR in browser CI.
 - [ ] Extend backup authenticity, recovery runbook, interrupted snapshot and storage-failure tests.

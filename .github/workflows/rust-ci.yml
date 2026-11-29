@@ -64,8 +64,17 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          export WINKTERM_DB_PATH="$RUNNER_TEMP/browser-vault.sqlite3"
-          export WINKTERM_VAULT_KEY_FILE="$RUNNER_TEMP/browser-vault.key"
+          fixture="$(mktemp -d "$RUNNER_TEMP/winkterm-browser.XXXXXX")"
+          rust_pid=""
+          web_pid=""
+          cleanup() {
+            if [ -n "$web_pid" ]; then kill "$web_pid" 2>/dev/null || true; wait "$web_pid" 2>/dev/null || true; fi
+            if [ -n "$rust_pid" ]; then kill "$rust_pid" 2>/dev/null || true; wait "$rust_pid" 2>/dev/null || true; fi
+            rm -rf "$fixture"
+          }
+          trap cleanup EXIT
+          export WINKTERM_DB_PATH="$fixture/browser-vault.sqlite3"
+          export WINKTERM_VAULT_KEY_FILE="$fixture/browser-vault.key"
           openssl rand -out "$WINKTERM_VAULT_KEY_FILE" 32
           export E2E_ADMIN_TOKEN="$(openssl rand -hex 32)"
           export E2E_OPERATOR_TOKEN="$(openssl rand -hex 32)"
@@ -74,20 +83,27 @@ jobs:
           echo "::add-mask::$E2E_OPERATOR_TOKEN"
           echo "::add-mask::$E2E_VIEWER_TOKEN"
           export WINKTERM_RBAC_USERS_JSON="$(node -e 'console.log(JSON.stringify([{id:"admin",role:"admin",token:process.env.E2E_ADMIN_TOKEN},{id:"operator",role:"operator",token:process.env.E2E_OPERATOR_TOKEN},{id:"viewer",role:"viewer",token:process.env.E2E_VIEWER_TOKEN}]))')"
+          # Exercise the deployed static export, not Next development mode:
+          # on-demand compilation/HMR can destroy a Puppeteer execution context.
+          npm --prefix frontend run build
+          test -f frontend/out/index.html
           cargo build --manifest-path backend-rust/Cargo.toml
-          backend-rust/target/debug/winkterm-rust > "$RUNNER_TEMP/browser-rust.log" 2>&1 &
+          backend-rust/target/debug/winkterm-rust > "$fixture/rust.log" 2>&1 &
           rust_pid=$!
-          (cd frontend && exec ./node_modules/.bin/next dev --hostname 127.0.0.1 --port 3000) > "$RUNNER_TEMP/browser-next.log" 2>&1 &
-          next_pid=$!
-          trap 'kill "$next_pid" "$rust_pid" 2>/dev/null || true; rm -f "$WINKTERM_VAULT_KEY_FILE"' EXIT
+          python3 -m http.server 3000 --bind 127.0.0.1 --directory frontend/out > "$fixture/web.log" 2>&1 &
+          web_pid=$!
           for url in http://127.0.0.1:8001/health http://127.0.0.1:3000/; do
             ready=0
             for attempt in $(seq 1 90); do
               if curl -fsS --max-time 10 "$url" >/dev/null 2>&1; then ready=1; break; fi
               sleep 2
             done
-            test "$ready" = 1
+            if [ "$ready" != 1 ]; then
+              echo "::error::Browser fixture readiness failed for $url"
+              exit 1
+            fi
           done
+          kill -0 "$rust_pid" "$web_pid"
           export CHROME_PATH="$(command -v google-chrome || command -v chromium)"
           node scripts/rust-vault-browser-e2e.mjs
   container:

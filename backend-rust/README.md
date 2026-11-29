@@ -966,3 +966,11 @@ The backup and restored database may represent an older authorization state;
 review account revocations, token overrides, pinned hosts and staged SFTP
 checkpoints before bringing a restored database online. Snapshot tests have
 been added to cross-platform CI; results are pending.
+
+The backup/restore CLI tests passed on Linux, macOS and Windows in run
+46220451284. The unrelated browser gate failed with an execution-context
+navigation error during administrator host pinning. Browser CI now builds
+and serves the production static export on loopback, avoiding development
+HMR and on-demand compilation, with a fresh disposable database and cleanup.
+No browser security assertions or live SSH checks were removed. Full CI
+confirmation of this change is pending.

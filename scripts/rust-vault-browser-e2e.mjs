@@ -14,6 +14,11 @@ for (const value of [password, fingerprint, keyFile, process.env.CHROME_PATH,
 
 const panel = 'section[aria-label="Rust SSH 測試面板"]';
 const timeout = 45000;
+let stage = "initialization";
+function step(name) {
+  stage = name;
+  console.log("E2E: " + name);
+}
 const browser = await puppeteer.launch({
   executablePath: process.env.CHROME_PATH,
   headless: true,
@@ -29,11 +34,15 @@ async function openPanel(token) {
     localStorage.setItem("winkterm-language", "en");
     localStorage.setItem("winkterm-theme", "dark");
   }, token);
-  await page.goto(web, { waitUntil: "domcontentloaded" });
-  await page.waitForSelector('.activity-item[title="SSH / File Transfer"]', { visible: true });
-  await page.click('.activity-item[title="SSH / File Transfer"]');
-  await page.waitForSelector(panel, { visible: true });
+  await page.goto(web, { waitUntil: "load" });
+  await enterPanel(page);
   return { context, page };
+}
+async function enterPanel(page) {
+  const activity = '.activity-item[title="SSH / File Transfer"]';
+  await page.waitForSelector(activity, { visible: true });
+  await page.click(activity);
+  await page.waitForSelector(panel, { visible: true });
 }
 async function button(page, title) {
   const handle = await page.waitForFunction((selector, label) =>
@@ -135,7 +144,7 @@ async function assertNotPersisted(page) {
 }
 
 try {
-  console.log("E2E: administrator host-key pin");
+  step("administrator host-key pin");
   // Only an administrator may establish a new host-key pin.
   const admin = await openPanel(process.env.E2E_ADMIN_TOKEN);
   await field(admin.page, "SSH 主機", "127.0.0.1");
@@ -143,7 +152,7 @@ try {
   await probe(admin.page, true);
   await admin.context.close();
 
-  console.log("E2E: operator password credential and SFTP");
+  step("operator password credential and SFTP");
   const { context, page } = await openPanel(process.env.E2E_OPERATOR_TOKEN);
   await listSaved(page);
   await text(page, "已儲存 0 / 12");
@@ -156,7 +165,7 @@ try {
   await verify(page, id);
   await assertNotPersisted(page);
 
-  console.log("E2E: owner isolation and viewer denial");
+  step("owner isolation and viewer denial");
   const other = await openPanel(process.env.E2E_ADMIN_TOKEN);
   const otherList = await listSaved(other.page);
   assert.equal((await otherList.json()).credentials.length, 0, "Admin saw another owner's credential");
@@ -167,11 +176,10 @@ try {
   await text(viewer.page, "憑證庫未啟用，或目前帳號沒有使用權限");
   await viewer.context.close();
 
-  console.log("E2E: reload, saved selection and deletion");
+  step("reload, saved selection and deletion");
   // Reselect after reload: host trust must be re-probed before saved use.
-  await page.reload({ waitUntil: "domcontentloaded" });
-  await page.waitForSelector('.activity-item[title="SSH / File Transfer"]', { visible: true });
-  await page.click('.activity-item[title="SSH / File Transfer"]');
+  await page.reload({ waitUntil: "load" });
+  await enterPanel(page);
   await listSaved(page);
   await button(page, "選取");
   assert.equal(await page.evaluate(selector =>
@@ -184,7 +192,7 @@ try {
   const remaining = await listSaved(page);
   assert.equal((await remaining.json()).credentials.length, 0);
 
-  console.log("E2E: PEM credential and SSH session");
+  step("PEM credential and SSH session");
   await page.select(panel + " select", "key");
   const pem = await page.$(panel + ' input[type="file"][accept=".pem,.key,.rsa,.txt"]');
   assert.ok(pem, "PEM picker unavailable");
@@ -200,6 +208,10 @@ try {
   assert.ok((await shell.json()).connection_id);
   await context.close();
   console.log("PASS: browser vault password/PEM, host trust, ownership, viewer denial, deletion, SFTP and SSH session");
+} catch (error) {
+  // Report the stage only; never dump DOM, storage, request bodies or keys.
+  console.error("Browser E2E failed at stage: " + stage);
+  throw error;
 } finally {
   await browser.close();
 }
