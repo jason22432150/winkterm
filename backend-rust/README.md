@@ -1161,3 +1161,23 @@ Limits are fixed Alpha defaults, reset on process restart, and permit bursts
 across window boundaries. They are not a DDoS firewall, do not rate-limit
 WebSocket frames or authenticated identities yet, and are not distributed.
 CI validation is pending.
+
+Pre-authentication admission and all six CI jobs passed in run 46226848609.
+
+### Authenticated operation quotas (M1.17.2)
+
+A second admission layer resolves a live account via the existing token
+lookup, before body extraction for expensive POST routes. Per-account
+60-second windows: SSH host-key probe/trust and session creation share
+30 attempts, all SFTP operations share 240 attempts, and WebSocket ticket
+issuance has 60 attempts. Counts are keyed by authenticated user ID, not
+token, target or IP; token rotation does not reset quota. Invalid/revoked
+credentials do not allocate identity counters. Valid credentials consume
+quota even if the payload is malformed or the handler rejects the role.
+The original handler RBAC, token checks and leases remain authoritative.
+The pre-auth IP/global quota still applies first; identity-level 429 uses
+the same Retry-After/no-store response, now exposed through CORS. The map
+is bounded to 33 identities and the Alpha defaults are process-local,
+not configurable yet. This duplicates live token lookup on selected
+valid requests; bounded concurrency and pending-ticket limits remain
+separate. CI validation is pending.

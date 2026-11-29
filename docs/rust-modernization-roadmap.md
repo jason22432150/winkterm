@@ -380,4 +380,13 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Bound each category to 1024 peer entries; expire counters without evicting active peers; normalize IPv4-mapped IPv6.
 - [x] Ignore untrusted proxy forwarding headers; missing ConnectInfo shares one fallback bucket; preserve health checks and CORS.
 - [x] Deterministic counter and middleware regression tests.
-- [ ] Confirm full CI; per-authenticated-identity SSH/SFTP/ticket quotas and bounded concurrency (M1.17.2).
+- [x] Pre-authentication admission and all six CI jobs passed (run 46226848609).
+
+
+## M1.17.2 — Authenticated identity request quotas
+
+- [x] Separate per-account SSH handshake/session (30/min), SFTP (240/min), and ticket issuance (60/min) attempt budgets.
+- [x] Resolve only live authenticated identities before body extraction; account ID survives IP and token changes; preserve handler RBAC and leases.
+- [x] Bounded identity map; no quota entries for invalid/revoked tokens; CORS exposes Retry-After.
+- [x] Deterministic counters and real router tests, including token rotation and IP switching.
+- [ ] Confirm full CI; pending ticket quotas and expensive blocking-work concurrency (M1.17.3/M1.17.4).

@@ -103,7 +103,11 @@ pub fn router(state: AppState) -> Router {
             header::CONTENT_TYPE,
             HeaderName::from_static("x-access-key"),
             HeaderName::from_static("x-ssh-connection-id"),
-        ]);
+        ])
+        .expose_headers([header::RETRY_AFTER]);
+    let identity_admission = crate::rate_limit::IdentityAdmission::new(
+        state.config.clone(), state.store.clone(),
+    );
     Router::new()
         .route("/", get(root))
         .route("/health", get(health))
@@ -137,6 +141,9 @@ pub fn router(state: AppState) -> Router {
         .route("/ws/terminal/{id}", get(terminal_ws))
         .with_state(state)
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(axum::middleware::from_fn_with_state(
+            identity_admission, crate::rate_limit::limit_identity,
+        ))
         // Outside handler/body extraction; CORS remains outermost so
         // browser clients receive CORS headers on rate-limit responses.
         .layer(axum::middleware::from_fn_with_state(
