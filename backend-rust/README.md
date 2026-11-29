@@ -1083,3 +1083,23 @@ are zeroizing, but SQLite internal allocations, swap, core dumps and OS
 memory are not guaranteed erased or locked. A killed restore can still
 leave a plaintext-metadata staging database; Windows ACL hardening and
 interruption tests remain pending. These changes require CI validation.
+
+Memory-only snapshot and all six CI jobs passed in run 46223400532.
+
+### Windows private staging and interrupted archive publication (M1.16.5)
+
+Windows staging directories now use a protected DACL at creation, allowing
+only the process user and SYSTEM, with inheritable file/directory ACEs.
+The inherited child file DACL is verified before writing and before
+hard-link publication. Unsupported or unexpectedly broad ACLs fail closed.
+Use a trusted local NTFS destination parent with restricted ACLs; a parent
+owner or administrator may still delete or modify files, and future SQLite
+WAL/SHM files use the database directory's policy. This does not validate
+existing Windows key files or live database ACLs, prevent privileged access,
+or protect against a hostile local process with the same identity.
+A test-only observer stops the real encrypted backup immediately before
+publication; a separate test process kills it and verifies the orphan
+contains only the authenticated encrypted archive, no public partial output,
+released OS locks and a successful retry. Do not blindly remove orphaned
+staging directories; confirm all maintenance processes are stopped and
+preserve any necessary recovery evidence. These tests are pending CI.

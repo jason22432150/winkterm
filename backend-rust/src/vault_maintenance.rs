@@ -212,13 +212,18 @@ fn destination_path(destination: &Path) -> Result<PathBuf> {
 
 fn new_stage(parent: &Path) -> Result<SnapshotStage> {
     let stage_path = parent.join(format!(".winkterm-snapshot-{}", uuid::Uuid::new_v4()));
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
+    #[cfg(windows)]
+    crate::vault_windows_acl::create_private_directory(&stage_path)?;
+    #[cfg(not(windows))]
     {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&stage_path)?;
     }
-    builder.create(&stage_path)?;
     Ok(SnapshotStage(stage_path))
 }
 
@@ -230,7 +235,10 @@ fn private_file(path: &Path) -> Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    Ok(options.open(path)?)
+    let file = options.open(path)?;
+    #[cfg(windows)]
+    crate::vault_windows_acl::verify_private(path, false)?;
+    Ok(file)
 }
 
 fn standalone_snapshot(image: &Path, key: &VaultKey) -> Result<usize> {
@@ -259,6 +267,8 @@ fn create_snapshot(source: &Path, image: &Path, key: &VaultKey) -> Result<usize>
 }
 
 fn publish_snapshot(image: &Path, destination: &Path) -> Result<()> {
+    #[cfg(windows)]
+    crate::vault_windows_acl::verify_private(image, false)?;
     OpenOptions::new().read(true).write(true).open(image)?.sync_all()?;
     ensure_new_destination(destination)?;
     std::fs::hard_link(image, destination)
@@ -467,6 +477,11 @@ fn decrypt_archive(source: &Path, backup_key: &VaultKey) -> Result<zeroize::Zero
 }
 
 fn archive_backup(source: &Path, destination: &Path, key: &VaultKey, backup_key: &VaultKey) -> Result<usize> {
+    archive_backup_observed(source, destination, key, backup_key, |_| Ok(()))
+}
+
+fn archive_backup_observed(source: &Path, destination: &Path, key: &VaultKey, backup_key: &VaultKey,
+    mut before_publish: impl FnMut(&Path) -> Result<()>) -> Result<usize> {
     let destination = destination_path(destination)?;
     ensure_new_destination(&destination)?;
     let _lock = DatabaseLock::acquire(&destination)?;
@@ -480,6 +495,7 @@ fn archive_backup(source: &Path, destination: &Path, key: &VaultKey, backup_key:
     if plaintext.as_slice() != image.as_slice() { bail!("Backup archive round-trip mismatch"); }
     drop(image);
     drop(plaintext);
+    before_publish(&archive)?;
     publish_snapshot(&archive, &destination)?;
     Ok(count)
 }
@@ -785,5 +801,72 @@ mod vault_maintenance_tests {
         let mut malformed = bytes.to_vec();
         malformed[18] = 2;
         assert!(validate_memory_snapshot(&malformed, &key).is_err());
+    }
+
+    #[test]
+    fn archive_crash_child() {
+        let Some(path) = std::env::var_os("WINKTERM_TEST_ARCHIVE_CRASH_DB") else { return; };
+        let path = PathBuf::from(path);
+        let _lock = DatabaseLock::acquire(&path).unwrap();
+        let output = path.with_extension("wkb");
+        let marker = path.with_extension("archive-ready");
+        archive_backup_observed(&path, &output, &VaultKey::from_bytes([11;32]),
+            &VaultKey::from_bytes([22;32]), |archive| {
+                std::fs::write(&marker, archive.to_str().context("Invalid fixture path")?)?;
+                loop { std::thread::sleep(std::time::Duration::from_millis(100)); }
+            }).unwrap();
+    }
+
+    #[test]
+    fn interrupted_archive_leaves_no_published_partial_or_plaintext_stage() {
+        use std::{process::{Child, Command, Stdio}, time::{Duration, Instant}};
+        struct KillOnDrop(Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+        }
+        let (_fixture, path, _, _) = fixture();
+        let marker = path.with_extension("archive-ready");
+        let output = path.with_extension("wkb");
+        let mut child = KillOnDrop(Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "vault_maintenance::vault_maintenance_tests::archive_crash_child", "--nocapture"])
+            .env("WINKTERM_TEST_ARCHIVE_CRASH_DB", &path)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !marker.exists() {
+            assert!(child.0.try_wait().unwrap().is_none(), "Archive fixture exited before publication");
+            assert!(Instant::now() < deadline, "Archive fixture did not reach publication");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(DatabaseLock::acquire(&path).is_err());
+        assert!(DatabaseLock::acquire(&output).is_err());
+        child.0.kill().unwrap();
+        assert!(!child.0.wait().unwrap().success());
+        assert!(!output.exists());
+        let staged = PathBuf::from(std::fs::read_to_string(&marker).unwrap());
+        let directory = staged.parent().unwrap();
+        assert_eq!(std::fs::read_dir(directory).unwrap().count(), 1);
+        assert_eq!(staged.file_name().unwrap(), "snapshot.wkb");
+        #[cfg(windows)]
+        {
+            crate::vault_windows_acl::verify_private(directory, true).unwrap();
+            crate::vault_windows_acl::verify_private(&staged, false).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(directory).unwrap().permissions().mode() & 0o077, 0);
+            assert_eq!(std::fs::metadata(&staged).unwrap().permissions().mode() & 0o077, 0);
+        }
+        let key = VaultKey::from_bytes([11;32]);
+        let backup_key = VaultKey::from_bytes([22;32]);
+        let bytes = decrypt_archive(&staged, &backup_key).unwrap();
+        assert_eq!(validate_memory_snapshot(&bytes, &key).unwrap(), 2);
+        let _lock = DatabaseLock::acquire(&path).unwrap();
+        assert_eq!(archive_backup(&path, &output, &key, &backup_key).unwrap(), 2);
+        #[cfg(windows)]
+        crate::vault_windows_acl::verify_private(&output, false).unwrap();
+        assert_eq!(archive_restore(&output, None, &key, &backup_key).unwrap(), 2);
+        // Only delete this test's orphan after the owning process is dead.
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

@@ -339,4 +339,14 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Encrypted backup stages ciphertext only; encrypted verification stages no SQLite file.
 - [x] Keep WINKBK01 format compatible and retain atomic quarantined restore publication.
 - [x] WAL and memory snapshot regression tests; enable existing rusqlite backup/serialize features.
-- [ ] Confirm cross-platform CI; interrupted archive publication tests and Windows ACL protection.
+- [x] Memory snapshot and all six CI jobs passed (run 46223400532).
+- [ ] Interrupted archive publication tests and Windows ACL protection (M1.16.5).
+
+
+## M1.16.5 — Private Windows staging and archive interruption
+
+- [x] Create protected user/SYSTEM-only Windows staging ACL at directory creation.
+- [x] Verify inherited file DACL before writing and publishing; fail closed.
+- [x] Kill test-only child after authenticated archive staging, before publication; verify no partial output, encrypted-only orphan, OS lock release and successful retry.
+- [ ] Confirm cross-platform CI; restore interruption and recovery deployment runbook.
+- [ ] Existing Windows key-file/live DB ACL checks and trusted destination-parent protection.

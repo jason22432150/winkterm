@@ -14,3 +14,6 @@ pub mod vault;
 pub mod vault_key_source;
 
 pub mod vault_maintenance;
+
+#[cfg(windows)]
+mod vault_windows_acl;
