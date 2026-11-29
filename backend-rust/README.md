@@ -1815,3 +1815,15 @@ inside the container, not the host OS. Linux OpenSSH and browser E2E
 remain the automated SSH/SFTP/vault baseline. Full CI pending. Manual
 acceptance on the intended personal devices is still required before
 merging; it need not block implementation of M2 features.
+
+First platform runtime smoke run 46285878182 passed three of six jobs.
+macOS shell startup/input passed but post-resize input timed out; Windows
+exited before readiness and Docker disconnected at first PTY command.
+The smoke fixture had sent literal backslash-x1b text instead of ESC;
+it now checks byte 27 and verifies actual Unix PTY dimensions using stty.
+The Windows test uses the existing vault-init-private-dir command for its
+isolated database parent. The Docker account remains non-root (uid 10001)
+but has /bin/sh as its shell, with HOME=/data and SHELL=/bin/sh.
+Failure diagnostics are bounded to disposable backend logs. Full CI
+pending; the Windows and Docker diagnoses are not yet verified by rerun.
+No ACL checks or existing test requirements were disabled.

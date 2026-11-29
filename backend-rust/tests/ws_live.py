@@ -117,7 +117,7 @@ def send_control(sock, opcode, payload=b""):
     sock.sendall(bytes([0x80 | opcode, 0x80 | len(payload)]) + mask + masked)
 
 
-def verify_local_input(sock):
+def verify_local_input(sock, expected_size=None):
     # Split the marker so terminal echo of the command cannot pass the test.
     marker = ("WINKTERM_" + secrets.token_hex(8)).encode()
     if os.name == "nt":
@@ -126,11 +126,11 @@ def verify_local_input(sock):
         payload = b"echo WINKTERM_^" + marker[9:] + b"\r"
     else:
         payload = b"printf '%s%s\\n' 'WINKTERM_' '" + marker[9:] + b"'\r"
-    mask = secrets.token_bytes(4)
-    masked = bytes(value ^ mask[i % 4] for i, value in enumerate(payload))
-    sock.settimeout(5)
-    sock.sendall(bytes([0x81, 0x80 | len(payload)]) + mask + masked)
-    deadline = time.monotonic() + 10
+    if expected_size is not None:
+        assert os.name != "nt"
+        payload = b"stty size; " + payload
+    send_control(sock, 1, payload)
+    deadline = time.monotonic() + 15
     received = bytearray()
     while marker not in received:
         opcode, data = recv_frame(sock, deadline)
@@ -140,6 +140,10 @@ def verify_local_input(sock):
         elif opcode == 1:
             received.extend(data)
             assert len(received) <= 1024 * 1024
+    if expected_size is not None:
+        rows, cols = expected_size
+        assert f"{rows} {cols}".encode() in received, "PTY reported unexpected dimensions"
+        print(f"PASS: actual PTY size is {rows} rows x {cols} columns", flush=True)
     print("PASS: queued local PTY input executes and returns output", flush=True)
 
 
@@ -309,8 +313,11 @@ def exercise_smoke(port, token):
     try:
         assert upgrade(port, ticket)[0] == 401, "Ticket was reusable"
         verify_local_input(sock)
-        send_control(sock, 1, b"\\x1b[8;30;100t")
-        verify_local_input(sock)
+        # Send actual ESC, not a literal backslash-x1b string.
+        resize = b"\x1b[8;30;100t"
+        assert resize[0] == 27
+        send_control(sock, 1, resize)
+        verify_local_input(sock, (30, 100) if os.name != "nt" else None)
         assert SESSION in {s["id"] for s in http(port, "/api/sessions", token)["sessions"]}
     finally:
         sock.close()
@@ -329,9 +336,15 @@ def main():
     tokens = [secrets.token_hex(32) for _ in range(9)]
     with tempfile.TemporaryDirectory(prefix="winkterm-ws-ci-") as fixture:
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("WINKTERM_")}
+        database_dir = fixture
+        if os.name == "nt":
+            # Match the existing vault CLI fixture, retaining ACL checks.
+            database_dir = os.path.join(fixture, "private")
+            subprocess.run([binary, "vault-init-private-dir", "--output", database_dir],
+                           env=env, check=True, timeout=20)
         env.update({
             "WINKTERM_BIND": f"127.0.0.1:{port}",
-            "WINKTERM_DB_PATH": os.path.join(fixture, "fixture.sqlite3"),
+            "WINKTERM_DB_PATH": os.path.join(database_dir, "fixture.sqlite3"),
             "WINKTERM_ALLOWED_ORIGINS": ORIGIN,
             "WINKTERM_RBAC_USERS_JSON": json.dumps([
                 {"id": f"admin-{i}", "role": "admin", "token": token}
@@ -346,6 +359,7 @@ def main():
                 env["COMSPEC"] = os.path.join(env.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
             else:
                 env["SHELL"] = "/bin/sh"
+            env["RUST_LOG"] = "winkterm_rust=info"
         log_path = os.path.join(fixture, "backend.log")
         with open(log_path, "wb") as output, subprocess.Popen(
                 [binary], env=env, stdin=subprocess.DEVNULL,
@@ -377,13 +391,25 @@ def main():
                     exercise_backpressure(port, tokens, log_path)
                 else:
                     exercise(port, tokens)
+            except Exception:
+                if "--smoke" in sys.argv[2:]:
+                    print(f"Disposable backend status: {server.poll()}", flush=True)
+                    # Fixture-only logs; no terminal input/output dumped.
+                    with open(log_path, "rb") as diagnostics:
+                        diagnostics.seek(max(0, os.path.getsize(log_path) - 8192))
+                        summary = diagnostics.read().decode("utf-8", errors="replace")
+                    for token in tokens:
+                        summary = summary.replace(token, "[REDACTED]")
+                    print(summary, flush=True)
+                raise
             finally:
-                server.terminate()
-                try:
-                    server.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    server.kill()
-                    server.wait()
+                if server.poll() is None:
+                    server.terminate()
+                    try:
+                        server.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        server.kill()
+                        server.wait()
 
 
 if __name__ == "__main__":

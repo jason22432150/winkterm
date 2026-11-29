@@ -689,5 +689,7 @@ Keep this project on its rewrite branch until the above items are addressed.
 
 - [x] Add lightweight native PTY WebSocket smoke mode to the existing Linux test harness, and run it on macOS, Windows and the actual built Docker image in existing CI jobs. No additional workflow.
 - [x] Check unauthorized listing rejection, one-use tickets, shell input/output, resize request followed by continued input/output, and explicit session removal.
-- [ ] Verify new CI results. Automated runner tests are not personal-device acceptance and do not prove actual window-size changes or every user's shell configuration.
+- [x] First runtime smoke run 46285878182: Linux core, Linux vault and frontend passed; macOS initial PTY round trip passed but post-resize command timed out; Windows server exited before readiness; Docker shell disconnected after upgrade.
+- [x] Correct the double-escaped resize fixture (actual ESC byte 27), assert real Unix dimensions using stty, initialize a protected Windows database directory through the existing CLI, and configure the container's non-root terminal account with /bin/sh instead of nologin. Add bounded fixture failure diagnostics.
+- [ ] Verify updated smoke tests; the fixture error is confirmed in source, while complete platform behavior remains unverified. Windows resize remains a continued-I/O smoke check. Runner tests are not personal-device acceptance.
 - [ ] Keep a short manual acceptance checklist for real devices; proceed with M2 migration after automated baseline, with manual acceptance still required before merge.

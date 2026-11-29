@@ -186,7 +186,12 @@ jobs:
           container="$(docker run -d --read-only --tmpfs /tmp \
             --security-opt no-new-privileges -e WINKTERM_WEB_ACCESS_KEY \
             -v /data -p 127.0.0.1::8000 winkterm-rust:ci)"
-          trap 'docker rm -fv "$container" >/dev/null 2>&1 || true' EXIT
+          cleanup() {
+            code=$?
+            if [ "$code" -ne 0 ]; then docker logs --tail 80 "$container" >&2 || true; fi
+            docker rm -fv "$container" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
           port="$(docker port "$container" 8000/tcp | awk -F: '{print $NF}')"
           export SMOKE_PORT="$port"
           PYTHONPATH=backend-rust/tests python3 - <<'PY'
