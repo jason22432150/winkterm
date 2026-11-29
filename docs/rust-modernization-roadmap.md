@@ -544,4 +544,12 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Keep permits in actual blocking closures; no token cache or fallback on overload. Middleware returns 503 rather than bypass identity admission.
 - [x] Route initial and follow-up authorization, SFTP lease checks and WebSocket heartbeat checks through the async path; dedicated SSH/PTY workers retain synchronous checks.
 - [x] Test cancellation, live rotation and actual SQLite mutex contention against a current-thread runtime and health endpoint.
-- [ ] Full CI; non-authentication SQLite reads/writes and mutation handlers still need isolation; no cancellation of in-flight SQLite calls.
+- [x] Bounded asynchronous authorization and all six CI jobs passed (run 46238353796).
+
+
+## M1.20.4b.1 — Bounded administrator storage operations
+
+- [x] Separate eight-permit storage budget; offload account listing and token mutation, with no false write timeout.
+- [x] Keep exact-generation cleanup in the same blocking worker as committed rotation/revocation, even when its HTTP waiter is cancelled.
+- [x] Test cancellation retaining admission capacity, actual committed revocation and ticket cleanup; account listing rechecks original credential before and after query.
+- [ ] Full CI; vault CRUD, saved credential lookup, AI routes, transaction contention and actual disconnect integration remain.

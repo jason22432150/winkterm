@@ -117,6 +117,7 @@ pub struct Store {
     // Independent from the SSH/SFTP work budget: blocking operations can
     // themselves perform synchronous live authorization.
     pub(crate) auth_slots: Arc<tokio::sync::Semaphore>,
+    pub(crate) storage_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl Store {
@@ -206,7 +207,8 @@ impl Store {
             )?;
         }
         Ok(Self { db: Mutex::new(db), vault: Mutex::new(None),
-            auth_slots: Arc::new(tokio::sync::Semaphore::new(64)) })
+            auth_slots: Arc::new(tokio::sync::Semaphore::new(64)),
+            storage_slots: Arc::new(tokio::sync::Semaphore::new(8)) })
     }
 
     /// Restored databases cannot serve until the offline recovery ceremony

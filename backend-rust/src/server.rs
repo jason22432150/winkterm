@@ -253,14 +253,40 @@ async fn issue_ws_ticket(
 }
 
 
+/// A distinct, bounded budget for storage operations. Once admitted, await
+/// the actual result, not a deadline which might falsely imply rollback.
+async fn storage_job<T: Send + 'static>(
+    store: Arc<Store>, job: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Response> {
+    let permit = store.storage_slots.clone().try_acquire_owned().map_err(|_| {
+        let mut response = (StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"detail":"STORAGE_BUSY"}))).into_response();
+        response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response
+    })?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    }).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn list_api_accounts(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(response) = require_role(&headers, &state, Role::Admin).await {
-        return response;
-    }
-    match state.store.list_api_accounts(&state.config) {
-        Ok(accounts) => Json(json!({"accounts":accounts})).into_response(),
-        Err(_) => forbidden("RBAC account management is disabled or unavailable"),
-    }
+    let caller = match require_role(&headers, &state, Role::Admin).await {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+    let Some(digest) = token_digest_from_header(&headers) else {
+        return unauthorized();
+    };
+    let lease = ApiLease::new(state.config.clone(), state.store.clone(), &caller, digest, Role::Admin);
+    storage_job(state.store.clone(), move || {
+        if lease.check().is_err() { return unauthorized(); }
+        match state.store.list_api_accounts(&state.config) {
+            Ok(accounts) if lease.check().is_ok() => Json(json!({"accounts":accounts})).into_response(),
+            Ok(_) => unauthorized(),
+            Err(_) => forbidden("RBAC account management is disabled or unavailable"),
+        }
+    }).await.unwrap_or_else(|response| response)
 }
 
 /// Rotation uses fresh OS-random UUID v4 material and returns the plaintext
@@ -282,31 +308,36 @@ async fn rotate_api_account(
     let token = format!("{}{}", uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple());
     let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-    match state.store.rotate_api_token_checked(&state.config, &caller.id, &original, &id, digest) {
-        Ok(displaced) => {
-            // Do this only after SQLite commits the new hash. Otherwise a
-            // concurrent request could still be authorized by the old key.
-            let closed = displaced.as_ref().map_or(Ok(0), |digest| state.ssh_sessions.close_generation(&id, digest));
-            let purged = displaced.as_ref().map_or(Ok(0), |digest| state.tickets.purge_generation(&id, digest));
-            let clean = closed.is_ok() && purged.is_ok();
-            let mut response = Json(json!({
-                "user_id":id,
-                "token":token,
-                "rotated":true,
-                "ssh_sessions_closed":closed.unwrap_or(0),
-                "pending_tickets_purged":purged.unwrap_or(0),
-                "cleanup_complete":clean,
-                "warning":"Save this token securely now; it will not be shown again."
-            })).into_response();
-            response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            response
+    // The blocking worker owns both the transaction and its exact-generation
+    // cleanup. Disconnecting the HTTP waiter cannot skip post-commit cleanup.
+    storage_job(state.store.clone(), move || {
+        match state.store.rotate_api_token_checked(&state.config, &caller.id, &original, &id, digest) {
+            Ok(displaced) => {
+                // Do this only after SQLite commits the new hash. Otherwise a
+                // concurrent request could still be authorized by the old key.
+                let closed = displaced.as_ref().map_or(Ok(0), |digest| state.ssh_sessions.close_generation(&id, digest));
+                let purged = displaced.as_ref().map_or(Ok(0), |digest| state.tickets.purge_generation(&id, digest));
+                let clean = closed.is_ok() && purged.is_ok();
+                let mut response = Json(json!({
+                    "user_id":id,
+                    "token":token,
+                    "rotated":true,
+                    "ssh_sessions_closed":closed.unwrap_or(0),
+                    "pending_tickets_purged":purged.unwrap_or(0),
+                    "cleanup_complete":clean,
+                    "warning":"Save this token securely now; it will not be shown again."
+                })).into_response();
+                response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                response
+            }
+            Err(err) if err.is::<StaleAdminAuthorization>() => unauthorized(),
+            Err(_) => (StatusCode::CONFLICT, Json(json!({
+                "detail":"Cannot rotate this RBAC account"
+            }))).into_response(),
         }
-        Err(err) if err.is::<StaleAdminAuthorization>() => unauthorized(),
-        Err(_) => (StatusCode::CONFLICT, Json(json!({
-            "detail":"Cannot rotate this RBAC account"
-        }))).into_response(),
-    }
+    }).await.unwrap_or_else(|response| response)
 }
+
 
 async fn revoke_api_account(
     State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap,
@@ -321,24 +352,29 @@ async fn revoke_api_account(
     if state.config.rbac_accounts.is_none() {
         return forbidden("RBAC account management requires multiuser mode");
     }
-    match state.store.revoke_api_token_checked(&state.config, &caller.id, &original, &id) {
-        Ok(displaced) => {
-            let closed = displaced.as_ref().map_or(Ok(0), |digest| state.ssh_sessions.close_generation(&id, digest));
-            let purged = displaced.as_ref().map_or(Ok(0), |digest| state.tickets.purge_generation(&id, digest));
-            let clean = closed.is_ok() && purged.is_ok();
-            Json(json!({
-                "user_id":id,"revoked":true,
-                "ssh_sessions_closed":closed.unwrap_or(0),
-                "pending_tickets_purged":purged.unwrap_or(0),
-                "cleanup_complete":clean,
-            })).into_response()
-        },
-        Err(err) if err.is::<StaleAdminAuthorization>() => unauthorized(),
-        Err(_) => (StatusCode::CONFLICT, Json(json!({
-            "detail":"Cannot revoke unknown user or final active administrator"
-        }))).into_response(),
-    }
+    // The blocking worker owns both the transaction and its exact-generation
+    // cleanup. Disconnecting the HTTP waiter cannot skip post-commit cleanup.
+    storage_job(state.store.clone(), move || {
+        match state.store.revoke_api_token_checked(&state.config, &caller.id, &original, &id) {
+            Ok(displaced) => {
+                let closed = displaced.as_ref().map_or(Ok(0), |digest| state.ssh_sessions.close_generation(&id, digest));
+                let purged = displaced.as_ref().map_or(Ok(0), |digest| state.tickets.purge_generation(&id, digest));
+                let clean = closed.is_ok() && purged.is_ok();
+                Json(json!({
+                    "user_id":id,"revoked":true,
+                    "ssh_sessions_closed":closed.unwrap_or(0),
+                    "pending_tickets_purged":purged.unwrap_or(0),
+                    "cleanup_complete":clean,
+                })).into_response()
+            },
+            Err(err) if err.is::<StaleAdminAuthorization>() => unauthorized(),
+            Err(_) => (StatusCode::CONFLICT, Json(json!({
+                "detail":"Cannot revoke unknown user or final active administrator"
+            }))).into_response(),
+        }
+    }).await.unwrap_or_else(|response| response)
 }
+
 
 async fn auth_setup_disabled() -> Response {
     // Never expose unauthenticated first-visitor-wins setup on the network.
@@ -1721,5 +1757,57 @@ mod namespace_close_tests {
         assert_eq!(app.oneshot(request(&alice, None)).await.unwrap().status(), StatusCode::OK);
         assert!(!local.contains_id("reused"));
         assert!(!terminal.is_alive());
+    }
+}
+
+#[cfg(test)]
+mod storage_job_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_storage_waiter_retains_capacity_and_finishes_cleanup() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let other_slots = store.storage_slots.clone().try_acquire_many_owned(7).unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        let worker_store = store.clone();
+        let task = tokio::spawn(storage_job(store.clone(), move || {
+            let _ = started_tx.send(());
+            resume_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            // Model a committed token change followed by mandatory resource
+            // cleanup in the same closure after its HTTP waiter disappears.
+            let cfg = Config {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                access_key: String::new(), allowed_origins: vec![],
+                database_path: ":memory:".into(),
+                rbac_accounts: Some(crate::config::parse_rbac_accounts(&json!([
+                    {"id":"root","role":"admin","token":"A".repeat(40)},
+                    {"id":"alice","role":"operator","token":"B".repeat(40)}
+                ]).to_string()).unwrap()),
+            };
+            let original: [u8;32] = Sha256::digest("A".repeat(40).as_bytes()).into();
+            let old: [u8;32] = Sha256::digest("B".repeat(40).as_bytes()).into();
+            let tickets = Tickets::default();
+            let ticket = tickets.issue_for("ssh-old", "ssh", Some("old-cap"), "alice", old).unwrap();
+            let displaced = worker_store.revoke_api_token_checked(&cfg, "root", &original, "alice").unwrap();
+            assert_eq!(displaced, Some(old));
+            assert_eq!(tickets.purge_generation("alice", &old).unwrap(), 1);
+            assert!(tickets.consume_for(&ticket, "ssh-old", "ssh", Some("old-cap")).is_none());
+            let _ = finished_tx.send(());
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(1), started_rx).await.unwrap().unwrap();
+        task.abort();
+        let _ = task.await;
+        let result = storage_job(store.clone(), || ()).await;
+        assert!(matches!(result, Err(response) if response.status() == StatusCode::SERVICE_UNAVAILABLE));
+        assert_eq!(store.storage_slots.available_permits(), 0);
+        resume_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), finished_rx).await.unwrap().unwrap();
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(1), store.storage_slots.acquire()).await.unwrap().unwrap();
+        drop(permit);
+        drop(other_slots);
+        assert_eq!(store.storage_slots.available_permits(), 8);
+        assert!(store.list_api_token_overrides().unwrap().iter().any(|r| r.user_id == "alice" && r.revoked));
     }
 }

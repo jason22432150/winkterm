@@ -1524,3 +1524,21 @@ close sockets. Non-authentication SQL and token mutations are not yet
 fully offloaded, and the runtime cannot interrupt a blocked SQL call.
 Authorization remains a point-in-time check, not atomic with unrelated
 remote effects. CI pending.
+
+Bounded async authorization reads and all six CI jobs passed in run 46238353796.
+
+### Bounded administrator storage operations (M1.20.4b.1)
+
+Account listing, token rotation and revocation now use a separate per-Store
+eight-permit blocking budget. Saturated admission returns 503 STORAGE_BUSY
+before scheduling the operation. Once admitted, await the actual result;
+there is deliberately no async write deadline that could report rollback
+while a transaction commits. The closure owns its permit and executes
+post-commit exact-generation cleanup even if the HTTP waiter disconnects.
+A disconnected rotation response can still lose the one-time new token;
+self-rotation requires particular care. Neither cancellation nor an HTTP
+failure guarantees rollback. Database mutex waits remain unbounded, so
+stalled work can exhaust this budget (auth reads have a separate budget).
+Account listing checks the exact lease before and after the query. Vault
+CRUD, saved credential lookup and AI route storage still require isolation.
+Full CI pending.
