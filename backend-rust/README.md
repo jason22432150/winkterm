@@ -1559,3 +1559,21 @@ required. This does not cancel admitted mutations on disconnect, revoke
 already returned read results, or atomically authorize remote effects.
 SSH host-key pinning and transaction contention remain separate audit
 items. CI pending.
+
+Vault and AI route isolation and all six CI jobs passed in run 46240495063.
+
+### Host-key pin transaction and SQLite contention (M1.20.4c)
+
+Host inspection now checks the original operator credential around its
+handshake and before disclosing the result. Host trust checks the original
+admin credential before and after probing and inside an immediate SQLite
+pin transaction. Pin and audit remain atomic; an existing changed host
+key is never overwritten. Runtime Store transactions capture vault state
+before the database lock and resolve the lease from the existing SQL
+connection; only startup vault enable nests vault then database locks.
+Store connections explicitly wait up to two seconds for SQLite file-lock
+contention. The busy timeout does not bound Rust mutex acquisition, SQL
+execution, DNS, or remote SSH calls. Contending external writers are a
+test fixture, not a supported production deployment. A disconnected
+client may still lose the response to an already committed pin. Full CI
+pending.

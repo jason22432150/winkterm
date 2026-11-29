@@ -560,4 +560,13 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Offload credential CRUD, saved credential decryption for SSH/SFTP, and AI route reads/writes to bounded storage jobs; check original lease around reads/decryption.
 - [x] Check exact credential inside immediate SQLite transactions for vault create/delete and AI route writes; retain trusted storage-only helpers.
 - [x] Test stale lease after token rotation cannot create/delete credentials or update model routes; fresh lease succeeds.
-- [ ] Full CI; SSH host pin authorization and transaction contention/lock ordering audit remain.
+- [x] Vault and AI route storage isolation and all six CI jobs passed (run 46240495063).
+
+
+## M1.20.4c — Host-key pin transaction and SQLite contention
+
+- [x] Verify original operator lease around SSH probe and before response; check original admin lease around trust handshake and inside immediate host-pin transaction.
+- [x] Preserve immutable host pins and atomic audit row; stale requests cannot add or change trust.
+- [x] Explicit two-second SQLite busy timeout; real second-connection write contention test checks no partial pin/audit and successful retry.
+- [x] Review Store mutex order: startup vault -> database, runtime capture vault state first, transaction lease checks use existing connection without reacquiring locks.
+- [ ] Full CI; Rust mutex waiting is still not bounded, and registry/remote I/O races require separate review.

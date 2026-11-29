@@ -141,6 +141,9 @@ impl Store {
     }
 
     fn init(db: Connection) -> Result<Self> {
+        // Bound SQLite's own wait for another connection's file lock.
+        // This is not a deadline for SQL execution or the Rust mutex.
+        db.busy_timeout(std::time::Duration::from_secs(2))?;
         db.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
@@ -703,8 +706,20 @@ impl Store {
     /// Atomic insert only: a changed key can never silently replace a pin.
     /// The caller must first verify the observed fingerprint out of band.
     pub fn pin_ssh_host_key(&self, observed: &ObservedHostKey) -> Result<PinResult> {
-        let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
-        let tx = db.unchecked_transaction()?;
+        self.pin_host_key_inner(observed, None)
+    }
+
+    pub(crate) fn pin_ssh_host_key_checked(&self, observed: &ObservedHostKey, lease: &ApiLease) -> Result<PinResult> {
+        self.pin_host_key_inner(observed, Some(lease))
+    }
+
+    fn pin_host_key_inner(&self, observed: &ObservedHostKey, lease: Option<&ApiLease>) -> Result<PinResult> {
+        // Read vault state before acquiring the database mutex. Startup
+        // enable_vault takes vault -> db; no transaction may reverse it.
+        let has_vault = self.vault_enabled();
+        let mut db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::check_storage_lease(&tx, lease, has_vault)?;
         let inserted = tx.execute(
             "INSERT INTO ssh_host_keys(host,port,algorithm,public_key,fingerprint_sha256)
              VALUES (?1,?2,?3,?4,?5) ON CONFLICT(host,port) DO NOTHING",
@@ -1227,5 +1242,75 @@ mod checked_storage_tests {
         let fresh_root = lease(digest("D"), Role::Admin);
         store.save_route_checked(&route, &fresh_root).unwrap();
         assert_eq!(store.list_routes().unwrap(), vec![route]);
+    }
+}
+
+#[cfg(test)]
+mod host_pin_transaction_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn stale_admin_cannot_pin_or_change_host_trust() {
+        let cfg = Arc::new(Config {
+            bind: "127.0.0.1:0".parse().unwrap(), access_key: String::new(),
+            allowed_origins: vec![], database_path: ":memory:".into(),
+            rbac_accounts: Some(crate::config::parse_rbac_accounts(&serde_json::json!([
+                {"id":"root","role":"admin","token":"A".repeat(40)},
+                {"id":"backup","role":"admin","token":"B".repeat(40)}
+            ]).to_string()).unwrap()),
+        });
+        let store = Arc::new(Store::in_memory().unwrap());
+        let old: [u8;32] = Sha256::digest("A".repeat(40).as_bytes()).into();
+        let fresh: [u8;32] = Sha256::digest("C".repeat(40).as_bytes()).into();
+        let principal = crate::auth::principal_for_digest_live(&old, &cfg, &store).unwrap();
+        let lease = ApiLease::new(cfg.clone(), store.clone(), &principal, old, Role::Admin);
+        let first = ObservedHostKey::from_key("example.org".into(), 22, "Ed25519".into(), b"first".to_vec());
+        let changed = ObservedHostKey::from_key("example.org".into(), 22, "Ed25519".into(), b"changed".to_vec());
+        let other = ObservedHostKey::from_key("other.example.org".into(), 22, "Ed25519".into(), b"other".to_vec());
+        assert_eq!(store.pin_ssh_host_key_checked(&first, &lease).unwrap(), PinResult::Added);
+        store.rotate_api_token(&cfg, "root", fresh).unwrap();
+        for key in [&first, &changed, &other] {
+            assert!(store.pin_ssh_host_key_checked(key, &lease).unwrap_err().is::<StaleStorageAuthorization>());
+        }
+        assert_eq!(store.check_ssh_host_key(&first).unwrap(), HostTrust::Trusted);
+        assert_eq!(store.check_ssh_host_key(&other).unwrap(), HostTrust::Unknown);
+        let principal = crate::auth::principal_for_digest_live(&fresh, &cfg, &store).unwrap();
+        let lease = ApiLease::new(cfg.clone(), store.clone(), &principal, fresh, Role::Admin);
+        assert_eq!(store.pin_ssh_host_key_checked(&first, &lease).unwrap(), PinResult::AlreadyTrusted);
+        assert_eq!(store.pin_ssh_host_key_checked(&changed, &lease).unwrap(), PinResult::Changed);
+        assert_eq!(store.check_ssh_host_key(&first).unwrap(), HostTrust::Trusted);
+        assert_eq!(store.pin_ssh_host_key_checked(&other, &lease).unwrap(), PinResult::Added);
+    }
+
+    #[test]
+    fn sqlite_busy_does_not_publish_partial_host_pin_or_audit() {
+        // A second connection is a deliberate contention fixture, not a
+        // supported way to modify a running production database.
+        let dir = std::env::temp_dir().join(format!("winkterm-busy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.join("fixture.sqlite3");
+        let store = Store::open(&path).unwrap();
+        let timeout: i64 = store.db.lock().unwrap().query_row("PRAGMA busy_timeout", [], |row| row.get(0)).unwrap();
+        assert_eq!(timeout, 2000);
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let key = ObservedHostKey::from_key("example.org".into(), 22, "Ed25519".into(), b"key".to_vec());
+        let error = store.pin_ssh_host_key(&key).unwrap_err();
+        assert!(matches!(error.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(code, _))
+                if code.code == rusqlite::ErrorCode::DatabaseBusy || code.code == rusqlite::ErrorCode::DatabaseLocked));
+        assert_eq!(store.check_ssh_host_key(&key).unwrap(), HostTrust::Unknown);
+        let audits: i64 = store.db.lock().unwrap().query_row("SELECT COUNT(*) FROM audit_log", [], |row| row.get(0)).unwrap();
+        assert_eq!(audits, 0);
+        other.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(store.pin_ssh_host_key(&key).unwrap(), PinResult::Added);
+        let audits: i64 = store.db.lock().unwrap().query_row("SELECT COUNT(*) FROM audit_log", [], |row| row.get(0)).unwrap();
+        assert_eq!(audits, 1);
     }
 }

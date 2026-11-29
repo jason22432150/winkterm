@@ -1274,12 +1274,20 @@ async fn probe_ssh_host(
         Ok(permit) => permit,
         Err(response) => return response,
     };
+    let Some(digest) = token_digest_from_header(&headers) else { return unauthorized(); };
+    let lease = ApiLease::new(state.config.clone(), state.store.clone(), &caller, digest, Role::Operator);
+    let work_lease = lease.clone();
     let store = state.store.clone();
-    match permit.spawn(move || {
+    let result = permit.spawn(move || {
+        work_lease.check().map_err(|_| StaleStorageAuthorization)?;
         let observed = ssh::probe_host(target)?;
+        work_lease.check().map_err(|_| StaleStorageAuthorization)?;
         let status = store.check_ssh_host_key(&observed)?;
+        work_lease.check().map_err(|_| StaleStorageAuthorization)?;
         Ok::<_, anyhow::Error>((observed, status))
-    }).await {
+    }).await;
+    if lease.check_async().await.is_err() { return unauthorized(); }
+    match result {
         Ok(Ok((observed, status))) => Json(json!({
             "host":observed.host, "port":observed.port,
             "algorithm":observed.algorithm,
@@ -1287,6 +1295,7 @@ async fn probe_ssh_host(
             "trust":status,
             "warning":"Verify this fingerprint independently before trusting it."
         })).into_response(),
+        Ok(Err(err)) if err.is::<StaleStorageAuthorization>() => unauthorized(),
         Ok(Err(_)) => (StatusCode::BAD_GATEWAY, Json(json!({
             "detail":"SSH handshake/host key inspection failed"
         }))).into_response(),
@@ -1328,15 +1337,19 @@ async fn trust_ssh_host(
         Ok(permit) => permit,
         Err(response) => return response,
     };
+    let Some(digest) = token_digest_from_header(&headers) else { return unauthorized(); };
+    let lease = ApiLease::new(state.config.clone(), state.store.clone(), &caller, digest, Role::Admin);
     let store = state.store.clone();
     match permit.spawn(move || {
+        lease.check().map_err(|_| StaleStorageAuthorization)?;
         let observed = ssh::probe_host(target)?;
+        lease.check().map_err(|_| StaleStorageAuthorization)?;
         if !bool::from(
             observed.fingerprint_sha256.as_bytes().ct_eq(body.expected_fingerprint_sha256.as_bytes())
         ) {
             return Ok::<_, anyhow::Error>((None, observed.fingerprint_sha256));
         }
-        let result = store.pin_ssh_host_key(&observed)?;
+        let result = store.pin_ssh_host_key_checked(&observed, &lease)?;
         Ok((Some(result), observed.fingerprint_sha256))
     }).await {
         Ok(Ok((None, _))) => (StatusCode::CONFLICT, Json(json!({
@@ -1350,6 +1363,7 @@ async fn trust_ssh_host(
             "result":outcome,
             "fingerprint_sha256":fingerprint
         })).into_response(),
+        Ok(Err(err)) if err.is::<StaleStorageAuthorization>() => unauthorized(),
         Ok(Err(_)) => (StatusCode::BAD_GATEWAY, Json(json!({
             "detail":"SSH handshake/verification failed"
         }))).into_response(),
