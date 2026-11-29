@@ -1764,3 +1764,14 @@ transitive updates. The temporary candidate-generation steps are removed.
 The successful candidate-resolution run tested the old graph, not these
 new versions; full locked CI and refreshed advisories are still required.
 Do not serve the legacy Next.js server for the experimental Rust UI.
+
+Run 46256472762 passed the frontend build with the new npm lock. Its
+advisory report still flags Next.js and PostCSS (two affected package
+entries, one high and one critical). Rust jobs failed on the rusqlite
+0.41 API migration, not the lockfile. The backend now serializes with
+MAIN_DB and explicitly converts signed SQLite INTEGER values to u64 with
+range checks. Checkpoint writes also reject unrepresentable integers.
+The existing WAL snapshot and recovery tests remain unchanged, and a
+new integer boundary test rejects negative and noninteger results.
+Full cross-platform CI and refreshed OSV output are pending. No schema
+migration or dependency downgrade is introduced by this compatibility fix.

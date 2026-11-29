@@ -10,6 +10,13 @@ use crate::vault::{CredentialInfo, VaultKey};
 use std::sync::Arc;
 use std::{path::Path, sync::Mutex};
 
+// SQLite INTEGER is signed. rusqlite 0.41 no longer implements
+// FromSql for u64; preserve checked conversion instead of wrapping.
+pub(crate) fn nonnegative_integer(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
+    let value: i64 = row.get(index)?;
+    u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
+}
+
 /// AI providers are configured independently per task.
 /// This stores routing policy only; it does not run model inference yet.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -580,8 +587,8 @@ impl Store {
             params![
                 state.id, state.owner_id, state.host, state.port, state.username,
                 state.relative_path, state.remote_stage_name,
-                state.total_bytes as i64, state.expected_sha256,
-                state.offset as i64, state.created_at_secs as i64,
+                i64::try_from(state.total_bytes)?, state.expected_sha256,
+                i64::try_from(state.offset)?, i64::try_from(state.created_at_secs)?,
             ],
         )?;
         Ok(())
@@ -648,10 +655,10 @@ impl Store {
                 username: row.get(4)?,
                 relative_path: row.get(5)?,
                 remote_stage_name: row.get(6)?,
-                total_bytes: row.get(7)?,
+                total_bytes: nonnegative_integer(row, 7)?,
                 expected_sha256: row.get(8)?,
-                offset: row.get(9)?,
-                created_at_secs: row.get(10)?,
+                offset: nonnegative_integer(row, 9)?,
+                created_at_secs: nonnegative_integer(row, 10)?,
             }, terminal == 1))
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -833,6 +840,22 @@ mod tests {
             assert_eq!(store.list_upload_checkpoints().unwrap()[0].owner_id, "legacy-admin");
         }
         let _ = std::fs::remove_file(dir);
+    }
+
+    #[test]
+    fn sqlite_unsigned_integer_conversion_rejects_negative_and_noninteger() {
+        let db = Connection::open_in_memory().unwrap();
+        for value in [0_i64, 1, i64::MAX] {
+            let read = db.query_row("SELECT ?1", [value], |row| nonnegative_integer(row, 0)).unwrap();
+            assert_eq!(read, u64::try_from(value).unwrap());
+        }
+        assert!(matches!(
+            db.query_row("SELECT -1", [], |row| nonnegative_integer(row, 0)),
+            Err(rusqlite::Error::IntegralValueOutOfRange(0, -1))
+        ));
+        assert!(db.query_row("SELECT '1'", [], |row| nonnegative_integer(row, 0)).is_err());
+        assert!(db.query_row("SELECT NULL", [], |row| nonnegative_integer(row, 0)).is_err());
+        assert!(db.query_row("SELECT 1.5", [], |row| nonnegative_integer(row, 0)).is_err());
     }
 
     #[test]

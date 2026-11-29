@@ -371,12 +371,12 @@ fn copy_verified_snapshot(source: &Path, destination: &Path, key: &VaultKey, res
 /// including WAL, into an in-memory database. Check the page count before
 /// allocating the copy; the source must be offline under the process lock.
 fn memory_snapshot(source: &Path, key: &VaultKey) -> Result<(zeroize::Zeroizing<Vec<u8>>, usize)> {
-    use rusqlite::{backup::{Backup, StepResult}, DatabaseName};
+    use rusqlite::{backup::{Backup, StepResult}, MAIN_DB};
     let source_db = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     source_db.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA trusted_schema=OFF;")?;
     let tx = source_db.unchecked_transaction()?;
-    let pages: u64 = tx.query_row("PRAGMA page_count", [], |row| row.get(0))?;
-    let page_size: u64 = tx.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+    let pages = tx.query_row("PRAGMA page_count", [], |row| crate::storage::nonnegative_integer(row, 0))?;
+    let page_size = tx.query_row("PRAGMA page_size", [], |row| crate::storage::nonnegative_integer(row, 0))?;
     let size = pages.checked_mul(page_size).context("Snapshot size overflow")?;
     if size == 0 || size > MAX_SNAPSHOT_BYTES as u64 {
         bail!("Encrypted backup exceeds the supported 64 MiB snapshot limit or is empty");
@@ -384,7 +384,7 @@ fn memory_snapshot(source: &Path, key: &VaultKey) -> Result<(zeroize::Zeroizing<
     let count = validate_snapshot(&tx, key)?;
     let mut memory = Connection::open_in_memory()?;
     memory.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA trusted_schema=OFF;")?;
-    memory.pragma_update(None, "page_size", page_size as i64)?;
+    memory.pragma_update(None, "page_size", i64::try_from(page_size)?)?;
     {
         let copy = Backup::new(&tx, &mut memory)?;
         if !matches!(copy.step(-1)?, StepResult::Done) {
@@ -392,7 +392,7 @@ fn memory_snapshot(source: &Path, key: &VaultKey) -> Result<(zeroize::Zeroizing<
         }
     }
     tx.commit()?;
-    let data = memory.serialize(DatabaseName::Main)?;
+    let data = memory.serialize(MAIN_DB)?;
     if data.len() as u64 != size || data.len() < 100 {
         bail!("Unexpected in-memory SQLite snapshot size");
     }

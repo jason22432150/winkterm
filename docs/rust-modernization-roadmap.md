@@ -667,3 +667,10 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Add temporary isolated candidate resolution for rusqlite 0.41 and Axios 1.21.1 plus targeted npm transitive updates. Preserve current manifests and lockfiles until generated candidates are reviewed.
 - [x] Restore both CI-generated candidate locks from run 46255246003 and verify their exact SHA-256 checksums; commit rusqlite 0.41.1 / libsqlite3-sys 0.39.1, Axios 1.21.1 and selected npm transitives, with matching manifests. Remove temporary candidate steps.
 - [ ] Run ordinary locked CI and review new advisory reports. Next.js major upgrade belongs to M3; static export only for personal Rust deployments in the interim. No forced audit fix or enterprise scanning expansion.
+
+
+### M1.20.6b — rusqlite 0.41 compatibility
+
+- [x] Run 46256472762: frontend passed; npm audit reduced from seven affected package entries to two (Next.js and PostCSS). Five Rust jobs failed to compile because rusqlite removed DatabaseName and u64 FromSql.
+- [x] Use MAIN_DB and explicit checked conversion from SQLite INTEGER; reject negative/noninteger values and overflow when persisting checkpoint fields. Add regression test.
+- [ ] Full CI and OSV report against the upgraded lock. Defer remaining Next.js/PostCSS framework upgrade to M3; static export only in the interim.
