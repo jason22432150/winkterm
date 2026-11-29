@@ -348,5 +348,15 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Create protected user/SYSTEM-only Windows staging ACL at directory creation.
 - [x] Verify inherited file DACL before writing and publishing; fail closed.
 - [x] Kill test-only child after authenticated archive staging, before publication; verify no partial output, encrypted-only orphan, OS lock release and successful retry.
-- [ ] Confirm cross-platform CI; restore interruption and recovery deployment runbook.
+- [x] Windows staging and interrupted backup passed all six CI jobs (run 46224422655).
 - [ ] Existing Windows key-file/live DB ACL checks and trusted destination-parent protection.
+
+
+## M1.16.6 — Interrupted restore and disaster recovery procedure
+
+- [x] Kill a test-only child after authenticated recovery staging and quarantine, before final publication.
+- [x] Verify staged DB permission policy, pending marker, source archive immutability, lock release and successful quarantined retry.
+- [x] Test a destination collision after preflight: no overwrite and normal-error staging cleanup.
+- [x] Publish a recovery runbook covering key separation, interruption, reauthorization and rollback.
+- [ ] Confirm cross-platform CI; actual deployment drill remains pending.
+- [ ] Existing Windows key-file/live DB ACL and destination-parent policy hardening.

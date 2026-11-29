@@ -501,6 +501,13 @@ fn archive_backup_observed(source: &Path, destination: &Path, key: &VaultKey, ba
 }
 
 fn archive_restore(source: &Path, destination: Option<&Path>, key: &VaultKey, backup_key: &VaultKey) -> Result<usize> {
+    archive_restore_observed(source, destination, key, backup_key, |_| Ok(()))
+}
+
+// Only tests supply an observer. Production cannot pause or inject errors
+// through an environment variable, CLI option, or network request.
+fn archive_restore_observed(source: &Path, destination: Option<&Path>, key: &VaultKey,
+    backup_key: &VaultKey, mut before_publish: impl FnMut(&Path) -> Result<()>) -> Result<usize> {
     let destination = destination.map(destination_path).transpose()?;
     let _lock = if let Some(path) = &destination {
         ensure_new_destination(path)?;
@@ -522,6 +529,7 @@ fn archive_restore(source: &Path, destination: Option<&Path>, key: &VaultKey, ba
         }
         drop(plaintext);
         mark_restored(&image, key)?;
+        before_publish(&image)?;
         publish_snapshot(&image, path)?;
     }
     Ok(count)
@@ -812,7 +820,10 @@ mod vault_maintenance_tests {
         let marker = path.with_extension("archive-ready");
         archive_backup_observed(&path, &output, &VaultKey::from_bytes([11;32]),
             &VaultKey::from_bytes([22;32]), |archive| {
-                std::fs::write(&marker, archive.to_str().context("Invalid fixture path")?)?;
+                // Publish the readiness marker only after its contents are complete.
+                let temporary = marker.with_extension("marker-tmp");
+                std::fs::write(&temporary, archive.to_str().context("Invalid fixture path")?)?;
+                std::fs::rename(temporary, &marker)?;
                 loop { std::thread::sleep(std::time::Duration::from_millis(100)); }
             }).unwrap();
     }
@@ -868,5 +879,115 @@ mod vault_maintenance_tests {
         assert_eq!(archive_restore(&output, None, &key, &backup_key).unwrap(), 2);
         // Only delete this test's orphan after the owning process is dead.
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn restore_crash_child() {
+        let Some(source) = std::env::var_os("WINKTERM_TEST_RESTORE_CRASH_ARCHIVE") else { return; };
+        let source = PathBuf::from(source);
+        let _lock = DatabaseLock::acquire(&source).unwrap();
+        let destination = source.with_extension("restored.sqlite3");
+        let marker = source.with_extension("restore-ready");
+        archive_restore_observed(&source, Some(&destination),
+            &VaultKey::from_bytes([11;32]), &VaultKey::from_bytes([22;32]), |image| {
+                let temporary = marker.with_extension("marker-tmp");
+                std::fs::write(&temporary, image.to_str().context("Invalid fixture path")?)?;
+                std::fs::rename(temporary, &marker)?;
+                loop { std::thread::sleep(std::time::Duration::from_millis(100)); }
+            }).unwrap();
+    }
+
+    #[test]
+    fn interrupted_restore_keeps_archive_and_quarantines_staged_database() {
+        use std::{process::{Child, Command, Stdio}, time::{Duration, Instant}};
+        struct KillOnDrop(Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+        }
+        let (_fixture, path, _, _) = fixture();
+        let key = VaultKey::from_bytes([11;32]);
+        let backup_key = VaultKey::from_bytes([22;32]);
+        let source = path.with_extension("wkb");
+        {
+            let _lock = DatabaseLock::acquire(&path).unwrap();
+            assert_eq!(archive_backup(&path, &source, &key, &backup_key).unwrap(), 2);
+        }
+        let original = std::fs::read(&source).unwrap();
+        let destination = source.with_extension("restored.sqlite3");
+        let marker = source.with_extension("restore-ready");
+        let mut child = KillOnDrop(Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "vault_maintenance::vault_maintenance_tests::restore_crash_child", "--nocapture"])
+            .env("WINKTERM_TEST_RESTORE_CRASH_ARCHIVE", &source)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !marker.exists() {
+            assert!(child.0.try_wait().unwrap().is_none(), "Restore fixture exited before publication");
+            assert!(Instant::now() < deadline, "Restore fixture did not reach publication");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(DatabaseLock::acquire(&source).is_err());
+        assert!(DatabaseLock::acquire(&destination).is_err());
+        child.0.kill().unwrap();
+        assert!(!child.0.wait().unwrap().success());
+        assert!(!destination.exists());
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        let staged = PathBuf::from(std::fs::read_to_string(&marker).unwrap());
+        let directory = staged.parent().unwrap();
+        #[cfg(windows)]
+        {
+            crate::vault_windows_acl::verify_private(directory, true).unwrap();
+            crate::vault_windows_acl::verify_private(&staged, false).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(directory).unwrap().permissions().mode() & 0o077, 0);
+            assert_eq!(std::fs::metadata(&staged).unwrap().permissions().mode() & 0o077, 0);
+        }
+        assert_eq!(standalone_snapshot(&staged, &key).unwrap(), 2);
+        {
+            let db = Connection::open_with_flags(&staged, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let pending: i64 = db.query_row("SELECT pending FROM vault_recovery_state WHERE singleton=1",
+                [], |r| r.get(0)).unwrap();
+            assert_eq!(pending, 1);
+        }
+        let _lock = DatabaseLock::acquire(&source).unwrap();
+        // Retry against a fresh output, then check the actual startup guard.
+        assert_eq!(archive_restore(&source, Some(&destination), &key, &backup_key).unwrap(), 2);
+        {
+            let store = Store::open(&destination).unwrap();
+            assert!(store.ensure_recovery_ready().is_err());
+            store.enable_vault(VaultKey::from_bytes([11;32])).unwrap();
+            assert_eq!(store.list_ssh_credentials("alice").unwrap().len(), 1);
+            assert_eq!(store.list_ssh_credentials("bob").unwrap().len(), 1);
+        }
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn restore_publication_collision_preserves_existing_destination() {
+        let (_fixture, path, _, _) = fixture();
+        let key = VaultKey::from_bytes([11;32]);
+        let backup_key = VaultKey::from_bytes([22;32]);
+        let source = path.with_extension("wkb");
+        let destination = path.with_extension("restored.sqlite3");
+        {
+            let _lock = DatabaseLock::acquire(&path).unwrap();
+            archive_backup(&path, &source, &key, &backup_key).unwrap();
+        }
+        let _lock = DatabaseLock::acquire(&source).unwrap();
+        let original = std::fs::read(&source).unwrap();
+        let result = archive_restore_observed(&source, Some(&destination), &key, &backup_key, |_| {
+            // Emulate a noncooperating writer creating the destination after
+            // preflight. The real publication must still refuse overwrite.
+            std::fs::write(&destination, b"existing fixture")?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"existing fixture");
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        assert!(!std::fs::read_dir(path.parent().unwrap()).unwrap().any(|entry|
+            entry.unwrap().file_name().to_string_lossy().starts_with(".winkterm-snapshot-")));
     }
 }

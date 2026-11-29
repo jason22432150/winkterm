@@ -1103,3 +1103,11 @@ contains only the authenticated encrypted archive, no public partial output,
 released OS locks and a successful retry. Do not blindly remove orphaned
 staging directories; confirm all maintenance processes are stopped and
 preserve any necessary recovery evidence. These tests are pending CI.
+
+Windows private staging and interrupted backup passed all six jobs in CI
+run 46224422655. See [vault disaster recovery](../docs/vault-disaster-recovery.md)
+for the complete offline procedure. M1.16.6 adds interrupted restore and
+late destination collision regression tests; CI is pending. A killed restore
+can leave a private SQLite staging image containing readable metadata; a
+successful retry does not automatically delete that orphan. Do not start a
+staging image, remove lock sidecars, or replace a live database in place.
