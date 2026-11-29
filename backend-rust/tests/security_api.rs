@@ -817,10 +817,11 @@ async fn revoke_reclaims_own_ssh_resources_and_pending_tickets_without_harming_o
         ssh.clone(), tickets.clone(), rbac_test_config()
     );
 
-    ssh.reserve_owned("alice-slow", "alice-connection", "alice").unwrap();
-    ssh.reserve_owned("bob-slow", "bob-connection", "bob").unwrap();
     let alice_hash: [u8;32] = Sha256::digest("B".repeat(40).as_bytes()).into();
     let bob_hash: [u8;32] = Sha256::digest("C".repeat(40).as_bytes()).into();
+    // Match the production reservation's authenticated generation.
+    ssh.reserve_for_credential("alice-slow", "alice-connection", "alice", alice_hash).unwrap();
+    ssh.reserve_for_credential("bob-slow", "bob-connection", "bob", bob_hash).unwrap();
     let alice_ticket = tickets.issue_for(
         "alice-slow", "ssh", Some("alice-connection"), "alice", alice_hash
     ).unwrap();
@@ -862,10 +863,15 @@ async fn revoke_reclaims_own_ssh_resources_and_pending_tickets_without_harming_o
 
 #[tokio::test]
 async fn rotating_a_token_terminates_previous_connection_reservation() {
+    use sha2::{Digest, Sha256};
     let ssh = Arc::new(RemoteSessions::default());
-    let app = rbac_test_app(ssh.clone());
-    ssh.reserve_owned("alice-reserved", "old-key-cap", "alice").unwrap();
-    ssh.reserve_owned("bob-reserved", "bob-key-cap", "bob").unwrap();
+    let tickets = Arc::new(Tickets::default());
+    let app = test_app_with_config_and_tickets(ssh.clone(), tickets.clone(), rbac_test_config());
+    let alice_hash: [u8;32] = Sha256::digest("B".repeat(40).as_bytes()).into();
+    let bob_hash: [u8;32] = Sha256::digest("C".repeat(40).as_bytes()).into();
+    ssh.reserve_for_credential("alice-reserved", "old-key-cap", "alice", alice_hash).unwrap();
+    ssh.reserve_for_credential("bob-reserved", "bob-key-cap", "bob", bob_hash).unwrap();
+    let old_ticket = tickets.issue_for("alice-reserved", "ssh", Some("old-key-cap"), "alice", alice_hash).unwrap();
     let response = app.clone().oneshot(Request::builder()
         .method("POST").uri("/api/admin/accounts/alice/rotate")
         .header("x-access-key", "A".repeat(40))
@@ -877,7 +883,31 @@ async fn rotating_a_token_terminates_previous_connection_reservation() {
     let result = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
     let json: serde_json::Value = serde_json::from_slice(&result).unwrap();
     assert_eq!(json["ssh_sessions_closed"], 1);
+    assert_eq!(json["pending_tickets_purged"], 1);
     assert_eq!(json["cleanup_complete"], true);
+    assert!(tickets.consume_for(&old_ticket, "alice-reserved", "ssh", Some("old-key-cap")).is_none());
+
+    // Reuse the public ID with the newly issued digest. The next mutation
+    // must target this actual generation, not the original configured key.
+    let fresh = json["token"].as_str().unwrap();
+    let fresh_hash: [u8;32] = Sha256::digest(fresh.as_bytes()).into();
+    assert_ne!(fresh_hash, alice_hash);
+    ssh.reserve_for_credential("alice-reserved", "fresh-key-cap", "alice", fresh_hash).unwrap();
+    let fresh_ticket = tickets.issue_for("alice-reserved", "ssh", Some("fresh-key-cap"), "alice", fresh_hash).unwrap();
+    let revoked = app.clone().oneshot(Request::builder()
+        .method("POST").uri("/api/admin/accounts/alice/revoke")
+        .header("x-access-key", "A".repeat(40))
+        .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(revoked.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(revoked.into_body(), 8192).await.unwrap();
+    let revoked: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(revoked["ssh_sessions_closed"], 1);
+    assert_eq!(revoked["pending_tickets_purged"], 1);
+    assert_eq!(revoked["cleanup_complete"], true);
+    assert!(!ssh.has_id("alice-reserved"));
+    assert!(ssh.has_id("bob-reserved"));
+    assert!(tickets.consume_for(&fresh_ticket, "alice-reserved", "ssh", Some("fresh-key-cap")).is_none());
 }
 
 

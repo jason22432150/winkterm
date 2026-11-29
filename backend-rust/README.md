@@ -1494,3 +1494,13 @@ a transient stale ready slot may be visible to another authorized admin.
 Trusted direct library reservations without a digest are not subject to
 exact-generation cleanup. No permanent historical digest denylist exists;
 SFTP checkpoints remain owner-scoped. Full CI pending.
+
+CI run 46236889110 passed five jobs but two Linux security API tests
+failed because their manually seeded reservations were unbound rather
+than HTTP-style credential-bound slots. A trusted in-process
+reserve_for_credential helper now models the actual generation in those
+fixtures. The assertions still require exact cleanup counts and other
+owner preservation; rotation followed by ID reuse and revocation also
+checks the actual replacement digest and its pending ticket. Production
+cleanup matching is unchanged. The helper is not an authentication or
+cross-registry admission boundary. Full CI rerun pending.

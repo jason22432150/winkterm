@@ -338,6 +338,13 @@ impl RemoteSessions {
         self.reserve_bound(id, connection_id, owner_id, None)
     }
 
+    /// Trusted in-process reservation with an explicit authenticated credential
+    /// digest. The caller must verify the credential and coordinate local/SSH
+    /// namespace admission; this method alone does not authenticate anyone.
+    pub fn reserve_for_credential(&self, id: &str, connection_id: &str, owner_id: &str, digest: [u8; 32]) -> Result<()> {
+        self.reserve_bound(id, connection_id, owner_id, Some(digest))
+    }
+
     pub(crate) fn reserve_bound(&self, id: &str, connection_id: &str, owner_id: &str, digest: Option<[u8; 32]>) -> Result<()> {
         if !valid_session_id(id) || !valid_session_id(connection_id)
             || owner_id.is_empty() || owner_id.len() > 64

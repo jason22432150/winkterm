@@ -534,4 +534,5 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Return displaced effective digest from committed token mutation; bind HTTP SSH reservations/ready slots and purge tickets by exact owner/digest.
 - [x] Recheck live credential and exact reservation around handshake, authentication and shell creation; final publication recheck closes only the original connection.
 - [x] Test delayed cleanup with newer generation, other owner, ready/pending slots, and displaced digest across successive rotations.
+- [x] CI run 46236889110 passed five jobs, but two Linux security API fixtures used unbound trusted-library reservations; update fixtures to bind actual credential digests without weakening cleanup assertions, and verify rotate/reuse/revoke across generations.
 - [ ] Full CI; already-started remote operations, non-atomic publication window, admin access to a stale ready slot and historical digest reuse remain separate concerns.
