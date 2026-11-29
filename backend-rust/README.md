@@ -1577,3 +1577,21 @@ execution, DNS, or remote SSH calls. Contending external writers are a
 test fixture, not a supported production deployment. A disconnected
 client may still lose the response to an already committed pin. Full CI
 pending.
+
+Host-key transaction and SQLite contention tests passed all six CI jobs in run 46241287568.
+
+### Upload publication and stale handles (M1.20.5a)
+
+Pending upload reservations consume quota but cannot be listed or looked
+up until exclusive remote staging and checkpoint persistence succeed.
+Operations verify that their exact handle remains the published registry
+entry after acquiring its upload mutex. A queued stale handle cannot
+resume after finish/abort removes the record. Mutation operations recheck
+the original lease after waiting for the upload lock. Successful remote
+rename/unlink sets an in-memory cleanup-only marker before deleting the
+checkpoint; if metadata cleanup fails, authenticated abort clears only
+metadata without repeating the remote operation. Such records remain
+listable with zero remaining lifetime and can retire from active quota.
+The marker is not durable across process restart; remote success before
+metadata commit, ambiguous remote failures and path substitution remain
+limitations. No schema change or background remote deletion. Full CI pending.

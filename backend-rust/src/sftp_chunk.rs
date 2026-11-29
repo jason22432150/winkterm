@@ -60,6 +60,9 @@ struct Upload {
     started: Instant,
     restored_age: Duration,
     created_at_secs: u64,
+    // A successful remote terminal operation cannot be repeated even
+    // if removing its durable checkpoint subsequently fails.
+    remote_done: bool,
 }
 
 impl Upload {
@@ -94,7 +97,7 @@ impl Upload {
             offset: self.offset,
             total_bytes: self.total_bytes,
             chunk_bytes: MAX_CHUNK_BYTES,
-            expires_in_seconds: UPLOAD_LIFETIME.saturating_sub(self.age()).as_secs(),
+            expires_in_seconds: if self.remote_done { 0 } else { UPLOAD_LIFETIME.saturating_sub(self.age()).as_secs() },
         }
     }
 
@@ -114,6 +117,7 @@ impl Upload {
 
     fn check_identity(&self, target: &SshTarget, username: &str) -> Result<()> {
         self.check_owner(target, username)?;
+        if self.remote_done { bail!("Upload already ended; authenticate and abort to clear remaining metadata"); }
         if self.expired() {
             bail!("Upload session expired; use authenticated abort for staged-file cleanup");
         }
@@ -134,6 +138,7 @@ struct Entry {
     owner: String,
     upload: Arc<Mutex<Upload>>,
     retired: bool,
+    published: bool,
 }
 
 #[derive(Default)]
@@ -151,7 +156,7 @@ fn retire_expired(entries: &mut HashMap<String, Entry>) -> usize {
         if entry.retired || Arc::strong_count(&entry.upload) != 1 {
             continue;
         }
-        if entry.upload.try_lock().is_ok_and(|upload| upload.expired()) {
+        if entry.upload.try_lock().is_ok_and(|upload| upload.remote_done || upload.expired()) {
             entry.retired = true;
             count += 1;
         }
@@ -206,6 +211,7 @@ impl UploadRegistry {
                 started,
                 restored_age: age,
                 created_at_secs: entry.created_at_secs,
+                remote_done: false,
             };
             let owner = upload.owner_id.clone();
             if uploads.values().filter(|item: &&Entry| item.owner == owner).count()
@@ -215,7 +221,7 @@ impl UploadRegistry {
             {
                 bail!("Persistent SFTP checkpoints exceed account or active capacity");
             }
-            uploads.insert(upload.id.clone(), Entry { owner, upload: Arc::new(Mutex::new(upload)), retired });
+            uploads.insert(upload.id.clone(), Entry { owner, upload: Arc::new(Mutex::new(upload)), retired, published: true });
         }
         Ok(Self { uploads: Mutex::new(uploads), persistence: Some(store) })
     }
@@ -238,12 +244,11 @@ impl UploadRegistry {
         if let Some(store) = &self.persistence {
             store.remove_upload_checkpoint(id)?;
         }
-        if let Ok(mut uploads) = self.uploads.lock() {
-            uploads.remove(id);
-        }
+        self.uploads.lock().map_err(|_| anyhow!("Upload registry poisoned"))?.remove(id);
         Ok(())
     }
 
+    #[cfg(test)]
     fn reserve(
         &self, target: &SshTarget, username: &str, relative_path: &str,
         total_bytes: u64, expected_sha256: &str,
@@ -251,9 +256,18 @@ impl UploadRegistry {
         self.reserve_owned(target, username, relative_path, total_bytes, expected_sha256, "legacy-admin")
     }
 
+    #[cfg(test)]
     fn reserve_owned(
         &self, target: &SshTarget, username: &str, relative_path: &str,
         total_bytes: u64, expected_sha256: &str, owner_id: &str,
+    ) -> Result<(String, Arc<Mutex<Upload>>)> {
+        self.reserve_inner(target, username, relative_path, total_bytes, expected_sha256, owner_id, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_inner(
+        &self, target: &SshTarget, username: &str, relative_path: &str,
+        total_bytes: u64, expected_sha256: &str, owner_id: &str, published: bool,
     ) -> Result<(String, Arc<Mutex<Upload>>)> {
         if !valid_owner_id(owner_id) { bail!("Invalid upload owner identity"); }
         target.validate()?;
@@ -282,6 +296,7 @@ impl UploadRegistry {
             bail!("This WinkTerm account has reached its SFTP upload limit");
         }
         let id = Uuid::new_v4().to_string();
+        if uploads.contains_key(&id) { bail!("Upload ID collision"); }
         let upload = Arc::new(Mutex::new(Upload {
             id: id.clone(),
             owner_id: owner_id.into(),
@@ -296,8 +311,9 @@ impl UploadRegistry {
             started: Instant::now(),
             restored_age: Duration::ZERO,
             created_at_secs: unix_secs()?,
+            remote_done: false,
         }));
-        uploads.insert(id.clone(), Entry { owner: owner_id.into(), upload: upload.clone(), retired: false });
+        uploads.insert(id.clone(), Entry { owner: owner_id.into(), upload: upload.clone(), retired: false, published });
         Ok((id, upload))
     }
 
@@ -306,8 +322,26 @@ impl UploadRegistry {
             bail!("Invalid upload identifier");
         }
         self.uploads.lock().map_err(|_| anyhow!("Upload registry poisoned"))?
-            .get(id).map(|entry| entry.upload.clone())
+            .get(id).filter(|entry| entry.published).map(|entry| entry.upload.clone())
             .ok_or_else(|| anyhow!("Upload session not found"))
+    }
+
+    // Caller holds the upload mutex. The registry never waits for it
+    // while holding the registry mutex (retirement uses try_lock).
+    fn ensure_current(&self, id: &str, handle: &Arc<Mutex<Upload>>) -> Result<()> {
+        let uploads = self.uploads.lock().map_err(|_| anyhow!("Upload registry poisoned"))?;
+        if !uploads.get(id).is_some_and(|entry| entry.published && Arc::ptr_eq(&entry.upload, handle)) {
+            bail!("Upload session no longer exists");
+        }
+        Ok(())
+    }
+
+    fn publish(&self, id: &str, handle: &Arc<Mutex<Upload>>) -> Result<()> {
+        let mut uploads = self.uploads.lock().map_err(|_| anyhow!("Upload registry poisoned"))?;
+        let entry = uploads.get_mut(id).filter(|entry| !entry.published && Arc::ptr_eq(&entry.upload, handle))
+            .ok_or_else(|| anyhow!("Upload reservation no longer exists"))?;
+        entry.published = true;
+        Ok(())
     }
 
     fn remove(&self, id: &str) {
@@ -329,11 +363,12 @@ impl UploadRegistry {
         target.validate()?;
         let items = self.uploads.lock()
             .map_err(|_| anyhow!("Upload registry poisoned"))?
-            .values().map(|entry| entry.upload.clone()).collect::<Vec<_>>();
+            .values().filter(|entry| entry.published).map(|entry| entry.upload.clone()).collect::<Vec<_>>();
         let mut statuses = Vec::new();
         for item in items {
             let upload = item.lock().map_err(|_| anyhow!("Upload session poisoned"))?;
-            if upload.check_owner(target, username).is_ok() && upload.check_actor(actor).is_ok() {
+            if self.ensure_current(&upload.id, &item).is_ok()
+                && upload.check_owner(target, username).is_ok() && upload.check_actor(actor).is_ok() {
                 statuses.push(upload.status());
             }
         }
@@ -348,6 +383,7 @@ impl UploadRegistry {
     pub fn status_as(&self, id: &str, target: &SshTarget, username: &str, actor: UploadActor<'_>) -> Result<UploadStatus> {
         let state = self.get(id)?;
         let guard = state.lock().map_err(|_| anyhow!("Upload session poisoned"))?;
+        self.ensure_current(id, &state)?;
         guard.check_actor(actor)?;
         guard.check_identity(target, username)?;
         Ok(guard.status())
@@ -379,8 +415,8 @@ impl UploadRegistry {
     ) -> Result<UploadStatus> {
         check()?;
         credential.validate()?;
-        let (id, upload) = self.reserve_owned(
-            &target, &username, &relative_path, total_bytes, &expected_sha256, owner_id
+        let (id, upload) = self.reserve_inner(
+            &target, &username, &relative_path, total_bytes, &expected_sha256, owner_id, false
         )?;
         let result = (|| -> Result<()> {
             let ssh = connect(&target, &username, &credential, store)?;
@@ -424,6 +460,7 @@ impl UploadRegistry {
             return Err(err);
         }
         let status = upload.lock().map_err(|_| anyhow!("Upload session poisoned"))?.status();
+        self.publish(&id, &upload)?;
         Ok(status)
     }
 
@@ -455,6 +492,8 @@ impl UploadRegistry {
         let bytes = decode_chunk(encoded, chunk_sha256)?;
         let session = self.get(id)?;
         let mut upload = session.lock().map_err(|_| anyhow!("Upload session poisoned"))?;
+        self.ensure_current(id, &session)?;
+        check()?;
         upload.check_actor(actor)?;
         upload.check_identity(&target, &username)?;
         if offset.checked_add(bytes.len() as u64).is_none_or(|end| end > upload.total_bytes) {
@@ -554,7 +593,9 @@ impl UploadRegistry {
         check()?;
         credential.validate()?;
         let session = self.get(id)?;
-        let upload = session.lock().map_err(|_| anyhow!("Upload session poisoned"))?;
+        let mut upload = session.lock().map_err(|_| anyhow!("Upload session poisoned"))?;
+        self.ensure_current(id, &session)?;
+        check()?;
         upload.check_actor(actor)?;
         upload.check_identity(&target, &username)?;
         if upload.offset != upload.total_bytes {
@@ -599,6 +640,7 @@ impl UploadRegistry {
         sftp.rename(&stage, &final_path, Some(RenameFlags::empty()))
             .context("Remote SFTP rename failed or destination exists")?;
         let status = upload.status();
+        upload.remote_done = true;
         self.remove_record(id)?;
         Ok(status)
     }
@@ -625,12 +667,21 @@ impl UploadRegistry {
         check()?;
         credential.validate()?;
         let session = self.get(id)?;
-        let upload = session.lock().map_err(|_| anyhow!("Upload session poisoned"))?;
+        let mut upload = session.lock().map_err(|_| anyhow!("Upload session poisoned"))?;
+        self.ensure_current(id, &session)?;
+        check()?;
         upload.check_actor(actor)?;
         // Even an expired session can be aborted to remove its remote stage.
         upload.check_owner(&target, &username)?;
         let ssh = connect(&target, &username, &credential, store)?;
         check()?;
+        if upload.remote_done {
+            // A prior finish/abort succeeded remotely but metadata removal
+            // failed. Authenticate, then remove metadata only; never touch
+            // a path that might have been recreated since that operation.
+            self.remove_record(id)?;
+            return Ok(true);
+        }
         let sftp = ssh.open_sftp()?;
         let remote_final = resolve_new_file_parent(&sftp, &upload.relative_path)?;
         let stage = remote_final.with_file_name(&upload.remote_stage_name);
@@ -645,6 +696,7 @@ impl UploadRegistry {
                 sftp.unlink(&checked)?;
             }
         }
+        upload.remote_done = true;
         self.remove_record(id)?;
         Ok(true)
     }
@@ -865,5 +917,68 @@ mod retirement_tests {
         restored.remove_record(&id).unwrap();
         assert_eq!(store.list_upload_checkpoints().unwrap().len(), MAX_RETAINED_PER_OWNER - 1);
         assert!(restored.reserve_owned(&target, "remote", "extra", 10, &"a".repeat(64), "alice").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+
+    #[test]
+    fn unpublished_reservation_counts_capacity_but_is_invisible() {
+        let registry = UploadRegistry::default();
+        let target = SshTarget { host: "example.org".into(), port: 22 };
+        let (id, pending) = registry.reserve_inner(&target, "remote", "file", 10, &"a".repeat(64), "alice", false).unwrap();
+        let actor = UploadActor { id: "alice", is_admin: false };
+        assert!(registry.get(&id).is_err());
+        assert!(registry.status_as(&id, &target, "remote", actor).is_err());
+        assert!(registry.list_for_actor(&target, "remote", actor).unwrap().is_empty());
+        registry.reserve_owned(&target, "remote", "another", 10, &"a".repeat(64), "alice").unwrap();
+        assert!(registry.reserve_owned(&target, "remote", "third", 10, &"a".repeat(64), "alice").is_err());
+        registry.publish(&id, &pending).unwrap();
+        assert!(registry.publish(&id, &pending).is_err());
+        assert!(registry.status_as(&id, &target, "remote", actor).is_ok());
+    }
+
+    #[test]
+    fn queued_handle_is_rejected_after_record_removed() {
+        let registry = Arc::new(UploadRegistry::default());
+        let target = SshTarget { host: "example.org".into(), port: 22 };
+        let (id, handle) = registry.reserve_owned(&target, "remote", "file", 10, &"a".repeat(64), "alice").unwrap();
+        let mut held = handle.lock().unwrap();
+        let queued = registry.get(&id).unwrap();
+        let worker_registry = registry.clone();
+        let worker_id = id.clone();
+        let worker = std::thread::spawn(move || {
+            let _guard = queued.lock().unwrap();
+            worker_registry.ensure_current(&worker_id, &queued).is_err()
+        });
+        held.remote_done = true;
+        registry.remove_record(&id).unwrap();
+        drop(held);
+        assert!(worker.join().unwrap());
+        assert!(registry.get(&id).is_err());
+    }
+
+    #[test]
+    fn completed_remote_operation_is_cleanup_only_on_metadata_failure() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let registry = UploadRegistry::persistent(store.clone()).unwrap();
+        let target = SshTarget { host: "example.org".into(), port: 22 };
+        let (id, handle) = registry.reserve_owned(&target, "remote", "file", 10, &"a".repeat(64), "alice").unwrap();
+        let mut upload = handle.lock().unwrap();
+        store.save_upload_checkpoint(&upload.checkpoint()).unwrap();
+        // Model a successful rename/unlink before failed metadata removal.
+        upload.remote_done = true;
+        assert!(upload.check_identity(&target, "remote").is_err());
+        assert_eq!(upload.status().expires_in_seconds, 0);
+        drop(upload);
+        drop(handle);
+        assert_eq!(registry.reap_expired().unwrap(), 1);
+        assert!(registry.status(&id, &target, "remote").is_err());
+        assert_eq!(registry.list_for(&target, "remote").unwrap().len(), 1);
+        assert_eq!(store.list_upload_checkpoints().unwrap().len(), 1);
+        registry.remove_record(&id).unwrap();
+        assert!(store.list_upload_checkpoints().unwrap().is_empty());
     }
 }

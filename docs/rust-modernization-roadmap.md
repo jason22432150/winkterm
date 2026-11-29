@@ -569,4 +569,13 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Preserve immutable host pins and atomic audit row; stale requests cannot add or change trust.
 - [x] Explicit two-second SQLite busy timeout; real second-connection write contention test checks no partial pin/audit and successful retry.
 - [x] Review Store mutex order: startup vault -> database, runtime capture vault state first, transaction lease checks use existing connection without reacquiring locks.
-- [ ] Full CI; Rust mutex waiting is still not bounded, and registry/remote I/O races require separate review.
+- [x] Host-key pin transaction and SQLite contention tests; all six CI jobs passed (run 46241287568).
+
+
+## M1.20.5a — Upload publication and stale handles
+
+- [x] Count pending reservations against capacity but hide them until remote exclusive creation and checkpoint persistence complete.
+- [x] Revalidate exact published handle under upload mutex for list/status/write/finish/abort; reject stale queued operations after removal and recheck credentials before SSH.
+- [x] Mark successful remote rename/unlink as cleanup-only in memory before deleting the checkpoint; authenticated retry abort removes metadata only, and retirement releases active quota.
+- [x] Test pending visibility/capacity, deterministic stale handle after removal and cleanup-only state.
+- [ ] Full CI; durable remote completion across restart, partial remote failures and path substitution remain separate.
