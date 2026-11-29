@@ -25,6 +25,11 @@ uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 aes-gcm = "0.10"
 
+# Windows defaults to the native crypto backend in libssh2, which does
+# not expose in-memory PEM authentication. Keep private keys off disk.
+[target.'cfg(windows)'.dependencies]
+ssh2 = { version = "0.9", features = ["vendored-openssl", "openssl-on-win32"] }
+
 [profile.release]
 strip = true
 lto = "thin"

@@ -862,3 +862,13 @@ Unix helper-process timeout. Key bytes are held in server process memory;
 OS-managed buffers are released but not guaranteed to be zeroized by Windows.
 The Windows CI uses disposable unique session-only test credentials, not
 personal or deployment credentials. Its result is pending.
+
+Windows builds enable ssh2's `vendored-openssl` and `openssl-on-win32`
+features for the existing in-memory PEM authentication API; the default
+Windows libssh2 crypto backend does not provide this API. This adds
+Windows-only OpenSSL source build dependencies and requires a working
+MSVC toolchain and Perl. It does not write plaintext SSH private keys to
+temporary files or disable key authentication. Unix build features are
+unchanged. The repository currently ignores Rust Cargo.lock; reproducible
+Rust dependency locking remains a separate release-hardening task.
+Windows runtime SSH authentication still needs a real Windows/OpenSSH E2E.

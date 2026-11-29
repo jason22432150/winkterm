@@ -267,5 +267,7 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Windows Credential Manager read-only Win32 generic credential provider.
 - [x] Strict UTF-16LE hex decoder, unique target and mutually exclusive configuration.
 - [x] Windows runner check and disposable session-only native credential tests.
+- [x] Fix Windows-only ssh2 in-memory PEM feature selection after CI 46217402607 (E0599).
 - [ ] Confirm Windows CI and all platform regression gates.
+- [ ] Exercise real Windows SSH password and PEM sessions (no private-key file fallback).
 - [ ] Native-store provisioning, migration/rotation, recovery and real deployment validation.

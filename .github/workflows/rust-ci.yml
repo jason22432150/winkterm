@@ -200,13 +200,21 @@ jobs:
   windows-credential-manager:
     name: Windows Credential Manager vault source
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend-rust
+      - name: Verify Windows OpenSSL build prerequisites
+        shell: pwsh
+        run: |
+          Get-Command perl -ErrorAction Stop
+          perl -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo tree --manifest-path backend-rust/Cargo.toml -e features -i openssl-sys
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Check Windows Rust backend
         run: cargo check --manifest-path backend-rust/Cargo.toml --all-targets
       - name: Test disposable Windows credentials and vault startup validation
