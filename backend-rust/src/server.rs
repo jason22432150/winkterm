@@ -3,7 +3,7 @@ use crate::{
         principal_for_digest_live, token_digest_from_header, ApiLease, Principal},
     config::Role,
     config::Config,
-    storage::{ModelRoute, Store},
+    storage::{ModelRoute, Store, StaleAdminAuthorization},
     vault::CredentialInfo,
     ssh::{self, HostTrust, PinResult, SshCredential, SshTarget},
     ssh_terminal::{RemoteSessions, RemoteTerminal},
@@ -263,16 +263,20 @@ async fn list_api_accounts(State(state): State<AppState>, headers: HeaderMap) ->
 async fn rotate_api_account(
     State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap,
 ) -> Response {
-    if let Err(response) = require_role(&headers, &state, Role::Admin) {
-        return response;
-    }
+    let caller = match require_role(&headers, &state, Role::Admin) {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+    let Some(original) = token_digest_from_header(&headers) else {
+        return unauthorized();
+    };
     if state.config.rbac_accounts.is_none() {
         return forbidden("RBAC account management requires multiuser mode");
     }
     let token = format!("{}{}", uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple());
     let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-    match state.store.rotate_api_token(&state.config, &id, digest) {
+    match state.store.rotate_api_token_checked(&state.config, &caller.id, &original, &id, digest) {
         Ok(()) => {
             // Do this only after SQLite commits the new hash. Otherwise a
             // concurrent request could still be authorized by the old key.
@@ -291,6 +295,7 @@ async fn rotate_api_account(
             response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             response
         }
+        Err(err) if err.is::<StaleAdminAuthorization>() => unauthorized(),
         Err(_) => (StatusCode::CONFLICT, Json(json!({
             "detail":"Cannot rotate this RBAC account"
         }))).into_response(),
@@ -300,13 +305,17 @@ async fn rotate_api_account(
 async fn revoke_api_account(
     State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap,
 ) -> Response {
-    if let Err(response) = require_role(&headers, &state, Role::Admin) {
-        return response;
-    }
+    let caller = match require_role(&headers, &state, Role::Admin) {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+    let Some(original) = token_digest_from_header(&headers) else {
+        return unauthorized();
+    };
     if state.config.rbac_accounts.is_none() {
         return forbidden("RBAC account management requires multiuser mode");
     }
-    match state.store.revoke_api_token(&state.config, &id) {
+    match state.store.revoke_api_token_checked(&state.config, &caller.id, &original, &id) {
         Ok(()) => {
             let closed = state.ssh_sessions.close_all_owned(&id);
             let purged = state.tickets.purge_owner(&id);
@@ -318,6 +327,7 @@ async fn revoke_api_account(
                 "cleanup_complete":clean,
             })).into_response()
         },
+        Err(err) if err.is::<StaleAdminAuthorization>() => unauthorized(),
         Err(_) => (StatusCode::CONFLICT, Json(json!({
             "detail":"Cannot revoke unknown user or final active administrator"
         }))).into_response(),

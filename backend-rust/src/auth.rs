@@ -1,7 +1,7 @@
 use axum::http::HeaderMap;
 use subtle::ConstantTimeEq;
 
-use crate::{config::{Config, Role}, storage::{Store, effective_api_token}};
+use crate::{config::{Config, Role}, storage::{Store, ApiTokenOverride, effective_api_token}};
 use std::sync::Arc;
 use anyhow::{bail, Result};
 use sha2::{Digest, Sha256};
@@ -43,16 +43,8 @@ pub fn principal_for_digest_live(digest: &[u8; 32], cfg: &Config, store: &Store)
     if recovered && (cfg.rbac_accounts.is_none() || !cfg.access_key.is_empty() || !store.vault_enabled()) {
         return None;
     }
-    if let Some(accounts) = &cfg.rbac_accounts {
-        let mut found = None;
-        for account in accounts {
-            let override_state = overrides.iter().find(|r| r.user_id == account.id);
-            let Some(effective) = effective_api_token(account, override_state, recovered) else { continue; };
-            if bool::from(effective.ct_eq(digest)) {
-                found = Some(Principal { id: account.id.clone(), role: account.role });
-            }
-        }
-        found
+    if cfg.rbac_accounts.is_some() {
+        rbac_principal_for_digest(digest, cfg, &overrides, recovered)
     } else {
         let expected: [u8; 32] = Sha256::digest(cfg.access_key.as_bytes()).into();
         if !cfg.access_key.is_empty() && bool::from(expected.ct_eq(digest)) {
@@ -61,6 +53,24 @@ pub fn principal_for_digest_live(digest: &[u8; 32], cfg: &Config, store: &Store)
             None
         }
     }
+}
+
+/// Shared by live authentication and authorization inside the token
+/// mutation transaction. Ambiguous effective digests fail closed.
+pub(crate) fn rbac_principal_for_digest(
+    digest: &[u8; 32], cfg: &Config, overrides: &[ApiTokenOverride], recovered: bool,
+) -> Option<Principal> {
+    let mut found = None;
+    let mut ambiguous = false;
+    for account in cfg.rbac_accounts.as_ref()? {
+        let state = overrides.iter().find(|r| r.user_id == account.id);
+        let Some(effective) = effective_api_token(account, state, recovered) else { continue; };
+        if bool::from(effective.ct_eq(digest)) {
+            ambiguous |= found.is_some();
+            found = Some(Principal { id: account.id.clone(), role: account.role });
+        }
+    }
+    if ambiguous { None } else { found }
 }
 
 pub fn principal_for_key_live(key: &str, cfg: &Config, store: &Store) -> Option<Principal> {

@@ -101,6 +101,16 @@ pub(crate) fn effective_api_token<'a>(account: &'a RbacAccount,
     if recovered { stored } else { stored.or(Some(&account.token_hash)) }
 }
 
+#[derive(Debug)]
+pub(crate) struct StaleAdminAuthorization;
+
+impl std::fmt::Display for StaleAdminAuthorization {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Administrator authorization expired")
+    }
+}
+impl std::error::Error for StaleAdminAuthorization {}
+
 pub struct Store {
     db: Mutex<Connection>,
     vault: Mutex<Option<Arc<VaultKey>>>,
@@ -400,52 +410,89 @@ impl Store {
         }).collect())
     }
 
-    /// Replacing the token digest supersedes the startup-configured key and
-    /// re-enables a revoked user. The plaintext new token never reaches SQLite.
+    /// Trusted in-process maintenance helper. HTTP handlers must use the
+    /// checked variants below, never this unauthenticated storage method.
     pub fn rotate_api_token(
         &self, cfg: &Config, user_id: &str, digest: [u8; 32],
     ) -> Result<()> {
-        let accounts = cfg.rbac_accounts.as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Multiuser token management disabled"))?;
-        if !accounts.iter().any(|a| a.id == user_id) {
-            bail!("Unknown API account");
-        }
-        let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
-        recovery_mode(&db)?;
-        db.execute(
-            "INSERT INTO api_token_overrides(user_id,token_sha256,revoked)
-             VALUES (?1,?2,0)
-             ON CONFLICT(user_id) DO UPDATE SET token_sha256=excluded.token_sha256, revoked=0",
-            params![user_id, &digest[..]],
-        )?;
-        Ok(())
+        self.mutate_api_token(cfg, user_id, Some(digest), None)
     }
 
-    /// Revoke immediately without requiring backend restart. Prevent
-    /// accidentally disabling the final active admin in one transaction.
+    /// Trusted in-process maintenance helper, not an authorization boundary.
     pub fn revoke_api_token(&self, cfg: &Config, user_id: &str) -> Result<()> {
+        self.mutate_api_token(cfg, user_id, None, None)
+    }
+
+    pub(crate) fn rotate_api_token_checked(
+        &self, cfg: &Config, actor: &str, original: &[u8; 32],
+        user_id: &str, digest: [u8; 32],
+    ) -> Result<()> {
+        self.mutate_api_token(cfg, user_id, Some(digest), Some((actor, original)))
+    }
+
+    pub(crate) fn revoke_api_token_checked(
+        &self, cfg: &Config, actor: &str, original: &[u8; 32], user_id: &str,
+    ) -> Result<()> {
+        self.mutate_api_token(cfg, user_id, None, Some((actor, original)))
+    }
+
+    fn mutate_api_token(
+        &self, cfg: &Config, user_id: &str, replacement: Option<[u8; 32]>,
+        actor: Option<(&str, &[u8; 32])>,
+    ) -> Result<()> {
         let accounts = cfg.rbac_accounts.as_ref()
             .ok_or_else(|| anyhow::anyhow!("Multiuser token management disabled"))?;
-        let current = accounts.iter().find(|a| a.id == user_id)
-            .ok_or_else(|| anyhow::anyhow!("Unknown API account"))?;
-        let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
-        let tx = db.unchecked_transaction()?;
+        // Never acquire the vault lock while holding the database lock.
+        let has_vault = self.vault_enabled();
+        let mut db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let recovered = recovery_mode(&tx)?;
-        if current.role == Role::Admin {
-            let overrides = Self::read_api_token_overrides(&tx)?;
-            let remaining = accounts.iter().filter(|a| a.role == Role::Admin && a.id != user_id)
-                .any(|account| effective_api_token(account,
-                    overrides.iter().find(|r| r.user_id == account.id), recovered).is_some());
-            if !remaining {
-                bail!("Cannot revoke the final active administrator");
+        let overrides = Self::read_api_token_overrides(&tx)?;
+        if let Some((owner, digest)) = actor {
+            if (recovered && (!has_vault || !cfg.access_key.is_empty()))
+                || !crate::auth::rbac_principal_for_digest(digest, cfg, &overrides, recovered)
+                    .is_some_and(|p| p.id == owner && p.role == Role::Admin)
+            {
+                return Err(StaleAdminAuthorization.into());
             }
         }
-        tx.execute(
-            "INSERT INTO api_token_overrides(user_id,token_sha256,revoked)
-             VALUES (?1,NULL,1)
-             ON CONFLICT(user_id) DO UPDATE SET revoked=1",
-            [user_id],
-        )?;
+        let current = accounts.iter().find(|a| a.id == user_id)
+            .ok_or_else(|| anyhow::anyhow!("Unknown API account"))?;
+
+        if let Some(digest) = replacement {
+            // No intentional token reuse, including currently retained
+            // revoked hashes and configured fallback tokens. A random
+            // collision must not alias another account or revive a key.
+            if accounts.iter().any(|a| bool::from(a.token_hash.ct_eq(&digest)))
+                || overrides.iter().any(|r| r.token_hash.as_ref()
+                    .is_some_and(|hash| bool::from(hash.ct_eq(&digest))))
+            {
+                bail!("API token digest already exists");
+            }
+            tx.execute(
+                "INSERT INTO api_token_overrides(user_id,token_sha256,revoked)
+                 VALUES (?1,?2,0)
+                 ON CONFLICT(user_id) DO UPDATE SET token_sha256=excluded.token_sha256, revoked=0",
+                params![user_id, &digest[..]],
+            )?;
+        } else {
+            if current.role == Role::Admin {
+                let remaining = accounts.iter().filter(|a| a.role == Role::Admin && a.id != user_id)
+                    .any(|account| effective_api_token(account,
+                        overrides.iter().find(|r| r.user_id == account.id), recovered)
+                        .is_some_and(|digest| crate::auth::rbac_principal_for_digest(
+                            digest, cfg, &overrides, recovered).is_some_and(|p| p.id == account.id)));
+                if !remaining {
+                    bail!("Cannot revoke the final active administrator");
+                }
+            }
+            tx.execute(
+                "INSERT INTO api_token_overrides(user_id,token_sha256,revoked)
+                 VALUES (?1,NULL,1)
+                 ON CONFLICT(user_id) DO UPDATE SET revoked=1",
+                [user_id],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -820,6 +867,76 @@ mod api_token_tests {
         assert!(store.revoke_api_token(&cfg, "root").is_err());
         let accounts = store.list_api_accounts(&cfg).unwrap();
         assert!(!accounts.iter().find(|a| a.user_id == "root").unwrap().revoked);
+    }
+
+    #[test]
+    fn checked_mutations_reject_stale_or_wrong_admin_and_duplicate_digests() {
+        use sha2::{Digest, Sha256};
+        let (store, cfg) = setup();
+        let root: [u8; 32] = Sha256::digest("A".repeat(40).as_bytes()).into();
+        let backup: [u8; 32] = Sha256::digest("B".repeat(40).as_bytes()).into();
+        let alice: [u8; 32] = Sha256::digest("C".repeat(40).as_bytes()).into();
+        assert!(store.rotate_api_token_checked(&cfg, "root", &root, "alice", backup).is_err());
+        assert!(store.list_api_token_overrides().unwrap().is_empty());
+        assert!(store.revoke_api_token_checked(&cfg, "alice", &alice, "root")
+            .unwrap_err().is::<StaleAdminAuthorization>());
+        assert!(store.revoke_api_token_checked(&cfg, "backup", &root, "alice")
+            .unwrap_err().is::<StaleAdminAuthorization>());
+        let fresh: [u8; 32] = Sha256::digest("D".repeat(40).as_bytes()).into();
+        store.rotate_api_token_checked(&cfg, "root", &root, "root", fresh).unwrap();
+        assert!(store.revoke_api_token_checked(&cfg, "root", &root, "alice")
+            .unwrap_err().is::<StaleAdminAuthorization>());
+        assert!(store.rotate_api_token_checked(&cfg, "root", &root, "backup", [9;32])
+            .unwrap_err().is::<StaleAdminAuthorization>());
+        assert!(crate::auth::principal_for_digest_live(&alice, &cfg, &store).is_some());
+        store.revoke_api_token_checked(&cfg, "root", &fresh, "backup").unwrap();
+        assert!(store.rotate_api_token_checked(&cfg, "backup", &backup, "root", [8;32])
+            .unwrap_err().is::<StaleAdminAuthorization>());
+        assert!(store.revoke_api_token_checked(&cfg, "root", &fresh, "root").is_err());
+        assert_eq!(crate::auth::principal_for_digest_live(&fresh, &cfg, &store).unwrap().id, "root");
+    }
+
+    #[test]
+    fn simultaneous_mutual_admin_revocation_has_exactly_one_winner() {
+        use sha2::{Digest, Sha256};
+        let (store, cfg) = setup();
+        let store = Arc::new(store);
+        let cfg = Arc::new(cfg);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = [("root", "backup", "A"), ("backup", "root", "B")]
+            .into_iter().map(|(actor, target, key)| {
+                let store = store.clone();
+                let cfg = cfg.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let digest: [u8; 32] = Sha256::digest(key.repeat(40).as_bytes()).into();
+                    // Both requests pass initial authentication before
+                    // either can enter the immediate transaction.
+                    assert_eq!(crate::auth::principal_for_digest_live(&digest, &cfg, &store).unwrap().id, actor);
+                    barrier.wait();
+                    store.revoke_api_token_checked(&cfg, actor, &digest, target)
+                })
+            }).collect();
+        let outcomes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(outcomes.iter().filter(|r| r.is_ok()).count(), 1);
+        assert!(outcomes.iter().filter_map(|r| r.as_ref().err()).all(|e| e.is::<StaleAdminAuthorization>()));
+        assert_eq!(store.list_api_accounts(&cfg).unwrap().iter()
+            .filter(|a| a.role == "admin" && !a.revoked).count(), 1);
+    }
+
+    #[test]
+    fn ambiguous_effective_token_fails_closed() {
+        let (store, cfg) = setup();
+        let digest = cfg.rbac_accounts.as_ref().unwrap()[0].token_hash;
+        // Simulate a historical inconsistent database, bypassing the
+        // checked mutation deliberately for this regression fixture.
+        store.db.lock().unwrap().execute(
+            "INSERT INTO api_token_overrides(user_id,token_sha256,revoked) VALUES ('alice',?1,0)",
+            [&digest[..]],
+        ).unwrap();
+        assert!(crate::auth::principal_for_digest_live(&digest, &cfg, &store).is_none());
+        assert!(store.revoke_api_token_checked(&cfg, "root", &digest, "backup")
+            .unwrap_err().is::<StaleAdminAuthorization>());
     }
 
     #[test]

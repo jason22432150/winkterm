@@ -509,4 +509,12 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Forbid legacy or vault-disabled recovery startup and require an explicitly active configured admin.
 - [x] No configured-token fallback in restored mode; account status and last-admin protection use the same effective-token policy.
 - [x] Explicit admin rotation enables configured accounts; real CLI/startup and live auth regression tests for stale/unknown identities and missing keys.
-- [ ] Full cross-platform CI and further security audit (token mutation races, local/SSH input authorization, blocked I/O, deployment).
+- [x] Strict recovery authorization and all six CI jobs passed (run 46234592254).
+
+
+## M1.20.2 — Transactional administrator token mutations
+
+- [x] Verify exact administrator ID and original credential digest inside the same SQLite immediate transaction as rotation/revocation and final-admin protection.
+- [x] Share effective RBAC digest resolution with live authentication; ambiguous effective digests fail closed, reject rotation collisions with configured or retained digests.
+- [x] Regression tests for stale/incorrect actor, self-rotation, mutual concurrent revocation, duplicate and ambiguous tokens.
+- [ ] Full CI; account cleanup and other privileged operations still have separate authorization/lifecycle race boundaries.

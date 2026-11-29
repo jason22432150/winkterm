@@ -1435,3 +1435,22 @@ use the same policy. Normal unmarked databases retain the old fallback
 policy. This is not protection against hostile local SQLite modifications,
 older binaries, or operator-controlled role changes. See the recovery
 runbook. Cross-platform CI pending.
+
+Strict restored-database authorization and all six CI jobs passed in run 46234592254.
+
+### Transactional token mutation (M1.20.2)
+
+The HTTP rotation and revocation handlers carry the original authenticated
+administrator ID and token digest into a SQLite immediate transaction.
+The exact current authorization is checked before modifying any account,
+under the same database lock and transaction as the final-admin check.
+A stale administrator receives 401, not a successful mutation. New token
+hashes must differ from configured and currently retained hashes; ambiguous
+live RBAC matches fail closed. Self-rotation remains possible, with the
+new token returned once. Existing public storage-only methods are trusted
+in-process helpers, not HTTP authorization boundaries. This is not a
+complete historical token denylist: superseded hashes no longer retained
+cannot be detected. Ticket/SSH cleanup follows commit and is not atomic
+with new session creation; a newly authorized session may be swept during
+that interval. Already authorized unrelated operations and remote effects
+are not rolled back. Full CI pending.
