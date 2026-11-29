@@ -923,6 +923,46 @@ kill the server, rotate offline and verify both key files remain unchanged.
 A separate test-only child process is killed after its first real rotation
 update, before commit; the parent checks original ciphertext, audit rollback,
 OS lock release and a successful retry. No crash hook is exposed by the
-production binary. These new tests are pending CI verification. Process kill
+production binary. These tests passed in all six CI jobs (run 46219958050). Process kill
 is not a simulated physical power loss or a guarantee against faulty storage.
-Automated backups and restore tooling remain pending.
+Automated backup and restore are introduced in M1.16 below.
+
+
+## M1.16 — Verified offline backup and restore (Alpha)
+
+Stop the server and all external database writers. Set WINKTERM_DB_PATH to
+an existing database and configure its matching master-key source. Use an
+existing, trusted local destination directory with hard-link support (such
+as NTFS, APFS or ext4); the snapshot path must be UTF-8. On Windows, restrict
+the destination directory's ACL yourself; Windows ACL validation is not yet
+implemented. Unix staging uses 0700 directories and 0600 files.
+
+- `winkterm-rust vault-backup --output /path/to/new-backup.sqlite3` creates
+  a verified standalone database snapshot, including committed WAL data.
+- `winkterm-rust vault-verify` with WINKTERM_DB_PATH set to the backup
+  verifies SQLite integrity, supported schema and every credential envelope.
+- `winkterm-rust vault-restore --output /path/to/new-restored.sqlite3 --confirm-offline`
+  with WINKTERM_DB_PATH set to the backup restores a verified copy to a NEW
+  database. It never replaces the current database or its SQLite sidecars.
+
+The existing database schema version (1) is required. Unsupported versions,
+structural damage, wrong keys, empty vaults and existing destination files
+or SQLite journals are rejected. The verified snapshot is staged privately,
+flushed and published with a no-replace hard link; on Unix the destination
+directory is also synced. If publication succeeds but directory sync fails,
+verify the existing destination before use. A forced interruption can leave
+an orphaned private staging directory; do not remove lock sidecars while a
+process is running. No key files or native-store items are copied. Keep the
+matching key securely backed up **separately** and never use the backup as
+the only copy. After restoration, verify the new path, then explicitly point
+the stopped server's configuration at it; retain the previous database.
+
+This is a full SQLite snapshot, not an encrypted archive of the entire DB:
+SSH secrets are AES-GCM encrypted, but labels, host pins, API token digests,
+audit and other metadata may be visible. SQLite integrity checks and per-row
+GCM verification do not authenticate all database contents, detect deletion
+of valid rows, or prove backup provenance. Restore only trusted backups.
+The backup and restored database may represent an older authorization state;
+review account revocations, token overrides, pinned hosts and staged SFTP
+checkpoints before bringing a restored database online. Snapshot tests have
+been added to cross-platform CI; results are pending.

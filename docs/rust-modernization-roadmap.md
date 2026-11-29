@@ -287,6 +287,17 @@ Keep this project on its rewrite branch until the above items are addressed.
       forced server exit, successful rotation and unchanged key-file tests.
 - [x] Deterministic test-only child process termination after the first
       actual rotation update; verify original ciphertext and audit rollback.
-- [ ] Confirm cross-platform process/crash E2E in CI.
+- [x] Cross-platform process/crash E2E passed in all six CI jobs (run 46219958050).
 - [ ] Safe backup/restore workflow and recovery runbook (M1.16).
 - [ ] Native secret provisioning, Windows file ACLs and multi-process legacy migration.
+
+
+## M1.16 — Verified offline backup and restore
+
+- [x] Consistent standalone SQLite snapshot using VACUUM INTO, including committed WAL data.
+- [x] Verify schema version, SQLite integrity and all saved SSH envelopes with the original key.
+- [x] Private staging directory, file sync and no-overwrite publication; reject existing SQLite sidecars.
+- [x] Restore only to a new database path; no automatic key copying or source mutation.
+- [x] CLI regression tests for WAL, wrong key, corrupt/incompatible snapshots and existing targets.
+- [ ] Confirm all three platforms in CI.
+- [ ] Extend backup authenticity, recovery runbook, interrupted snapshot and storage-failure tests.

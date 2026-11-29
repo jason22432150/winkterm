@@ -151,3 +151,80 @@ fn cli_rotates_only_when_server_is_offline_and_preserves_key_files() {
         _ => panic!("Credential type changed"),
     }
 }
+
+#[test]
+fn backup_and_restore_are_verified_and_never_overwrite() {
+    let fixture = Fixture::new();
+    let backup = fixture.dir.join("backup.sqlite3");
+    let restored = fixture.dir.join("restored.sqlite3");
+    let backup_path = backup.to_str().unwrap();
+    let restored_path = restored.to_str().unwrap();
+    // Preserve non-vault application records in the same consistent snapshot.
+    let db = rusqlite::Connection::open(&fixture.db).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+        INSERT INTO audit_log(action,outcome) VALUES ('fixture.snapshot','success');").unwrap();
+    // The fixture connection stays open to keep committed WAL data present.
+    // It performs no concurrent writes while the offline command runs.
+    denied(fixture.cli(&fixture.new, &["vault-backup", "--output", backup_path]), "Vault verification failed");
+    assert!(!backup.exists());
+    ok(fixture.cli(&fixture.old, &["vault-backup", "--output", backup_path]), "Vault backup created: 1");
+    drop(db);
+    let original_backup = fs::read(&backup).unwrap();
+    denied(fixture.cli(&fixture.old, &["vault-backup", "--output", backup_path]), "refusing overwrite");
+    assert_eq!(original_backup, fs::read(&backup).unwrap());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&backup).unwrap().permissions().mode() & 0o077, 0);
+    }
+    let mut verify = fixture.command(&fixture.old);
+    ok(verify.env("WINKTERM_DB_PATH", &backup).arg("vault-verify").output().unwrap(),
+        "Vault verification succeeded: 1");
+    let restore = |key: &Path, destination: &str| {
+        fixture.command(key).env("WINKTERM_DB_PATH", &backup)
+            .args(["vault-restore", "--output", destination, "--confirm-offline"])
+            .output().unwrap()
+    };
+    denied(restore(&fixture.new, restored_path), "Vault verification failed");
+    assert!(!restored.exists());
+    let stale = fixture.dir.join("restored.sqlite3-wal");
+    fs::write(&stale, b"existing sidecar").unwrap();
+    denied(restore(&fixture.old, restored_path), "refusing overwrite");
+    assert_eq!(fs::read(&stale).unwrap(), b"existing sidecar");
+    fs::remove_file(stale).unwrap();
+    ok(restore(&fixture.old, restored_path), "Vault restored to new database: 1");
+    denied(restore(&fixture.old, restored_path), "refusing overwrite");
+    {
+        let store = Store::open(&restored).unwrap();
+        store.enable_vault(VaultKey::from_bytes([11;32])).unwrap();
+        let target = SshTarget { host: "example.org".into(), port: 22 };
+        match store.load_ssh_credential("alice", &fixture.info.id, &target, "remote").unwrap().unwrap() {
+            SshCredential::Password(value) => assert_eq!(value.as_str(), "disposable CLI password"),
+            _ => panic!("Credential type changed"),
+        }
+    }
+    let recovered = rusqlite::Connection::open(&restored).unwrap();
+    let audit: i64 = recovered.query_row(
+        "SELECT COUNT(*) FROM audit_log WHERE action='fixture.snapshot'", [], |row| row.get(0)
+    ).unwrap();
+    assert_eq!(audit, 1);
+    drop(recovered);
+    assert_eq!(original_backup, fs::read(&backup).unwrap());
+    let corrupt = fixture.dir.join("corrupt.sqlite3");
+    fs::write(&corrupt, b"not a database").unwrap();
+    let rejected = fixture.dir.join("rejected.sqlite3");
+    let result = fixture.command(&fixture.old).env("WINKTERM_DB_PATH", &corrupt)
+        .args(["vault-restore", "--output", rejected.to_str().unwrap(), "--confirm-offline"])
+        .output().unwrap();
+    assert!(!result.status.success());
+    assert!(!rejected.exists());
+    let incompatible = fixture.dir.join("incompatible.sqlite3");
+    fs::copy(&backup, &incompatible).unwrap();
+    rusqlite::Connection::open(&incompatible).unwrap()
+        .execute("UPDATE schema_meta SET version=999", []).unwrap();
+    let result = fixture.command(&fixture.old).env("WINKTERM_DB_PATH", &incompatible)
+        .args(["vault-restore", "--output", rejected.to_str().unwrap(), "--confirm-offline"])
+        .output().unwrap();
+    denied(result, "Unsupported WinkTerm backup schema version");
+    assert!(!rejected.exists());
+}

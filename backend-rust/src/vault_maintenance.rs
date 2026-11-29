@@ -143,12 +143,128 @@ fn existing_database(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+
+fn validate_snapshot(db: &Connection, key: &VaultKey) -> Result<usize> {
+    // SQLite integrity is structural, not cryptographic authentication of
+    // the entire database. AES-GCM authenticates each saved SSH envelope.
+    db.execute_batch("PRAGMA trusted_schema = OFF;")?;
+    let integrity: String = db.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+    if integrity != "ok" { bail!("SQLite backup integrity check failed"); }
+    let schema: (i64, Option<i64>, Option<i64>) = db.query_row(
+        "SELECT COUNT(*), MIN(version), MAX(version) FROM schema_meta",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).context("Missing or invalid WinkTerm schema metadata")?;
+    if schema != (1, Some(1), Some(1)) {
+        bail!("Unsupported WinkTerm backup schema version");
+    }
+    for table in ["ai_routes", "ssh_host_keys", "sftp_upload_checkpoints",
+        "ssh_saved_credentials", "api_token_overrides", "audit_log"] {
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+            [table], |row| row.get(0),
+        )?;
+        if !exists { bail!("Incomplete WinkTerm backup schema"); }
+    }
+    let count = verify_records(db, key)?;
+    if count == 0 { bail!("Empty vault cannot authenticate a master key"); }
+    Ok(count)
+}
+
+fn absent(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => bail!("Destination or SQLite sidecar already exists; refusing overwrite"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("Cannot inspect snapshot destination"),
+    }
+}
+
+fn ensure_new_destination(path: &Path) -> Result<()> {
+    absent(path)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        absent(Path::new(&name))?;
+    }
+    Ok(())
+}
+
+struct SnapshotStage(PathBuf);
+impl Drop for SnapshotStage {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+fn copy_verified_snapshot(source: &Path, destination: &Path, key: &VaultKey) -> Result<usize> {
+    let name = destination.file_name().context("Snapshot destination filename required")?;
+    let parent = destination.parent().filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = std::fs::canonicalize(parent).context("Snapshot destination directory must exist")?;
+    let destination = parent.join(name);
+    if source == destination { bail!("Source and destination must differ"); }
+    ensure_new_destination(&destination)?;
+    // The source is already locked by run_cli. Both locks are nonblocking;
+    // a competing restore/server cannot deadlock or open a partial target.
+    let _destination_lock = DatabaseLock::acquire(&destination)?;
+    ensure_new_destination(&destination)?;
+
+    let source_db = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let expected = validate_snapshot(&source_db, key)?;
+    let stage_path = parent.join(format!(".winkterm-snapshot-{}", uuid::Uuid::new_v4()));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&stage_path)?;
+    let stage = SnapshotStage(stage_path);
+    let image = stage.0.join("snapshot.sqlite3");
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    // VACUUM INTO accepts an empty existing file. Reserve it with private
+    // permissions so SQLite never creates a world-readable backup.
+    drop(options.open(&image)?);
+    let sqlite_path = image.to_str().context("Snapshot path must be valid UTF-8")?;
+    source_db.execute("VACUUM INTO ?1", [sqlite_path])
+        .context("Cannot create a consistent SQLite snapshot")?;
+    drop(source_db);
+    {
+        let snapshot = Connection::open_with_flags(&image, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        if validate_snapshot(&snapshot, key)? != expected {
+            bail!("Snapshot credential count changed");
+        }
+        let journal: String = snapshot.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        if journal.eq_ignore_ascii_case("wal") {
+            bail!("Snapshot must be a standalone non-WAL database");
+        }
+    }
+    OpenOptions::new().read(true).write(true).open(&image)?.sync_all()?;
+    ensure_new_destination(&destination)?;
+    // Atomic, no-replace publication on a local filesystem supporting hard
+    // links. Staging and destination are on the same filesystem. Unlike
+    // rename(), hard_link() cannot silently overwrite an existing file.
+    std::fs::hard_link(&image, &destination)
+        .context("Cannot publish snapshot without overwriting; use a local filesystem supporting hard links")?;
+    #[cfg(unix)]
+    File::open(&parent)?.sync_all()
+        .context("Snapshot was published, but directory sync failed; verify it before use")?;
+    Ok(expected)
+}
+
 pub fn run_cli(args: &[OsString]) -> Result<()> {
     let verify = args.len() == 1 && args[0] == OsStr::new("vault-verify");
     let rotation = args.len() == 2 && args[0] == OsStr::new("vault-rotate")
         && args[1] == OsStr::new("--confirm-offline");
-    if !verify && !rotation {
-        bail!("Usage: winkterm-rust [vault-verify | vault-rotate --confirm-offline]");
+    let backup = args.len() == 3 && args[0] == OsStr::new("vault-backup")
+        && args[1] == OsStr::new("--output");
+    let restore = args.len() == 4 && args[0] == OsStr::new("vault-restore")
+        && args[1] == OsStr::new("--output") && args[3] == OsStr::new("--confirm-offline");
+    if !verify && !rotation && !backup && !restore {
+        bail!("Usage: winkterm-rust [vault-verify | vault-rotate --confirm-offline | vault-backup --output PATH | vault-restore --output PATH --confirm-offline]");
     }
     let path = std::env::var_os("WINKTERM_DB_PATH")
         .context("Maintenance requires explicit WINKTERM_DB_PATH")?;
@@ -157,9 +273,17 @@ pub fn run_cli(args: &[OsString]) -> Result<()> {
     let old = VaultKeySource::from_env()?.context("Configure the current master key source")?.load()?;
     if verify {
         let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let count = verify_records(&db, &old)?;
-        if count == 0 { bail!("Empty vault cannot authenticate a master key"); }
+        let count = validate_snapshot(&db, &old)?;
         println!("Vault verification succeeded: {count} credential(s)");
+        return Ok(());
+    }
+    if backup || restore {
+        let count = copy_verified_snapshot(&path, Path::new(&args[2]), &old)?;
+        if backup {
+            println!("Vault backup created: {count} credential(s)");
+        } else {
+            println!("Vault restored to new database: {count} credential(s)");
+        }
         return Ok(());
     }
     let new = VaultKeySource::replacement_from_env()?
