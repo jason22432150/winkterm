@@ -19,3 +19,5 @@ pub mod vault_maintenance;
 mod vault_windows_acl;
 
 mod rate_limit;
+
+mod work_limit;

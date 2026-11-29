@@ -398,4 +398,13 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Reclaim expired/consumed/purged tickets without evicting live capabilities; reject capacity with 429 and calculated Retry-After.
 - [x] No-store ticket responses, post-issue live digest check, discard known-stale capability; retain upgrade authorization checks.
 - [x] Owner/global capacity, expiry, token/scope independence, concurrent issuance and real router 429 tests.
-- [ ] Full regression CI; concurrency limits for costly SSH/SFTP operations (M1.17.4).
+- [x] Pending ticket limits and all six CI jobs passed (run 46227859038).
+
+
+## M1.17.4 — Blocking SSH/SFTP work concurrency
+
+- [x] Shared no-wait budget of eight blocking jobs globally, two per authenticated account, across host probes/trust, session creation and all SFTP operations.
+- [x] Move RAII permit into actual blocking closure; release on completion/error/panic, not HTTP future cancellation.
+- [x] Cancel abandoned exact SSH reservations and stop an unpublished actor when its last handle drops.
+- [x] Unit tests for global/user capacity, cancellation, panic, exact reservation and handler 429 before network I/O.
+- [ ] Confirm full CI; lifecycle cleanup of idle/dead sessions and abandoned staged uploads (M1.18).

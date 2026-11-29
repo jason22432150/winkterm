@@ -1201,3 +1201,22 @@ transaction spanning SQLite and the registry. The registry is process-local
 and expiration cleanup is opportunistic, not a background scheduler.
 The limits are fixed Alpha defaults, and active WebSocket/SSH concurrency
 is a separate policy. CI validation is pending.
+
+Pending ticket limits and all six CI jobs passed in run 46227859038.
+
+### Blocking work admission (M1.17.4)
+
+All seven blocking worker entry points for SSH/SFTP share a non-queuing
+budget of eight jobs globally and two per authenticated owner. It covers
+host probe/trust, session establishment, SFTP list/range/one-shot and
+resumable operations. A full budget returns 429 with Retry-After: 1
+(a retry hint, not a promise of capacity). Existing rate, session and
+upload quotas remain independent. The RAII permit is moved into the
+blocking task, so cancellation of its HTTP waiter cannot release capacity
+while blocking I/O is still running. An exact reservation guard cancels
+an abandoned SSH connection slot; the last dropped unpublished remote
+terminal handle stops the actor. This does not cancel a running libssh2
+call or roll back a remote SFTP operation when a client disconnects.
+It bounds queued/running blocking jobs, not active terminal actors,
+HTTP body parsing, or response buffers. Defaults are process-local and
+fixed; no new crate. Full regression CI is pending.

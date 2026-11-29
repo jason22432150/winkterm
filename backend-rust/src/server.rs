@@ -11,6 +11,7 @@ use crate::{
     sftp_chunk::{self, UploadActor, UploadRegistry},
     terminal::{parse_input, ClientInput, Sessions, Terminal},
     tickets::Tickets,
+    work_limit::WorkLimiter,
 };
 use axum::{
     extract::{
@@ -20,7 +21,7 @@ use axum::{
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post, put},
-    Json, Router, extract::DefaultBodyLimit,
+    Extension, Json, Router, extract::DefaultBodyLimit,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -140,6 +141,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ai/routes/{mode}", put(save_route))
         .route("/ws/terminal/{id}", get(terminal_ws))
         .with_state(state)
+        .layer(Extension(Arc::new(WorkLimiter::default())))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(axum::middleware::from_fn_with_state(
             identity_admission, crate::rate_limit::limit_identity,
@@ -451,8 +453,21 @@ struct StartSshSession {
 
 /// Explicitly start a verified remote PTY. Password is only used during SSH
 /// authentication and never persisted or sent through a WS query parameter.
+struct SshReservation {
+    registry: Arc<RemoteSessions>,
+    session_id: String,
+    connection_id: String,
+}
+
+impl Drop for SshReservation {
+    fn drop(&mut self) {
+        self.registry.cancel(&self.session_id, &self.connection_id);
+    }
+}
+
 async fn start_ssh_session(
     State(state): State<AppState>,
+    Extension(work): Extension<Arc<WorkLimiter>>,
     headers: HeaderMap,
     Json(request): Json<StartSshSession>,
 ) -> Response {
@@ -520,6 +535,10 @@ async fn start_ssh_session(
     if state.sessions.contains_id(&request.session_id) {
         return (StatusCode::CONFLICT, Json(json!({"detail":"Session ID already used by local PTY"}))).into_response();
     }
+    let permit = match work.acquire(&caller.id) {
+        Ok(permit) => permit,
+        Err(response) => return response,
+    };
     // Attachment capabilities are minted by the trusted Rust server. A
     // client-selected connection ID might be predictable or reused.
     let connection_id = format!("conn-{}", uuid::Uuid::new_v4().simple());
@@ -528,10 +547,16 @@ async fn start_ssh_session(
     }
 
     let session_id = request.session_id;
+    // If the HTTP future is dropped while connecting, cancel only this
+    // reservation. A later connection using the same ID is not affected.
+    let _reservation = SshReservation {
+        registry: state.ssh_sessions.clone(), session_id: session_id.clone(),
+        connection_id: connection_id.clone(),
+    };
     let store = state.store.clone();
     let registry = state.ssh_sessions.clone();
     let cid = connection_id.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = permit.spawn(move || {
         RemoteTerminal::connect_with_credential(target, request.username, credential, cid, cols, rows, store)
     }).await;
 
@@ -639,6 +664,7 @@ struct SftpListRequest {
 /// Read-only SFTP list. No credentials or remote paths are retained.
 async fn list_sftp_directory(
     State(state): State<AppState>,
+    Extension(work): Extension<Arc<WorkLimiter>>,
     headers: HeaderMap,
     Json(request): Json<SftpListRequest>,
 ) -> Response {
@@ -662,8 +688,12 @@ async fn list_sftp_directory(
         Ok(secret) => secret, Err(response) => return response,
     };
     let store = state.store.clone();
+    let permit = match work.acquire(&caller.id) {
+        Ok(permit) => permit,
+        Err(response) => return response,
+    };
     let work_lease = lease.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = permit.spawn(move || {
         sftp::list_directory_checked(
             target, request.username, credential, path, &store,
             &|| work_lease.check(),
@@ -716,6 +746,7 @@ enum FileAction {
 
 async fn download_sftp_range(
     State(state): State<AppState>,
+    Extension(work): Extension<Arc<WorkLimiter>>,
     headers: HeaderMap,
     Json(request): Json<SftpFileRequest>,
 ) -> Response {
@@ -745,8 +776,12 @@ async fn download_sftp_range(
         Ok(secret) => secret, Err(response) => return response,
     };
     let store = state.store.clone();
+    let permit = match work.acquire(&caller.id) {
+        Ok(permit) => permit,
+        Err(response) => return response,
+    };
     let work_lease = lease.clone();
-    let result = tokio::task::spawn_blocking(move || sftp::download_range_checked(
+    let result = permit.spawn(move || sftp::download_range_checked(
         target, request.username, credential, request.path,
         offset, request.expected_total, request.expected_modified, &store,
         &|| work_lease.check(),
@@ -763,22 +798,25 @@ async fn download_sftp_range(
 
 async fn download_sftp_file(
     State(state): State<AppState>,
+    Extension(work): Extension<Arc<WorkLimiter>>,
     headers: HeaderMap,
     Json(request): Json<SftpFileRequest>,
 ) -> Response {
-    transfer_sftp_file(state, headers, request, FileAction::Download).await
+    transfer_sftp_file(state, work, headers, request, FileAction::Download).await
 }
 
 async fn upload_sftp_file(
     State(state): State<AppState>,
+    Extension(work): Extension<Arc<WorkLimiter>>,
     headers: HeaderMap,
     Json(request): Json<SftpFileRequest>,
 ) -> Response {
-    transfer_sftp_file(state, headers, request, FileAction::Upload).await
+    transfer_sftp_file(state, work, headers, request, FileAction::Upload).await
 }
 
 async fn transfer_sftp_file(
     state: AppState,
+    work: Arc<WorkLimiter>,
     headers: HeaderMap,
     request: SftpFileRequest,
     action: FileAction,
@@ -822,8 +860,12 @@ async fn transfer_sftp_file(
         Ok(secret) => secret, Err(response) => return response,
     };
     let store = state.store.clone();
+    let permit = match work.acquire(&caller.id) {
+        Ok(permit) => permit,
+        Err(response) => return response,
+    };
     let work_lease = lease.clone();
-    let result = tokio::task::spawn_blocking(move || match upload {
+    let result = permit.spawn(move || match upload {
         Some((data, hash)) => sftp::upload_file_checked(
             target, request.username, credential, request.path, data, hash, &store,
             &|| work_lease.check(),
@@ -885,27 +927,27 @@ enum ChunkAction {
     Abort,
 }
 
-async fn start_chunk_upload(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<ChunkUploadRequest>) -> Response {
-    chunk_upload(state, headers, body, ChunkAction::Start).await
+async fn start_chunk_upload(State(state): State<AppState>, Extension(work): Extension<Arc<WorkLimiter>>, headers: HeaderMap, Json(body): Json<ChunkUploadRequest>) -> Response {
+    chunk_upload(state, work, headers, body, ChunkAction::Start).await
 }
-async fn write_chunk_upload(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<ChunkUploadRequest>) -> Response {
-    chunk_upload(state, headers, body, ChunkAction::Write).await
+async fn write_chunk_upload(State(state): State<AppState>, Extension(work): Extension<Arc<WorkLimiter>>, headers: HeaderMap, Json(body): Json<ChunkUploadRequest>) -> Response {
+    chunk_upload(state, work, headers, body, ChunkAction::Write).await
 }
-async fn status_chunk_upload(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<ChunkUploadRequest>) -> Response {
-    chunk_upload(state, headers, body, ChunkAction::Status).await
+async fn status_chunk_upload(State(state): State<AppState>, Extension(work): Extension<Arc<WorkLimiter>>, headers: HeaderMap, Json(body): Json<ChunkUploadRequest>) -> Response {
+    chunk_upload(state, work, headers, body, ChunkAction::Status).await
 }
-async fn list_chunk_uploads(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<ChunkUploadRequest>) -> Response {
-    chunk_upload(state, headers, body, ChunkAction::List).await
+async fn list_chunk_uploads(State(state): State<AppState>, Extension(work): Extension<Arc<WorkLimiter>>, headers: HeaderMap, Json(body): Json<ChunkUploadRequest>) -> Response {
+    chunk_upload(state, work, headers, body, ChunkAction::List).await
 }
-async fn finish_chunk_upload(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<ChunkUploadRequest>) -> Response {
-    chunk_upload(state, headers, body, ChunkAction::Finish).await
+async fn finish_chunk_upload(State(state): State<AppState>, Extension(work): Extension<Arc<WorkLimiter>>, headers: HeaderMap, Json(body): Json<ChunkUploadRequest>) -> Response {
+    chunk_upload(state, work, headers, body, ChunkAction::Finish).await
 }
-async fn abort_chunk_upload(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<ChunkUploadRequest>) -> Response {
-    chunk_upload(state, headers, body, ChunkAction::Abort).await
+async fn abort_chunk_upload(State(state): State<AppState>, Extension(work): Extension<Arc<WorkLimiter>>, headers: HeaderMap, Json(body): Json<ChunkUploadRequest>) -> Response {
+    chunk_upload(state, work, headers, body, ChunkAction::Abort).await
 }
 
 async fn chunk_upload(
-    state: AppState, headers: HeaderMap, body: ChunkUploadRequest, action: ChunkAction,
+    state: AppState, work: Arc<WorkLimiter>, headers: HeaderMap, body: ChunkUploadRequest, action: ChunkAction,
 ) -> Response {
     let (caller, lease) = match require_transfer_lease(&headers, &state) {
         Ok(authorized) => authorized,
@@ -956,8 +998,12 @@ async fn chunk_upload(
 
     let registry = state.upload_sessions.clone();
     let store = state.store.clone();
+    let permit = match work.acquire(&caller.id) {
+        Ok(permit) => permit,
+        Err(response) => return response,
+    };
     let work_lease = lease.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = permit.spawn(move || {
         let check = || work_lease.check();
         check()?;
         // Authenticated caller is captured from the access-key authorization
@@ -1093,17 +1139,23 @@ async fn close_session(
 /// The fingerprint MUST be verified via an independent trusted channel.
 async fn probe_ssh_host(
     State(state): State<AppState>,
+    Extension(work): Extension<Arc<WorkLimiter>>,
     headers: HeaderMap,
     Json(target): Json<SshTarget>,
 ) -> Response {
-    if let Err(response) = require_role(&headers, &state, Role::Operator) {
-        return response;
-    }
+    let caller = match require_role(&headers, &state, Role::Operator) {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
     if let Err(err) = target.validate() {
         return (StatusCode::BAD_REQUEST, Json(json!({"detail":err.to_string()}))).into_response();
     }
+    let permit = match work.acquire(&caller.id) {
+        Ok(permit) => permit,
+        Err(response) => return response,
+    };
     let store = state.store.clone();
-    match tokio::task::spawn_blocking(move || {
+    match permit.spawn(move || {
         let observed = ssh::probe_host(target)?;
         let status = store.check_ssh_host_key(&observed)?;
         Ok::<_, anyhow::Error>((observed, status))
@@ -1135,12 +1187,14 @@ fn default_ssh_port_for_api() -> u16 { 22 }
 /// out-of-band expectation. Existing pins can never be silently replaced.
 async fn trust_ssh_host(
     State(state): State<AppState>,
+    Extension(work): Extension<Arc<WorkLimiter>>,
     headers: HeaderMap,
     Json(body): Json<TrustHostRequest>,
 ) -> Response {
-    if let Err(response) = require_role(&headers, &state, Role::Admin) {
-        return response;
-    }
+    let caller = match require_role(&headers, &state, Role::Admin) {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
     let target = SshTarget { host: body.host, port: body.port };
     if let Err(err) = target.validate() {
         return (StatusCode::BAD_REQUEST, Json(json!({"detail":err.to_string()}))).into_response();
@@ -1150,8 +1204,12 @@ async fn trust_ssh_host(
     {
         return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SHA-256 SSH fingerprint"}))).into_response();
     }
+    let permit = match work.acquire(&caller.id) {
+        Ok(permit) => permit,
+        Err(response) => return response,
+    };
     let store = state.store.clone();
-    match tokio::task::spawn_blocking(move || {
+    match permit.spawn(move || {
         let observed = ssh::probe_host(target)?;
         if !bool::from(
             observed.fingerprint_sha256.as_bytes().ct_eq(body.expected_fingerprint_sha256.as_bytes())
@@ -1443,5 +1501,52 @@ async fn terminal_socket(
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod work_admission_tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    #[test]
+    fn cancelled_reservation_does_not_cancel_a_replacement() {
+        let registry = Arc::new(RemoteSessions::default());
+        registry.reserve_owned("ssh-a", "conn-a", "alice").unwrap();
+        let guard = SshReservation { registry: registry.clone(), session_id: "ssh-a".into(), connection_id: "conn-a".into() };
+        registry.cancel("ssh-a", "conn-a");
+        registry.reserve_owned("ssh-a", "conn-b", "alice").unwrap();
+        drop(guard);
+        assert!(registry.has_id("ssh-a"));
+        drop(SshReservation { registry: registry.clone(), session_id: "ssh-a".into(), connection_id: "conn-b".into() });
+        assert!(!registry.has_id("ssh-a"));
+    }
+
+    #[tokio::test]
+    async fn exhausted_worker_capacity_rejects_real_probe_before_network() {
+        let config = Arc::new(Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            access_key: "fixture-admin-key-123456".into(),
+            allowed_origins: vec![],
+            database_path: std::path::PathBuf::new(),
+            rbac_accounts: None,
+        });
+        let limiter = Arc::new(WorkLimiter::default());
+        let _a = limiter.acquire("legacy-admin").ok().unwrap();
+        let _b = limiter.acquire("legacy-admin").ok().unwrap();
+        // Directly exercise the real handler with the same extension type
+        // installed by router(); the target is never contacted.
+        let app = Router::new().route("/api/ssh/host-key/probe", post(probe_ssh_host))
+            .with_state(AppState {
+                config, store: Arc::new(Store::in_memory().unwrap()),
+                sessions: Arc::new(Sessions::default()), ssh_sessions: Arc::new(RemoteSessions::default()),
+                upload_sessions: Arc::new(UploadRegistry::default()), tickets: Arc::new(Tickets::default()),
+            }).layer(Extension(limiter));
+        let response = app.oneshot(Request::post("/api/ssh/host-key/probe")
+            .header("content-type", "application/json").header("x-access-key", "fixture-admin-key-123456")
+            .body(Body::from(r#"{"host":"127.0.0.1","port":22}"#)).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
     }
 }

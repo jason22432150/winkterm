@@ -142,6 +142,12 @@ impl RemoteTerminal {
     }
 }
 
+// A completed handshake may outlive the cancelled HTTP waiter. When the
+// last handle is dropped without publication, stop its orphan actor.
+impl Drop for RemoteTerminal {
+    fn drop(&mut self) { self.stop(); }
+}
+
 fn validate_dimensions(cols: u16, rows: u16) -> Result<()> {
     if !(20..=500).contains(&cols) || !(5..=200).contains(&rows) {
         bail!("Invalid SSH PTY dimensions");
