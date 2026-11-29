@@ -1697,3 +1697,18 @@ independently. This does not pin transitive action downloads, OS package
 repositories, runner images, or Node patch releases, nor certify that
 these inputs are free of vulnerabilities. The existing Python workflow
 and deployment are unchanged. Full CI pending.
+
+Pinned build inputs passed all six CI jobs in run 46251606714.
+
+### Locked Cargo dependency resolution (M1.20.6a.2)
+
+The committed Cargo.lock is the exact Linux CI-generated file from run
+46251606714, independently verified against SHA-256
+`6e87b4ecc23faed4ca4350498a549e83a0be4432b6ac7ee6bab12f0bb30f19d8`.
+All Rust workflow Cargo checks, tests, clippy, builds and dependency-tree
+inspection, plus the Docker release build, use --locked. Intentional
+changes to Cargo.toml must update and review Cargo.lock together; do not
+edit its generated checksums manually. The temporary lock export is removed.
+The shared lock fixes Cargo resolution, not OS packages, compiler output
+across targets or build-script network access. The Docker compiler remains
+1.99, native CI uses 1.100.1. Full CI and advisory review pending.

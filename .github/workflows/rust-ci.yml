@@ -30,20 +30,7 @@ jobs:
           workspaces: backend-rust
       - name: Check Rust backend
         working-directory: backend-rust
-        run: cargo check --all-targets
-      - name: Export tested dependency resolution (one-time lock bootstrap)
-        working-directory: backend-rust
-        run: |
-          # Cargo created this file in the preceding check. Output only
-          # public registry metadata, never configuration or credentials.
-          python3 - <<'PY'
-          import hashlib, json
-          from pathlib import Path
-          data = Path("Cargo.lock").read_bytes()
-          print("WINKTERM_LOCK_SHA256:" + hashlib.sha256(data).hexdigest())
-          for line in data.decode("utf-8").splitlines(keepends=True):
-              print("WINKTERM_LOCK_LINE:" + json.dumps(line))
-          PY
+        run: cargo check --locked --all-targets
       - name: Run backend tests
         working-directory: backend-rust
         run: cargo test --locked --all-targets
@@ -53,7 +40,7 @@ jobs:
       - name: Real WebSocket capacity and heartbeat
         working-directory: backend-rust
         run: |
-          cargo build
+          cargo build --locked
           timeout 120s python3 tests/ws_live.py target/debug/winkterm-rust
       - name: Real WebSocket slow-reader backpressure
         working-directory: backend-rust
@@ -63,7 +50,7 @@ jobs:
         run: timeout 120s python3 tests/ws_live.py target/debug/winkterm-rust --metrics "$RUNNER_TEMP/winkterm-resource-baseline.json" --profile debug
       - name: Build optimized Rust backend
         working-directory: backend-rust
-        run: cargo build --release
+        run: cargo build --locked --release
       - name: Linux PTY and WebSocket resource baseline (Release)
         working-directory: backend-rust
         run: timeout 120s python3 tests/ws_live.py target/release/winkterm-rust --metrics "$RUNNER_TEMP/winkterm-resource-release.json" --profile release
@@ -89,19 +76,19 @@ jobs:
         env:
           WINKTERM_SSH_E2E: "1"
           WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
-        run: cargo test --test ssh_live -- --nocapture
+        run: cargo test --locked --test ssh_live -- --nocapture
       - name: SFTP terminal intent SIGKILL recovery
         working-directory: backend-rust
         env:
           WINKTERM_SSH_E2E: "1"
           WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
-        run: timeout 150s cargo test --lib sftp_chunk::terminal_crash_tests::real_terminal_crash_recovery -- --exact --nocapture
+        run: timeout 150s cargo test --locked --lib sftp_chunk::terminal_crash_tests::real_terminal_crash_recovery -- --exact --nocapture
       - name: SFTP stage replacement regression
         working-directory: backend-rust
         env:
           WINKTERM_SSH_E2E: "1"
           WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
-        run: timeout 90s cargo test --lib sftp_chunk::terminal_crash_tests::real_terminal_stage_replacement_is_rejected -- --exact --nocapture
+        run: timeout 90s cargo test --locked --lib sftp_chunk::terminal_crash_tests::real_terminal_stage_replacement_is_rejected -- --exact --nocapture
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 22
@@ -147,7 +134,7 @@ jobs:
           # on-demand compilation/HMR can destroy a Puppeteer execution context.
           npm --prefix frontend run build
           test -f frontend/out/index.html
-          cargo build --manifest-path backend-rust/Cargo.toml
+          cargo build --locked --manifest-path backend-rust/Cargo.toml
           backend-rust/target/debug/winkterm-rust > "$fixture/rust.log" 2>&1 &
           rust_pid=$!
           python3 -m http.server 3000 --bind 127.0.0.1 --directory frontend/out > "$fixture/web.log" 2>&1 &
@@ -240,8 +227,8 @@ jobs:
           /usr/bin/security add-generic-password -s org.winkterm.vault.master-key.v1 -a ci-malformed -w invalid -T /usr/bin/security "$keychain"
           export WINKTERM_CI_KEYCHAIN_PATH="$keychain"
           export OPENSSL_DIR="$(brew --prefix openssl@3)"
-          cargo test --manifest-path backend-rust/Cargo.toml --lib vault
-          cargo test --manifest-path backend-rust/Cargo.toml --test vault_cli
+          cargo test --locked --manifest-path backend-rust/Cargo.toml --lib vault
+          cargo test --locked --manifest-path backend-rust/Cargo.toml --test vault_cli
 
   linux-secret-service:
     name: Linux Secret Service vault source
@@ -295,7 +282,7 @@ jobs:
             printf "cd%.0s" {1..32} | timeout 20s /usr/bin/secret-tool store --label="WinkTerm CI only" service org.winkterm.vault.master-key.v1 account ci-good
             printf "%s" invalid | timeout 20s /usr/bin/secret-tool store --label="WinkTerm malformed CI only" service org.winkterm.vault.master-key.v1 account ci-malformed
             export WINKTERM_CI_SECRET_SERVICE=1
-            cargo test --manifest-path backend-rust/Cargo.toml --lib vault
+            cargo test --locked --manifest-path backend-rust/Cargo.toml --lib vault
           '
 
   windows-credential-manager:
@@ -318,13 +305,13 @@ jobs:
           Get-Command perl -ErrorAction Stop
           perl -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo tree --manifest-path backend-rust/Cargo.toml -e features -i openssl-sys
+          cargo tree --locked --manifest-path backend-rust/Cargo.toml -e features -i openssl-sys
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Check Windows Rust backend
-        run: cargo check --manifest-path backend-rust/Cargo.toml --all-targets
+        run: cargo check --locked --manifest-path backend-rust/Cargo.toml --all-targets
       - name: Test disposable Windows credentials and vault startup validation
         env:
           WINKTERM_CI_WINDOWS_CREDENTIALS: "1"
-        run: cargo test --manifest-path backend-rust/Cargo.toml --lib vault
+        run: cargo test --locked --manifest-path backend-rust/Cargo.toml --lib vault
       - name: Exercise real offline maintenance CLI
-        run: cargo test --manifest-path backend-rust/Cargo.toml --test vault_cli
+        run: cargo test --locked --manifest-path backend-rust/Cargo.toml --test vault_cli

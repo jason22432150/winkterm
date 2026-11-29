@@ -620,4 +620,11 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Pin the seven direct Rust CI action references to the exact commits recorded in successful run 46247929548; disable checkout credential persistence.
 - [x] Pin native CI Rust toolchain to the tested 1.100.1 and Docker base images to the two digests recorded in the same successful run (Docker compiler remains 1.99).
 - [x] Export CI-generated Cargo.lock with SHA-256 and lossless JSON lines for one-time bootstrap; initial Linux tests and clippy use --locked.
-- [ ] Full CI, commit the actual generated lock and enforce --locked across native jobs and Docker, then remove bootstrap logging. CVE audit and maintenance policy follow.
+- [x] All six CI jobs passed with pinned inputs (run 46251606714).
+
+
+## M1.20.6a.2 — Commit and enforce Cargo.lock
+
+- [x] Reconstruct exact Cargo-generated lock from successful run 46251606714; independently verify SHA-256 6e87b4ecc23faed4ca4350498a549e83a0be4432b6ac7ee6bab12f0bb30f19d8 (160 package records).
+- [x] Commit backend-rust/Cargo.lock, remove one-time log export, require --locked for every Rust workflow check/test/clippy/build/tree and Docker release build.
+- [ ] Full CI for the shared lock across native platforms and Docker; CVE audit, automated update policy and SBOM follow.
