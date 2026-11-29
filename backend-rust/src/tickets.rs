@@ -9,6 +9,29 @@ use uuid::Uuid;
 
 const TTL: Duration = Duration::from_secs(30);
 const MAX_PENDING: usize = 256;
+const MAX_PENDING_PER_OWNER: usize = 8;
+
+#[derive(Debug)]
+pub(crate) enum TicketIssueFailure {
+    Capacity { retry_after: u64 },
+    Unavailable,
+}
+
+impl std::fmt::Display for TicketIssueFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Capacity { .. } => f.write_str("Pending WebSocket ticket capacity reached"),
+            Self::Unavailable => f.write_str("WebSocket ticket registry unavailable"),
+        }
+    }
+}
+
+impl std::error::Error for TicketIssueFailure {}
+
+fn retry_after(expiry: Instant, now: Instant) -> u64 {
+    let remaining = expiry.saturating_duration_since(now);
+    (remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0)).max(1)
+}
 
 struct Ticket {
     expires: Instant,
@@ -57,14 +80,33 @@ impl Tickets {
             "ssh" if connection_id.is_some_and(crate::terminal::valid_session_id) => {}
             _ => bail!("Invalid terminal ticket scope"),
         }
-        let mut pending = self.pending.lock().map_err(|_| anyhow!("Tickets poisoned"))?;
-        pending.retain(|_, t| t.expires > Instant::now());
-        if pending.len() >= MAX_PENDING {
-            bail!("Maximum pending WebSocket tickets reached");
+        let mut pending = self.pending.lock().map_err(|_| TicketIssueFailure::Unavailable)?;
+        let now = Instant::now();
+        pending.retain(|_, t| t.expires > now);
+        // Count by owner, not token digest or session scope. A rotating
+        // credential must not create a second independent capacity pool.
+        // The legacy unbound helper shares its own bounded pool.
+        let owner_id = owner.as_ref().map(|(id, _)| *id);
+        let owned = pending.values().filter(|t| t.owner_id.as_deref() == owner_id);
+        let mut owner_retry = 0;
+        if owned.clone().count() >= MAX_PENDING_PER_OWNER {
+            owner_retry = owned.map(|t| retry_after(t.expires, now)).min().unwrap_or(TTL.as_secs());
         }
+        let mut global_retry = 0;
+        if pending.len() >= MAX_PENDING {
+            global_retry = pending.values().map(|t| retry_after(t.expires, now)).min().unwrap_or(TTL.as_secs());
+        }
+        let wait = owner_retry.max(global_retry);
+        if wait > 0 {
+            return Err(TicketIssueFailure::Capacity { retry_after: wait }.into());
+        }
+        // Do not silently replace an existing live capability on collision.
         let token = Uuid::new_v4().to_string();
+        if pending.contains_key(&token) {
+            return Err(TicketIssueFailure::Unavailable.into());
+        }
         pending.insert(token.clone(), Ticket {
-            expires: Instant::now() + TTL,
+            expires: now + TTL,
             session_id: session_id.to_owned(),
             terminal_type: terminal_type.to_owned(),
             connection_id: connection_id.map(str::to_owned),
@@ -84,6 +126,14 @@ impl Tickets {
         let before = pending.len();
         pending.retain(|_, ticket| ticket.owner_id.as_deref() != Some(owner));
         Ok(before - pending.len())
+    }
+
+    /// Remove an exact ticket issued during an authorization-change race.
+    /// A failed cleanup never authorizes the ticket: upgrades revalidate
+    /// the original credential digest independently.
+    pub(crate) fn discard(&self, token: &str) -> Result<()> {
+        self.pending.lock().map_err(|_| anyhow!("Tickets poisoned"))?.remove(token);
+        Ok(())
     }
 
     pub fn consume(&self, token: &str, session_id: &str, terminal_type: &str, connection_id: Option<&str>) -> bool {
@@ -106,9 +156,14 @@ impl Tickets {
 
     fn take(&self, token: &str, session_id: &str, terminal_type: &str,
             connection_id: Option<&str>) -> Option<Ticket> {
-        if token.is_empty() { return None; }
-        let ticket = self.pending.lock().ok()?.remove(token)?;
-        if ticket.expires > Instant::now()
+        // Production tickets are UUID v4 strings. Do not retain or hash
+        // arbitrary long user-controlled query values in the registry.
+        if token.len() != 36 { return None; }
+        let mut pending = self.pending.lock().ok()?;
+        let now = Instant::now();
+        pending.retain(|_, t| t.expires > now);
+        let ticket = pending.remove(token)?;
+        if ticket.expires > now
             && ticket.session_id == session_id
             && ticket.terminal_type == terminal_type
             && ticket.connection_id.as_deref() == connection_id {
@@ -185,5 +240,125 @@ mod owner_purge_tests {
         assert!(tickets.consume_for(&a,"ssh-a","ssh",Some("cap-a")).is_none());
         assert!(tickets.consume_for(&a2,"ssh-a","ssh",Some("cap-a")).is_none());
         assert!(tickets.consume_for(&b,"ssh-b","ssh",Some("cap-b")).is_some());
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    fn capacity_error(error: anyhow::Error) -> u64 {
+        match error.downcast_ref::<TicketIssueFailure>() {
+            Some(TicketIssueFailure::Capacity { retry_after }) => *retry_after,
+            other => panic!("Expected ticket capacity error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn owner_capacity_shared_across_scopes_and_tokens_and_released_on_consume() {
+        let tickets = Tickets::default();
+        let mut issued = Vec::new();
+        for i in 0..MAX_PENDING_PER_OWNER {
+            issued.push(tickets.issue_for(&format!("local-{i}"), "local", None, "alice", [i as u8;32]).unwrap());
+        }
+        let retry = capacity_error(tickets.issue_for("extra", "local", None, "alice", [99;32]).unwrap_err());
+        assert!((1..=30).contains(&retry));
+        let other = tickets.issue_for("extra", "local", None, "bob", [99;32]).unwrap();
+        assert!(tickets.consume_for(&issued[0], "local-0", "local", None).is_some());
+        assert!(tickets.consume_for(&issued[0], "local-0", "local", None).is_none());
+        tickets.issue_for("extra", "local", None, "alice", [99;32]).unwrap();
+        assert!(tickets.issue_for("extra", "local", None, "alice", [99;32]).is_err());
+        assert_eq!(tickets.purge_owner("alice").unwrap(), MAX_PENDING_PER_OWNER);
+        assert!(tickets.consume_for(&other, "extra", "local", None).is_some());
+        assert!(tickets.issue_for("extra", "local", None, "alice", [99;32]).is_ok());
+    }
+
+    #[test]
+    fn expiry_and_global_capacity_do_not_evict_live_tickets() {
+        let tickets = Tickets::default();
+        let mut first = None;
+        for owner in 0..(MAX_PENDING / MAX_PENDING_PER_OWNER) {
+            for i in 0..MAX_PENDING_PER_OWNER {
+                let token = tickets.issue_for("local-1", "local", None, &format!("owner-{owner}"), [i as u8;32]).unwrap();
+                if first.is_none() { first = Some(token); }
+            }
+        }
+        let retry = capacity_error(tickets.issue_for("local-1", "local", None, "another", [1;32]).unwrap_err());
+        assert!((1..=30).contains(&retry));
+        let first = first.unwrap();
+        {
+            let mut pending = tickets.pending.lock().unwrap();
+            assert_eq!(pending.len(), MAX_PENDING);
+            pending.get_mut(&first).unwrap().expires = Instant::now();
+        }
+        let added = tickets.issue_for("local-1", "local", None, "another", [1;32]).unwrap();
+        assert!(tickets.consume_for(&first, "local-1", "local", None).is_none());
+        assert!(tickets.consume_for(&added, "local-1", "local", None).is_some());
+        assert_eq!(tickets.pending.lock().unwrap().len(), MAX_PENDING - 1);
+    }
+
+    #[test]
+    fn concurrent_issuance_never_exceeds_owner_capacity() {
+        use std::sync::{Arc, Barrier};
+        let tickets = Arc::new(Tickets::default());
+        let barrier = Arc::new(Barrier::new(16));
+        let workers: Vec<_> = (0..16).map(|_| {
+            let tickets = tickets.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                tickets.issue_for("local-1", "local", None, "alice", [1;32]).is_ok()
+            })
+        }).collect();
+        let successes = workers.into_iter().map(|w| w.join().unwrap()).filter(|ok| *ok).count();
+        assert_eq!(successes, MAX_PENDING_PER_OWNER);
+        assert_eq!(tickets.pending.lock().unwrap().len(), MAX_PENDING_PER_OWNER);
+    }
+
+    #[tokio::test]
+    async fn actual_ticket_api_capacity_returns_429_and_no_store() {
+        use crate::{config::{Config, parse_rbac_accounts}, storage::Store,
+            server::{router, AppState}, terminal::Sessions, ssh_terminal::RemoteSessions,
+            sftp_chunk::UploadRegistry};
+        use axum::{body::{Body, to_bytes}, http::{Request, StatusCode, header}};
+        use std::sync::Arc;
+        use tower::ServiceExt;
+        let alice = "a".repeat(40);
+        let bob = "b".repeat(40);
+        let config = Arc::new(Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            access_key: String::new(),
+            allowed_origins: vec!["http://127.0.0.1:3000".into()],
+            database_path: std::path::PathBuf::new(),
+            rbac_accounts: Some(parse_rbac_accounts(&serde_json::json!([
+                {"id":"alice","role":"admin","token":alice},
+                {"id":"bob","role":"admin","token":bob}
+            ]).to_string()).unwrap()),
+        });
+        let tickets = Arc::new(Tickets::default());
+        let app = router(AppState {
+            config, store: Arc::new(Store::in_memory().unwrap()),
+            sessions: Arc::new(Sessions::default()), ssh_sessions: Arc::new(RemoteSessions::default()),
+            upload_sessions: Arc::new(UploadRegistry::default()), tickets: tickets.clone(),
+        });
+        let request = |token: &str| Request::post("/api/auth/ws-ticket")
+            .header("content-type", "application/json").header("x-access-key", token)
+            .header("origin", "http://127.0.0.1:3000")
+            .body(Body::from(r#"{"session_id":"local-1","terminal_type":"local"}"#)).unwrap();
+        let mut issued = Vec::new();
+        for _ in 0..MAX_PENDING_PER_OWNER {
+            let response = app.clone().oneshot(request(&alice)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let data: serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+            issued.push(data["ticket"].as_str().unwrap().to_owned());
+        }
+        let response = app.clone().oneshot(request(&alice)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert!((1..=30).contains(&response.headers()[header::RETRY_AFTER].to_str().unwrap().parse::<u64>().unwrap()));
+        assert_eq!(app.clone().oneshot(request(&bob)).await.unwrap().status(), StatusCode::OK);
+        assert!(tickets.consume_for(&issued[0], "local-1", "local", None).is_some());
+        assert_eq!(app.oneshot(request(&alice)).await.unwrap().status(), StatusCode::OK);
     }
 }

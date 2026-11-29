@@ -389,4 +389,13 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Resolve only live authenticated identities before body extraction; account ID survives IP and token changes; preserve handler RBAC and leases.
 - [x] Bounded identity map; no quota entries for invalid/revoked tokens; CORS exposes Retry-After.
 - [x] Deterministic counters and real router tests, including token rotation and IP switching.
-- [ ] Confirm full CI; pending ticket quotas and expensive blocking-work concurrency (M1.17.3/M1.17.4).
+- [x] Identity quotas and all six CI jobs passed (run 46227464979).
+
+
+## M1.17.3 — Pending WebSocket ticket admission
+
+- [x] Cap outstanding tickets at eight per authenticated owner, 256 global, under one mutex; keep existing 30-second single-use TTL and per-minute issuance quota.
+- [x] Reclaim expired/consumed/purged tickets without evicting live capabilities; reject capacity with 429 and calculated Retry-After.
+- [x] No-store ticket responses, post-issue live digest check, discard known-stale capability; retain upgrade authorization checks.
+- [x] Owner/global capacity, expiry, token/scope independence, concurrent issuance and real router 429 tests.
+- [ ] Full regression CI; concurrency limits for costly SSH/SFTP operations (M1.17.4).

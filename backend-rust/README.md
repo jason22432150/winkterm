@@ -1181,3 +1181,23 @@ is bounded to 33 identities and the Alpha defaults are process-local,
 not configurable yet. This duplicates live token lookup on selected
 valid requests; bounded concurrency and pending-ticket limits remain
 separate. CI validation is pending.
+
+Identity request quotas and all six CI jobs passed in run 46227464979.
+
+### Pending WebSocket ticket capacity (M1.17.3)
+
+Each authenticated account can hold at most eight unused, unexpired
+WebSocket tickets, across session scopes and token digests. The existing
+256-ticket global cap, 30-second TTL and one-use consumption remain.
+The cap check and insertion share one mutex, and expired entries are
+reclaimed on issuance or consumption. Consuming, purging or discarding
+an exact ticket releases a slot. Capacity exhaustion returns HTTP 429
+with Retry-After based on the earliest eligible expiry (a consumed ticket
+may release capacity sooner); malformed scopes still return 400, registry
+failure 503. Successful ticket responses are no-store. A second live
+authorization check discards a known-stale ticket before returning it;
+upgrade and socket rechecks remain mandatory. This is not an atomic
+transaction spanning SQLite and the registry. The registry is process-local
+and expiration cleanup is opportunistic, not a background scheduler.
+The limits are fixed Alpha defaults, and active WebSocket/SSH concurrency
+is a separate policy. CI validation is pending.

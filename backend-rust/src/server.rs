@@ -218,8 +218,27 @@ async fn issue_ws_ticket(
         &body.session_id, &body.terminal_type, body.connection_id.as_deref(),
         &caller.id, digest,
     ) {
-        Ok(ticket) => Json(json!({"ticket":ticket,"expires_in_seconds":30})).into_response(),
-        Err(_) => (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid WebSocket ticket scope"}))).into_response(),
+        Ok(ticket) => {
+            // A concurrent rotation can happen between the initial role
+            // check and insertion. Do not return a known-stale capability.
+            if !principal_for_digest_live(&digest, &state.config, &state.store)
+                .is_some_and(|p| p.id == caller.id && p.role.permits(Role::Operator)
+                    && (body.terminal_type != "local" || p.role == Role::Admin))
+            {
+                let _ = state.tickets.discard(&ticket);
+                return unauthorized();
+            }
+            let mut response = Json(json!({"ticket":ticket,"expires_in_seconds":30})).into_response();
+            response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }
+        Err(error) => match error.downcast_ref::<crate::tickets::TicketIssueFailure>() {
+            Some(crate::tickets::TicketIssueFailure::Capacity { retry_after }) =>
+                crate::rate_limit::rate_limited(*retry_after),
+            Some(crate::tickets::TicketIssueFailure::Unavailable) =>
+                StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            None => (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid WebSocket ticket scope"}))).into_response(),
+        },
     }
 }
 

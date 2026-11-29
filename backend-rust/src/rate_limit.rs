@@ -128,7 +128,7 @@ pub(crate) async fn limit_requests(
     next.run(request).await
 }
 
-fn rate_limited(seconds: u64) -> Response {
+pub(crate) fn rate_limited(seconds: u64) -> Response {
     let mut response = (StatusCode::TOO_MANY_REQUESTS,
         Json(serde_json::json!({"detail":"RATE_LIMITED"}))).into_response();
     response.headers_mut().insert(header::RETRY_AFTER,
