@@ -157,6 +157,7 @@ jobs:
           export WINKTERM_CI_KEYCHAIN_PATH="$keychain"
           export OPENSSL_DIR="$(brew --prefix openssl@3)"
           cargo test --manifest-path backend-rust/Cargo.toml --lib vault
+          cargo test --manifest-path backend-rust/Cargo.toml --test vault_cli
 
   linux-secret-service:
     name: Linux Secret Service vault source
@@ -221,3 +222,5 @@ jobs:
         env:
           WINKTERM_CI_WINDOWS_CREDENTIALS: "1"
         run: cargo test --manifest-path backend-rust/Cargo.toml --lib vault
+      - name: Exercise real offline maintenance CLI
+        run: cargo test --manifest-path backend-rust/Cargo.toml --test vault_cli

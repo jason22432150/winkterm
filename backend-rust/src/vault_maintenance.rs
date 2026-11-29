@@ -94,6 +94,16 @@ fn verify_records(db: &Connection, key: &VaultKey) -> Result<usize> {
 }
 
 fn rotate(db: &mut Connection, old: &VaultKey, new: &VaultKey) -> Result<usize> {
+    rotate_transaction(db, old, new, |_| Ok(()))
+}
+
+// A private observer supports deterministic crash testing of the real
+// transaction; the production caller always supplies a no-op. No CLI,
+// environment variable or network request can enable fault injection.
+fn rotate_transaction(
+    db: &mut Connection, old: &VaultKey, new: &VaultKey,
+    mut after_update: impl FnMut(usize) -> Result<()>,
+) -> Result<usize> {
     if old.same_key(new) { bail!("Replacement master key must differ from the current key"); }
     // FULL ensures the rotation uses durable SQLite commit semantics even
     // if a previous connection configured a weaker synchronous setting.
@@ -117,6 +127,7 @@ fn rotate(db: &mut Connection, old: &VaultKey, new: &VaultKey) -> Result<usize> 
         }
         previous = Some(record.info.id);
         count += 1;
+        after_update(count)?;
     }
     if count != expected || verify_records(&tx, new)? != expected {
         bail!("Vault rotation verification failed; transaction rolled back");
@@ -274,5 +285,72 @@ mod vault_maintenance_tests {
         drop(lock);
         assert!(DatabaseLock::acquire(&path).is_ok());
         assert!(existing_database(&path.with_extension("missing")).is_err());
+    }
+
+    // The helper only exists in the unit-test executable. The parent
+    // explicitly spawns this exact test with a disposable database.
+    #[test]
+    fn rotation_crash_child() {
+        let Some(path) = std::env::var_os("WINKTERM_TEST_CRASH_DB") else { return; };
+        let path = PathBuf::from(path);
+        let marker = path.with_extension("crash-ready");
+        let _lock = DatabaseLock::acquire(&path).unwrap();
+        let mut db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA cache_size=1; PRAGMA cache_spill=ON;").unwrap();
+        let old = VaultKey::from_bytes([11;32]);
+        let new = VaultKey::from_bytes([22;32]);
+        rotate_transaction(&mut db, &old, &new, |count| {
+            if count == 1 {
+                std::fs::write(&marker, b"first update complete")?;
+                // The parent kills the process while the real transaction
+                // is open. No unwinding or Transaction::drop can run.
+                loop { std::thread::sleep(std::time::Duration::from_millis(100)); }
+            }
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn forced_process_exit_recovers_uncommitted_rotation() {
+        use std::{process::{Child, Command, Stdio}, time::{Duration, Instant}};
+        struct KillOnDrop(Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+        }
+        let (_fixture, path, _, _) = fixture();
+        let marker = path.with_extension("crash-ready");
+        let before = {
+            let db = Connection::open(&path).unwrap();
+            let first = next_record(&db, None).unwrap().unwrap();
+            let second = next_record(&db, Some(&first.info.id)).unwrap().unwrap();
+            vec![(first.nonce, first.ciphertext), (second.nonce, second.ciphertext)]
+        };
+        let mut child = KillOnDrop(Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "vault_maintenance::vault_maintenance_tests::rotation_crash_child", "--nocapture"])
+            .env("WINKTERM_TEST_CRASH_DB", &path)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !marker.exists() {
+            assert!(child.0.try_wait().unwrap().is_none(), "Crash fixture exited before update");
+            assert!(Instant::now() < deadline, "Crash fixture did not reach update");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(DatabaseLock::acquire(&path).is_err());
+        child.0.kill().unwrap();
+        assert!(!child.0.wait().unwrap().success());
+        let _lock = DatabaseLock::acquire(&path).unwrap();
+        let mut db = Connection::open(&path).unwrap();
+        let old = VaultKey::from_bytes([11;32]);
+        let new = VaultKey::from_bytes([22;32]);
+        assert_eq!(verify_records(&db, &old).unwrap(), 2);
+        assert!(verify_records(&db, &new).is_err());
+        let first = next_record(&db, None).unwrap().unwrap();
+        let second = next_record(&db, Some(&first.info.id)).unwrap().unwrap();
+        assert_eq!(before, vec![(first.nonce, first.ciphertext), (second.nonce, second.ciphertext)]);
+        let audit: i64 = db.query_row("SELECT COUNT(*) FROM audit_log WHERE action='vault.rotate'", [], |row| row.get(0)).unwrap();
+        assert_eq!(audit, 0);
+        assert_eq!(rotate(&mut db, &old, &new).unwrap(), 2);
+        assert_eq!(verify_records(&db, &new).unwrap(), 2);
     }
 }

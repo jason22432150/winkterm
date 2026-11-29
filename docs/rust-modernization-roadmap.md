@@ -282,6 +282,11 @@ Keep this project on its rewrite branch until the above items are addressed.
       metadata preserved, post-write authentication and audit record in the transaction.
 - [x] Regression tests for owner/PEM/password persistence, injected SQL failure,
       corrupted records, empty vault and lock contention.
-- [ ] Confirm CI on all three OS platforms; add CLI process/crash E2E.
+- [x] Initial rotation unit tests and all six CI jobs passed (run 46218978267).
+- [x] Process-level CLI/real server lock contention, wrong-key rejection,
+      forced server exit, successful rotation and unchanged key-file tests.
+- [x] Deterministic test-only child process termination after the first
+      actual rotation update; verify original ciphertext and audit rollback.
+- [ ] Confirm cross-platform process/crash E2E in CI.
 - [ ] Safe backup/restore workflow and recovery runbook (M1.16).
 - [ ] Native secret provisioning, Windows file ACLs and multi-process legacy migration.

@@ -916,5 +916,13 @@ From the directory containing the built Rust executable:
 An empty vault cannot prove key identity in the existing schema; verification
 and rotation refuse it. Old encrypted pages, WAL and backups may remain;
 rotation is not secure erasure, and does not change remote SSH passwords or
-keys. Native API and process-lock behavior still require CI verification.
-Automated backups, restore tooling and power-loss process tests remain pending.
+keys. Initial rotation unit tests passed on all three OS platforms in CI
+run 46218978267. Added process-level tests launch the real server and
+maintenance executable, reject concurrent maintenance and a second server,
+kill the server, rotate offline and verify both key files remain unchanged.
+A separate test-only child process is killed after its first real rotation
+update, before commit; the parent checks original ciphertext, audit rollback,
+OS lock release and a successful retry. No crash hook is exposed by the
+production binary. These new tests are pending CI verification. Process kill
+is not a simulated physical power loss or a guarantee against faulty storage.
+Automated backups and restore tooling remain pending.
