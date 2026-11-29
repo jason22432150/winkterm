@@ -120,7 +120,12 @@ def send_control(sock, opcode, payload=b""):
 def verify_local_input(sock):
     # Split the marker so terminal echo of the command cannot pass the test.
     marker = ("WINKTERM_" + secrets.token_hex(8)).encode()
-    payload = b"printf '%s%s\\n' 'WINKTERM_' '" + marker[9:] + b"'\r"
+    if os.name == "nt":
+        # portable-pty uses the Windows command interpreter. The caret
+        # separates the marker in echoed input but cmd removes it in output.
+        payload = b"echo WINKTERM_^" + marker[9:] + b"\r"
+    else:
+        payload = b"printf '%s%s\\n' 'WINKTERM_' '" + marker[9:] + b"'\r"
     mask = secrets.token_bytes(4)
     masked = bytes(value ^ mask[i % 4] for i, value in enumerate(payload))
     sock.settimeout(5)
@@ -290,6 +295,30 @@ def exercise_backpressure(port, tokens, log_path):
                     raise
 
 
+def exercise_smoke(port, token):
+    # One real PTY, not the Linux-only capacity/heartbeat benchmark.
+    try:
+        http(port, "/api/sessions")
+        raise AssertionError("Unauthenticated session listing accepted")
+    except urllib.error.HTTPError as error:
+        assert error.code == 401
+    assert http(port, "/api/auth/status", token)["authenticated"]
+    ticket = issue(port, token)
+    status, sock = upgrade(port, ticket)
+    assert status == 101
+    try:
+        assert upgrade(port, ticket)[0] == 401, "Ticket was reusable"
+        verify_local_input(sock)
+        send_control(sock, 1, b"\\x1b[8;30;100t")
+        verify_local_input(sock)
+        assert SESSION in {s["id"] for s in http(port, "/api/sessions", token)["sessions"]}
+    finally:
+        sock.close()
+        assert http(port, f"/api/sessions/{SESSION}", token, method="DELETE")["ok"]
+    assert SESSION not in {s["id"] for s in http(port, "/api/sessions", token)["sessions"]}
+    print("PASS: native PTY startup, ticket replay rejection, input/output, resize request and close", flush=True)
+
+
 def main():
     binary = os.path.abspath(sys.argv[1])
     # This is isolated CI. Reserve an ephemeral port; the bind/release race
@@ -310,6 +339,13 @@ def main():
             ]),
             "RUST_LOG": "warn",
         })
+        if "--smoke" in sys.argv[2:]:
+            # Use predictable shells for the disposable fixture, not the
+            # user's configured interactive shell or startup scripts.
+            if os.name == "nt":
+                env["COMSPEC"] = os.path.join(env.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
+            else:
+                env["SHELL"] = "/bin/sh"
         log_path = os.path.join(fixture, "backend.log")
         with open(log_path, "wb") as output, subprocess.Popen(
                 [binary], env=env, stdin=subprocess.DEVNULL,
@@ -326,7 +362,9 @@ def main():
                             raise
                         time.sleep(0.1)
                 assert server.poll() is None
-                if "--metrics" in sys.argv[2:]:
+                if "--smoke" in sys.argv[2:]:
+                    exercise_smoke(port, tokens[0])
+                elif "--metrics" in sys.argv[2:]:
                     # When run as a script, share helpers with the imported
                     # metrics module without running main a second time.
                     sys.modules["ws_live"] = sys.modules[__name__]

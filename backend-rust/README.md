@@ -1799,3 +1799,19 @@ HTTP is retained for legacy LAN compatibility, not recommended for
 credentials. This is a small personal-use closeout, not a browser-wide
 security audit. Full CI pending, then device acceptance and feature
 migration.
+
+All six CI jobs passed for frontend safety closeout (run 46283508438).
+
+### Personal-use platform acceptance (M1.21)
+
+The existing native macOS and Windows CI jobs now run a lightweight
+loopback PTY smoke test; the container job loads and runs the built image
+with a disposable data volume and loopback-only published port. These
+checks exercise authentication, single-use tickets, shell round trips,
+resize request followed by continued shell operation, session listing
+and explicit close. They are not proof of physical-device acceptance,
+all shell configurations, or exact PTY size. The container terminal is
+inside the container, not the host OS. Linux OpenSSH and browser E2E
+remain the automated SSH/SFTP/vault baseline. Full CI pending. Manual
+acceptance on the intended personal devices is still required before
+merging; it need not block implementation of M2 features.

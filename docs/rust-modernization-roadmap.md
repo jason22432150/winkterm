@@ -682,4 +682,12 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Remove terminal payload, raw WebSocket URL, close-reason and URL-bearing exception diagnostics; keep counters and generic errors only.
 - [x] Validate native backend selection as an HTTP(S) origin without embedded credentials/query/fragment/path and clear the prior stored Access Key before switching/reloading.
 - [x] Add small regression tests for URL validation, key clearing order and log source guards. Preserve existing Python compatibility; legacy access-key storage and query-based auth remain until the Rust feature migration replaces those paths.
-- [ ] Full CI; then M1.21 personal-device acceptance and M2 functional parity. No additional enterprise hardening track.
+- [x] All six CI jobs passed (run 46283508438). Close the extended security-hardening track; remaining framework upgrade belongs to M3.
+
+
+## M1.21 — Personal-use platform smoke tests
+
+- [x] Add lightweight native PTY WebSocket smoke mode to the existing Linux test harness, and run it on macOS, Windows and the actual built Docker image in existing CI jobs. No additional workflow.
+- [x] Check unauthorized listing rejection, one-use tickets, shell input/output, resize request followed by continued input/output, and explicit session removal.
+- [ ] Verify new CI results. Automated runner tests are not personal-device acceptance and do not prove actual window-size changes or every user's shell configuration.
+- [ ] Keep a short manual acceptance checklist for real devices; proceed with M2 migration after automated baseline, with manual acceptance still required before merge.
