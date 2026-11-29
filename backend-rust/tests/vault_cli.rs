@@ -26,6 +26,13 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("winkterm-cli-{}", uuid::Uuid::new_v4()));
+        #[cfg(windows)]
+        {
+            let output = Command::new(env!("CARGO_BIN_EXE_winkterm-rust"))
+                .args(["vault-init-private-dir", "--output"]).arg(&dir).output().unwrap();
+            assert!(output.status.success(), "Private fixture directory failed: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        #[cfg(not(windows))]
         fs::create_dir(&dir).unwrap();
         let db = dir.join("vault.sqlite3");
         let old = dir.join("old.key");

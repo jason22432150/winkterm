@@ -360,3 +360,13 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Publish a recovery runbook covering key separation, interruption, reauthorization and rollback.
 - [ ] Confirm cross-platform CI; actual deployment drill remains pending.
 - [ ] Existing Windows key-file/live DB ACL and destination-parent policy hardening.
+
+
+## M1.16.7 — Windows live storage and key ACL policy
+
+- [x] M1.16.6 restore interruption and all six CI jobs passed (run 46225130851).
+- [x] Require protected inheritable user/SYSTEM-only DACL for Windows storage parent; reject final reparse points and untrusted owners.
+- [x] Validate opened key/lock handle DACL and existing database/WAL/SHM/journal before opening; recheck after server database initialization.
+- [x] Add Windows-only new private-directory CLI; no automatic ACL mutation of existing storage.
+- [x] Test broad parent and key DACL and unsafe hard-linked WAL refusal with disposable fixtures.
+- [ ] Confirm Windows and full regression CI; actual deployment and ancestor-path trust remain separate.

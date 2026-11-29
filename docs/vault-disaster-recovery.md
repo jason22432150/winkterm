@@ -141,3 +141,15 @@ The interruption tests kill processes at controlled pre-publication or
 pre-commit points, not physical power loss. Production hardware/storage,
 backup retention policy, existing Windows key/live DB ACLs, remote-host
 cleanup and a real deployment disaster recovery drill still need validation.
+
+## Windows private storage policy (M1.16.7)
+
+For a new destination, with a trusted existing parent, create a private
+folder using `winkterm-rust vault-init-private-dir --output NEW_DIRECTORY`.
+The Windows-only command creates an owner/SYSTEM-only protected inheritable
+DACL, refuses existing directories and does not rewrite existing ACLs.
+The current process identity must be the intended service identity. The
+updated Rust binary checks storage parents, existing database sidecars and
+opened key-file handles; unsafe ACLs fail closed. Do not move a live database
+or automatically change existing permissions. Trusted ancestors, local
+privileged users and deployment ACL validation remain operator responsibilities.

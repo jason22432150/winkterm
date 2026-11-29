@@ -17,10 +17,19 @@ use crate::{vault::{CredentialInfo, VaultKey}, vault_key_source::VaultKeySource}
 pub struct DatabaseLock { _file: File }
 
 impl DatabaseLock {
+    pub fn verify_storage(path: &Path) -> Result<()> {
+        #[cfg(windows)]
+        crate::vault_windows_acl::verify_database_storage(path)?;
+        #[cfg(not(windows))]
+        let _ = path;
+        Ok(())
+    }
+
     pub fn acquire(path: &Path) -> Result<Self> {
         if path.as_os_str().is_empty() || path == Path::new(":memory:") {
             bail!("A persistent database path is required");
         }
+        Self::verify_storage(path)?;
         let canonical = match std::fs::canonicalize(path) {
             Ok(path) => path,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -51,6 +60,8 @@ impl DatabaseLock {
         }
         let file = options.open(&sidecar).context("Cannot open database process lock")?;
         if !file.metadata()?.is_file() { bail!("Invalid database process lock"); }
+        #[cfg(windows)]
+        crate::vault_windows_acl::verify_private_file(&file)?;
         match file.try_lock() {
             Ok(()) => Ok(Self { _file: file }),
             Err(TryLockError::WouldBlock) => bail!("Database is in use by another WinkTerm process; stop it before maintenance"),
@@ -536,6 +547,18 @@ fn archive_restore_observed(source: &Path, destination: Option<&Path>, key: &Vau
 }
 
 pub fn run_cli(args: &[OsString]) -> Result<()> {
+    if args.len() == 3 && args[0] == OsStr::new("vault-init-private-dir")
+        && args[1] == OsStr::new("--output") {
+        #[cfg(windows)]
+        {
+            let path = destination_path(Path::new(&args[2]))?;
+            crate::vault_windows_acl::create_private_directory(&path)?;
+            println!("Private Windows storage directory created");
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        bail!("vault-init-private-dir is Windows-only; use an owner-only Unix directory");
+    }
     let verify = args.len() == 1 && args[0] == OsStr::new("vault-verify");
     let rotation = args.len() == 2 && args[0] == OsStr::new("vault-rotate")
         && args[1] == OsStr::new("--confirm-offline");
@@ -555,6 +578,7 @@ pub fn run_cli(args: &[OsString]) -> Result<()> {
     }
     let path = std::env::var_os("WINKTERM_DB_PATH")
         .context("Maintenance requires explicit WINKTERM_DB_PATH")?;
+    DatabaseLock::verify_storage(Path::new(&path))?;
     let path = existing_database(Path::new(&path))?;
     let _lock = DatabaseLock::acquire(&path)?;
     let old = VaultKeySource::from_env()?.context("Configure the current master key source")?.load()?;
@@ -618,6 +642,9 @@ mod vault_maintenance_tests {
     }
     fn fixture() -> (Fixture, PathBuf, CredentialInfo, CredentialInfo) {
         let dir = std::env::temp_dir().join(format!("winkterm-rotate-{}", uuid::Uuid::new_v4()));
+        #[cfg(windows)]
+        crate::vault_windows_acl::create_private_directory(&dir).unwrap();
+        #[cfg(not(windows))]
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("vault.sqlite3");
         let a = CredentialInfo {

@@ -130,6 +130,19 @@ impl VaultKey {
         }
         // Read through the SAME opened descriptor that was validated.
         // Never check permissions and then independently re-open by path.
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            crate::vault_windows_acl::verify_parent(path)?;
+            // FILE_FLAG_OPEN_REPARSE_POINT: validate the opened object,
+            // not a target reached through a final-component reparse point.
+            let file = std::fs::OpenOptions::new().read(true)
+                .custom_flags(0x00200000).open(path)
+                .context("Cannot open SSH vault key file")?;
+            crate::vault_windows_acl::verify_private_file(&file)?;
+            file
+        };
+        #[cfg(not(windows))]
         let file = std::fs::File::open(path)
             .context("Cannot open SSH vault key file")?;
         let actual = file.metadata().context("Cannot inspect SSH vault key file")?;

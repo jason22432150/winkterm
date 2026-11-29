@@ -1111,3 +1111,31 @@ late destination collision regression tests; CI is pending. A killed restore
 can leave a private SQLite staging image containing readable metadata; a
 successful retry does not automatically delete that orphan. Do not start a
 staging image, remove lock sidecars, or replace a live database in place.
+
+Interrupted restore and all six CI jobs passed in run 46225130851.
+
+### Windows live storage permissions (M1.16.7)
+
+Windows Rust server and offline maintenance require a dedicated protected
+parent directory with inheritable full access for the process user and
+no allow ACEs other than the user and SYSTEM. Existing DB, WAL, SHM,
+rollback journal and lock files must pass the private file ACL policy;
+key files also require a private parent and ACL validation on the actual
+opened handle. Existing file/parent ACLs are never automatically changed.
+Final-component reparse points and unknown owners are rejected. The process
+user, SYSTEM and built-in Administrators are accepted as owners (privileged
+administrators can take ownership anyway). For a NEW directory, use:
+
+    winkterm-rust vault-init-private-dir --output NEW_PRIVATE_DIRECTORY
+
+This creates a directory with protected inheritable ACLs before any data
+is written; it refuses an existing path. Parent must already exist and
+be trusted. Use this directory for your database and key files (separate
+key storage remains recommended); encrypted archives used with the CLI
+also require private storage. Existing installations must stop the server,
+make a verified backup and prepare a separate safe directory/configuration
+before moving data. Do not recursively rewrite permissions or move a live
+SQLite database. Ancestor directories and local same-identity/privileged
+processes remain part of the trust boundary. This is not continuous ACL
+monitoring. CI validates disposable Windows fixtures; deployment testing
+is still required. New policy is pending CI.
