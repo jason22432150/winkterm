@@ -1320,3 +1320,24 @@ replacement threads. This change does not guarantee interruptible PTY
 I/O or eliminate synchronous PTY spawn/child kill/wait and SQLite checks
 from every async path. Real blocked-writer/backpressure and cross-platform
 PTY tests remain separate. CI pending.
+
+Bounded PTY input and all six CI jobs passed in run 46231147286.
+
+### Local PTY creation and child supervision (M1.19.3)
+
+Local WebSocket acquisition uses the existing two-per-owner/eight-global
+blocking job budget. The exact credential and request cancellation flag
+are checked before and after creation. A reserved local ID is visible to
+conflict checks while the OS spawn runs outside the registry mutex;
+concurrent creation of the same ID is rejected, and closing that pending
+slot prevents late publication. Close now acknowledges registry removal
+and a stop request, not synchronous process exit. Each local PTY has one
+child supervisor in addition to reader/input threads; the supervisor
+polls every 100 ms, kills and reaps the child outside Tokio. Worker-group
+capacity remains occupied until the handle and all three threads exit.
+Uninterruptible OS calls can hold a group indefinitely. Cancellation or
+revocation can race with final publication; a detached shell may remain
+until the existing grace-period sweep, and socket authorization remains
+mandatory. SSH/local registries still do not share an atomic namespace.
+This does not guarantee termination of detached descendants or remove
+synchronous SQLite checks. Unix cancellation tests and full CI pending.

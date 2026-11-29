@@ -458,4 +458,13 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Revalidate exact live credential and attachment lifetime before executing queued input; discard stale operations.
 - [x] Retain worker-group capacity until both threads and terminal handle exit; cap 16 groups including closed-but-blocked workers.
 - [x] Nonblocking child lock polling and worker failure liveness; deterministic queue/revocation/slot tests and real local shell command regression.
-- [ ] Confirm CI; local spawn/kill/wait and SQLite remain synchronous at some async boundaries; actual blocked writer/slow-reader integration remains.
+- [x] Bounded PTY input and all six CI jobs passed (run 46231147286).
+
+
+## M1.19.3 — Local PTY creation and child supervision
+
+- [x] Route local PTY acquisition/spawn through existing bounded blocking admission; check exact credential and cancellation before/after spawn.
+- [x] Reserve exact local creation slot, release registry mutex before OS spawn, reject concurrent same-ID creation and prevent late publication after close.
+- [x] Dedicated child supervisor polls exit, kills and waits outside Tokio; close/Drop signal only; retain worker group capacity through child supervisor exit.
+- [x] Test stale reservation isolation and real cancelled creation cleanup on Unix.
+- [ ] Full CI; cross-registry SSH/local ID arbitration, SQLite async boundaries, slow-peer integration and native deployment remain.

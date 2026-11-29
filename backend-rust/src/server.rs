@@ -1307,6 +1307,7 @@ impl AttachedTerminal {
 async fn terminal_ws(
     State(state): State<AppState>,
     Extension(sockets): Extension<Arc<SocketLimiter>>,
+    Extension(work): Extension<Arc<WorkLimiter>>,
     Path(id): Path<String>,
     Query(args): Query<WsArgs>,
     headers: HeaderMap,
@@ -1350,9 +1351,37 @@ async fn terminal_ws(
             if state.ssh_sessions.has_id(&id) {
                 return (StatusCode::CONFLICT, Json(json!({"detail":"Session ID belongs to SSH"}))).into_response();
             }
-            match state.sessions.get_or_create(&id) {
-                Ok(session) => AttachedTerminal::Local(session),
-                Err(err) => return (StatusCode::BAD_REQUEST, Json(json!({"detail":err.to_string()}))).into_response(),
+            let permit = match work.acquire(&caller.id) {
+                Ok(permit) => permit,
+                Err(response) => return response,
+            };
+            // Cancellation of the HTTP waiter invalidates the creation
+            // check without releasing the still-running blocking permit.
+            let creation_guard = AttachmentInputGuard(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+            let active = creation_guard.0.clone();
+            let sessions = state.sessions.clone();
+            let remote = state.ssh_sessions.clone();
+            let config = state.config.clone();
+            let store = state.store.clone();
+            let owner = caller.id.clone();
+            let digest = ticket.credential_digest;
+            let local_id = id.clone();
+            let result = permit.spawn(move || {
+                sessions.get_or_create_checked(&local_id, &|| {
+                    active.load(std::sync::atomic::Ordering::Acquire)
+                        && !remote.has_id(&local_id)
+                        && principal_for_digest_live(&digest, &config, &store)
+                            .is_some_and(|p| p.id == owner && p.role == Role::Admin)
+                })
+            }).await;
+            if !principal_for_digest_live(&ticket.credential_digest, &state.config, &state.store)
+                .is_some_and(|p| p.id == caller.id && p.role == Role::Admin) {
+                return unauthorized();
+            }
+            match result {
+                Ok(Ok(session)) => AttachedTerminal::Local(session),
+                Ok(Err(err)) => return (StatusCode::BAD_REQUEST, Json(json!({"detail":err.to_string()}))).into_response(),
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             }
         }
         "ssh" => {

@@ -78,7 +78,6 @@ pub struct Terminal {
     input: SyncSender<QueuedInput>,
     alive: Arc<AtomicBool>,
     _worker_slot: Arc<WorkerSlot>,
-    child: Mutex<Box<dyn Child + Send + Sync>>,
     pub output: broadcast::Sender<Vec<u8>>,
     replay: Arc<Mutex<VecDeque<u8>>>,
     detached: DetachedClock,
@@ -97,16 +96,34 @@ impl Terminal {
         command.env("TERM", "xterm-256color");
         let mut reader = pair.master.try_clone_reader()?;
         let mut writer = pair.master.take_writer()?;
+        let alive = Arc::new(AtomicBool::new(true));
+        // Start the supervisor before spawning the child, so failure to
+        // create the supervisor cannot leave a running unsupervised shell.
+        let (child_tx, child_rx) = mpsc::sync_channel::<Box<dyn Child + Send + Sync>>(1);
+        let child_alive = alive.clone();
+        let child_slot = slot.clone();
+        std::thread::Builder::new().name("winkterm-pty-child".into()).spawn(move || {
+            let _slot = child_slot;
+            let _exit = WorkerExit(child_alive.clone());
+            if let Ok(child) = child_rx.recv() {
+                supervise_child(child, &child_alive);
+            }
+        })?;
         let child = pair.slave.spawn_command(command)?;
         drop(pair.slave);
+        if let Err(error) = child_tx.send(child) {
+            // Exceptional fallback on the blocking creation worker only.
+            let mut child = error.0;
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("Local PTY child supervisor unavailable");
+        }
 
         let (output, _) = broadcast::channel::<Vec<u8>>(128);
         let replay = Arc::new(Mutex::new(VecDeque::new()));
         let (input, rx) = mpsc::sync_channel(INPUT_QUEUE);
-        let alive = Arc::new(AtomicBool::new(true));
         let session = Arc::new(Self {
             input, alive: alive.clone(), _worker_slot: slot.clone(),
-            child: Mutex::new(child),
             output: output.clone(),
             replay: replay.clone(),
             detached: DetachedClock::default(),
@@ -188,22 +205,12 @@ impl Terminal {
     }
 
     pub fn is_alive(&self) -> bool {
-        if !self.alive.load(Ordering::Acquire) { return false; }
-        match self.child.try_lock() {
-            Ok(mut child) => matches!(child.try_wait(), Ok(None)),
-            Err(std::sync::TryLockError::WouldBlock) => self.alive.load(Ordering::Acquire),
-            Err(std::sync::TryLockError::Poisoned(_)) => false,
-        }
+        self.alive.load(Ordering::Acquire)
     }
 
     fn stop(&self) {
+        // Never kill or wait on the caller (including Drop on Tokio).
         self.alive.store(false, Ordering::Release);
-        if let Ok(mut child) = self.child.lock() {
-            if matches!(child.try_wait(), Ok(None)) && child.kill().is_ok() {
-                // Reap the killed shell, not just signal it.
-                let _ = child.wait();
-            }
-        }
     }
 }
 
@@ -211,47 +218,109 @@ impl Drop for Terminal {
     fn drop(&mut self) { self.stop(); }
 }
 
+// Only the dedicated supervisor owns and polls/reaps the child. A failed
+// kill or wait retains capacity; do not abandon a potentially live child.
+fn supervise_child(mut child: Box<dyn Child + Send + Sync>, alive: &AtomicBool) {
+    let interval = std::time::Duration::from_millis(100);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {},
+            Err(_) => alive.store(false, Ordering::Release),
+        }
+        if !alive.load(Ordering::Acquire) && child.kill().is_ok() && child.wait().is_ok() {
+            break;
+        }
+        std::thread::sleep(interval);
+    }
+    alive.store(false, Ordering::Release);
+}
+
+enum LocalSlot {
+    Creating(uuid::Uuid),
+    Ready(Arc<Terminal>),
+}
+
 #[derive(Default)]
 pub struct Sessions {
-    sessions: Mutex<HashMap<String, Arc<Terminal>>>,
+    sessions: Mutex<HashMap<String, LocalSlot>>,
     workers: Arc<AtomicUsize>,
+}
+
+struct Creation<'a> {
+    registry: &'a Sessions,
+    id: &'a str,
+    nonce: uuid::Uuid,
+}
+
+impl Drop for Creation<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slots) = self.registry.sessions.lock() {
+            if matches!(slots.get(self.id), Some(LocalSlot::Creating(nonce)) if *nonce == self.nonce) {
+                slots.remove(self.id);
+            }
+        }
+    }
 }
 
 impl Sessions {
     pub fn contains_id(&self, id: &str) -> bool {
-        self.sessions.lock().is_ok_and(|sessions| sessions.get(id).is_some_and(|t| t.is_alive()))
+        self.sessions.lock().is_ok_and(|sessions| match sessions.get(id) {
+            Some(LocalSlot::Creating(_)) => true,
+            Some(LocalSlot::Ready(terminal)) => terminal.is_alive(),
+            None => false,
+        })
     }
 
     pub fn get_or_create(&self, id: &str) -> Result<Arc<Terminal>> {
-        if !valid_session_id(id) {
-            bail!("Invalid terminal session id");
-        }
-        let mut sessions = self.sessions.lock().map_err(|_| anyhow!("Sessions poisoned"))?;
-        if let Some(session) = sessions.get(id) {
-            if session.is_alive() {
-                session.detached.touch();
-                return Ok(session.clone());
+        self.get_or_create_checked(id, &|| true)
+    }
+
+    pub(crate) fn get_or_create_checked(&self, id: &str, check: &dyn Fn() -> bool) -> Result<Arc<Terminal>> {
+        if !valid_session_id(id) { bail!("Invalid terminal session id"); }
+        if !check() { bail!("Local terminal creation authorization expired"); }
+        let (creation, worker) = {
+            let mut sessions = self.sessions.lock().map_err(|_| anyhow!("Sessions poisoned"))?;
+            match sessions.get(id) {
+                Some(LocalSlot::Ready(session)) if session.is_alive() => {
+                    session.detached.touch();
+                    return Ok(session.clone());
+                }
+                Some(LocalSlot::Creating(_)) => bail!("Local terminal creation already in progress"),
+                _ => {}
             }
+            if let Some(LocalSlot::Ready(dead)) = sessions.remove(id) { dead.stop(); }
+            if sessions.len() >= MAX_LOCAL_SESSIONS {
+                bail!("Maximum number of terminal sessions reached");
+            }
+            let worker = WorkerSlot::reserve(&self.workers)?;
+            let nonce = uuid::Uuid::new_v4();
+            sessions.insert(id.to_owned(), LocalSlot::Creating(nonce));
+            (Creation { registry: self, id, nonce }, worker)
+        };
+        // OS process creation and authorization checks never hold the
+        // registry mutex. Closing a pending slot prevents publication.
+        if !check() { bail!("Local terminal creation authorization expired"); }
+        let session = Terminal::spawn(worker)?;
+        if !check() || !session.is_alive() { bail!("Local terminal creation cancelled or exited"); }
+        let mut sessions = self.sessions.lock().map_err(|_| anyhow!("Sessions poisoned"))?;
+        if !matches!(sessions.get(id), Some(LocalSlot::Creating(nonce)) if *nonce == creation.nonce) {
+            bail!("Local terminal creation was cancelled");
         }
-        // A dead shell cannot be reattached. Its child has been polled.
-        sessions.remove(id);
-        // Limit PTY count in the alpha service; no unbounded process spawning.
-        if sessions.len() >= MAX_LOCAL_SESSIONS {
-            bail!("Maximum number of terminal sessions reached");
-        }
-        let session = Terminal::spawn(WorkerSlot::reserve(&self.workers)?)?;
-        sessions.insert(id.to_owned(), session.clone());
+        sessions.insert(id.to_owned(), LocalSlot::Ready(session.clone()));
         Ok(session)
     }
 
     pub fn list_ids(&self) -> Result<Vec<String>> {
         let sessions = self.sessions.lock().map_err(|_| anyhow!("Sessions poisoned"))?;
-        Ok(sessions.iter().filter(|(_, terminal)| terminal.is_alive())
-            .map(|(id, _)| id.clone()).collect())
+        Ok(sessions.iter().filter_map(|(id, slot)| match slot {
+            LocalSlot::Ready(terminal) if terminal.is_alive() => Some(id.clone()),
+            _ => None,
+        }).collect())
     }
 
     /// Remove dead or detached-idle PTYs under the registry mutex, then
-    /// terminate children outside it. Never evict a held live session.
+    /// signal supervisors outside it. Never evict a held live session.
     pub fn reap(&self) -> Result<usize> {
         self.reap_at(Instant::now())
     }
@@ -260,10 +329,13 @@ impl Sessions {
         let removed = {
             let mut sessions = self.sessions.lock().map_err(|_| anyhow!("Sessions poisoned"))?;
             let mut removed = Vec::new();
-            sessions.retain(|_, session| {
-                let keep = session.is_alive() && !session.detached.observe(now, Arc::strong_count(session) > 1);
-                if !keep { removed.push(session.clone()); }
-                keep
+            sessions.retain(|_, slot| match slot {
+                LocalSlot::Creating(_) => true,
+                LocalSlot::Ready(session) => {
+                    let keep = session.is_alive() && !session.detached.observe(now, Arc::strong_count(session) > 1);
+                    if !keep { removed.push(session.clone()); }
+                    keep
+                }
             });
             removed
         };
@@ -273,11 +345,10 @@ impl Sessions {
 
     pub fn close(&self, id: &str) -> Result<bool> {
         let session = self.sessions.lock().map_err(|_| anyhow!("Sessions poisoned"))?.remove(id);
-        if let Some(session) = session {
-            session.stop();
-            Ok(true)
-        } else {
-            Ok(false)
+        match session {
+            Some(LocalSlot::Ready(session)) => { session.stop(); Ok(true) }
+            Some(LocalSlot::Creating(_)) => Ok(true),
+            None => Ok(false),
         }
     }
 }
@@ -285,8 +356,8 @@ impl Sessions {
 impl Drop for Sessions {
     fn drop(&mut self) {
         if let Ok(sessions) = self.sessions.lock() {
-            for session in sessions.values() {
-                session.stop();
+            for slot in sessions.values() {
+                if let LocalSlot::Ready(session) = slot { session.stop(); }
             }
         }
     }
@@ -402,5 +473,40 @@ mod tests {
         assert!(WorkerSlot::reserve(&count).is_ok());
         drop(slots);
         assert_eq!(count.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn creation_guard_cannot_remove_a_newer_slot() {
+        let registry = Sessions::default();
+        let first = uuid::Uuid::new_v4();
+        let second = uuid::Uuid::new_v4();
+        registry.sessions.lock().unwrap().insert("pending".into(), LocalSlot::Creating(first));
+        let guard = Creation { registry: &registry, id: "pending", nonce: first };
+        assert!(registry.contains_id("pending"));
+        assert!(registry.list_ids().unwrap().is_empty());
+        assert!(registry.get_or_create("pending").is_err());
+        assert!(registry.close("pending").unwrap());
+        registry.sessions.lock().unwrap().insert("pending".into(), LocalSlot::Creating(second));
+        drop(guard);
+        assert!(registry.contains_id("pending"));
+        assert_eq!(registry.reap().unwrap(), 0);
+        drop(Creation { registry: &registry, id: "pending", nonce: second });
+        assert!(!registry.contains_id("pending"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_creation_is_not_published_and_supervisor_reclaims_child() {
+        let registry = Sessions::default();
+        let calls = AtomicUsize::new(0);
+        // Deny the post-spawn check, after the child and workers exist.
+        let result = registry.get_or_create_checked("cancelled", &|| calls.fetch_add(1, Ordering::AcqRel) < 2);
+        assert!(result.is_err());
+        assert!(!registry.contains_id("cancelled"));
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while registry.workers.load(Ordering::Acquire) != 0 {
+            assert!(Instant::now() < deadline, "Local PTY workers did not exit");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 }
