@@ -417,4 +417,15 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Poll local child exit, kill/reap removed local shells outside registry lock, stop removed SSH actors; filter dead session listings.
 - [x] Run one non-overlapping blocking maintenance worker and stop task on server exit.
 - [x] Deterministic clock, remote registry and Unix local PTY tests.
-- [ ] Full CI; SFTP checkpoint lifecycle, WebSocket attachment caps/heartbeat and actual deployment tests remain.
+- [x] Terminal reclamation and all six CI jobs passed (run 46229464540).
+- [ ] Actual deployment tests remain.
+
+
+## M1.18.2 — Expired upload retirement and bounded cleanup backlog
+
+- [x] Release active quota for expired, unheld upload sessions during sweep or admission; never wait on a busy upload lock.
+- [x] Retain expired checkpoint and authenticated abort flow without contacting remote hosts in background.
+- [x] Keep active limits 4 global / 2 per owner; separate total retained limits 16 global / 4 per owner, fail closed if cleanup backlog is full.
+- [x] Restore expired/active classification on startup; avoid subtracting wall-clock age from monotonic clock.
+- [x] Test busy-work protection, expiry, owner visibility, persistence and quota recovery after metadata removal.
+- [ ] Confirm full CI; actual remote orphan cleanup and WebSocket lifecycle remain separate.

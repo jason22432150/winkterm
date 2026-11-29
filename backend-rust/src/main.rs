@@ -52,6 +52,7 @@ async fn main() -> Result<()> {
     info!(bind = %config.bind, "Rust migration service listening");
     let sessions = Arc::downgrade(&state.sessions);
     let ssh_sessions = Arc::downgrade(&state.ssh_sessions);
+    let uploads = Arc::downgrade(&state.upload_sessions);
     // One non-overlapping maintenance task; local child termination is
     // blocking and must not stall the Tokio request executor.
     let reaper = tokio::spawn(async move {
@@ -59,13 +60,14 @@ async fn main() -> Result<()> {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            let (Some(local), Some(remote)) = (sessions.upgrade(), ssh_sessions.upgrade()) else { break; };
-            let result = tokio::task::spawn_blocking(move || (local.reap(), remote.reap())).await;
+            let (Some(local), Some(remote), Some(uploads)) =
+                (sessions.upgrade(), ssh_sessions.upgrade(), uploads.upgrade()) else { break; };
+            let result = tokio::task::spawn_blocking(move || (local.reap(), remote.reap(), uploads.reap_expired())).await;
             match result {
-                Ok((Ok(local), Ok(remote))) if local + remote > 0 =>
-                    info!(local, remote, "Reclaimed terminal sessions"),
-                Ok((Ok(_), Ok(_))) => {},
-                _ => tracing::warn!("Terminal session reclamation failed"),
+                Ok((Ok(local), Ok(remote), Ok(uploads))) if local + remote + uploads > 0 =>
+                    info!(local, remote, uploads, "Reclaimed terminal sessions and retired uploads"),
+                Ok((Ok(_), Ok(_), Ok(_))) => {},
+                _ => tracing::warn!("Session resource reclamation failed"),
             }
         }
     });

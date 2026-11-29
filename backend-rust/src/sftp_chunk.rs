@@ -1,8 +1,8 @@
 //! Experimental bounded, resumable SFTP upload with remote staging.
 //! The session registry persists only metadata, not SSH passwords or keys.
-//! Resumption survives HTTP/network interruptions *within the same backend
-//! process*. A backend restart loses the registry and may orphan the remote
-//! .winkterm-upload-<UUID>.part file; do not use for production data.
+//! Persisted checkpoints survive restarts; expired checkpoints retain only
+//! the authenticated abort path. Background retirement never connects to SSH
+//! or deletes remote files. Do not use this Alpha for production data.
 use crate::{
     sftp::{resolve_new_file_parent, validate_relative_path},
     ssh::{SshCredential, SshTarget, VerifiedSshSession},
@@ -29,6 +29,10 @@ const MAX_ACTIVE_UPLOADS: usize = 4;
 /// account's ability to exhaust the global SFTP staging registry.
 const MAX_UPLOADS_PER_OWNER: usize = 2;
 const UPLOAD_LIFETIME: Duration = Duration::from_secs(30 * 60);
+// Include expired cleanup records in a separate hard cap. Never silently
+// discard remote cleanup evidence or allow an unlimited orphan backlog.
+const MAX_RETAINED_UPLOADS: usize = 16;
+const MAX_RETAINED_PER_OWNER: usize = 4;
 
 #[derive(Clone, Serialize)]
 pub struct UploadStatus {
@@ -54,10 +58,17 @@ struct Upload {
     expected_sha256: String,
     offset: u64,
     started: Instant,
+    restored_age: Duration,
     created_at_secs: u64,
 }
 
 impl Upload {
+    fn age(&self) -> Duration {
+        self.restored_age.saturating_add(self.started.elapsed())
+    }
+
+    fn expired(&self) -> bool { self.age() >= UPLOAD_LIFETIME }
+
     fn checkpoint(&self) -> UploadCheckpoint {
         UploadCheckpoint {
             id: self.id.clone(),
@@ -83,7 +94,7 @@ impl Upload {
             offset: self.offset,
             total_bytes: self.total_bytes,
             chunk_bytes: MAX_CHUNK_BYTES,
-            expires_in_seconds: UPLOAD_LIFETIME.saturating_sub(self.started.elapsed()).as_secs(),
+            expires_in_seconds: UPLOAD_LIFETIME.saturating_sub(self.age()).as_secs(),
         }
     }
 
@@ -103,7 +114,7 @@ impl Upload {
 
     fn check_identity(&self, target: &SshTarget, username: &str) -> Result<()> {
         self.check_owner(target, username)?;
-        if self.started.elapsed() >= UPLOAD_LIFETIME {
+        if self.expired() {
             bail!("Upload session expired; use authenticated abort for staged-file cleanup");
         }
         Ok(())
@@ -119,12 +130,33 @@ impl UploadActor<'_> {
     fn legacy() -> Self { Self { id: "legacy-admin", is_admin: true } }
 }
 
+struct Entry {
+    owner: String,
+    upload: Arc<Mutex<Upload>>,
+    retired: bool,
+}
+
 #[derive(Default)]
 pub struct UploadRegistry {
-    // Keep owner ID alongside the inner lock so quota checks are atomic
-    // without taking an Upload mutex while holding the registry lock.
-    uploads: Mutex<HashMap<String, (String, Arc<Mutex<Upload>>)>>,
+    // The registry mutex serializes acquisition of handles and retirement.
+    // Never wait for an Upload mutex while holding this registry mutex:
+    // finish/abort take the locks in the opposite order.
+    uploads: Mutex<HashMap<String, Entry>>,
     persistence: Option<Arc<Store>>,
+}
+
+fn retire_expired(entries: &mut HashMap<String, Entry>) -> usize {
+    let mut count = 0;
+    for entry in entries.values_mut() {
+        if entry.retired || Arc::strong_count(&entry.upload) != 1 {
+            continue;
+        }
+        if entry.upload.try_lock().is_ok_and(|upload| upload.expired()) {
+            entry.retired = true;
+            count += 1;
+        }
+    }
+    count
 }
 
 impl UploadRegistry {
@@ -133,8 +165,8 @@ impl UploadRegistry {
     /// No passwords, passphrases, private keys or live sockets are restored.
     pub fn persistent(store: Arc<Store>) -> Result<Self> {
         let checkpoints = store.list_upload_checkpoints()?;
-        if checkpoints.len() > MAX_ACTIVE_UPLOADS {
-            bail!("Persistent SFTP checkpoints exceed maximum active upload count");
+        if checkpoints.len() > MAX_RETAINED_UPLOADS {
+            bail!("Persistent SFTP checkpoints exceed maximum retained upload count");
         }
         let now_secs = unix_secs()?;
         let mut uploads = HashMap::new();
@@ -155,9 +187,11 @@ impl UploadRegistry {
             {
                 bail!("Invalid persistent SFTP checkpoint; refusing untrusted recovery");
             }
-            let age = now_secs.saturating_sub(entry.created_at_secs);
-            let started = Instant::now().checked_sub(Duration::from_secs(age))
-                .unwrap_or_else(|| Instant::now() - UPLOAD_LIFETIME);
+            let age = Duration::from_secs(now_secs.saturating_sub(entry.created_at_secs));
+            // Do not subtract wall-clock ages from a potentially recent
+            // monotonic clock (e.g. an OS reboot). Add elapsed time instead.
+            let retired = age >= UPLOAD_LIFETIME;
+            let started = Instant::now();
             let upload = Upload {
                 id: entry.id.clone(),
                 owner_id: entry.owner_id,
@@ -170,11 +204,27 @@ impl UploadRegistry {
                 expected_sha256: entry.expected_sha256,
                 offset: entry.offset,
                 started,
+                restored_age: age,
                 created_at_secs: entry.created_at_secs,
             };
-            uploads.insert(upload.id.clone(), (upload.owner_id.clone(), Arc::new(Mutex::new(upload))));
+            let owner = upload.owner_id.clone();
+            if uploads.values().filter(|item: &&Entry| item.owner == owner).count()
+                >= MAX_RETAINED_PER_OWNER
+                || (!retired && (uploads.values().filter(|item| !item.retired).count() >= MAX_ACTIVE_UPLOADS
+                    || uploads.values().filter(|item| !item.retired && item.owner == owner).count() >= MAX_UPLOADS_PER_OWNER))
+            {
+                bail!("Persistent SFTP checkpoints exceed account or active capacity");
+            }
+            uploads.insert(upload.id.clone(), Entry { owner, upload: Arc::new(Mutex::new(upload)), retired });
         }
         Ok(Self { uploads: Mutex::new(uploads), persistence: Some(store) })
+    }
+
+    /// Release expired active quota without touching the remote server or
+    /// discarding cleanup metadata. Held handles protect in-flight work.
+    pub fn reap_expired(&self) -> Result<usize> {
+        let mut uploads = self.uploads.lock().map_err(|_| anyhow!("Upload registry poisoned"))?;
+        Ok(retire_expired(&mut uploads))
     }
 
     fn advance(&self, id: &str, old: u64, new: u64) -> Result<()> {
@@ -218,10 +268,16 @@ impl UploadRegistry {
         }
         validate_hex_sha256(expected_sha256)?;
         let mut uploads = self.uploads.lock().map_err(|_| anyhow!("Upload registry poisoned"))?;
-        if uploads.len() >= MAX_ACTIVE_UPLOADS {
+        retire_expired(&mut uploads);
+        if uploads.len() >= MAX_RETAINED_UPLOADS
+            || uploads.values().filter(|entry| entry.owner == owner_id).count() >= MAX_RETAINED_PER_OWNER
+        {
+            bail!("Retained SFTP cleanup capacity reached; authenticate and abort an expired upload");
+        }
+        if uploads.values().filter(|entry| !entry.retired).count() >= MAX_ACTIVE_UPLOADS {
             bail!("Too many active SFTP uploads; abort one before starting another");
         }
-        if uploads.values().filter(|(owner, _)| owner == owner_id).count()
+        if uploads.values().filter(|entry| !entry.retired && entry.owner == owner_id).count()
             >= MAX_UPLOADS_PER_OWNER {
             bail!("This WinkTerm account has reached its SFTP upload limit");
         }
@@ -238,9 +294,10 @@ impl UploadRegistry {
             expected_sha256: expected_sha256.into(),
             offset: 0,
             started: Instant::now(),
+            restored_age: Duration::ZERO,
             created_at_secs: unix_secs()?,
         }));
-        uploads.insert(id.clone(), (owner_id.into(), upload.clone()));
+        uploads.insert(id.clone(), Entry { owner: owner_id.into(), upload: upload.clone(), retired: false });
         Ok((id, upload))
     }
 
@@ -249,7 +306,7 @@ impl UploadRegistry {
             bail!("Invalid upload identifier");
         }
         self.uploads.lock().map_err(|_| anyhow!("Upload registry poisoned"))?
-            .get(id).map(|(_, upload)| upload.clone())
+            .get(id).map(|entry| entry.upload.clone())
             .ok_or_else(|| anyhow!("Upload session not found"))
     }
 
@@ -272,7 +329,7 @@ impl UploadRegistry {
         target.validate()?;
         let items = self.uploads.lock()
             .map_err(|_| anyhow!("Upload registry poisoned"))?
-            .values().map(|(_, upload)| upload.clone()).collect::<Vec<_>>();
+            .values().map(|entry| entry.upload.clone()).collect::<Vec<_>>();
         let mut statuses = Vec::new();
         for item in items {
             let upload = item.lock().map_err(|_| anyhow!("Upload session poisoned"))?;
@@ -660,7 +717,7 @@ mod tests {
         let (id, upload) = reg.reserve(&host, "alice", "notes.txt", 12, &"a".repeat(64)).unwrap();
         {
             let mut state = upload.lock().unwrap();
-            state.started = Instant::now() - UPLOAD_LIFETIME - Duration::from_secs(1);
+            state.restored_age = UPLOAD_LIFETIME + Duration::from_secs(1);
             assert!(state.check_identity(&host, "alice").is_err());
             assert!(state.check_owner(&host, "alice").is_ok());
             assert!(state.check_owner(&host, "eve").is_err());
@@ -749,5 +806,64 @@ mod per_owner_quota_tests {
         let (_, _) = create("charlie", "c1.txt").unwrap();
         assert!(registry.status_as(&a2, &target, "shared-remote",
             UploadActor { id: "alice", is_admin: false }).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+
+    #[test]
+    fn retirement_skips_held_work_and_keeps_authenticated_cleanup_record() {
+        let registry = UploadRegistry::default();
+        let target = SshTarget { host: "example.org".into(), port: 22 };
+        let (id, held) = registry.reserve_owned(&target, "remote", "one.txt", 10, &"a".repeat(64), "alice").unwrap();
+        held.lock().unwrap().restored_age = UPLOAD_LIFETIME;
+        assert_eq!(registry.reap_expired().unwrap(), 0);
+        drop(held);
+        assert_eq!(registry.reap_expired().unwrap(), 1);
+        assert_eq!(registry.reap_expired().unwrap(), 0);
+        let alice = UploadActor { id: "alice", is_admin: false };
+        let bob = UploadActor { id: "bob", is_admin: false };
+        let records = registry.list_for_actor(&target, "remote", alice).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].expires_in_seconds, 0);
+        assert!(registry.list_for_actor(&target, "remote", bob).unwrap().is_empty());
+        assert!(registry.status_as(&id, &target, "remote", alice).is_err());
+        assert!(registry.get(&id).unwrap().lock().unwrap().check_owner(&target, "remote").is_ok());
+        for name in ["two.txt", "three.txt"] {
+            registry.reserve_owned(&target, "remote", name, 10, &"a".repeat(64), "alice").unwrap();
+        }
+        assert!(registry.reserve_owned(&target, "remote", "four.txt", 10, &"a".repeat(64), "alice").is_err());
+    }
+
+    #[test]
+    fn expired_checkpoint_retention_survives_restart_and_stays_bounded() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let target = SshTarget { host: "example.org".into(), port: 22 };
+        let registry = UploadRegistry::persistent(store.clone()).unwrap();
+        for i in 0..MAX_RETAINED_PER_OWNER {
+            let (_, upload) = registry.reserve_owned(&target, "remote", &format!("file-{i}"), 10, &"a".repeat(64), "alice").unwrap();
+            {
+                let mut entry = upload.lock().unwrap();
+                entry.restored_age = UPLOAD_LIFETIME;
+                entry.created_at_secs = unix_secs().unwrap() - UPLOAD_LIFETIME.as_secs() - 1;
+                store.save_upload_checkpoint(&entry.checkpoint()).unwrap();
+            }
+            drop(upload);
+            assert_eq!(registry.reap_expired().unwrap(), 1);
+        }
+        assert!(registry.reserve_owned(&target, "remote", "extra", 10, &"a".repeat(64), "alice").is_err());
+        drop(registry);
+        let restored = UploadRegistry::persistent(store.clone()).unwrap();
+        assert_eq!(restored.reap_expired().unwrap(), 0);
+        assert_eq!(store.list_upload_checkpoints().unwrap().len(), MAX_RETAINED_PER_OWNER);
+        assert!(restored.reserve_owned(&target, "remote", "extra", 10, &"a".repeat(64), "alice").is_err());
+        assert!(restored.reserve_owned(&target, "remote", "other", 10, &"a".repeat(64), "bob").is_ok());
+        let id = store.list_upload_checkpoints().unwrap()[0].id.clone();
+        // Simulate the metadata commit after a successful authenticated abort.
+        restored.remove_record(&id).unwrap();
+        assert_eq!(store.list_upload_checkpoints().unwrap().len(), MAX_RETAINED_PER_OWNER - 1);
+        assert!(restored.reserve_owned(&target, "remote", "extra", 10, &"a".repeat(64), "alice").is_ok());
     }
 }

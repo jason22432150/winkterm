@@ -1242,3 +1242,25 @@ termination of independently detached descendants. Dead sessions are
 excluded from lists. This is not a per-socket heartbeat or lifetime cap;
 slow/blocking I/O and real deployment lifecycle tests remain separate.
 CI validation is pending.
+
+Terminal reclamation and all six CI jobs passed in run 46229464540.
+
+### Expired SFTP checkpoint retirement (M1.18.2)
+
+The 30-minute upload lifetime is still measured from creation, not last
+activity. A sweep every 30 seconds and admission of a new upload retire
+expired checkpoints only when no other handle holds the upload. Retirement
+frees active capacity (2 per owner / 4 global), but preserves checkpoint
+metadata in memory and SQLite for authenticated abort. Expired uploads
+remain visible to their authorized owner/admin in the listing with zero
+seconds remaining; status/write/finish reject expiration. Restart derives
+retirement from persisted creation time. No background SSH connections,
+credential retrieval, or remote unlink are performed. To prevent an
+unbounded cleanup backlog, total retained checkpoints (active plus
+expired) are capped at 4 per owner and 16 globally. If full, authenticate
+to the original remote account and use Abort on an expired checkpoint
+before creating more. Successful abort performs the existing remote
+stage validation and removes its metadata; there is no automatic remote
+file deletion or indefinite orphan eviction. A clock change across restart
+can affect wall-clock age. Retained records include remote path metadata;
+this is deliberate cleanup evidence. Tests are pending CI.
