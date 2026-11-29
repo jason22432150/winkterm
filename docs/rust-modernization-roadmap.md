@@ -484,4 +484,12 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Separate disposable loopback backend; constrained TCP receive buffer, no post-upgrade reads, finite paced 32 MiB PTY output.
 - [x] Require an actual socket send deadline log and reclaimed owner slot before first heartbeat; reject excess slots and prove healthy PTY remains responsive.
 - [x] Use unique output markers to avoid old replay/echo passing command assertions; no new dependencies.
-- [ ] Confirm full CI; CPU/RAM measurement, blocked input stress, SQLite boundaries and native deployment remain.
+- [x] Slow-reader regression and all six CI jobs passed (run 46232477455); measured recovery 5.69 s, wrong-Pong expiry 15.00 s.
+
+
+## M1.19.5 — Linux resource baseline
+
+- [x] Measure disposable debug server using Linux /proc, 16 real local PTYs and 32 WebSockets across eight admins; phases baseline/opening/loaded idle/interactive/recovery.
+- [x] Report CPU time and one-core utilization, RSS, thread and FD samples, median/p95/max HTTP and terminal latency; no secrets in report.
+- [x] Assert bounded descriptor/thread growth and post-close recovery, upload JSON artifact even on failure if generated.
+- [ ] Confirm CI and record measured numbers; blocked input, recovery authorization hardening, SQLite boundaries and native deployment remain.

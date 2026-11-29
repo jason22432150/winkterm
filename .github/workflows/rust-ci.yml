@@ -42,6 +42,17 @@ jobs:
       - name: Real WebSocket slow-reader backpressure
         working-directory: backend-rust
         run: timeout 60s python3 tests/ws_live.py target/debug/winkterm-rust --backpressure
+      - name: Linux PTY and WebSocket resource baseline
+        working-directory: backend-rust
+        run: timeout 120s python3 tests/ws_live.py target/debug/winkterm-rust --metrics "$RUNNER_TEMP/winkterm-resource-baseline.json"
+      - name: Upload resource baseline
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: winkterm-linux-resource-baseline
+          path: ${{ runner.temp }}/winkterm-resource-baseline.json
+          if-no-files-found: warn
+          retention-days: 14
       - name: Start isolated loopback OpenSSH fixture
         run: bash .github/scripts/setup-sshd-test.sh
       - name: Test real SSH trust, shell, resize, shutdown and SFTP

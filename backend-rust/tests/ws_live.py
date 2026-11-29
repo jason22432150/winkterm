@@ -326,7 +326,13 @@ def main():
                             raise
                         time.sleep(0.1)
                 assert server.poll() is None
-                if "--backpressure" in sys.argv[2:]:
+                if "--metrics" in sys.argv[2:]:
+                    # When run as a script, share helpers with the imported
+                    # metrics module without running main a second time.
+                    sys.modules["ws_live"] = sys.modules[__name__]
+                    from ws_metrics import exercise_metrics
+                    exercise_metrics(port, tokens, server.pid, sys.argv[sys.argv.index("--metrics") + 1])
+                elif "--backpressure" in sys.argv[2:]:
                     exercise_backpressure(port, tokens, log_path)
                 else:
                     exercise(port, tokens)

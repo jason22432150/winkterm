@@ -1375,3 +1375,23 @@ split markers so old replay/echo cannot satisfy them. The test uses a
 60-second outer deadline and an isolated disposable server. It checks
 functional isolation, not throughput, RSS, arbitrary network conditions
 or blocked-input behavior. Full CI pending.
+
+Slow-reader regression and all six CI jobs passed in run 46232477455 (actual slot reuse 5.69 seconds; wrong Pong 15.00 seconds).
+
+### Linux resource baseline (M1.19.5)
+
+Linux CI measures the disposable debug backend process through /proc at
+approximately 100 ms intervals. It opens 16 real local PTYs with 32
+WebSockets across eight fixture accounts, measures idle and interactive
+phases, then closes all sessions and checks descriptor/thread recovery.
+The JSON artifact contains sampled RSS, thread and FD counts, CPU time
+and utilization relative to one core (may exceed 100%), and client-side
+median/p95/max latency. Ticket-and-upgrade includes HTTP ticket issuance.
+Terminal latency includes the actual shell output marker. This baseline
+excludes child processes, kernel socket buffers and client memory/CPU;
+peaks are sampled, not exact. Structural FD/thread budgets are generous
+regression checks; RSS/CPU/latency are reported, not gated. Cached blocking
+threads and allocator memory need not return exactly to baseline. Runner
+variation and debug builds prohibit direct production-performance claims.
+The report is retained for 14 days and contains no credentials or terminal
+output. CI pending.
