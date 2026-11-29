@@ -1595,3 +1595,24 @@ listable with zero remaining lifetime and can retire from active quota.
 The marker is not durable across process restart; remote success before
 metadata commit, ambiguous remote failures and path substitution remain
 limitations. No schema change or background remote deletion. Full CI pending.
+
+Upload publication and stale-handle tests passed all six CI jobs in run 46242566878.
+
+### Durable terminal intent (M1.20.5b)
+
+The checkpoint table migrates in place with terminal_intent (0 or 1),
+defaulting existing rows to 0. Before attempting remote rename/unlink,
+commit intent to SQLite and mark the in-memory upload cleanup-only.
+If the remote call fails or the process crashes, a restarted registry
+restores the record as cleanup-only, not an active resumable upload.
+Offset advancement is forbidden for terminal rows. After authenticating
+to the pinned remote account, abort of such a record removes only the
+local checkpoint; it does not retry rename or unlink. An uncertain
+operation may have left the stage or published destination intact. Verify
+both remote paths and checksum independently before clearing metadata;
+never assume success or automatically delete either path. This deliberate
+fail-closed tradeoff can require manual orphan-stage cleanup even if the
+remote call never ran. SQLite and SFTP do not share an atomic commit.
+No remote rollback or power-loss guarantee; older binaries ignore the
+column and must not be used with the migrated database. The schema version
+remains compatible with existing snapshot validation. Full CI pending.

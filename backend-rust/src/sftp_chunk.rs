@@ -60,8 +60,8 @@ struct Upload {
     started: Instant,
     restored_age: Duration,
     created_at_secs: u64,
-    // A successful remote terminal operation cannot be repeated even
-    // if removing its durable checkpoint subsequently fails.
+    // Terminal intent is recorded before attempting a remote mutation.
+    // Its outcome can be unknown after a crash or network failure.
     remote_done: bool,
 }
 
@@ -169,13 +169,13 @@ impl UploadRegistry {
     /// staging bytes must still be freshly verified on subsequent requests.
     /// No passwords, passphrases, private keys or live sockets are restored.
     pub fn persistent(store: Arc<Store>) -> Result<Self> {
-        let checkpoints = store.list_upload_checkpoints()?;
+        let checkpoints = store.list_upload_checkpoint_states()?;
         if checkpoints.len() > MAX_RETAINED_UPLOADS {
             bail!("Persistent SFTP checkpoints exceed maximum retained upload count");
         }
         let now_secs = unix_secs()?;
         let mut uploads = HashMap::new();
-        for entry in checkpoints {
+        for (entry, terminal_intent) in checkpoints {
             let target = SshTarget { host: entry.host.clone(), port: entry.port };
             target.validate()?;
             validate_relative_path(&entry.relative_path)?;
@@ -195,7 +195,7 @@ impl UploadRegistry {
             let age = Duration::from_secs(now_secs.saturating_sub(entry.created_at_secs));
             // Do not subtract wall-clock ages from a potentially recent
             // monotonic clock (e.g. an OS reboot). Add elapsed time instead.
-            let retired = age >= UPLOAD_LIFETIME;
+            let retired = terminal_intent || age >= UPLOAD_LIFETIME;
             let started = Instant::now();
             let upload = Upload {
                 id: entry.id.clone(),
@@ -211,7 +211,7 @@ impl UploadRegistry {
                 started,
                 restored_age: age,
                 created_at_secs: entry.created_at_secs,
-                remote_done: false,
+                remote_done: terminal_intent,
             };
             let owner = upload.owner_id.clone();
             if uploads.values().filter(|item: &&Entry| item.owner == owner).count()
@@ -237,6 +237,15 @@ impl UploadRegistry {
         if let Some(store) = &self.persistence {
             store.advance_upload_checkpoint(id, old, new)?;
         }
+        Ok(())
+    }
+
+    fn begin_terminal(&self, upload: &mut Upload) -> Result<()> {
+        if upload.remote_done { bail!("Upload already terminal"); }
+        if let Some(store) = &self.persistence {
+            store.mark_upload_terminal(&upload.id)?;
+        }
+        upload.remote_done = true;
         Ok(())
     }
 
@@ -637,10 +646,11 @@ impl UploadRegistry {
         // Important: None *defaults to OVERWRITE* in libssh2. Explicitly
         // pass no OVERWRITE flag; compliant SFTP servers refuse collisions.
         // This is NOT a guaranteed atomic no-replace operation on all servers.
+        let status = upload.status();
+        self.begin_terminal(&mut upload)?;
+        check()?;
         sftp.rename(&stage, &final_path, Some(RenameFlags::empty()))
             .context("Remote SFTP rename failed or destination exists")?;
-        let status = upload.status();
-        upload.remote_done = true;
         self.remove_record(id)?;
         Ok(status)
     }
@@ -676,9 +686,9 @@ impl UploadRegistry {
         let ssh = connect(&target, &username, &credential, store)?;
         check()?;
         if upload.remote_done {
-            // A prior finish/abort succeeded remotely but metadata removal
-            // failed. Authenticate, then remove metadata only; never touch
-            // a path that might have been recreated since that operation.
+            // The prior mutation may or may not have succeeded remotely.
+            // Authenticate, then remove metadata only. Never touch a path
+            // that might have been recreated since the terminal intent.
             self.remove_record(id)?;
             return Ok(true);
         }
@@ -688,15 +698,19 @@ impl UploadRegistry {
         match sftp.lstat(&stage) {
             // If someone already deleted the staging file, clear the stale
             // checkpoint only after authenticating to the same SSH account.
-            Err(err) if err.code() == ssh2::ErrorCode::SFTP(2) => {}
+            Err(err) if err.code() == ssh2::ErrorCode::SFTP(2) => {
+                check()?;
+                self.begin_terminal(&mut upload)?;
+            }
             Err(err) => return Err(err.into()),
             Ok(_) => {
                 let checked = checked_remote_stage(&sftp, &upload)?;
                 check()?;
+                self.begin_terminal(&mut upload)?;
+                check()?;
                 sftp.unlink(&checked)?;
             }
         }
-        upload.remote_done = true;
         self.remove_record(id)?;
         Ok(true)
     }
@@ -968,8 +982,9 @@ mod publication_tests {
         let (id, handle) = registry.reserve_owned(&target, "remote", "file", 10, &"a".repeat(64), "alice").unwrap();
         let mut upload = handle.lock().unwrap();
         store.save_upload_checkpoint(&upload.checkpoint()).unwrap();
-        // Model a successful rename/unlink before failed metadata removal.
-        upload.remote_done = true;
+        // Persist intent before simulating a remote rename/unlink whose
+        // outcome is unknown, or whose metadata cleanup subsequently fails.
+        registry.begin_terminal(&mut upload).unwrap();
         assert!(upload.check_identity(&target, "remote").is_err());
         assert_eq!(upload.status().expires_in_seconds, 0);
         drop(upload);
@@ -978,7 +993,32 @@ mod publication_tests {
         assert!(registry.status(&id, &target, "remote").is_err());
         assert_eq!(registry.list_for(&target, "remote").unwrap().len(), 1);
         assert_eq!(store.list_upload_checkpoints().unwrap().len(), 1);
-        registry.remove_record(&id).unwrap();
+        assert!(store.advance_upload_checkpoint(&id, 0, 1).is_err());
+        assert!(store.mark_upload_terminal(&id).is_err());
+        // Rebuild the registry exactly as startup does: terminal rows
+        // must remain cleanup-only, without consuming active quota.
+        drop(registry);
+        let restored = UploadRegistry::persistent(store.clone()).unwrap();
+        assert_eq!(restored.reap_expired().unwrap(), 0);
+        assert!(restored.status(&id, &target, "remote").is_err());
+        assert_eq!(restored.list_for(&target, "remote").unwrap()[0].expires_in_seconds, 0);
+        assert!(restored.get(&id).unwrap().lock().unwrap().remote_done);
+        for path in ["second", "third"] {
+            restored.reserve_owned(&target, "remote", path, 10, &"a".repeat(64), "alice").unwrap();
+        }
+        restored.remove_record(&id).unwrap();
         assert!(store.list_upload_checkpoints().unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_intent_does_not_allow_remote_mutation() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let registry = UploadRegistry::persistent(store.clone()).unwrap();
+        let target = SshTarget { host: "example.org".into(), port: 22 };
+        let (_, handle) = registry.reserve_owned(&target, "remote", "file", 10, &"a".repeat(64), "alice").unwrap();
+        let mut upload = handle.lock().unwrap();
+        // A missing durable row must reject the intent before any SFTP call.
+        assert!(registry.begin_terminal(&mut upload).is_err());
+        assert!(!upload.remote_done);
     }
 }

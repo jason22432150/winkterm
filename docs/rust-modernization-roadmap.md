@@ -578,4 +578,12 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Revalidate exact published handle under upload mutex for list/status/write/finish/abort; reject stale queued operations after removal and recheck credentials before SSH.
 - [x] Mark successful remote rename/unlink as cleanup-only in memory before deleting the checkpoint; authenticated retry abort removes metadata only, and retirement releases active quota.
 - [x] Test pending visibility/capacity, deterministic stale handle after removal and cleanup-only state.
-- [ ] Full CI; durable remote completion across restart, partial remote failures and path substitution remain separate.
+- [x] Upload publication and stale handle regression tests; all six CI jobs passed (run 46242566878).
+
+
+## M1.20.5b — Durable terminal intent
+
+- [x] Migrate upload checkpoints with a constrained terminal_intent column; existing rows default to active.
+- [x] Commit terminal intent before remote rename/unlink, reject further advancement and restoration as active; authenticated abort of uncertain records removes metadata only.
+- [x] Test registry restart, intent persistence, offset rejection, quota retirement and failed intent before remote mutation.
+- [ ] Full CI; a remote mutation and SQLite cannot share an atomic transaction. Manual reconciliation of uncertain paths is necessary; a process-kill integration test and path substitution audit remain.

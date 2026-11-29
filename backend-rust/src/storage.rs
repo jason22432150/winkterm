@@ -178,7 +178,8 @@ impl Store {
                total_bytes INTEGER NOT NULL CHECK(total_bytes BETWEEN 1 AND 33554432),
                expected_sha256 TEXT NOT NULL,
                offset INTEGER NOT NULL CHECK(offset >= 0 AND offset <= total_bytes),
-               created_at_secs INTEGER NOT NULL CHECK(created_at_secs > 0)
+               created_at_secs INTEGER NOT NULL CHECK(created_at_secs > 0),
+               terminal_intent INTEGER NOT NULL DEFAULT 0 CHECK(terminal_intent IN (0,1))
              );
              CREATE TABLE IF NOT EXISTS ssh_saved_credentials (
                id TEXT PRIMARY KEY NOT NULL,
@@ -217,6 +218,16 @@ impl Store {
             db.execute_batch(
                 "ALTER TABLE sftp_upload_checkpoints
                  ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'legacy-admin';"
+            )?;
+        }
+        let terminal_exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sftp_upload_checkpoints') WHERE name='terminal_intent')",
+            [], |row| row.get(0),
+        )?;
+        if !terminal_exists {
+            db.execute_batch(
+                "ALTER TABLE sftp_upload_checkpoints
+                 ADD COLUMN terminal_intent INTEGER NOT NULL DEFAULT 0 CHECK(terminal_intent IN (0,1));"
             )?;
         }
         Ok(Self { db: Mutex::new(db), vault: Mutex::new(None),
@@ -585,12 +596,25 @@ impl Store {
         let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
         let updated = db.execute(
             "UPDATE sftp_upload_checkpoints SET offset=?1
-             WHERE id=?2 AND offset=?3 AND total_bytes>=?1",
+             WHERE id=?2 AND offset=?3 AND total_bytes>=?1 AND terminal_intent=0",
             params![new as i64, id, old as i64],
         )?;
         if updated != 1 {
             bail!("Upload checkpoint was changed or removed");
         }
+        Ok(())
+    }
+
+    /// Persist a terminal intent before a remote rename/unlink. SQLite
+    /// cannot participate in the SFTP transaction: after this commits,
+    /// a crash or ambiguous network error must never retry remote mutation.
+    pub(crate) fn mark_upload_terminal(&self, id: &str) -> Result<()> {
+        let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let updated = db.execute(
+            "UPDATE sftp_upload_checkpoints SET terminal_intent=1 WHERE id=?1 AND terminal_intent=0",
+            [id],
+        )?;
+        if updated != 1 { bail!("Upload checkpoint is missing or already terminal"); }
         Ok(())
     }
 
@@ -601,14 +625,22 @@ impl Store {
     }
 
     pub fn list_upload_checkpoints(&self) -> Result<Vec<UploadCheckpoint>> {
+        Ok(self.list_upload_checkpoint_states()?.into_iter().map(|(checkpoint, _)| checkpoint).collect())
+    }
+
+    pub(crate) fn list_upload_checkpoint_states(&self) -> Result<Vec<(UploadCheckpoint, bool)>> {
         let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
         let mut stmt = db.prepare(
             "SELECT id,owner_id,host,port,username,relative_path,remote_stage_name,
-                    total_bytes,expected_sha256,offset,created_at_secs
+                    total_bytes,expected_sha256,offset,created_at_secs,terminal_intent
              FROM sftp_upload_checkpoints ORDER BY created_at_secs,id",
         )?;
         let rows = stmt.query_map([], |row| {
-            Ok(UploadCheckpoint {
+            let terminal: i64 = row.get(11)?;
+            if !matches!(terminal, 0 | 1) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            Ok((UploadCheckpoint {
                 id: row.get(0)?,
                 owner_id: row.get(1)?,
                 host: row.get(2)?,
@@ -620,7 +652,7 @@ impl Store {
                 expected_sha256: row.get(8)?,
                 offset: row.get(9)?,
                 created_at_secs: row.get(10)?,
-            })
+            }, terminal == 1))
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
