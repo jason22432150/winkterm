@@ -982,3 +982,43 @@ The static browser fixture now sets the supported runtime backend URL
 before application initialization and asserts the actual Rust auth-status
 URL, authenticated identity and RBAC role on each navigation/reload.
 The production resolver and desktop same-origin policy are unchanged.
+
+Full static browser E2E and all six jobs passed in run 46221345573.
+
+### Authenticated encrypted archive (M1.16.2, Alpha)
+
+For off-device backups prefer the new encrypted archive over a raw SQLite
+snapshot. Provision a dedicated random 32-byte backup key independently of
+all SSH vault and rotation keys, using WINKTERM_VAULT_BACKUP_KEY_FILE or
+WINKTERM_VAULT_BACKUP_KEYCHAIN_ACCOUNT plus KEYCHAIN_PATH with the same
+BACKUP_ prefix, BACKUP_SECRET_SERVICE_ACCOUNT or BACKUP_WINDOWS_ACCOUNT.
+The usual WINKTERM_VAULT_* source must still load the master key matching
+that snapshot. The archive key must differ from the current master key.
+Never reuse it as a future rotation key. Keep both keys securely backed up
+separately from the archive; no key is included or automatically changed.
+
+With the server and external database writers stopped:
+
+- `winkterm-rust vault-backup-encrypted --output /path/to/new.wkb`: set
+  WINKTERM_DB_PATH to the live SQLite path; create a verified encrypted archive.
+- `winkterm-rust vault-verify-encrypted`: set WINKTERM_DB_PATH to the archive;
+  authenticate the entire archive, then verify SQLite and every SSH envelope.
+- `winkterm-rust vault-restore-encrypted --output /path/to/new.sqlite3 --confirm-offline`:
+  set WINKTERM_DB_PATH to the archive and restore only to a new database.
+
+Format v1: ASCII WINKBK01 (8 bytes), unsigned big-endian SQLite byte length
+(8 bytes), random 96-bit nonce (12 bytes), AES-256-GCM ciphertext of the
+standalone SQLite snapshot and 16-byte tag. All 28 header bytes are AAD.
+Reject invalid format, length, trailing bytes, or authentication failure.
+A dedicated key is used directly for this archive domain, not passwords.
+The 64 MiB plaintext limit is an Alpha memory bound, not a streaming
+format; peak memory exceeds that limit because encryption and verification
+hold multiple buffers. No unverified plaintext reaches SQLite. Private
+staging uses plaintext SQLite metadata temporarily on local disk (SSH
+credentials remain encrypted). A process crash can leave that staging
+folder; use trusted encrypted storage and restrictive directory ACLs,
+especially on Windows. This is not secure erasure. Windows ACL validation
+is pending. The archive authenticates bytes to holders of the backup key,
+not backup freshness or origin identity; a valid older archive can restore
+revoked authorization state. Review restored tokens, host pins and upload
+checkpoints before starting a server. All new tests are pending CI.

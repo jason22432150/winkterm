@@ -228,3 +228,79 @@ fn backup_and_restore_are_verified_and_never_overwrite() {
     denied(result, "Unsupported WinkTerm backup schema version");
     assert!(!rejected.exists());
 }
+
+#[test]
+fn encrypted_backup_authenticates_full_snapshot_and_requires_both_keys() {
+    let fixture = Fixture::new();
+    let archive = fixture.dir.join("backup.wkb");
+    let second = fixture.dir.join("second.wkb");
+    let restored = fixture.dir.join("restored-encrypted.sqlite3");
+    let archive_path = archive.to_str().unwrap();
+    let restored_path = restored.to_str().unwrap();
+    let cmd = |source: &Path, master: &Path, backup_key: &Path, args: &[&str]| {
+        fixture.command(master).env("WINKTERM_DB_PATH", source)
+            .env("WINKTERM_VAULT_BACKUP_KEY_FILE", backup_key)
+            .args(args).output().unwrap()
+    };
+    denied(fixture.cli(&fixture.old, &["vault-backup-encrypted", "--output", archive_path]),
+        "Configure a dedicated backup key source");
+    denied(cmd(&fixture.db, &fixture.old, &fixture.old, &["vault-backup-encrypted", "--output", archive_path]),
+        "Backup key must differ");
+    assert!(!archive.exists());
+    ok(cmd(&fixture.db, &fixture.old, &fixture.new, &["vault-backup-encrypted", "--output", archive_path]),
+        "Encrypted vault backup created: 1");
+    ok(cmd(&fixture.db, &fixture.old, &fixture.new, &["vault-backup-encrypted", "--output", second.to_str().unwrap()]),
+        "Encrypted vault backup created: 1");
+    let bytes = fs::read(&archive).unwrap();
+    assert_eq!(&bytes[..8], b"WINKBK01");
+    assert_ne!(&bytes[16..28], &fs::read(&second).unwrap()[16..28]);
+    for plaintext in [b"SQLite format 3".as_slice(), b"example.org", b"CLI fixture"] {
+        assert!(!bytes.windows(plaintext.len()).any(|w| w == plaintext));
+    }
+    denied(cmd(&fixture.db, &fixture.old, &fixture.new, &["vault-backup-encrypted", "--output", archive_path]),
+        "refusing overwrite");
+    ok(cmd(&archive, &fixture.old, &fixture.new, &["vault-verify-encrypted"]),
+        "Encrypted vault verification succeeded: 1");
+    // Use a third key to distinguish authentication errors from same-key rejection.
+    let wrong = fixture.dir.join("wrong.key");
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(&wrong).unwrap().write_all(&[33u8;32]).unwrap();
+    denied(cmd(&archive, &fixture.old, &wrong, &["vault-verify-encrypted"]), "Backup archive authentication failed");
+    denied(cmd(&archive, &wrong, &fixture.new, &["vault-restore-encrypted", "--output", restored_path, "--confirm-offline"]),
+        "Vault verification failed");
+    assert!(!restored.exists());
+    let corrupt = fixture.dir.join("tampered.wkb");
+    for index in [0, 8, 16, 28, bytes.len()-1] {
+        let mut damaged = bytes.clone();
+        damaged[index] ^= 1;
+        fs::write(&corrupt, damaged).unwrap();
+        let result = cmd(&corrupt, &fixture.old, &fixture.new,
+            &["vault-restore-encrypted", "--output", restored_path, "--confirm-offline"]);
+        assert!(!result.status.success());
+        assert!(!restored.exists());
+    }
+    for damaged in [&bytes[..bytes.len()-1], &bytes[..10]] {
+        fs::write(&corrupt, damaged).unwrap();
+        assert!(!cmd(&corrupt, &fixture.old, &fixture.new, &["vault-verify-encrypted"]).status.success());
+    }
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    fs::write(&corrupt, trailing).unwrap();
+    denied(cmd(&corrupt, &fixture.old, &fixture.new, &["vault-verify-encrypted"]), "length mismatch");
+    ok(cmd(&archive, &fixture.old, &fixture.new, &["vault-restore-encrypted", "--output", restored_path, "--confirm-offline"]),
+        "Encrypted vault restored to new database: 1");
+    denied(cmd(&archive, &fixture.old, &fixture.new, &["vault-restore-encrypted", "--output", restored_path, "--confirm-offline"]),
+        "refusing overwrite");
+    let store = Store::open(&restored).unwrap();
+    store.enable_vault(VaultKey::from_bytes([11;32])).unwrap();
+    assert_eq!(store.list_ssh_credentials("alice").unwrap().len(), 1);
+    assert_eq!(fs::read(&archive).unwrap(), bytes);
+    assert_eq!(fs::read(&fixture.old).unwrap(), vec![11u8;32]);
+    assert_eq!(fs::read(&fixture.new).unwrap(), vec![22u8;32]);
+}

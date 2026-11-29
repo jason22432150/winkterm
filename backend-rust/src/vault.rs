@@ -107,6 +107,13 @@ pub struct VaultKey(Zeroizing<[u8; 32]>);
 impl VaultKey {
     pub fn from_bytes(bytes: [u8; 32]) -> Self { Self(Zeroizing::new(bytes)) }
 
+    // Only the offline archive implementation uses this cipher with a
+    // separately provisioned, dedicated backup key.
+    pub(crate) fn backup_cipher(&self) -> Result<Aes256Gcm> {
+        Aes256Gcm::new_from_slice(&self.0[..])
+            .map_err(|_| anyhow!("Invalid AES-256 backup key"))
+    }
+
     pub(crate) fn same_key(&self, other: &Self) -> bool {
         use subtle::ConstantTimeEq;
         bool::from(self.0.as_slice().ct_eq(other.0.as_slice()))

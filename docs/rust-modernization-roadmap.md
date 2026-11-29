@@ -300,9 +300,21 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Restore only to a new database path; no automatic key copying or source mutation.
 - [x] CLI regression tests for WAL, wrong key, corrupt/incompatible snapshots and existing targets.
 - [x] Backup/restore CLI tests passed on Linux, macOS and Windows (run 46220451284).
-- [ ] Confirm full regression CI after fixing a browser navigation/context failure.
+- [x] Full static browser and cross-platform regression CI passed (run 46221345573).
 - [x] Use production static frontend export instead of Next.js dev/HMR in browser CI.
 - [x] Explicit runtime backend override for the separate loopback API and
       verify authenticated identity/role before interacting with the UI
       (run 46220907501 exposed the production same-origin routing conflict).
 - [ ] Extend backup authenticity, recovery runbook, interrupted snapshot and storage-failure tests.
+
+
+## M1.16.2 — Authenticated encrypted backup archive
+
+- [x] Dedicated, independently configured backup key; reject current vault key reuse.
+- [x] Versioned AES-256-GCM archive (WINKBK01), random nonce and authenticated header/length.
+- [x] Bounded 64 MiB one-shot encryption and full authentication before SQLite parsing.
+- [x] Offline encrypted backup, verify and restore commands with no-replace publication.
+- [x] CLI tests for wrong/missing/same keys, modified header/nonce/ciphertext/tag,
+      truncation, trailing bytes, repeated nonce generation and existing destination.
+- [ ] Confirm cross-platform CI; interrupted archive tests and recovery runbook.
+- [ ] Windows ACL enforcement, rollback/revocation review and secure staging review.

@@ -5,6 +5,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBeha
 use std::{
     ffi::{OsStr, OsString},
     fs::{File, OpenOptions, TryLockError},
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 use crate::{vault::{CredentialInfo, VaultKey}, vault_key_source::VaultKeySource};
@@ -193,21 +194,23 @@ impl Drop for SnapshotStage {
     fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
 }
 
-fn copy_verified_snapshot(source: &Path, destination: &Path, key: &VaultKey) -> Result<usize> {
+// The archive format is deliberately bounded and one-shot authenticated.
+// Header: 8-byte magic/version, 8-byte BE plaintext length, 12-byte nonce.
+// The entire header is AAD, followed by ciphertext and the 16-byte GCM tag.
+const ARCHIVE_MAGIC: &[u8; 8] = b"WINKBK01";
+const ARCHIVE_HEADER: usize = 28;
+const ARCHIVE_TAG: usize = 16;
+const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+
+fn destination_path(destination: &Path) -> Result<PathBuf> {
     let name = destination.file_name().context("Snapshot destination filename required")?;
     let parent = destination.parent().filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let parent = std::fs::canonicalize(parent).context("Snapshot destination directory must exist")?;
-    let destination = parent.join(name);
-    if source == destination { bail!("Source and destination must differ"); }
-    ensure_new_destination(&destination)?;
-    // The source is already locked by run_cli. Both locks are nonblocking;
-    // a competing restore/server cannot deadlock or open a partial target.
-    let _destination_lock = DatabaseLock::acquire(&destination)?;
-    ensure_new_destination(&destination)?;
+    Ok(std::fs::canonicalize(parent)
+        .context("Snapshot destination directory must exist")?.join(name))
+}
 
-    let source_db = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let expected = validate_snapshot(&source_db, key)?;
+fn new_stage(parent: &Path) -> Result<SnapshotStage> {
     let stage_path = parent.join(format!(".winkterm-snapshot-{}", uuid::Uuid::new_v4()));
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -216,8 +219,10 @@ fn copy_verified_snapshot(source: &Path, destination: &Path, key: &VaultKey) -> 
         builder.mode(0o700);
     }
     builder.create(&stage_path)?;
-    let stage = SnapshotStage(stage_path);
-    let image = stage.0.join("snapshot.sqlite3");
+    Ok(SnapshotStage(stage_path))
+}
+
+fn private_file(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -225,34 +230,156 @@ fn copy_verified_snapshot(source: &Path, destination: &Path, key: &VaultKey) -> 
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    // VACUUM INTO accepts an empty existing file. Reserve it with private
-    // permissions so SQLite never creates a world-readable backup.
-    drop(options.open(&image)?);
+    Ok(options.open(path)?)
+}
+
+fn standalone_snapshot(image: &Path, key: &VaultKey) -> Result<usize> {
+    let snapshot = Connection::open_with_flags(image, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let count = validate_snapshot(&snapshot, key)?;
+    let journal: String = snapshot.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    if journal.eq_ignore_ascii_case("wal") {
+        bail!("Snapshot must be a standalone non-WAL database");
+    }
+    Ok(count)
+}
+
+fn create_snapshot(source: &Path, image: &Path, key: &VaultKey) -> Result<usize> {
+    let source_db = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let expected = validate_snapshot(&source_db, key)?;
+    // VACUUM INTO accepts an empty existing file.
+    drop(private_file(image)?);
     let sqlite_path = image.to_str().context("Snapshot path must be valid UTF-8")?;
     source_db.execute("VACUUM INTO ?1", [sqlite_path])
         .context("Cannot create a consistent SQLite snapshot")?;
     drop(source_db);
-    {
-        let snapshot = Connection::open_with_flags(&image, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        if validate_snapshot(&snapshot, key)? != expected {
-            bail!("Snapshot credential count changed");
-        }
-        let journal: String = snapshot.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
-        if journal.eq_ignore_ascii_case("wal") {
-            bail!("Snapshot must be a standalone non-WAL database");
-        }
+    if standalone_snapshot(image, key)? != expected {
+        bail!("Snapshot credential count changed");
     }
-    OpenOptions::new().read(true).write(true).open(&image)?.sync_all()?;
-    ensure_new_destination(&destination)?;
-    // Atomic, no-replace publication on a local filesystem supporting hard
-    // links. Staging and destination are on the same filesystem. Unlike
-    // rename(), hard_link() cannot silently overwrite an existing file.
-    std::fs::hard_link(&image, &destination)
+    Ok(expected)
+}
+
+fn publish_snapshot(image: &Path, destination: &Path) -> Result<()> {
+    OpenOptions::new().read(true).write(true).open(image)?.sync_all()?;
+    ensure_new_destination(destination)?;
+    std::fs::hard_link(image, destination)
         .context("Cannot publish snapshot without overwriting; use a local filesystem supporting hard links")?;
     #[cfg(unix)]
-    File::open(&parent)?.sync_all()
+    File::open(destination.parent().context("Destination directory required")?)?.sync_all()
         .context("Snapshot was published, but directory sync failed; verify it before use")?;
-    Ok(expected)
+    Ok(())
+}
+
+fn copy_verified_snapshot(source: &Path, destination: &Path, key: &VaultKey) -> Result<usize> {
+    let destination = destination_path(destination)?;
+    if source == destination { bail!("Source and destination must differ"); }
+    ensure_new_destination(&destination)?;
+    let _destination_lock = DatabaseLock::acquire(&destination)?;
+    ensure_new_destination(&destination)?;
+    let stage = new_stage(destination.parent().context("Destination directory required")?)?;
+    let image = stage.0.join("snapshot.sqlite3");
+    let count = create_snapshot(source, &image, key)?;
+    publish_snapshot(&image, &destination)?;
+    Ok(count)
+}
+
+fn encrypt_archive(image: &Path, output: &Path, backup_key: &VaultKey) -> Result<()> {
+    use aes_gcm::aead::{Aead, AeadCore, OsRng, Payload};
+    use aes_gcm::Aes256Gcm;
+    use zeroize::Zeroizing;
+    let mut input = File::open(image)?;
+    let size = input.metadata()?.len();
+    if size == 0 || size > MAX_SNAPSHOT_BYTES as u64 {
+        bail!("Encrypted backup exceeds the supported 64 MiB snapshot limit or is empty");
+    }
+    let mut plaintext = Zeroizing::new(vec![0u8; size as usize]);
+    input.read_exact(&mut plaintext[..])?;
+    let mut extra = [0u8; 1];
+    if input.read(&mut extra)? != 0 { bail!("Snapshot length changed"); }
+    let cipher = backup_key.backup_cipher()?;
+    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+    let mut header = [0u8; ARCHIVE_HEADER];
+    header[..8].copy_from_slice(ARCHIVE_MAGIC);
+    header[8..16].copy_from_slice(&size.to_be_bytes());
+    header[16..].copy_from_slice(&nonce);
+    let ciphertext = cipher.encrypt(&nonce, Payload { msg: &plaintext, aad: &header })
+        .map_err(|_| anyhow::anyhow!("Backup archive encryption failed"))?;
+    let mut file = private_file(output)?;
+    file.write_all(&header)?;
+    file.write_all(&ciphertext)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn decrypt_archive(source: &Path, backup_key: &VaultKey) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    use aes_gcm::{aead::{Aead, Payload}, Nonce};
+    let mut file = File::open(source)?;
+    let mut header = [0u8; ARCHIVE_HEADER];
+    file.read_exact(&mut header).context("Truncated backup archive header")?;
+    if &header[..8] != ARCHIVE_MAGIC { bail!("Unsupported encrypted backup format"); }
+    let size = u64::from_be_bytes(header[8..16].try_into()?);
+    if size == 0 || size > MAX_SNAPSHOT_BYTES as u64 {
+        bail!("Invalid encrypted backup length");
+    }
+    let expected = ARCHIVE_HEADER as u64 + size + ARCHIVE_TAG as u64;
+    if file.metadata()?.len() != expected { bail!("Encrypted backup length mismatch"); }
+    let mut ciphertext = vec![0u8; size as usize + ARCHIVE_TAG];
+    file.read_exact(&mut ciphertext).context("Truncated backup archive")?;
+    let mut extra = [0u8; 1];
+    if file.read(&mut extra)? != 0 { bail!("Encrypted backup has trailing bytes"); }
+    let cipher = backup_key.backup_cipher()?;
+    // No plaintext is written or parsed before the whole archive authenticates.
+    let plaintext = cipher.decrypt(Nonce::from_slice(&header[16..]), Payload {
+        msg: &ciphertext, aad: &header,
+    }).map_err(|_| anyhow::anyhow!("Backup archive authentication failed"))?;
+    Ok(zeroize::Zeroizing::new(plaintext))
+}
+
+fn archive_backup(source: &Path, destination: &Path, key: &VaultKey, backup_key: &VaultKey) -> Result<usize> {
+    let destination = destination_path(destination)?;
+    ensure_new_destination(&destination)?;
+    let _lock = DatabaseLock::acquire(&destination)?;
+    ensure_new_destination(&destination)?;
+    let stage = new_stage(destination.parent().context("Destination directory required")?)?;
+    let image = stage.0.join("snapshot.sqlite3");
+    let archive = stage.0.join("snapshot.wkb");
+    let count = create_snapshot(source, &image, key)?;
+    encrypt_archive(&image, &archive, backup_key)?;
+    // Reauthenticate the generated bytes before publication, including the
+    // actual encrypted file header/tag, not only the source snapshot.
+    let plaintext = decrypt_archive(&archive, backup_key)?;
+    let mut original = File::open(&image)?;
+    let mut comparison = zeroize::Zeroizing::new(vec![0u8; plaintext.len()]);
+    original.read_exact(&mut comparison[..])?;
+    if plaintext.as_slice() != comparison.as_slice() { bail!("Backup archive round-trip mismatch"); }
+    drop(original);
+    drop(comparison);
+    drop(plaintext);
+    publish_snapshot(&archive, &destination)?;
+    Ok(count)
+}
+
+fn archive_restore(source: &Path, destination: Option<&Path>, key: &VaultKey, backup_key: &VaultKey) -> Result<usize> {
+    let destination = destination.map(destination_path).transpose()?;
+    let _lock = if let Some(path) = &destination {
+        ensure_new_destination(path)?;
+        let lock = DatabaseLock::acquire(path)?;
+        ensure_new_destination(path)?;
+        Some(lock)
+    } else { None };
+    let plaintext = decrypt_archive(source, backup_key)?;
+    let parent = destination.as_deref().unwrap_or(source).parent()
+        .context("Archive directory required")?;
+    let stage = new_stage(parent)?;
+    let image = stage.0.join("snapshot.sqlite3");
+    {
+        let mut file = private_file(&image)?;
+        file.write_all(&plaintext)?;
+        file.sync_all()?;
+    }
+    drop(plaintext);
+    let count = standalone_snapshot(&image, key)?;
+    if let Some(path) = &destination { publish_snapshot(&image, path)?; }
+    Ok(count)
 }
 
 pub fn run_cli(args: &[OsString]) -> Result<()> {
@@ -263,14 +390,37 @@ pub fn run_cli(args: &[OsString]) -> Result<()> {
         && args[1] == OsStr::new("--output");
     let restore = args.len() == 4 && args[0] == OsStr::new("vault-restore")
         && args[1] == OsStr::new("--output") && args[3] == OsStr::new("--confirm-offline");
-    if !verify && !rotation && !backup && !restore {
-        bail!("Usage: winkterm-rust [vault-verify | vault-rotate --confirm-offline | vault-backup --output PATH | vault-restore --output PATH --confirm-offline]");
+    let sealed_backup = args.len() == 3 && args[0] == OsStr::new("vault-backup-encrypted")
+        && args[1] == OsStr::new("--output");
+    let sealed_verify = args.len() == 1 && args[0] == OsStr::new("vault-verify-encrypted");
+    let sealed_restore = args.len() == 4 && args[0] == OsStr::new("vault-restore-encrypted")
+        && args[1] == OsStr::new("--output") && args[3] == OsStr::new("--confirm-offline");
+    if !verify && !rotation && !backup && !restore && !sealed_backup && !sealed_verify && !sealed_restore {
+        bail!("Usage: winkterm-rust [vault-verify | vault-rotate --confirm-offline | vault-backup --output PATH | vault-restore --output PATH --confirm-offline | vault-backup-encrypted --output PATH | vault-verify-encrypted | vault-restore-encrypted --output PATH --confirm-offline]");
     }
     let path = std::env::var_os("WINKTERM_DB_PATH")
         .context("Maintenance requires explicit WINKTERM_DB_PATH")?;
     let path = existing_database(Path::new(&path))?;
     let _lock = DatabaseLock::acquire(&path)?;
     let old = VaultKeySource::from_env()?.context("Configure the current master key source")?.load()?;
+    if sealed_backup || sealed_verify || sealed_restore {
+        let archive_key = VaultKeySource::backup_from_env()?
+            .context("Configure a dedicated backup key source")?.load()?;
+        if old.same_key(&archive_key) { bail!("Backup key must differ from the SSH vault master key"); }
+        if sealed_backup {
+            let count = archive_backup(&path, Path::new(&args[2]), &old, &archive_key)?;
+            println!("Encrypted vault backup created: {count} credential(s)");
+        } else {
+            let destination = if sealed_restore { Some(Path::new(&args[2])) } else { None };
+            let count = archive_restore(&path, destination, &old, &archive_key)?;
+            if sealed_restore {
+                println!("Encrypted vault restored to new database: {count} credential(s)");
+            } else {
+                println!("Encrypted vault verification succeeded: {count} credential(s)");
+            }
+        }
+        return Ok(());
+    }
     if verify {
         let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let count = validate_snapshot(&db, &old)?;

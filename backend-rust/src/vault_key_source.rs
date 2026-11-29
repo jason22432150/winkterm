@@ -23,6 +23,11 @@ impl VaultKeySource {
         Self::from_prefix("WINKTERM_VAULT_NEW_")
     }
 
+    /// Dedicated archive key, never implicitly reused from the SSH vault.
+    pub fn backup_from_env() -> Result<Option<Self>> {
+        Self::from_prefix("WINKTERM_VAULT_BACKUP_")
+    }
+
     fn from_prefix(prefix: &str) -> Result<Option<Self>> {
         Self::from_settings(
             std::env::var_os(format!("{prefix}KEY_FILE")),
