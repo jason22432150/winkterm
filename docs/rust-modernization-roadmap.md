@@ -438,4 +438,14 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Ping every 20 seconds, require matching random nonce Pong within 15 seconds; one outstanding heartbeat; preserve live token checks.
 - [x] Bound individual socket sends to 5 seconds, frame/message to 64 KiB, write buffer to 512 KiB; abandon timed-out sink.
 - [x] Deterministic capacity/heartbeat tests and stalled sink/cancellation regression.
-- [ ] Full regression CI; real socket heartbeat/slow-peer stress tests and blocking local PTY I/O hardening.
+- [x] WebSocket lifecycle and all six CI jobs passed (run 46230205445).
+- [ ] Slow-peer network stress and blocking local PTY I/O hardening remain.
+
+
+## M1.19.1 — Real WebSocket admission and heartbeat regression
+
+- [x] Run a disposable Rust server on loopback with nine fixture admins and one real local PTY.
+- [x] Real HTTP upgrade admission: four per owner, 32 globally, 429/Retry-After, rejected ticket single-use, no unwanted PTY creation.
+- [x] Raw masked WebSocket control frames: matching nonce Pong across two heartbeats, wrong Pong timeout, abrupt TCP close and permit reuse.
+- [x] Bound test deadlines and terminate fixture; standard-library Python, no added runtime dependency.
+- [ ] Confirm Linux live CI; real slow-reader backpressure and cross-platform PTY integration remain.

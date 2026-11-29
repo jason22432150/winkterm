@@ -1286,3 +1286,18 @@ SQLite lookups and scheduling delays can delay the socket loop; this does
 not bound those operations or provide a separate input-frame rate limit.
 No new dependencies. Real socket pressure and heartbeat integration tests
 remain separate; this change awaits full regression CI.
+
+WebSocket lifecycle and all six CI jobs passed in run 46230205445.
+
+### Real WebSocket lifecycle regression (M1.19.1)
+
+Linux CI starts a disposable backend with nine fixture admins, a temporary
+SQLite database and one local PTY on loopback. The standard-library test
+opens 32 real WebSockets and checks both owner and global caps, ticket
+consumption, and absence of an extra PTY on denied upgrade. Raw masked
+control frames verify matching Pong across two heartbeats and a wrong
+Pong timeout. Abrupt TCP close and heartbeat expiry must free socket
+capacity. Test deadlines are bounded; the backend is terminated afterward.
+This is a functional capacity regression, not a throughput benchmark or
+real slow-reader/backpressure test. No new production dependencies; full
+CI validation is pending.

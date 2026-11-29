@@ -34,6 +34,11 @@ jobs:
       - name: Clippy warnings
         working-directory: backend-rust
         run: cargo clippy --all-targets
+      - name: Real WebSocket capacity and heartbeat
+        working-directory: backend-rust
+        run: |
+          cargo build
+          timeout 120s python3 tests/ws_live.py target/debug/winkterm-rust
       - name: Start isolated loopback OpenSSH fixture
         run: bash .github/scripts/setup-sshd-test.sh
       - name: Test real SSH trust, shell, resize, shutdown and SFTP
