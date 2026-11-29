@@ -1616,3 +1616,19 @@ remote call never ran. SQLite and SFTP do not share an atomic commit.
 No remote rollback or power-loss guarantee; older binaries ignore the
 column and must not be used with the migrated database. The schema version
 remains compatible with existing snapshot validation. Full CI pending.
+
+Durable terminal intent and all six CI jobs passed in run 46243416494.
+
+### Real SFTP terminal crash recovery (M1.20.5c)
+
+The Linux isolated OpenSSH job now runs four process-kill cases against
+actual remote staging files and on-disk SQLite: immediately before and
+after finish rename, and before and after abort unlink. The private
+observed helpers use no-op callbacks in production; no environment-driven
+crash behavior is present outside the test binary. Each child signals
+readiness only after the committed terminal intent, then the parent
+SIGKILLs it and reopens the database. Recovery must deny write/finish,
+retain the expected remote state and remove only metadata on authenticated
+abort, preserving a deliberately recreated stage and any final file.
+This tests backend process death, not machine power failure or SSH server
+crash. The fixture is Linux loopback only. Full CI pending.

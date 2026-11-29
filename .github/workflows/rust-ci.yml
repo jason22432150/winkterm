@@ -74,6 +74,12 @@ jobs:
           WINKTERM_SSH_E2E: "1"
           WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
         run: cargo test --test ssh_live -- --nocapture
+      - name: SFTP terminal intent SIGKILL recovery
+        working-directory: backend-rust
+        env:
+          WINKTERM_SSH_E2E: "1"
+          WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
+        run: timeout 150s cargo test --lib sftp_chunk::terminal_crash_tests::real_terminal_crash_recovery -- --exact --nocapture
       - uses: actions/setup-node@v7
         with:
           node-version: 22

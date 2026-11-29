@@ -599,6 +599,15 @@ impl UploadRegistry {
         credential: SshCredential, store: &Store, actor: UploadActor<'_>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<UploadStatus> {
+        self.finish_observed(id, target, username, credential, store, actor, check, &|_| {})
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_observed(
+        &self, id: &str, target: SshTarget, username: String,
+        credential: SshCredential, store: &Store, actor: UploadActor<'_>,
+        check: &dyn Fn() -> Result<()>, observe: &dyn Fn(bool),
+    ) -> Result<UploadStatus> {
         check()?;
         credential.validate()?;
         let session = self.get(id)?;
@@ -648,9 +657,11 @@ impl UploadRegistry {
         // This is NOT a guaranteed atomic no-replace operation on all servers.
         let status = upload.status();
         self.begin_terminal(&mut upload)?;
+        observe(false);
         check()?;
         sftp.rename(&stage, &final_path, Some(RenameFlags::empty()))
             .context("Remote SFTP rename failed or destination exists")?;
+        observe(true);
         self.remove_record(id)?;
         Ok(status)
     }
@@ -673,6 +684,15 @@ impl UploadRegistry {
         &self, id: &str, target: SshTarget, username: String,
         credential: SshCredential, store: &Store, actor: UploadActor<'_>,
         check: &dyn Fn() -> Result<()>,
+    ) -> Result<bool> {
+        self.abort_observed(id, target, username, credential, store, actor, check, &|_| {})
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn abort_observed(
+        &self, id: &str, target: SshTarget, username: String,
+        credential: SshCredential, store: &Store, actor: UploadActor<'_>,
+        check: &dyn Fn() -> Result<()>, observe: &dyn Fn(bool),
     ) -> Result<bool> {
         check()?;
         credential.validate()?;
@@ -707,8 +727,10 @@ impl UploadRegistry {
                 let checked = checked_remote_stage(&sftp, &upload)?;
                 check()?;
                 self.begin_terminal(&mut upload)?;
+                observe(false);
                 check()?;
                 sftp.unlink(&checked)?;
+                observe(true);
             }
         }
         self.remove_record(id)?;
@@ -1020,5 +1042,162 @@ mod publication_tests {
         // A missing durable row must reject the intent before any SFTP call.
         assert!(registry.begin_terminal(&mut upload).is_err());
         assert!(!upload.remote_done);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod terminal_crash_tests {
+    use super::*;
+    use std::{env, fs, process::{Child, Command, Stdio}, thread};
+    use zeroize::Zeroizing;
+
+    const TEST: &str = "sftp_chunk::terminal_crash_tests::real_terminal_crash_recovery";
+    const USER: &str = "winktermtest";
+    const PAYLOAD: &[u8] = b"durable remote terminal intent fixture";
+    const SENTINEL: &[u8] = b"replacement stage must survive metadata-only abort";
+
+    struct KillChild(Child);
+    impl Drop for KillChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    fn credential() -> SshCredential {
+        SshCredential::Password(Zeroizing::new(env::var("WINKTERM_SSH_E2E_PASSWORD").unwrap()))
+    }
+
+    fn read_remote(sftp: &ssh2::Sftp, path: &Path) -> Vec<u8> {
+        let mut result = Vec::new();
+        sftp.open(path).unwrap().read_to_end(&mut result).unwrap();
+        result
+    }
+
+    fn assert_absent(sftp: &ssh2::Sftp, path: &Path) {
+        assert!(matches!(sftp.lstat(path), Err(err) if err.code() == ssh2::ErrorCode::SFTP(2)));
+    }
+
+    #[test]
+    fn real_terminal_crash_recovery() {
+        if env::var("WINKTERM_SSH_E2E").ok().as_deref() != Some("1") {
+            return;
+        }
+        let target = SshTarget { host: "127.0.0.1".into(), port: 23222 };
+        if let Ok(phase) = env::var("WINKTERM_TEST_TERMINAL_CRASH_PHASE") {
+            let root = std::path::PathBuf::from(env::var_os("WINKTERM_TEST_TERMINAL_CRASH_DIR").unwrap());
+            let id = env::var("WINKTERM_TEST_TERMINAL_CRASH_ID").unwrap();
+            let store = Arc::new(Store::open(&root.join("upload.sqlite3")).unwrap());
+            let registry = UploadRegistry::persistent(store.clone()).unwrap();
+            let after = phase.ends_with("-after");
+            let observe = |completed: bool| {
+                if completed == after {
+                    fs::write(root.join("ready.tmp"), b"ready").unwrap();
+                    fs::rename(root.join("ready.tmp"), root.join("ready")).unwrap();
+                    // Parent kills this process, not a cooperative drop.
+                    // A deadline avoids hanging CI if the parent fails.
+                    thread::sleep(Duration::from_secs(30));
+                    panic!("crash fixture was not terminated");
+                }
+            };
+            if phase.starts_with("finish-") {
+                registry.finish_observed(&id, target, USER.into(), credential(), &store,
+                    UploadActor::legacy(), &|| Ok(()), &observe).unwrap();
+            } else {
+                assert!(phase.starts_with("abort-"));
+                registry.abort_observed(&id, target, USER.into(), credential(), &store,
+                    UploadActor::legacy(), &|| Ok(()), &observe).unwrap();
+            }
+            panic!("crash observation was not reached");
+        }
+
+        for phase in ["finish-before", "finish-after", "abort-before", "abort-after"] {
+            let root = env::temp_dir().join(format!("winkterm-terminal-crash-{}", Uuid::new_v4()));
+            fs::create_dir(&root).unwrap();
+            let _scratch = Scratch(root.clone());
+            let db = root.join("upload.sqlite3");
+            let store = Arc::new(Store::open(&db).unwrap());
+            let observed = crate::ssh::probe_host(target.clone()).unwrap();
+            assert_eq!(observed.fingerprint_sha256, env::var("WINKTERM_SSH_E2E_FINGERPRINT").unwrap());
+            store.pin_ssh_host_key(&observed).unwrap();
+            let registry = UploadRegistry::persistent(store.clone()).unwrap();
+            let name = format!("terminal-crash-{}.bin", Uuid::new_v4());
+            let hash = format!("{:x}", Sha256::digest(PAYLOAD));
+            let status = registry.start(target.clone(), USER.into(), credential(),
+                name.clone(), PAYLOAD.len() as u64, hash.clone(), &store).unwrap();
+            let id = status.upload_id;
+            registry.write(&id, target.clone(), USER.into(), credential(), 0,
+                &STANDARD.encode(PAYLOAD), &hash, &store).unwrap();
+            let stage = std::path::PathBuf::from(format!("/home/{USER}/.winkterm-upload-{id}.part"));
+            let final_path = std::path::PathBuf::from(format!("/home/{USER}/{name}"));
+            drop(registry);
+            drop(store);
+
+            let mut child = KillChild(Command::new(env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env("WINKTERM_TEST_TERMINAL_CRASH_PHASE", phase)
+                .env("WINKTERM_TEST_TERMINAL_CRASH_DIR", &root)
+                .env("WINKTERM_TEST_TERMINAL_CRASH_ID", &id)
+                .stdin(Stdio::null()).spawn().unwrap());
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !root.join("ready").exists() {
+                assert!(child.0.try_wait().unwrap().is_none(), "child exited before {phase}");
+                assert!(Instant::now() < deadline, "child did not reach {phase}");
+                thread::sleep(Duration::from_millis(25));
+            }
+            child.0.kill().unwrap();
+            assert!(!child.0.wait().unwrap().success());
+
+            // Reopen the actual on-disk WAL database after SIGKILL.
+            let store = Arc::new(Store::open(&db).unwrap());
+            let states = store.list_upload_checkpoint_states().unwrap();
+            assert_eq!(states.len(), 1);
+            assert_eq!(states[0].0.id, id);
+            assert!(states[0].1);
+            let registry = UploadRegistry::persistent(store.clone()).unwrap();
+            assert!(registry.status(&id, &target, USER).is_err());
+            assert_eq!(registry.list_for(&target, USER).unwrap()[0].expires_in_seconds, 0);
+            assert!(registry.write(&id, target.clone(), USER.into(), credential(), 0,
+                &STANDARD.encode(PAYLOAD), &hash, &store).is_err());
+            assert!(registry.finish(&id, target.clone(), USER.into(), credential(), &store).is_err());
+
+            let ssh = connect(&target, USER, &credential(), &store).unwrap();
+            let sftp = ssh.open_sftp().unwrap();
+            if phase.ends_with("-before") {
+                assert_eq!(read_remote(&sftp, &stage), PAYLOAD);
+                assert_absent(&sftp, &final_path);
+            } else {
+                assert_absent(&sftp, &stage);
+                if phase.starts_with("finish-") {
+                    assert_eq!(read_remote(&sftp, &final_path), PAYLOAD);
+                } else {
+                    assert_absent(&sftp, &final_path);
+                }
+            }
+
+            // Independently recreate the old stage path to prove abort
+            // of an uncertain checkpoint can never delete a replacement.
+            if phase.ends_with("-before") { sftp.unlink(&stage).unwrap(); }
+            let mut file = sftp.open_mode(&stage, OpenFlags::WRITE | OpenFlags::EXCLUSIVE,
+                0o600, OpenType::File).unwrap();
+            file.write_all(SENTINEL).unwrap();
+            file.flush().unwrap();
+            drop(file);
+            assert!(registry.abort(&id, target.clone(), USER.into(), credential(), &store).unwrap());
+            assert!(store.list_upload_checkpoints().unwrap().is_empty());
+            assert_eq!(read_remote(&sftp, &stage), SENTINEL);
+            if phase == "finish-after" {
+                assert_eq!(read_remote(&sftp, &final_path), PAYLOAD);
+                sftp.unlink(&final_path).unwrap();
+            } else {
+                assert_absent(&sftp, &final_path);
+            }
+            sftp.unlink(&stage).unwrap();
+            println!("PASS terminal intent SIGKILL recovery: {phase}");
+        }
     }
 }

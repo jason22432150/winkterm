@@ -586,4 +586,11 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Migrate upload checkpoints with a constrained terminal_intent column; existing rows default to active.
 - [x] Commit terminal intent before remote rename/unlink, reject further advancement and restoration as active; authenticated abort of uncertain records removes metadata only.
 - [x] Test registry restart, intent persistence, offset rejection, quota retirement and failed intent before remote mutation.
-- [ ] Full CI; a remote mutation and SQLite cannot share an atomic transaction. Manual reconciliation of uncertain paths is necessary; a process-kill integration test and path substitution audit remain.
+- [x] Durable terminal intent and all six CI jobs passed (run 46243416494).
+
+
+## M1.20.5c — Real SFTP terminal crash recovery
+
+- [x] Linux opt-in test executes real OpenSSH finish/abort in a subprocess; observation immediately before/after rename/unlink, after committed intent and before metadata removal.
+- [x] SIGKILL each of four phases, reopen on-disk SQLite, deny write/finish, verify remote contents and metadata-only abort preserves a recreated stage and any published destination.
+- [ ] Full CI; power loss, remote server crash, and arbitrary path substitution remain out of scope.
