@@ -302,4 +302,7 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Backup/restore CLI tests passed on Linux, macOS and Windows (run 46220451284).
 - [ ] Confirm full regression CI after fixing a browser navigation/context failure.
 - [x] Use production static frontend export instead of Next.js dev/HMR in browser CI.
+- [x] Explicit runtime backend override for the separate loopback API and
+      verify authenticated identity/role before interacting with the UI
+      (run 46220907501 exposed the production same-origin routing conflict).
 - [ ] Extend backup authenticity, recovery runbook, interrupted snapshot and storage-failure tests.

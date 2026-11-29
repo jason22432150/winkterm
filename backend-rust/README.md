@@ -974,3 +974,11 @@ and serves the production static export on loopback, avoiding development
 HMR and on-demand compilation, with a fresh disposable database and cleanup.
 No browser security assertions or live SSH checks were removed. Full CI
 confirmation of this change is pending.
+
+Run 46220907501 built the static frontend successfully but timed out at
+its activity bar. The existing production API resolver intentionally
+prefers same-origin when a baked loopback API uses a different port.
+The static browser fixture now sets the supported runtime backend URL
+before application initialization and asserts the actual Rust auth-status
+URL, authenticated identity and RBAC role on each navigation/reload.
+The production resolver and desktop same-origin policy are unchanged.

@@ -25,16 +25,36 @@ const browser = await puppeteer.launch({
   args: ["--no-sandbox", "--disable-dev-shm-usage"],
   defaultViewport: { width: 1500, height: 1000 },
 });
-async function openPanel(token) {
+async function authenticatedNavigation(page, userId, navigate) {
+  // Match the status endpoint even on the wrong origin, so a routing
+  // regression reports its cause instead of timing out on the activity bar.
+  const status = page.waitForResponse(r =>
+    new URL(r.url()).pathname === "/api/auth/status" &&
+    r.request().method() === "GET", { timeout });
+  const [response] = await Promise.all([status, navigate()]);
+  assert.equal(response.url(), api + "/api/auth/status", "Auth status used wrong API origin");
+  assert.equal(response.status(), 200, "Rust auth status failed");
+  const data = await response.json();
+  assert.equal(data.authenticated, true, "Fixture authentication failed");
+  assert.equal(data.rbac_enabled, true, "Expected Rust RBAC");
+  assert.equal(data.user_id, userId, "Unexpected authenticated fixture identity");
+  assert.equal(data.role, userId, "Unexpected fixture role");
+}
+async function openPanel(token, userId) {
   const context = await browser.createBrowserContext();
   const page = await context.newPage();
   page.setDefaultTimeout(timeout);
-  await page.evaluateOnNewDocument((key) => {
+  await page.evaluateOnNewDocument((key, backend, webOrigin) => {
+    if (location.origin !== webOrigin) return;
+    // Static exports intentionally prefer same-origin for desktop loopback
+    // deployments. Select the separate Rust backend via the existing
+    // runtime override, before Axios and WebSocket clients initialize.
+    localStorage.setItem("winkterm-backend-url", backend);
     localStorage.setItem("winkterm-access-key", key);
     localStorage.setItem("winkterm-language", "en");
     localStorage.setItem("winkterm-theme", "dark");
-  }, token);
-  await page.goto(web, { waitUntil: "load" });
+  }, token, api, new URL(web).origin);
+  await authenticatedNavigation(page, userId, () => page.goto(web, { waitUntil: "load" }));
   await enterPanel(page);
   return { context, page };
 }
@@ -146,14 +166,14 @@ async function assertNotPersisted(page) {
 try {
   step("administrator host-key pin");
   // Only an administrator may establish a new host-key pin.
-  const admin = await openPanel(process.env.E2E_ADMIN_TOKEN);
+  const admin = await openPanel(process.env.E2E_ADMIN_TOKEN, "admin");
   await field(admin.page, "SSH 主機", "127.0.0.1");
   await field(admin.page, "Port", "23222");
   await probe(admin.page, true);
   await admin.context.close();
 
   step("operator password credential and SFTP");
-  const { context, page } = await openPanel(process.env.E2E_OPERATOR_TOKEN);
+  const { context, page } = await openPanel(process.env.E2E_OPERATOR_TOKEN, "operator");
   await listSaved(page);
   await text(page, "已儲存 0 / 12");
   await field(page, "SSH 主機", "127.0.0.1");
@@ -166,19 +186,19 @@ try {
   await assertNotPersisted(page);
 
   step("owner isolation and viewer denial");
-  const other = await openPanel(process.env.E2E_ADMIN_TOKEN);
+  const other = await openPanel(process.env.E2E_ADMIN_TOKEN, "admin");
   const otherList = await listSaved(other.page);
   assert.equal((await otherList.json()).credentials.length, 0, "Admin saw another owner's credential");
   await other.context.close();
 
-  const viewer = await openPanel(process.env.E2E_VIEWER_TOKEN);
+  const viewer = await openPanel(process.env.E2E_VIEWER_TOKEN, "viewer");
   await listSaved(viewer.page, 403);
   await text(viewer.page, "憑證庫未啟用，或目前帳號沒有使用權限");
   await viewer.context.close();
 
   step("reload, saved selection and deletion");
   // Reselect after reload: host trust must be re-probed before saved use.
-  await page.reload({ waitUntil: "load" });
+  await authenticatedNavigation(page, "operator", () => page.reload({ waitUntil: "load" }));
   await enterPanel(page);
   await listSaved(page);
   await button(page, "選取");
