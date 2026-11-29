@@ -263,6 +263,9 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Linux Secret Service read-only provider, explicit account and session bus;
       no implicit fallback, provisioning or new Rust dependency.
 - [x] Isolated Linux D-Bus/GNOME Keyring CI fixture and missing/malformed item tests.
-- [ ] Confirm Linux Secret Service CI result.
-- [ ] Windows Credential Manager provider.
+- [x] Linux Secret Service and all existing CI gates passed (run 46180396717).
+- [x] Windows Credential Manager read-only Win32 generic credential provider.
+- [x] Strict UTF-16LE hex decoder, unique target and mutually exclusive configuration.
+- [x] Windows runner check and disposable session-only native credential tests.
+- [ ] Confirm Windows CI and all platform regression gates.
 - [ ] Native-store provisioning, migration/rotation, recovery and real deployment validation.

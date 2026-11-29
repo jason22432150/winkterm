@@ -831,6 +831,34 @@ GNOME Keyring is the CI fixture, not a guarantee for every Secret Service
 implementation. The runner uses a private temporary HOME and D-Bus
 session. Headless servers and containers without an unlocked user secret
 service should keep using the restricted key-file mode; automatic unlock,
-provisioning, rotation and recovery are not implemented. Windows native
-storage remains pending. The new Linux native-store CI gate is pending
-verification.
+provisioning, rotation and recovery are not implemented. Linux native-store
+and all existing CI gates passed in run 46180396717.
+
+
+### Windows Credential Manager master-key source (Alpha)
+
+Set `WINKTERM_VAULT_WINDOWS_ACCOUNT` to a unique lowercase deployment
+identifier (1–64 ASCII lowercase letters, digits, hyphens or underscores).
+Unset all other key-source settings. The generic credential target is
+`org.winkterm.vault.master-key.v1/<instance-id>` in the Windows account
+running the Rust backend. Its application-defined credential blob must
+be the original 32-byte key encoded as 64 hexadecimal characters in
+UTF-16LE, optionally ending in one UTF-16 NUL. Provision through a
+trusted OS credential manager that writes this exact format; the server
+never creates, updates or deletes the item. Do not pass key material to
+command-line programs or environment variables.
+
+The server directly calls the OS CredReadW API and frees the returned
+buffer with CredFree. No shell, plaintext command arguments or new Rust
+dependencies are involved. Missing or inaccessible items and invalid
+blobs fail startup; existing ciphertext must authenticate with the key.
+Windows uses the calling logon session's credential set. A Windows service
+running under another identity must provision its own accessible item;
+unattended service deployment and UI provisioning are not yet validated.
+Unlike the Unix file mode, Windows file ACL enforcement is not implemented;
+use Credential Manager rather than relying on the file-mode Unix permission
+checks on Windows. The native API lookup is synchronous, not subject to the
+Unix helper-process timeout. Key bytes are held in server process memory;
+OS-managed buffers are released but not guaranteed to be zeroized by Windows.
+The Windows CI uses disposable unique session-only test credentials, not
+personal or deployment credentials. Its result is pending.
