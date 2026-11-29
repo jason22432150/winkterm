@@ -4,7 +4,8 @@
 //! the authenticated abort path. Background retirement never connects to SSH
 //! or deletes remote files. Do not use this Alpha for production data.
 use crate::{
-    sftp::{resolve_new_file_parent, validate_relative_path},
+    sftp::{resolve_new_file_parent, validate_relative_path, remote_sibling,
+        checked_regular_stat, open_checked_regular, require_missing},
     ssh::{SshCredential, SshTarget, VerifiedSshSession},
     storage::{Store, UploadCheckpoint},
 };
@@ -432,11 +433,9 @@ impl UploadRegistry {
             check()?;
             let sftp = ssh.open_sftp()?;
             let final_path = resolve_new_file_parent(&sftp, &relative_path)?;
-            if sftp.lstat(&final_path).is_ok() {
-                bail!("Destination already exists");
-            }
-            let remote_stage = final_path.with_file_name(&upload.lock()
-                .map_err(|_| anyhow!("Upload session poisoned"))?.remote_stage_name);
+            require_missing(&sftp, &final_path)?;
+            let remote_stage = remote_sibling(&final_path, &upload.lock()
+                .map_err(|_| anyhow!("Upload session poisoned"))?.remote_stage_name)?;
             check()?;
             let mut stage = sftp.open_mode(
                 &remote_stage,
@@ -445,22 +444,17 @@ impl UploadRegistry {
                 OpenType::File,
             ).context("Unable to create exclusive SFTP stage file")?;
             stage.flush()?;
-            drop(stage);
-            if let Err(err) = check() {
-                // No SQLite checkpoint exists yet; only unlink our own
-                // exclusively created staging file.
-                let _ = sftp.unlink(&remote_stage);
-                return Err(err);
+            if !stage.stat()?.is_file() || checked_regular_stat(&sftp, &remote_stage)?.size != Some(0) {
+                bail!("Remote stage changed during creation");
             }
-            // Save only metadata after remote exclusive creation. If SQLite
-            // fails, best-effort remove the stage instead of acknowledging it.
+            drop(stage);
+            check()?;
+            // Do not unlink on failure: exclusive creation does not prove
+            // the path still names our file. An orphan requires inspection.
             let checkpoint = upload.lock()
                 .map_err(|_| anyhow!("Upload session poisoned"))?.checkpoint();
             if let Some(store) = &self.persistence {
-                if let Err(err) = store.save_upload_checkpoint(&checkpoint) {
-                    let _ = sftp.unlink(&remote_stage);
-                    return Err(err);
-                }
+                store.save_upload_checkpoint(&checkpoint)?;
             }
             Ok(())
         })();
@@ -517,7 +511,7 @@ impl UploadRegistry {
         check()?;
         let sftp = ssh.open_sftp()?;
         let stage_path = checked_remote_stage(&sftp, &upload)?;
-        let stat = sftp.stat(&stage_path)?;
+        let stat = checked_regular_stat(&sftp, &stage_path)?;
         if stat.size != Some(upload.offset) {
             // Crash window: SSH bytes can be durably written before the
             // SQLite offset transaction commits. Only accept a fully
@@ -526,7 +520,7 @@ impl UploadRegistry {
             if offset == upload.offset
                 && stat.size == Some(upload.offset + bytes.len() as u64)
             {
-                let mut file = sftp.open(&stage_path)?;
+                let mut file = open_checked_regular(&sftp, &stage_path, OpenFlags::READ)?;
                 file.seek(SeekFrom::Start(offset))?;
                 let mut remote = vec![0; bytes.len()];
                 file.read_exact(&mut remote)?;
@@ -541,7 +535,7 @@ impl UploadRegistry {
         }
         if offset < upload.offset {
             // Idempotent retry only when the previously accepted bytes match.
-            let mut file = sftp.open(&stage_path)?;
+            let mut file = open_checked_regular(&sftp, &stage_path, OpenFlags::READ)?;
             file.seek(SeekFrom::Start(offset))?;
             let mut remote = vec![0; bytes.len()];
             file.read_exact(&mut remote)?;
@@ -550,9 +544,7 @@ impl UploadRegistry {
             }
             return Ok(upload.status());
         }
-        let mut writer = sftp.open_mode(
-            &stage_path, OpenFlags::WRITE, 0o600, OpenType::File,
-        )?;
+        let mut writer = open_checked_regular(&sftp, &stage_path, OpenFlags::WRITE)?;
         if !writer.stat()?.is_file() || writer.stat()?.size != Some(upload.offset) {
             bail!("Remote staging file changed");
         }
@@ -567,11 +559,11 @@ impl UploadRegistry {
         check()?;
         writer.flush()?;
         drop(writer);
-        let mut reader = sftp.open(&stage_path)?;
+        let mut reader = open_checked_regular(&sftp, &stage_path, OpenFlags::READ)?;
         reader.seek(SeekFrom::Start(offset))?;
         let mut verified = vec![0; bytes.len()];
         reader.read_exact(&mut verified)?;
-        if verified != bytes || sftp.stat(&stage_path)?.size != Some(offset + bytes.len() as u64) {
+        if verified != bytes || checked_regular_stat(&sftp, &stage_path)?.size != Some(offset + bytes.len() as u64) {
             bail!("Chunk verification failed; staged file may need to be aborted");
         }
         check()?;
@@ -623,10 +615,10 @@ impl UploadRegistry {
         check()?;
         let sftp = ssh.open_sftp()?;
         let stage = checked_remote_stage(&sftp, &upload)?;
-        if sftp.stat(&stage)?.size != Some(upload.total_bytes) {
+        if checked_regular_stat(&sftp, &stage)?.size != Some(upload.total_bytes) {
             bail!("Remote stage size changed");
         }
-        let mut input = sftp.open(&stage)?;
+        let mut input = open_checked_regular(&sftp, &stage, OpenFlags::READ)?;
         let mut digest = Sha256::new();
         let mut total = 0u64;
         let mut buffer = [0u8; 32 * 1024];
@@ -644,9 +636,11 @@ impl UploadRegistry {
             bail!("Final staged-file checksum did not match");
         }
         let final_path = resolve_new_file_parent(&sftp, &upload.relative_path)?;
-        if sftp.lstat(&final_path).is_ok() {
-            bail!("Destination file already exists");
+        if remote_sibling(&final_path, &upload.remote_stage_name)?.as_os_str() != stage.as_os_str() {
+            bail!("Remote staging parent changed");
         }
+        checked_regular_stat(&sftp, &stage)?;
+        require_missing(&sftp, &final_path)?;
         // Critical authorization boundary: never promote a staging file
         // after the key that initiated this request was revoked/rotated.
         // A revocation racing with the individual server-side rename
@@ -714,7 +708,7 @@ impl UploadRegistry {
         }
         let sftp = ssh.open_sftp()?;
         let remote_final = resolve_new_file_parent(&sftp, &upload.relative_path)?;
-        let stage = remote_final.with_file_name(&upload.remote_stage_name);
+        let stage = remote_sibling(&remote_final, &upload.remote_stage_name)?;
         match sftp.lstat(&stage) {
             // If someone already deleted the staging file, clear the stale
             // checkpoint only after authenticating to the same SSH account.
@@ -756,10 +750,8 @@ fn connect(target: &SshTarget, username: &str, credential: &SshCredential, store
 
 fn checked_remote_stage(sftp: &ssh2::Sftp, upload: &Upload) -> Result<std::path::PathBuf> {
     let final_path = resolve_new_file_parent(sftp, &upload.relative_path)?;
-    let stage = final_path.with_file_name(&upload.remote_stage_name);
-    if !sftp.lstat(&stage)?.is_file() || sftp.realpath(&stage)? != stage {
-        bail!("SFTP staging file is not an unchanged regular file");
-    }
+    let stage = remote_sibling(&final_path, &upload.remote_stage_name)?;
+    checked_regular_stat(sftp, &stage)?;
     Ok(stage)
 }
 

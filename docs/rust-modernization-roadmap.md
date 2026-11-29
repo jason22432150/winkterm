@@ -595,4 +595,13 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] SIGKILL each of four phases, reopen on-disk SQLite, deny write/finish, verify remote contents and metadata-only abort preserves a recreated stage and any published destination.
 - [x] All four real SIGKILL cases passed in Linux CI run 46244179976; five of six jobs passed. Secret Service dependency installation failed on transient Ubuntu mirror errors (HTTP 503 / socket wait).
 - [x] Bound package download retries and preserve mandatory Secret Service validation.
-- [ ] Full CI rerun; power loss, remote server crash, and arbitrary path substitution remain out of scope.
+- [x] All six CI jobs passed after retry improvement (run 46244807356).
+
+
+## M1.20.5d.1 — Strict SFTP path handling
+
+- [x] Treat remote paths as POSIX text rather than native OS path components; reject drive/colon ambiguity, bound depth to 32, disallow directory and file symlinks even inside home.
+- [x] Check regular-file handle and path attributes around opens; require explicit missing destination; compare metadata after reads and direct uploads.
+- [x] Remove unsafe automatic path-based unlink on failed direct upload or staging initialization; leave partial/orphan files for manual inspection.
+- [x] Real OpenSSH fixtures for in-home directory/file links, downloads, range and uploads.
+- [ ] Full CI; SFTP v3 lacks stable inode identity/openat/no-follow primitives. Concurrent replacement, malicious remote server, explicit abort path races and orphan cleanup remain limitations.

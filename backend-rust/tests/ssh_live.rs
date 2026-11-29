@@ -747,6 +747,16 @@ async fn verified_openssh_shell_and_sftp_work() {
             SshCredential::Password(list_pass), ".".into(), &list_store,
         ).unwrap();
         assert!(listing.entries.iter().any(|entry| entry.name == "ci-test-file.txt"));
+        assert!(winkterm_rust::sftp::list_directory(
+            list_target.clone(), "winktermtest".into(),
+            SshCredential::Password(Zeroizing::new("winkterm-ci-password".into())),
+            "real-folder".into(), &list_store,
+        ).is_ok());
+        assert!(winkterm_rust::sftp::list_directory(
+            list_target.clone(), "winktermtest".into(),
+            SshCredential::Password(Zeroizing::new("winkterm-ci-password".into())),
+            "internal-dir-link".into(), &list_store,
+        ).is_err());
         let escaped = winkterm_rust::sftp::list_directory(
             list_target, "winktermtest".into(),
             SshCredential::Password(Zeroizing::new("winkterm-ci-password".into())),
@@ -768,8 +778,25 @@ async fn verified_openssh_shell_and_sftp_work() {
             "ci-test-file.txt".into(), &transfer_store,
         ).unwrap();
         assert_eq!(STANDARD.decode(&received.data_base64).unwrap(), b"hello from CI\n");
+        let password = || SshCredential::Password(Zeroizing::new("winkterm-ci-password".into()));
+        assert!(winkterm_rust::sftp::download_file(
+            transfer_target.clone(), "winktermtest".into(), password(),
+            "internal-file-link".into(), &transfer_store,
+        ).is_err());
+        assert!(winkterm_rust::sftp::download_range(
+            transfer_target.clone(), "winktermtest".into(), password(),
+            "internal-file-link".into(), 0, None, None, &transfer_store,
+        ).is_err());
         let bytes = b"Rust SFTP upload test\n";
         let checksum = format!("{:x}", Sha256::digest(bytes));
+        assert!(winkterm_rust::sftp::upload_file(
+            transfer_target.clone(), "winktermtest".into(), password(),
+            "internal-dir-link/blocked.txt".into(), STANDARD.encode(bytes), checksum.clone(), &transfer_store,
+        ).is_err());
+        assert!(UploadRegistry::default().start(
+            transfer_target.clone(), "winktermtest".into(), password(),
+            "internal-dir-link/blocked-chunk.txt".into(), bytes.len() as u64, checksum.clone(), &transfer_store,
+        ).is_err());
         let remote_name = format!("ci-upload-{}.txt", uuid::Uuid::new_v4());
         let send = || winkterm_rust::sftp::upload_file(
             transfer_target.clone(), "winktermtest".into(),

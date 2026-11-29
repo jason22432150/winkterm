@@ -1640,3 +1640,24 @@ The fixture installation now retries at most three times, with bounded
 per-acquisition retries and connection timeouts. Repository signatures
 and mandatory native credential tests remain unchanged. A full rerun is
 required before closing the milestone.
+
+All six CI jobs passed after the Secret Service package retry change (run 46244807356).
+
+### Strict SFTP path handling (M1.20.5d.1)
+
+Remote paths use POSIX text, not the backend OS's native join/prefix
+semantics. Relative paths reject colons, backslashes and traversal, with
+at most 32 components. Canonical home comes from the authenticated
+server; every directory below it must be a real directory, and existing
+files must be regular and canonical. In-home symlinks are now deliberately
+unsupported. Opened file attributes are compared against path attributes
+(size, mtime, ownership and permissions); downloads recheck on completion.
+Creation requires an explicit missing-path response. Failed direct uploads
+or incomplete stage initialization no longer automatically unlink a path:
+exclusive creation does not establish its later identity. Inspect partial
+files or orphan stages manually before deletion. This changes failure
+cleanup behavior and does not provide inode identity or atomic no-follow
+operations: SFTP v3 checks can race a concurrent rename or substitution,
+and a malicious server or shared remote account is not a security boundary.
+Use a dedicated remote account and trusted directories. Explicit staged
+abort remains a path-based remote operation. Full CI pending.

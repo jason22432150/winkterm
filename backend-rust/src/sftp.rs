@@ -37,14 +37,99 @@ pub fn validate_relative_path(value: &str) -> Result<()> {
         return Ok(());
     }
     if value.is_empty() || value.len() > 512 || value.starts_with('/')
-        || value.contains('\\') || value.bytes().any(|b| b < 32 || b == 127)
+        || value.contains(['\\', ':']) || value.bytes().any(|b| b < 32 || b == 127)
     {
         bail!("Invalid remote SFTP path");
     }
-    if value.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+    if value.split('/').count() > 32 || value.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
         bail!("Remote SFTP path traversal is forbidden");
     }
     Ok(())
+}
+
+// Remote paths use POSIX syntax, independent of the backend OS. Do not
+// use native Path::join, starts_with or component normalization for
+// server-provided paths: Windows drive and separator rules differ.
+fn posix_absolute(path: &Path) -> Result<&str> {
+    let value = path.to_str().context("Non-UTF-8 remote canonical path")?;
+    if !value.starts_with('/') || value.contains(['\\', ':'])
+        || value.bytes().any(|b| b < 32 || b == 127)
+        || (value != "/" && value[1..].split('/').any(|p| p.is_empty() || p == "." || p == ".."))
+    {
+        bail!("Invalid canonical POSIX SFTP path");
+    }
+    Ok(value)
+}
+
+fn remote_child(parent: &Path, name: &str) -> Result<PathBuf> {
+    let parent = posix_absolute(parent)?;
+    validate_relative_path(name)?;
+    if name == "." || name.contains('/') { bail!("Invalid remote path component"); }
+    Ok(PathBuf::from(format!("{}/{name}", parent.trim_end_matches('/'))))
+}
+
+pub(crate) fn remote_sibling(path: &Path, name: &str) -> Result<PathBuf> {
+    let (parent, _) = posix_absolute(path)?.rsplit_once('/').context("Remote parent missing")?;
+    remote_child(Path::new(if parent.is_empty() { "/" } else { parent }), name)
+}
+
+fn require_canonical(sftp: &ssh2::Sftp, path: &Path) -> Result<()> {
+    let actual = sftp.realpath(path)?;
+    if posix_absolute(&actual)? != posix_absolute(path)? {
+        bail!("Remote path changed or contains a symbolic link");
+    }
+    Ok(())
+}
+
+fn resolve_directory(sftp: &ssh2::Sftp, relative_path: &str) -> Result<PathBuf> {
+    validate_relative_path(relative_path)?;
+    let mut path = sftp.realpath(Path::new("."))?;
+    posix_absolute(&path)?;
+    if !sftp.lstat(&path)?.is_dir() { bail!("Remote home is not a directory"); }
+    if relative_path != "." {
+        for part in relative_path.split('/') {
+            path = remote_child(&path, part)?;
+            if !sftp.lstat(&path)?.is_dir() {
+                bail!("Remote path component is not a real directory");
+            }
+            require_canonical(sftp, &path)?;
+        }
+    }
+    require_canonical(sftp, &path)?;
+    Ok(path)
+}
+
+pub(crate) fn checked_regular_stat(sftp: &ssh2::Sftp, path: &Path) -> Result<ssh2::FileStat> {
+    let stat = sftp.lstat(path)?;
+    if !stat.is_file() { bail!("Remote item is not a regular file"); }
+    require_canonical(sftp, path)?;
+    Ok(stat)
+}
+
+// SFTP v3 attributes do not carry inode/device identity. These checks
+// catch visible substitutions, not a malicious concurrent path swap.
+fn same_attributes(a: &ssh2::FileStat, b: &ssh2::FileStat) -> bool {
+    a.is_file() && b.is_file() && a.size == b.size && a.mtime == b.mtime
+        && a.uid == b.uid && a.gid == b.gid && a.perm == b.perm
+}
+
+pub(crate) fn open_checked_regular(sftp: &ssh2::Sftp, path: &Path, flags: OpenFlags) -> Result<ssh2::File> {
+    let before = checked_regular_stat(sftp, path)?;
+    let mut file = sftp.open_mode(path, flags, 0, OpenType::File)?;
+    let handle = file.stat()?;
+    if !same_attributes(&before, &handle)
+        || !same_attributes(&handle, &checked_regular_stat(sftp, path)?) {
+        bail!("Remote file changed while opening");
+    }
+    Ok(file)
+}
+
+pub(crate) fn require_missing(sftp: &ssh2::Sftp, path: &Path) -> Result<()> {
+    match sftp.lstat(path) {
+        Err(err) if err.code() == ErrorCode::SFTP(2) => Ok(()),
+        Err(err) => Err(err.into()),
+        Ok(_) => { bail!("Remote destination already exists"); }
+    }
 }
 
 pub fn list_directory(
@@ -67,22 +152,9 @@ pub fn list_directory_checked(
     check()?;
     drop(credential);
     let sftp = ssh.open_sftp()?;
-    let home = sftp.realpath(Path::new("."))?;
-    if !home.is_absolute() {
-        bail!("SFTP server did not provide an absolute home directory");
-    }
-    let requested = if relative_path == "." {
-        home.clone()
-    } else {
-        home.join(&relative_path)
-    };
-    // Resolve symlinks before enforcing the home boundary; textual prefix
-    // checks alone are not sufficient (e.g. /home/user-other).
-    let canonical = sftp.realpath(&requested)?;
-    if !canonical.starts_with(&home) {
-        bail!("SFTP path escapes the allowed home directory");
-    }
+    let canonical = resolve_directory(&sftp, &relative_path)?;
     let mut handle = sftp.opendir(&canonical)?;
+    require_canonical(&sftp, &canonical)?;
     let mut entries = Vec::new();
     let mut truncated = false;
     loop {
@@ -108,6 +180,7 @@ pub fn list_directory_checked(
         }
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
+    require_canonical(&sftp, &canonical)?;
     check()?;
     Ok(DirectoryListing { relative_path, entries, truncated })
 }
@@ -119,6 +192,9 @@ mod tests {
     #[test]
     fn rejects_traversal_and_absolute_paths() {
         for path in ["", "/", "/etc", "../etc", "x/../etc", "x/./y", "x//y", "x/", "x\\y", "x\nbad"] {
+            assert!(validate_relative_path(path).is_err(), "{path}");
+        }
+        for path in ["C:relative", "folder/D:drive", "a:b", &vec!["a"; 33].join("/")] {
             assert!(validate_relative_path(path).is_err(), "{path}");
         }
         for path in [".", "folder", "folder/child", ".ssh"] {
@@ -172,42 +248,17 @@ pub fn validate_upload_payload(encoded: &str, expected_sha256: &str) -> Result<V
 /// Resolve an existing remote file inside the authenticated SFTP home.
 /// Path normalization is performed by the *server* before opening.
 pub(crate) fn resolve_existing_file(sftp: &ssh2::Sftp, relative_path: &str) -> Result<PathBuf> {
-    validate_relative_path(relative_path)?;
-    if relative_path == "." {
-        bail!("A file path is required");
-    }
-    let home = sftp.realpath(Path::new("."))?;
-    if !home.is_absolute() {
-        bail!("SFTP home is not absolute");
-    }
-    let canonical = sftp.realpath(&home.join(relative_path))?;
-    if !canonical.starts_with(&home) {
-        bail!("Remote path escapes SFTP home");
-    }
-    if !sftp.stat(&canonical)?.is_file() {
-        bail!("Remote SFTP item is not a regular file");
-    }
-    Ok(canonical)
+    let path = resolve_new_file_parent(sftp, relative_path)?;
+    checked_regular_stat(sftp, &path)?;
+    Ok(path)
 }
 
 pub(crate) fn resolve_new_file_parent(sftp: &ssh2::Sftp, relative_path: &str) -> Result<PathBuf> {
     validate_relative_path(relative_path)?;
-    if relative_path == "." {
-        bail!("A file path is required");
-    }
+    if relative_path == "." { bail!("A file path is required"); }
     let (parent, filename) = relative_path.rsplit_once('/')
         .map_or((".", relative_path), |(dir, file)| (dir, file));
-    if filename.is_empty() || filename == "." || filename == ".." {
-        bail!("Invalid remote file name");
-    }
-    let home = sftp.realpath(Path::new("."))?;
-    let canonical_parent = sftp.realpath(&home.join(parent))?;
-    if !home.is_absolute() || !canonical_parent.starts_with(&home)
-        || !sftp.stat(&canonical_parent)?.is_dir()
-    {
-        bail!("Remote destination is outside SFTP home");
-    }
-    Ok(canonical_parent.join(filename))
+    remote_child(&resolve_directory(sftp, parent)?, filename)
 }
 
 pub fn download_file(
@@ -231,11 +282,11 @@ pub fn download_file_checked(
     drop(credential);
     let sftp = ssh.open_sftp()?;
     let remote = resolve_existing_file(&sftp, &relative_path)?;
-    let stat = sftp.stat(&remote)?;
-    if stat.size.is_some_and(|size| size > MAX_FILE_BYTES as u64) {
-        bail!("Remote SFTP file exceeds download limit");
+    let mut source = open_checked_regular(&sftp, &remote, OpenFlags::READ)?;
+    let stat = source.stat()?;
+    if stat.size.is_none_or(|size| size > MAX_FILE_BYTES as u64) {
+        bail!("Remote SFTP file size unavailable or exceeds download limit");
     }
-    let mut source = sftp.open(&remote)?;
     // Bounded even if remote metadata is missing or malicious.
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 16 * 1024];
@@ -247,6 +298,11 @@ pub fn download_file_checked(
             bail!("Remote SFTP file exceeds download limit");
         }
         bytes.extend_from_slice(&buffer[..n]);
+    }
+    if stat.size != Some(bytes.len() as u64)
+        || !same_attributes(&stat, &source.stat()?)
+        || !same_attributes(&stat, &checked_regular_stat(&sftp, &remote)?) {
+        bail!("Remote file changed during download");
     }
     check()?;
     Ok(FileDownload {
@@ -286,8 +342,10 @@ pub fn upload_file_checked(
     let sftp = ssh.open_sftp()?;
     let remote = resolve_new_file_parent(&sftp, &relative_path)?;
     // Explicit exclusive create, *never* TRUNCATE/OVERWRITE.
-    // An interrupted upload may leave a partial file, which is removed
-    // best-effort only when our exclusive create succeeded.
+    // Never automatically unlink a path after failure: SFTP does not
+    // prove that the name still identifies our exclusively created file.
+    require_missing(&sftp, &remote)?;
+    check()?;
     let mut output = sftp.open_mode(
         &remote,
         OpenFlags::WRITE | OpenFlags::EXCLUSIVE,
@@ -295,22 +353,25 @@ pub fn upload_file_checked(
         OpenType::File,
     ).context("Remote file already exists or cannot be created")?;
     let result = (|| -> Result<()> {
+        if !same_attributes(&output.stat()?, &checked_regular_stat(&sftp, &remote)?) {
+            bail!("Remote upload path changed during creation");
+        }
         for part in bytes.chunks(16 * 1024) {
             check()?;
             output.write_all(part)?;
         }
         check()?;
         output.flush()?;
+        let final_stat = output.stat()?;
+        if final_stat.size != Some(bytes.len() as u64)
+            || !same_attributes(&final_stat, &checked_regular_stat(&sftp, &remote)?) {
+            bail!("Remote upload changed during write");
+        }
         check()?;
         Ok(())
     })();
     drop(output);
-    if let Err(err) = result {
-        // We created the file exclusively; best effort remove only this
-        // partial output, never a preexisting path.
-        let _ = sftp.unlink(&remote);
-        return Err(err);
-    }
+    result?;
     Ok(FileUpload {
         relative_path,
         size: bytes.len(),
@@ -388,7 +449,7 @@ pub fn download_range_checked(
     drop(credential);
     let sftp = ssh.open_sftp()?;
     let remote = resolve_existing_file(&sftp, &relative_path)?;
-    let mut file = sftp.open(&remote)?;
+    let mut file = open_checked_regular(&sftp, &remote, OpenFlags::READ)?;
     let stat = file.stat()?;
     if !stat.is_file() {
         bail!("SFTP range target is not a regular file");
@@ -411,7 +472,8 @@ pub fn download_range_checked(
     }
     check()?;
     let after = file.stat()?;
-    if after.size != Some(size) || after.mtime != stat.mtime {
+    if !same_attributes(&stat, &after)
+        || !same_attributes(&after, &checked_regular_stat(&sftp, &remote)?) {
         bail!("Remote file changed during ranged download");
     }
     check()?;
