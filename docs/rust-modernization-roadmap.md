@@ -407,4 +407,14 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Move RAII permit into actual blocking closure; release on completion/error/panic, not HTTP future cancellation.
 - [x] Cancel abandoned exact SSH reservations and stop an unpublished actor when its last handle drops.
 - [x] Unit tests for global/user capacity, cancellation, panic, exact reservation and handler 429 before network I/O.
-- [ ] Confirm full CI; lifecycle cleanup of idle/dead sessions and abandoned staged uploads (M1.18).
+- [x] Blocking work concurrency and all six CI jobs passed (run 46228355037).
+
+
+## M1.18.1 — Terminal lifecycle reclamation
+
+- [x] Sweep local PTYs and SSH sessions every 30 seconds; reclaim dead sessions and detached-idle sessions after 30-minute grace.
+- [x] Protect held live session handles including upgrades; refresh grace on lookup and periodic observation; preserve connecting SSH reservations.
+- [x] Poll local child exit, kill/reap removed local shells outside registry lock, stop removed SSH actors; filter dead session listings.
+- [x] Run one non-overlapping blocking maintenance worker and stop task on server exit.
+- [x] Deterministic clock, remote registry and Unix local PTY tests.
+- [ ] Full CI; SFTP checkpoint lifecycle, WebSocket attachment caps/heartbeat and actual deployment tests remain.

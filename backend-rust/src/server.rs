@@ -1296,7 +1296,7 @@ impl AttachedTerminal {
     }
     fn is_alive(&self) -> bool {
         match self {
-            Self::Local(_) => true,
+            Self::Local(terminal) => terminal.is_alive(),
             Self::Ssh(terminal) => terminal.is_alive(),
         }
     }

@@ -21,3 +21,5 @@ mod vault_windows_acl;
 mod rate_limit;
 
 mod work_limit;
+
+mod session_lifecycle;

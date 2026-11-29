@@ -50,6 +50,28 @@ async fn main() -> Result<()> {
     };
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     info!(bind = %config.bind, "Rust migration service listening");
-    axum::serve(listener, router(state).into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
+    let sessions = Arc::downgrade(&state.sessions);
+    let ssh_sessions = Arc::downgrade(&state.ssh_sessions);
+    // One non-overlapping maintenance task; local child termination is
+    // blocking and must not stall the Tokio request executor.
+    let reaper = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            let (Some(local), Some(remote)) = (sessions.upgrade(), ssh_sessions.upgrade()) else { break; };
+            let result = tokio::task::spawn_blocking(move || (local.reap(), remote.reap())).await;
+            match result {
+                Ok((Ok(local), Ok(remote))) if local + remote > 0 =>
+                    info!(local, remote, "Reclaimed terminal sessions"),
+                Ok((Ok(_), Ok(_))) => {},
+                _ => tracing::warn!("Terminal session reclamation failed"),
+            }
+        }
+    });
+    let result = axum::serve(listener, router(state).into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
+    reaper.abort();
+    let _ = reaper.await;
+    result?;
     Ok(())
 }

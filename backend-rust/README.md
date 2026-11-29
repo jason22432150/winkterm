@@ -1220,3 +1220,25 @@ call or roll back a remote SFTP operation when a client disconnects.
 It bounds queued/running blocking jobs, not active terminal actors,
 HTTP body parsing, or response buffers. Defaults are process-local and
 fixed; no new crate. Full regression CI is pending.
+
+Blocking work admission and all six CI jobs passed in run 46228355037.
+
+### Terminal session reclamation (M1.18.1)
+
+A single maintenance task sweeps the local and SSH registries every 30
+seconds. Dead ready sessions are removed; live sessions without extra
+Arc handles are eligible after a 30-minute detached grace period. The
+registry owns one handle; active WebSocket upgrades/sockets and other
+holders conservatively protect a session. Lookup refreshes the grace,
+and periodic observation refreshes it while held. The measured detached
+period is approximate (up to one sweep early relative to actual last
+handle drop); a connected but quiet shell is not idle-expired. A detached
+shell running a long job may be terminated after grace; use an independent
+remote job supervisor for durable jobs. SSH connecting slots still belong
+to their exact reservation guard; sweeping does not abort libssh2 calls.
+Local PTY child status is polled and removed children killed/reaped outside
+the registry lock in the background blocking sweep. This does not guarantee
+termination of independently detached descendants. Dead sessions are
+excluded from lists. This is not a per-socket heartbeat or lifetime cap;
+slow/blocking I/O and real deployment lifecycle tests remain separate.
+CI validation is pending.

@@ -3,6 +3,8 @@
 //! disabled until their authorization and lifecycle tests are in place.
 
 use anyhow::{anyhow, bail, Result};
+use crate::session_lifecycle::DetachedClock;
+use std::time::Instant;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::{
     collections::{HashMap, VecDeque},
@@ -19,6 +21,7 @@ pub struct Terminal {
     child: Mutex<Box<dyn Child + Send + Sync>>,
     pub output: broadcast::Sender<Vec<u8>>,
     replay: Arc<Mutex<VecDeque<u8>>>,
+    detached: DetachedClock,
 }
 
 impl Terminal {
@@ -45,6 +48,7 @@ impl Terminal {
             child: Mutex::new(child),
             output: output.clone(),
             replay: replay.clone(),
+            detached: DetachedClock::default(),
         });
 
         std::thread::Builder::new()
@@ -98,11 +102,22 @@ impl Terminal {
             .unwrap_or_default()
     }
 
+    pub fn is_alive(&self) -> bool {
+        self.child.lock().is_ok_and(|mut child| matches!(child.try_wait(), Ok(None)))
+    }
+
     fn stop(&self) {
         if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
+            if matches!(child.try_wait(), Ok(None)) && child.kill().is_ok() {
+                // Reap the killed shell, not just signal it.
+                let _ = child.wait();
+            }
         }
     }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) { self.stop(); }
 }
 
 #[derive(Default)]
@@ -112,7 +127,7 @@ pub struct Sessions {
 
 impl Sessions {
     pub fn contains_id(&self, id: &str) -> bool {
-        self.sessions.lock().is_ok_and(|sessions| sessions.contains_key(id))
+        self.sessions.lock().is_ok_and(|sessions| sessions.get(id).is_some_and(|t| t.is_alive()))
     }
 
     pub fn get_or_create(&self, id: &str) -> Result<Arc<Terminal>> {
@@ -121,8 +136,13 @@ impl Sessions {
         }
         let mut sessions = self.sessions.lock().map_err(|_| anyhow!("Sessions poisoned"))?;
         if let Some(session) = sessions.get(id) {
-            return Ok(session.clone());
+            if session.is_alive() {
+                session.detached.touch();
+                return Ok(session.clone());
+            }
         }
+        // A dead shell cannot be reattached. Its child has been polled.
+        sessions.remove(id);
         // Limit PTY count in the alpha service; no unbounded process spawning.
         if sessions.len() >= 16 {
             bail!("Maximum number of terminal sessions reached");
@@ -134,7 +154,29 @@ impl Sessions {
 
     pub fn list_ids(&self) -> Result<Vec<String>> {
         let sessions = self.sessions.lock().map_err(|_| anyhow!("Sessions poisoned"))?;
-        Ok(sessions.keys().cloned().collect())
+        Ok(sessions.iter().filter(|(_, terminal)| terminal.is_alive())
+            .map(|(id, _)| id.clone()).collect())
+    }
+
+    /// Remove dead or detached-idle PTYs under the registry mutex, then
+    /// terminate children outside it. Never evict a held live session.
+    pub fn reap(&self) -> Result<usize> {
+        self.reap_at(Instant::now())
+    }
+
+    fn reap_at(&self, now: Instant) -> Result<usize> {
+        let removed = {
+            let mut sessions = self.sessions.lock().map_err(|_| anyhow!("Sessions poisoned"))?;
+            let mut removed = Vec::new();
+            sessions.retain(|_, session| {
+                let keep = session.is_alive() && !session.detached.observe(now, Arc::strong_count(session) > 1);
+                if !keep { removed.push(session.clone()); }
+                keep
+            });
+            removed
+        };
+        for terminal in &removed { terminal.stop(); }
+        Ok(removed.len())
     }
 
     pub fn close(&self, id: &str) -> Result<bool> {
@@ -209,5 +251,19 @@ mod tests {
         assert!(valid_session_id("session-123_ab"));
         assert!(!valid_session_id("../etc/passwd"));
         assert!(!valid_session_id(""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_local_pty_is_preserved_while_held_and_reaped_when_detached() {
+        use crate::session_lifecycle::DETACHED_GRACE;
+        let sessions = Sessions::default();
+        let terminal = sessions.get_or_create("fixture-local").unwrap();
+        let now = Instant::now();
+        assert!(terminal.is_alive());
+        assert_eq!(sessions.reap_at(now + DETACHED_GRACE).unwrap(), 0);
+        drop(terminal);
+        assert_eq!(sessions.reap_at(now + DETACHED_GRACE * 2).unwrap(), 1);
+        assert!(!sessions.contains_id("fixture-local"));
     }
 }

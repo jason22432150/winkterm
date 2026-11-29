@@ -6,6 +6,7 @@ use crate::{
     ssh::{SshCredential, SshTarget, VerifiedSshSession},
     storage::Store,
     terminal::valid_session_id,
+    session_lifecycle::DetachedClock,
 };
 use anyhow::{anyhow, bail, Result};
 use std::{
@@ -17,7 +18,7 @@ use std::{
         Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::broadcast;
 use zeroize::Zeroizing;
@@ -44,6 +45,7 @@ pub struct RemoteTerminal {
     output: broadcast::Sender<Vec<u8>>,
     replay: Arc<Mutex<VecDeque<u8>>>,
     alive: Arc<AtomicBool>,
+    detached: DetachedClock,
 }
 
 impl RemoteTerminal {
@@ -90,6 +92,7 @@ impl RemoteTerminal {
             output: output.clone(),
             replay: replay.clone(),
             alive: alive.clone(),
+            detached: DetachedClock::default(),
         });
         thread::Builder::new().name("winkterm-ssh-actor".into()).spawn(move || {
             run_actor(ssh, channel, receiver, output, replay, alive);
@@ -318,6 +321,7 @@ impl RemoteSessions {
             _ => None,
         };
         if let Some(owner_id) = owner_id {
+            terminal.detached.touch();
             slots.insert(id.to_owned(), Slot::Ready { terminal, owner_id });
             Ok(())
         } else {
@@ -340,7 +344,10 @@ impl RemoteSessions {
         self.slots.lock().ok().and_then(|slots| {
             match slots.get(id) {
                 Some(Slot::Ready { terminal, .. }) if terminal.connection_id == connection_id
-                    && terminal.is_alive() => Some(terminal.clone()),
+                    && terminal.is_alive() => {
+                    terminal.detached.touch();
+                    Some(terminal.clone())
+                },
                 _ => None,
             }
         })
@@ -352,8 +359,10 @@ impl RemoteSessions {
         self.slots.lock().ok().and_then(|slots| match slots.get(id) {
             Some(Slot::Ready { terminal, owner_id })
                 if (admin || owner_id == principal)
-                    && terminal.connection_id == connection_id && terminal.is_alive() =>
-                    Some(terminal.clone()),
+                    && terminal.connection_id == connection_id && terminal.is_alive() => {
+                    terminal.detached.touch();
+                    Some(terminal.clone())
+                },
             _ => None,
         })
     }
@@ -373,10 +382,34 @@ impl RemoteSessions {
 
     pub fn list_visible(&self, principal: &str, admin: bool) -> Vec<(String, String)> {
         self.slots.lock().map(|slots| slots.iter().filter_map(|(id, slot)| match slot {
-            Slot::Ready { terminal, owner_id } if admin || owner_id == principal =>
+            Slot::Ready { terminal, owner_id } if terminal.is_alive() && (admin || owner_id == principal) =>
                 Some((id.clone(), terminal.connection_id.clone())),
             _ => None,
         }).collect()).unwrap_or_default()
+    }
+
+    /// Reclaim finished or detached-idle remote actors; connecting slots
+    /// belong to the request reservation guard and are not timed out here.
+    pub fn reap(&self) -> Result<usize> {
+        self.reap_at(Instant::now())
+    }
+
+    fn reap_at(&self, now: Instant) -> Result<usize> {
+        let removed = {
+            let mut slots = self.slots.lock().map_err(|_| anyhow!("SSH registry poisoned"))?;
+            let mut removed = Vec::new();
+            slots.retain(|_, slot| match slot {
+                Slot::Connecting { .. } => true,
+                Slot::Ready { terminal, .. } => {
+                    let keep = terminal.is_alive() && !terminal.detached.observe(now, Arc::strong_count(terminal) > 1);
+                    if !keep { removed.push(terminal.clone()); }
+                    keep
+                }
+            });
+            removed
+        };
+        for terminal in &removed { terminal.stop(); }
+        Ok(removed.len())
     }
 
     /// Remote PTY teardown requires the original connection capability,
@@ -508,6 +541,7 @@ mod tests {
             output,
             replay: Arc::new(Mutex::new(VecDeque::new())),
             alive: alive.clone(),
+            detached: DetachedClock::default(),
         });
         assert!(sessions.finish("ssh-reused", old).is_err());
         assert!(!alive.load(Ordering::Acquire));
@@ -588,11 +622,57 @@ mod account_resource_tests {
             output,
             replay: Arc::new(Mutex::new(VecDeque::new())),
             alive: alive.clone(),
+            detached: DetachedClock::default(),
         });
         sessions.finish("alice-pty", terminal).unwrap();
         assert_eq!(sessions.close_all_owned("alice").unwrap(), 1);
         assert!(!alive.load(Ordering::Acquire));
         assert!(sessions.has_id("bob-pty"));
         assert!(!sessions.get_owned("alice-pty", "cap-alice", "alice", false).is_some());
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use crate::session_lifecycle::DETACHED_GRACE;
+
+    fn fake_terminal(id: &str) -> Arc<RemoteTerminal> {
+        let (controls, _) = mpsc::sync_channel(2);
+        let (output, _) = broadcast::channel(2);
+        Arc::new(RemoteTerminal {
+            connection_id: id.into(), controls, output,
+            replay: Arc::new(Mutex::new(VecDeque::new())),
+            alive: Arc::new(AtomicBool::new(true)),
+            detached: DetachedClock::default(),
+        })
+    }
+
+    #[test]
+    fn sweep_preserves_connecting_and_held_sessions_and_reclaims_dead_ones() {
+        let registry = RemoteSessions::default();
+        for (id, conn) in [("dead","conn-d"), ("idle","conn-i"), ("held","conn-h"), ("connecting","conn-c")] {
+            registry.reserve_owned(id, conn, "alice").or_else(|_| registry.reserve_owned(id, conn, "bob")).unwrap();
+        }
+        let dead = fake_terminal("conn-d");
+        registry.finish("dead", dead.clone()).unwrap();
+        dead.alive.store(false, Ordering::Release);
+        let idle = fake_terminal("conn-i");
+        registry.finish("idle", idle.clone()).unwrap();
+        let idle_alive = idle.alive.clone();
+        drop(idle);
+        let held = fake_terminal("conn-h");
+        registry.finish("held", held.clone()).unwrap();
+        let now = Instant::now();
+        assert_eq!(registry.reap_at(now + DETACHED_GRACE).unwrap(), 2);
+        assert!(!idle_alive.load(Ordering::Acquire));
+        assert!(!registry.has_id("dead"));
+        assert!(!registry.has_id("idle"));
+        assert!(registry.has_id("held"));
+        assert!(registry.has_id("connecting"));
+        drop(held);
+        assert_eq!(registry.reap_at(now + DETACHED_GRACE * 2).unwrap(), 1);
+        assert!(registry.has_id("connecting"));
+        registry.reserve_owned("replacement", "conn-r", "alice").unwrap();
     }
 }
