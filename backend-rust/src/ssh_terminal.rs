@@ -5,7 +5,7 @@
 use crate::{
     ssh::{SshCredential, SshTarget, VerifiedSshSession},
     storage::Store,
-    terminal::valid_session_id,
+    terminal::{valid_session_id, InputCheck},
     session_lifecycle::DetachedClock,
 };
 use anyhow::{anyhow, bail, Result};
@@ -29,7 +29,7 @@ const MAX_SSH_SESSIONS: usize = 8;
 const MAX_SSH_SESSIONS_PER_OWNER: usize = 3;
 const MAX_REPLAY_BYTES: usize = 256 * 1024;
 const MAX_INPUT_BYTES: usize = 16 * 1024;
-const MAX_PENDING_WRITE: usize = 256 * 1024;
+const INPUT_QUEUE: usize = 16;
 const POLL_INTERVAL: Duration = Duration::from_millis(12);
 
 enum Command {
@@ -38,10 +38,43 @@ enum Command {
     Stop,
 }
 
+// Preserve the original attachment authorization through queueing and
+// every nonblocking retry. Never merge bytes from different leases.
+struct QueuedCommand {
+    command: Command,
+    check: Option<InputCheck>,
+}
+
+struct PendingCommand {
+    queued: QueuedCommand,
+    offset: usize,
+    attempted: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Admission { Execute, Discard, Stop }
+
+impl PendingCommand {
+    fn new(queued: QueuedCommand) -> Self {
+        Self { queued, offset: 0, attempted: false }
+    }
+
+    fn admission(&self, alive: &AtomicBool) -> Admission {
+        if !alive.load(Ordering::Acquire) || matches!(&self.queued.command, Command::Stop) {
+            return Admission::Stop;
+        }
+        let allowed = self.queued.check.as_ref().is_none_or(|check| check());
+        if !alive.load(Ordering::Acquire) { return Admission::Stop; }
+        if allowed { Admission::Execute }
+        else if self.attempted { Admission::Stop }
+        else { Admission::Discard }
+    }
+}
+
 /// No passwords, key material or outbound SSH socket are held by this handle.
 pub struct RemoteTerminal {
     pub connection_id: String,
-    controls: SyncSender<Command>,
+    controls: SyncSender<QueuedCommand>,
     output: broadcast::Sender<Vec<u8>>,
     replay: Arc<Mutex<VecDeque<u8>>>,
     alive: Arc<AtomicBool>,
@@ -82,7 +115,7 @@ impl RemoteTerminal {
         let channel = ssh.open_shell(cols, rows)?;
         ssh.set_nonblocking();
 
-        let (controls, receiver) = mpsc::sync_channel(128);
+        let (controls, receiver) = mpsc::sync_channel(INPUT_QUEUE);
         let (output, _) = broadcast::channel(128);
         let replay = Arc::new(Mutex::new(VecDeque::new()));
         let alive = Arc::new(AtomicBool::new(true));
@@ -101,15 +134,23 @@ impl RemoteTerminal {
     }
 
     pub fn write(&self, data: &[u8]) -> Result<()> {
+        self.write_checked(data, None)
+    }
+
+    pub(crate) fn write_checked(&self, data: &[u8], check: Option<InputCheck>) -> Result<()> {
         if data.len() > MAX_INPUT_BYTES {
             bail!("SSH input message exceeds limit");
         }
-        self.send(Command::Input(data.to_vec()))
+        self.send(Command::Input(data.to_vec()), check)
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        self.resize_checked(cols, rows, None)
+    }
+
+    pub(crate) fn resize_checked(&self, cols: u16, rows: u16, check: Option<InputCheck>) -> Result<()> {
         validate_dimensions(cols, rows)?;
-        self.send(Command::Resize { cols, rows })
+        self.send(Command::Resize { cols, rows }, check)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Vec<u8>> {
@@ -129,15 +170,15 @@ impl RemoteTerminal {
 
     pub fn stop(&self) {
         self.alive.store(false, Ordering::Release);
-        let _ = self.controls.try_send(Command::Stop);
+        let _ = self.controls.try_send(QueuedCommand { command: Command::Stop, check: None });
         // When the bounded queue is full, the actor still observes alive=false.
     }
 
-    fn send(&self, command: Command) -> Result<()> {
+    fn send(&self, command: Command, check: Option<InputCheck>) -> Result<()> {
         if !self.is_alive() {
             bail!("SSH session is closed");
         }
-        match self.controls.try_send(command) {
+        match self.controls.try_send(QueuedCommand { command, check }) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => bail!("SSH input queue is full"),
             Err(TrySendError::Disconnected(_)) => bail!("SSH worker has terminated"),
@@ -176,72 +217,62 @@ fn emit(
     let _ = output.send(bytes.to_vec());
 }
 
-fn process_command(
-    command: Command,
-    pending: &mut VecDeque<u8>,
-    resize: &mut Option<(u16, u16)>,
-) -> Result<bool> {
-    match command {
-        Command::Stop => Ok(false),
-        Command::Resize { cols, rows } => {
-            *resize = Some((cols, rows));
-            Ok(true)
-        }
-        Command::Input(bytes) => {
-            if pending.len() + bytes.len() > MAX_PENDING_WRITE {
-                bail!("SSH pending input exceeded the per-session limit");
-            }
-            pending.extend(bytes);
-            Ok(true)
-        }
-    }
-}
-
 fn run_actor(
     _session: VerifiedSshSession,
     mut channel: ssh2::Channel,
-    rx: Receiver<Command>,
+    rx: Receiver<QueuedCommand>,
     output: broadcast::Sender<Vec<u8>>,
     replay: Arc<Mutex<VecDeque<u8>>>,
     alive: Arc<AtomicBool>,
 ) {
-    let mut write_buffer = VecDeque::<u8>::new();
-    let mut pending_resize = None;
+    let mut pending: Option<PendingCommand> = None;
     let mut scratch = [0u8; 4096];
     while alive.load(Ordering::Acquire) {
-        let mut should_stop = false;
-        // Never allow a sustained flood of commands to starve remote output.
-        for _ in 0..64 {
+        // Only one in-flight command, preserving FIFO and the exact
+        // write buffer across libssh2 EAGAIN. Always service remote reads.
+        if pending.is_none() {
             match rx.try_recv() {
-                Ok(command) => match process_command(command, &mut write_buffer, &mut pending_resize) {
-                    Ok(true) => {}
-                    Ok(false) | Err(_) => { should_stop = true; break; }
-                },
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => { should_stop = true; break; }
-            }
-        }
-        if should_stop || !alive.load(Ordering::Acquire) {
-            break;
-        }
-
-        if let Some((cols, rows)) = pending_resize {
-            match channel.request_pty_size(cols.into(), rows.into(), None, None) {
-                Ok(()) => pending_resize = None,
-                Err(err) if err.code() == ssh2::ErrorCode::Session(-37) => {}
-                Err(_) => break,
+                Ok(command) => pending = Some(PendingCommand::new(command)),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => break,
             }
         }
 
-        if !write_buffer.is_empty() {
-            let (front, _) = write_buffer.as_slices();
-            let limit = front.len().min(4096);
-            match channel.write(&front[..limit]) {
-                Ok(n) if n > 0 => { write_buffer.drain(..n); }
-                Ok(_) => {}
-                Err(err) if err.kind() == ErrorKind::WouldBlock => {}
-                Err(_) => break,
-            }
+        if let Some(item) = &mut pending {
+            let complete = match item.admission(&alive) {
+                Admission::Stop => break,
+                Admission::Discard => true,
+                Admission::Execute => {
+                    // Once an OS/library call has been attempted, losing
+                    // authorization closes the actor instead of retrying
+                    // or interleaving a potentially partial command.
+                    item.attempted = true;
+                    match &item.queued.command {
+                        Command::Stop => break,
+                        Command::Resize { cols, rows } => {
+                            match channel.request_pty_size((*cols).into(), (*rows).into(), None, None) {
+                                Ok(()) => true,
+                                Err(err) if err.code() == ssh2::ErrorCode::Session(-37) => false,
+                                Err(_) => break,
+                            }
+                        }
+                        Command::Input(bytes) => {
+                            if item.offset == bytes.len() { true } else {
+                                let end = (item.offset + 4096).min(bytes.len());
+                                match channel.write(&bytes[item.offset..end]) {
+                                    Ok(n) => {
+                                        item.offset += n;
+                                        item.offset == bytes.len()
+                                    }
+                                    Err(err) if err.kind() == ErrorKind::WouldBlock => false,
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            if complete { pending = None; }
         }
 
         match channel.read(&mut scratch) {
@@ -559,10 +590,87 @@ mod tests {
 
     #[test]
     fn cannot_enqueue_unbounded_input() {
-        let mut queue = VecDeque::new();
-        let mut resize = None;
-        assert!(process_command(Command::Input(vec![0; MAX_PENDING_WRITE]), &mut queue, &mut resize).unwrap());
-        assert!(process_command(Command::Input(vec![1]), &mut queue, &mut resize).is_err());
+        let (controls, rx) = mpsc::sync_channel(INPUT_QUEUE);
+        let (output, _) = broadcast::channel(2);
+        let terminal = RemoteTerminal {
+            connection_id: "bounded".into(), controls, output,
+            replay: Arc::new(Mutex::new(VecDeque::new())),
+            alive: Arc::new(AtomicBool::new(true)),
+            detached: DetachedClock::default(),
+        };
+        assert!(terminal.write(&vec![0; MAX_INPUT_BYTES + 1]).is_err());
+        for _ in 0..INPUT_QUEUE {
+            terminal.write(&vec![0; MAX_INPUT_BYTES]).unwrap();
+        }
+        assert!(terminal.resize(80, 24).is_err());
+        assert!(rx.try_recv().is_ok());
+        assert!(terminal.resize(80, 24).is_ok());
+        terminal.stop();
+        assert!(terminal.write(b"closed").is_err());
+    }
+
+    #[test]
+    fn pending_authorization_is_independent_and_rechecked_before_retry() {
+        let alive = AtomicBool::new(true);
+        let valid = Arc::new(AtomicBool::new(true));
+        let check: InputCheck = {
+            let valid = valid.clone();
+            Arc::new(move || valid.load(Ordering::Acquire))
+        };
+        let mut input = PendingCommand::new(QueuedCommand {
+            command: Command::Input(vec![b'x'; 8192]), check: Some(check.clone()),
+        });
+        let resize = PendingCommand::new(QueuedCommand {
+            command: Command::Resize { cols: 80, rows: 24 }, check: Some(check),
+        });
+        let other = PendingCommand::new(QueuedCommand {
+            command: Command::Input(b"other".to_vec()), check: Some(Arc::new(|| true)),
+        });
+        assert_eq!(input.admission(&alive), Admission::Execute);
+        valid.store(false, Ordering::Release);
+        assert_eq!(input.admission(&alive), Admission::Discard);
+        assert_eq!(resize.admission(&alive), Admission::Discard);
+        assert_eq!(other.admission(&alive), Admission::Execute);
+        valid.store(true, Ordering::Release);
+        input.attempted = true;
+        input.offset = 4096;
+        assert_eq!(input.admission(&alive), Admission::Execute);
+        valid.store(false, Ordering::Release);
+        assert_eq!(input.admission(&alive), Admission::Stop);
+        input.offset = 0; // EAGAIN may have made hidden protocol progress.
+        assert_eq!(input.admission(&alive), Admission::Stop);
+        alive.store(false, Ordering::Release);
+        assert_eq!(other.admission(&alive), Admission::Stop);
+    }
+
+    #[test]
+    fn pending_command_uses_exact_live_token_after_rotation() {
+        use crate::{auth::principal_for_digest_live, config::{Config, Role, parse_rbac_accounts}};
+        use sha2::{Digest, Sha256};
+        let cfg = Arc::new(Config {
+            bind: "127.0.0.1:0".parse().unwrap(), access_key: String::new(),
+            allowed_origins: vec![], database_path: ":memory:".into(),
+            rbac_accounts: Some(parse_rbac_accounts(&serde_json::json!([
+                {"id":"root","role":"admin","token":"a".repeat(40)},
+                {"id":"alice","role":"operator","token":"b".repeat(40)}
+            ]).to_string()).unwrap()),
+        });
+        let store = Arc::new(Store::in_memory().unwrap());
+        let digest: [u8;32] = Sha256::digest("b".repeat(40).as_bytes()).into();
+        let check: InputCheck = {
+            let cfg = cfg.clone();
+            let store = store.clone();
+            Arc::new(move || principal_for_digest_live(&digest, &cfg, &store)
+                .is_some_and(|p| p.id == "alice" && p.role.permits(Role::Operator)))
+        };
+        let mut pending = PendingCommand::new(QueuedCommand {
+            command: Command::Resize { cols: 80, rows: 24 }, check: Some(check),
+        });
+        let alive = AtomicBool::new(true);
+        assert_eq!(pending.admission(&alive), Admission::Execute);
+        pending.attempted = true;
+        store.rotate_api_token(&cfg, "alice", Sha256::digest("c".repeat(40).as_bytes()).into()).unwrap();
+        assert_eq!(pending.admission(&alive), Admission::Stop);
     }
 }
 

@@ -517,4 +517,13 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Verify exact administrator ID and original credential digest inside the same SQLite immediate transaction as rotation/revocation and final-admin protection.
 - [x] Share effective RBAC digest resolution with live authentication; ambiguous effective digests fail closed, reject rotation collisions with configured or retained digests.
 - [x] Regression tests for stale/incorrect actor, self-rotation, mutual concurrent revocation, duplicate and ambiguous tokens.
-- [ ] Full CI; account cleanup and other privileged operations still have separate authorization/lifecycle race boundaries.
+- [x] Transactional token mutation and all six CI jobs passed (run 46235392298).
+
+
+## M1.20.3a — SSH actor input authorization
+
+- [x] Preserve per-attachment authorization on each queued input/resize; avoid merging unrelated input into one unauthenticated byte buffer.
+- [x] Recheck the exact live digest and attachment flag before each actual nonblocking write/resize attempt, including EAGAIN and partial-write retries; discard unstarted stale input, close actor on stale in-flight input.
+- [x] Bound queue to 16 operations of at most 16 KiB plus one in-flight command; FIFO, read servicing, no new dependencies.
+- [x] Tests for queue saturation, independent leases, revocation before execution and during retry, actual SQLite token rotation.
+- [ ] Full CI; exact generation cleanup, blocked-input integration, and residual remote effects remain separate.

@@ -1307,13 +1307,13 @@ impl AttachedTerminal {
     fn write(&self, data: &[u8], check: &InputCheck) -> anyhow::Result<()> {
         match self {
             Self::Local(terminal) => terminal.write_checked(data, Some(check.clone())),
-            Self::Ssh(terminal) => terminal.write(data),
+            Self::Ssh(terminal) => terminal.write_checked(data, Some(check.clone())),
         }
     }
     fn resize(&self, cols: u16, rows: u16, check: &InputCheck) -> anyhow::Result<()> {
         match self {
             Self::Local(terminal) => terminal.resize_checked(cols, rows, Some(check.clone())),
-            Self::Ssh(terminal) => terminal.resize(cols, rows),
+            Self::Ssh(terminal) => terminal.resize_checked(cols, rows, Some(check.clone())),
         }
     }
     fn is_alive(&self) -> bool {
@@ -1519,6 +1519,7 @@ async fn terminal_socket(
             active.load(std::sync::atomic::Ordering::Acquire)
                 && principal_for_digest_live(&digest, &config, &store)
                     .is_some_and(|p| p.id == owner && p.role.permits(required))
+                && active.load(std::sync::atomic::Ordering::Acquire)
         })
     };
     let (mut sender, mut receiver) = socket.split();

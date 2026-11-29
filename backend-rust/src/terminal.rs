@@ -60,6 +60,7 @@ fn run_input(rx: Receiver<QueuedInput>, alive: &AtomicBool,
         };
         if !alive.load(Ordering::Acquire) { break; }
         if item.check.is_some_and(|check| !check()) { continue; }
+        if !alive.load(Ordering::Acquire) { break; }
         if apply(item.operation).is_err() { break; }
     }
 }

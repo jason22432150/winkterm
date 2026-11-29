@@ -1454,3 +1454,24 @@ cannot be detected. Ticket/SSH cleanup follows commit and is not atomic
 with new session creation; a newly authorized session may be swept during
 that interval. Already authorized unrelated operations and remote effects
 are not rolled back. Full CI pending.
+
+Transactional administrator token mutation and all six CI jobs passed in run 46235392298.
+
+### SSH actor input authorization (M1.20.3a)
+
+Each WebSocket SSH input/resize command carries its original attachment
+and live credential check, even after it enters the actor queue. The
+actor executes FIFO, retaining at most one in-flight operation and 16
+queued operations of at most 16 KiB each (272 KiB payload upper bound).
+Authorization is rechecked before each nonblocking write/resize attempt,
+including partial writes and EAGAIN retries. Unstarted stale input is
+discarded. If a previously attempted operation loses authorization, the
+actor closes rather than resume the write or reuse ambiguous libssh2
+protocol state. This can disconnect other attachments sharing the SSH
+session. An OS/library call already underway and bytes already accepted
+by the remote host cannot be revoked or rolled back. The smaller queue
+and 4096-byte write chunks with one operation attempt per polling loop
+can reduce burst throughput; full queues reject the submitting socket.
+Public storage/library helpers remain trusted in-process interfaces.
+Cleanup by owner after token mutation, output revocation latency and
+remote effects remain separate concerns. CI pending.
