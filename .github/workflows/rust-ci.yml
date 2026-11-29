@@ -39,6 +39,9 @@ jobs:
         run: |
           cargo build
           timeout 120s python3 tests/ws_live.py target/debug/winkterm-rust
+      - name: Real WebSocket slow-reader backpressure
+        working-directory: backend-rust
+        run: timeout 60s python3 tests/ws_live.py target/debug/winkterm-rust --backpressure
       - name: Start isolated loopback OpenSSH fixture
         run: bash .github/scripts/setup-sshd-test.sh
       - name: Test real SSH trust, shell, resize, shutdown and SFTP

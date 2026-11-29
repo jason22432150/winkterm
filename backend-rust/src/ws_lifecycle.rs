@@ -93,7 +93,15 @@ pub(crate) async fn send_bounded<S: Sink<Message> + Unpin>(sender: &mut S, messa
 }
 
 async fn send_with_timeout<S: Sink<Message> + Unpin>(sender: &mut S, message: Message, duration: Duration) -> bool {
-    matches!(tokio::time::timeout(duration, sender.send(message)).await, Ok(Ok(())))
+    match tokio::time::timeout(duration, sender.send(message)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(_)) => false,
+        Err(_) => {
+            // No credential, path, session identifier or payload in logs.
+            tracing::warn!("WebSocket send deadline exceeded");
+            false
+        }
+    }
 }
 
 #[cfg(test)]

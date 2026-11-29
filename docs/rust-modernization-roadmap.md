@@ -476,4 +476,12 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Preserve exact creation guards; pending local IDs exclude SSH, and pending SSH IDs exclude local creation.
 - [x] Serialize close routing with admission; SSH capability-bearing deletes never fall back to local close, operators never close local PTYs.
 - [x] Tests for both reservation orderings, unrelated ID progress and real router stale-capability rejection.
-- [ ] Full CI; slow-peer network tests, SQLite async boundaries, and native deployment remain.
+- [x] Cross-registry session admission and all six CI jobs passed (run 46232020595).
+
+
+## M1.19.4b — Real slow-reader backpressure regression
+
+- [x] Separate disposable loopback backend; constrained TCP receive buffer, no post-upgrade reads, finite paced 32 MiB PTY output.
+- [x] Require an actual socket send deadline log and reclaimed owner slot before first heartbeat; reject excess slots and prove healthy PTY remains responsive.
+- [x] Use unique output markers to avoid old replay/echo passing command assertions; no new dependencies.
+- [ ] Confirm full CI; CPU/RAM measurement, blocked input stress, SQLite boundaries and native deployment remain.

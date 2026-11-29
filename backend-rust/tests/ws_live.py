@@ -59,9 +59,14 @@ def exact(sock, count, deadline):
     return bytes(result)
 
 
-def upgrade(port, ticket, session=SESSION):
-    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+def upgrade(port, ticket, session=SESSION, receive_buffer=None):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
+        sock.settimeout(5)
+        if receive_buffer is not None:
+            # Set before connect to constrain the negotiated TCP window.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_buffer)
+        sock.connect(("127.0.0.1", port))
         key = base64.b64encode(secrets.token_bytes(16)).decode()
         sock.sendall((
             f"GET /ws/terminal/{session}?type=local&ticket={ticket} HTTP/1.1\r\n"
@@ -114,14 +119,15 @@ def send_control(sock, opcode, payload=b""):
 
 def verify_local_input(sock):
     # Split the marker so terminal echo of the command cannot pass the test.
-    payload = b"printf '%s%s\\n' 'WINKTERM_' 'PTY_OK'\r"
+    marker = ("WINKTERM_" + secrets.token_hex(8)).encode()
+    payload = b"printf '%s%s\\n' 'WINKTERM_' '" + marker[9:] + b"'\r"
     mask = secrets.token_bytes(4)
     masked = bytes(value ^ mask[i % 4] for i, value in enumerate(payload))
     sock.settimeout(5)
     sock.sendall(bytes([0x81, 0x80 | len(payload)]) + mask + masked)
     deadline = time.monotonic() + 10
     received = bytearray()
-    while b"WINKTERM_PTY_OK" not in received:
+    while marker not in received:
         opcode, data = recv_frame(sock, deadline)
         assert opcode != 8, "PTY closed before queued command ran"
         if opcode == 9:
@@ -226,6 +232,64 @@ def exercise(port, tokens):
         http(port, f"/api/sessions/{SESSION}", tokens[0], method="DELETE")
 
 
+def exercise_backpressure(port, tokens, log_path):
+    pressure_session = "ws-ci-pressure"
+    sockets = []
+    try:
+        # Keep three healthy attachments for the same account, reserving
+        # its final slot for the slow client on a separate PTY.
+        for _ in range(3):
+            status, sock = upgrade(port, issue(port, tokens[0]))
+            assert status == 101
+            sockets.append(sock)
+        verify_local_input(sockets[0])
+        status, slow = upgrade(port, issue(port, tokens[0], pressure_session),
+                               pressure_session, receive_buffer=4096)
+        assert status == 101
+        sockets.append(slow)
+        connected_at = time.monotonic()
+        assert upgrade(port, issue(port, tokens[0]))[0] == 429
+        # A finite, paced 32 MiB fixture, not an infinite yes process.
+        # The slow client will not read even a single frame after upgrade.
+        command = b"python3 -c 'import os,time;[(os.write(1,b\"x\"*65536),time.sleep(.01)) for _ in range(512)]'\r"
+        send_control(slow, 1, command)
+        with open(log_path, "rb") as log:
+            assert b"WebSocket send deadline exceeded" not in log.read()
+        verify_local_input(sockets[0])
+        # Prove actual send timeout before the first heartbeat is due,
+        # rather than treating an arbitrary disconnect as a success.
+        deadline = connected_at + 18
+        while True:
+            assert http(port, "/health")["engine"] == "rust"
+            with open(log_path, "rb") as log:
+                if b"WebSocket send deadline exceeded" in log.read():
+                    break
+            assert time.monotonic() < deadline, "Slow reader did not trigger send timeout"
+            time.sleep(0.2)
+        while True:
+            status, recovered = upgrade(port, issue(port, tokens[0]))
+            if status == 101:
+                sockets.append(recovered)
+                break
+            assert status == 429 and time.monotonic() < deadline, "Slow socket slot not reclaimed"
+            time.sleep(0.2)
+        elapsed = time.monotonic() - connected_at
+        assert elapsed < 18, "Capacity was not reclaimed before heartbeat"
+        assert upgrade(port, issue(port, tokens[0]))[0] == 429
+        verify_local_input(sockets[0])
+        verify_local_input(recovered)
+        print(f"PASS: real slow reader send timeout and slot reuse ({elapsed:.2f}s); healthy PTY remains responsive", flush=True)
+    finally:
+        for sock in sockets:
+            sock.close()
+        for session in (pressure_session, SESSION):
+            try:
+                http(port, f"/api/sessions/{session}", tokens[0], method="DELETE")
+            except urllib.error.HTTPError as error:
+                if error.code != 404:
+                    raise
+
+
 def main():
     binary = os.path.abspath(sys.argv[1])
     # This is isolated CI. Reserve an ephemeral port; the bind/release race
@@ -246,8 +310,10 @@ def main():
             ]),
             "RUST_LOG": "warn",
         })
-        with subprocess.Popen([binary], env=env, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as server:
+        log_path = os.path.join(fixture, "backend.log")
+        with open(log_path, "wb") as output, subprocess.Popen(
+                [binary], env=env, stdin=subprocess.DEVNULL,
+                stdout=output, stderr=subprocess.STDOUT) as server:
             try:
                 deadline = time.monotonic() + 15
                 while True:
@@ -260,7 +326,10 @@ def main():
                             raise
                         time.sleep(0.1)
                 assert server.poll() is None
-                exercise(port, tokens)
+                if "--backpressure" in sys.argv[2:]:
+                    exercise_backpressure(port, tokens, log_path)
+                else:
+                    exercise(port, tokens)
             finally:
                 server.terminate()
                 try:

@@ -1359,3 +1359,19 @@ a delayed admin local-only delete can target a newer local incarnation.
 Direct library callers must use the paired guarded admission methods
 when mixing registries; this is an HTTP service invariant, not a global
 cross-process namespace. CI pending.
+
+Cross-registry session admission and all six CI jobs passed in run 46232020595.
+
+### Real slow-reader regression (M1.19.4b)
+
+A separate Linux CI fixture constrains a raw TCP client's receive buffer
+before connection, stops reading after upgrade, and requests a finite
+paced 32 MiB terminal output. Three healthy attachments occupy the same
+account's other slots on a separate PTY. The test requires the actual
+five-second send-deadline diagnostic and reuse of the slow client's slot
+before its first heartbeat, then checks healthy command output again.
+The diagnostic logs only a static message. Command assertions use unique
+split markers so old replay/echo cannot satisfy them. The test uses a
+60-second outer deadline and an isolated disposable server. It checks
+functional isolation, not throughput, RSS, arbitrary network conditions
+or blocked-input behavior. Full CI pending.
