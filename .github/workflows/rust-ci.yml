@@ -2,7 +2,7 @@ name: Rust backend CI
 
 on:
   pull_request:
-    paths: ["backend-rust/**", "frontend/**", ".github/workflows/rust-ci.yml", "Dockerfile.rust", "docker-compose.rust.yml", "scripts/rust-vault-browser-e2e.mjs", "scripts/package*.json", ".github/scripts/setup-sshd-test.sh"]
+    paths: ["backend-rust/**", "frontend/**", ".github/workflows/rust-ci.yml", "Dockerfile.rust", "docker-compose.rust.yml", "scripts/rust-vault-browser-e2e.mjs", "scripts/package*.json", ".github/scripts/setup-sshd-test.sh", ".github/scripts/check-rust-advisories.py"]
   workflow_dispatch:
 
 permissions:
@@ -37,6 +37,10 @@ jobs:
       - name: Clippy warnings
         working-directory: backend-rust
         run: cargo clippy --locked --all-targets
+      - name: Rust locked dependency advisory report
+        continue-on-error: true
+        timeout-minutes: 3
+        run: python3 .github/scripts/check-rust-advisories.py
       - name: Real WebSocket capacity and heartbeat
         working-directory: backend-rust
         run: |
@@ -189,6 +193,10 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - name: Install frontend dependencies
         run: npm ci --no-audit --no-fund
+      - name: Frontend dependency advisory report
+        continue-on-error: true
+        timeout-minutes: 3
+        run: npm audit --omit=dev --audit-level=high
       - name: Test Rust SSH credential request boundaries
         run: node --experimental-strip-types --test tests/rust-credential-auth.test.mjs
       - name: Check TypeScript

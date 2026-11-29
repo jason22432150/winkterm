@@ -2,7 +2,36 @@
 
 Branch: `rewrite/rust-backend-modernization`  
 Source: `master` @ `5ce85168d6a04863193c9de872cdc2c601bbcdc4`  
-Merge policy: **Draft PR until parity, security review and platform validation.**
+Merge policy: **Draft PR until the intended personal-use feature set and platform validation are complete.**
+
+## Personal-use delivery scope (2026-11-29)
+
+This is a personal self-hosted tool, not an enterprise service. Keep the
+existing SSH host-key checks, access keys, encrypted vault, bounded sessions,
+SFTP safety and tests. Do not expand enterprise MFA, organizational RBAC,
+compliance reporting, SBOM infrastructure, automatic disaster recovery or
+central audit services. The built-in optional single-admin RBAC mode remains
+available for the vault; no enterprise identity provider is required.
+
+Remaining delivery sequence:
+
+1. M1.20.6: lightweight dependency advisory report; address actionable
+   runtime vulnerabilities without adding a separate scanning platform.
+2. M1.20.7: practical frontend credential/transport checks, then stop the
+   extended security-hardening track unless a concrete blocker appears.
+3. M1.21: install/run and validate SSH, SFTP, terminal and vault on the
+   intended personal devices. Automated tests do not replace hardware checks.
+4. Resume M2 functional migration: AI Chat/Craft/Ask, configurable providers,
+   Reviewer/Codex, user-approved terminal tools, VNC and existing UI parity.
+5. M3: modernize the existing frontend as needed, build practical local
+   Docker/native packages and Android compatibility, and document rollback.
+   Do not require enterprise signing or SBOM gates for personal testing.
+
+The original Python backend remains the fallback until the Rust version
+actually meets the required feature set. The older milestone entries below
+are historical; this scope takes precedence over their enterprise-style
+future tasks. Do not expose the experimental terminal service directly to
+the public Internet.
 
 ## Target architecture
 
@@ -627,4 +656,11 @@ Keep this project on its rewrite branch until the above items are addressed.
 
 - [x] Reconstruct exact Cargo-generated lock from successful run 46251606714; independently verify SHA-256 6e87b4ecc23faed4ca4350498a549e83a0be4432b6ac7ee6bab12f0bb30f19d8 (160 package records).
 - [x] Commit backend-rust/Cargo.lock, remove one-time log export, require --locked for every Rust workflow check/test/clippy/build/tree and Docker release build.
-- [ ] Full CI for the shared lock across native platforms and Docker; CVE audit, automated update policy and SBOM follow.
+- [x] All six CI jobs passed with the shared lock (run 46253422663).
+
+
+## M1.20.6b — Lightweight personal-use advisory review
+
+- [x] Add a standard-library OSV query for locked Rust crate versions and npm's built-in runtime dependency audit in existing CI. Reports are non-blocking but visible, and scan failures are distinct from clean reports.
+- [x] Document reduced personal-use scope and resume functional parity after practical frontend/platform checks.
+- [ ] Review first reports and address actionable runtime issues. Defer standalone Cargo Deny, Trivy, SBOM and enterprise compliance gates unless a concrete need arises.

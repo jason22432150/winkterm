@@ -23,14 +23,30 @@ Draft PR: https://github.com/jason22432150/winkterm/pull/1
 - GitHub Actions Rust/React/Docker jobs and a real loopback OpenSSH fixture
   covering host-key trust, password auth, remote Shell, resize and SFTP.
 
-## Not implemented / not ready for production
+- Owner-bound SSH/SFTP, optional RBAC and API token rotation/revocation.
+- Encrypted SSH credential vault, optional native key sources and offline
+  backup/restore tools.
+- Bounded upload/download and resumable 32 MiB SFTP transfers, including
+  persisted checkpoints and terminal-intent crash recovery.
+- Real Linux OpenSSH/browser E2E and native credential-source CI for
+  Linux, macOS and Windows.
 
-- Existing saved SSH connection list and encrypted credentials vault (Alpha UI accepts transient PEM private keys only).
-- Production-hardened chunked SFTP and VNC frontend/backend implementations.
-- AI inference, Agent tools, Codex, encrypted secrets vault and session RBAC.
-- Multi-user isolation, PTY output sequence/replay consistency under load,
-  secure reverse-proxy session authentication and complete E2E/browser testing.
-- Windows/macOS packaging, Android parity, configuration migration and releases.
+## Remaining personal-use features
+
+- Complete AI Chat/Craft/Ask inference, per-task providers, Reviewer/Codex
+  integration, user-approved terminal tool execution and VNC parity.
+- Native/Android packaging, real-device PTY validation and migration from
+  the existing Python deployment.
+- Practical frontend credential/transport checks and review of known
+  runtime dependency vulnerabilities.
+
+The experimental backend is for a trusted personal environment: use
+loopback by default, or authenticated HTTPS/WSS over a trusted private
+network. Existing optional security features remain available, but no
+enterprise identity provider, compliance reporting, SBOM service or
+centralized audit service is required. See the roadmap's personal-use
+scope for the remaining work. Historical milestone notes below describe
+the state at the time of each change; later sections supersede them.
 
 ## Development
 
@@ -42,7 +58,7 @@ flash firmware, overwrite the Python backend or modify existing user data.
    `export WINKTERM_WEB_ACCESS_KEY="$(openssl rand -hex 32)"`.
    This key is used to authorize protected APIs; do not put it in Git.
 2. Inside `backend-rust/`, run:
-   `WINKTERM_BIND=127.0.0.1:8001 cargo run`.
+   `WINKTERM_BIND=127.0.0.1:8001 cargo run --locked`.
    This compiles the Rust app and binds it only to localhost, on an independent
    port from the original Python backend.
 3. For the React frontend, set these variables **before starting the
@@ -56,7 +72,7 @@ flash firmware, overwrite the Python backend or modify existing user data.
 
    The last variable replaces the SSH sidebar *only in this test build*.
    Existing Python deployments continue using the original SSH panel.
-4. Run `cargo test --all-targets` from `backend-rust/` to verify local unit
+4. Run `cargo test --locked --all-targets` from `backend-rust/` to verify local unit
    and HTTP API tests. The OpenSSH E2E test runs automatically inside CI using
    its own disposable SSH host/user.
 
@@ -143,7 +159,7 @@ CI now tests in-memory RSA private-key authentication against its disposable loo
 {"host":"server.example","port":22,"username":"alice","auth_type":"password","password":"TEMPORARY_SECRET","path":"Documents"}
 ```
 
-Only home-relative directory paths are accepted. Absolute paths, `..`, control characters and symlinks resolving outside the authenticated user's canonical SFTP home are refused. Responses contain up to **200 directory entries**, plus a `truncated` flag. There is no upload, download, overwrite or deletion operation in this Alpha. The experimental React SSH form can show folder names and sizes.
+Only home-relative directory paths are accepted. Absolute paths, `..`, control characters, symlinks and reserved staging names are refused. Responses contain up to **200 directory entries**, plus a `truncated` flag. Separate authenticated transfer APIs described below support upload/download; directory listing itself is read-only.
 
 Both passwords and PEM private keys are transient and are not stored in SQLite. A browser cannot guarantee immediate zeroization of secrets held in JavaScript memory, so avoid sensitive long-term keys until a native credential vault is available. OpenSSH CI uses disposable test credentials to validate private-key authentication, directory browsing and symlink escapes.
 
@@ -157,7 +173,7 @@ Both passwords and PEM private keys are transient and are not stored in SQLite. 
 {"host":"server.example","port":22,"username":"alice","auth_type":"password","password":"TEMP_PASSWORD","path":"notes.txt","data_base64":"aGVsbG8=","sha256":"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}
 ```
 
-An interrupted upload can leave a **partial file**; the backend attempts best-effort deletion on write/flush errors. These Alpha APIs do not yet implement atomic rename, transactions, resumable transfers, concurrent user ACLs or full host-side path-race prevention. Do not use them for critical production data. HTTPS/WSS is required outside loopback. The `DefaultBodyLimit` is 2 MiB per HTTP request; large files must use a later chunked, authenticated streaming design.
+An interrupted direct upload can leave a **partial file**; the backend does not automatically unlink it because the path might have been replaced. Inspect before deleting. The separate chunked API supports resumable transfers with owner checks, durable checkpoints and bounded size, but SFTP cannot guarantee atomic cross-system transactions or eliminate host-side path races. HTTPS/WSS is required outside loopback. The `DefaultBodyLimit` is 2 MiB per HTTP request.
 
 ## Experimental 32 MiB chunked SFTP transport
 
@@ -1712,3 +1728,18 @@ edit its generated checksums manually. The temporary lock export is removed.
 The shared lock fixes Cargo resolution, not OS packages, compiler output
 across targets or build-script network access. The Docker compiler remains
 1.99, native CI uses 1.100.1. Full CI and advisory review pending.
+
+All six CI jobs passed with the committed Cargo.lock (run 46253422663).
+
+### Personal-use dependency maintenance (M1.20.6b)
+
+The existing workflow reports known advisories for locked Rust crates
+using the OSV public API and runs npm's built-in runtime dependency audit.
+Reports do not block unrelated functional tests; an incomplete scan or
+nonzero audit result remains visible as a failed advisory step and must
+not be described as clean. Only public package names and versions are
+queried. Review relevant runtime findings before personal deployment;
+update dependencies deliberately with their lockfiles, not forced audit
+fixes. Enterprise scanning infrastructure, SBOM and compliance reports
+are deferred. Return to feature parity after practical frontend and
+platform checks. No scan results are claimed until CI runs.
