@@ -1755,3 +1755,12 @@ candidates and commit manifests and lockfiles together. Next.js server
 vulnerabilities are not a reason to deploy the old server: use only the
 static export on trusted local/private hosts, and handle the major framework
 upgrade during M3. The remaining advisories have not been cleared.
+
+Candidate resolution succeeded in run 46255246003. The exact generated
+Rust and npm locks are now committed with matching manifests (SHA-256
+Rust `0f6446e4092d559a3038dbfed198bdbd422d0221836919d836d122e703883742`, npm `27b656087266a4da22c7421b679df80e7248ee617234cd5899b3acc7067d1bd5`). rusqlite 0.41.1 resolves
+libsqlite3-sys 0.39.1, and Axios is pinned to 1.21.1 with the selected
+transitive updates. The temporary candidate-generation steps are removed.
+The successful candidate-resolution run tested the old graph, not these
+new versions; full locked CI and refreshed advisories are still required.
+Do not serve the legacy Next.js server for the experimental Rust UI.

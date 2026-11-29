@@ -41,37 +41,6 @@ jobs:
         continue-on-error: true
         timeout-minutes: 3
         run: python3 .github/scripts/check-rust-advisories.py
-      - name: Generate targeted SQLite upgrade candidate
-        timeout-minutes: 8
-        working-directory: backend-rust
-        run: |
-          set -euo pipefail
-          candidate="$(mktemp -d "$RUNNER_TEMP/winkterm-rust-update.XXXXXX")"
-          cp Cargo.toml Cargo.lock "$candidate/"
-          mkdir "$candidate/src"
-          printf 'fn main() {}\n' > "$candidate/src/main.rs"
-          cd "$candidate"
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path("Cargo.toml")
-          s = p.read_text()
-          old = 'rusqlite = { version = "0.32",'
-          assert s.count(old) == 1
-          p.write_text(s.replace(old, 'rusqlite = { version = "0.41",'))
-          PY
-          cargo update -p rusqlite
-          python3 - <<'PY'
-          import hashlib, json, tomllib
-          from pathlib import Path
-          data = Path("Cargo.lock").read_bytes()
-          packages = tomllib.loads(data.decode())["package"]
-          for p in packages:
-              if p["name"] in ("rusqlite", "libsqlite3-sys"):
-                  print("CANDIDATE_SQLITE:", p["name"], p["version"])
-          print("CANDIDATE_RUST_SHA256:" + hashlib.sha256(data).hexdigest())
-          for line in data.decode().splitlines(keepends=True):
-              print("CANDIDATE_RUST_LINE:" + json.dumps(line))
-          PY
       - name: Real WebSocket capacity and heartbeat
         working-directory: backend-rust
         run: |
@@ -228,37 +197,6 @@ jobs:
         continue-on-error: true
         timeout-minutes: 3
         run: npm audit --omit=dev --audit-level=high
-      - name: Generate targeted frontend dependency upgrade candidate
-        timeout-minutes: 8
-        run: |
-          set -euo pipefail
-          candidate="$(mktemp -d "$RUNNER_TEMP/winkterm-npm-update.XXXXXX")"
-          cp package.json package-lock.json "$candidate/"
-          cp package-lock.json "$candidate/original-lock.json"
-          cd "$candidate"
-          npm install --package-lock-only --ignore-scripts --no-audit --save-exact axios@1.21.1
-          npm update --package-lock-only --ignore-scripts --no-audit follow-redirects form-data nanoid source-map-js
-          node <<'JS'
-          const fs = require("node:fs");
-          const crypto = require("node:crypto");
-          const before = JSON.parse(fs.readFileSync("original-lock.json", "utf8"));
-          const raw = fs.readFileSync("package-lock.json", "utf8");
-          const after = JSON.parse(raw);
-          const manifest = fs.readFileSync("package.json", "utf8");
-          const canonical = JSON.stringify(after, null, 2) + "\n";
-          if (raw !== canonical) throw new Error("Unexpected lock serialization");
-          // Preserve key order and emit only changed entries, rather than
-          // dumping a large npm lockfile into workflow logs.
-          console.log("CANDIDATE_NPM_SHA256:" + crypto.createHash("sha256").update(raw).digest("hex"));
-          console.log("CANDIDATE_NPM_MANIFEST:" + JSON.stringify(manifest));
-          console.log("CANDIDATE_NPM_TOP:" + JSON.stringify(Object.fromEntries(Object.entries(after).filter(([key]) => key !== "packages"))));
-          console.log("CANDIDATE_NPM_ORDER:" + JSON.stringify(Object.keys(after.packages)));
-          for (const [key, value] of Object.entries(after.packages)) {
-            if (JSON.stringify(before.packages[key]) !== JSON.stringify(value)) {
-              console.log("CANDIDATE_NPM_ENTRY:" + JSON.stringify([key, value]));
-            }
-          }
-          JS
       - name: Test Rust SSH credential request boundaries
         run: node --experimental-strip-types --test tests/rust-credential-auth.test.mjs
       - name: Check TypeScript
