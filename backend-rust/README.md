@@ -1775,3 +1775,27 @@ The existing WAL snapshot and recovery tests remain unchanged, and a
 new integer boundary test rejects negative and noninteger results.
 Full cross-platform CI and refreshed OSV output are pending. No schema
 migration or dependency downgrade is introduced by this compatibility fix.
+
+All six jobs passed after the SQLite compatibility change in run
+46256906430. OSV matched no advisories across 161 locked Rust crate
+versions; npm reported two affected packages (Next.js and PostCSS,
+one high and one critical). This is a point-in-time advisory result,
+not a guarantee of vulnerability-free software. Use static UI export,
+not the legacy Next.js server; upgrade the framework in M3.
+
+### Practical frontend safety closeout (M1.20.7)
+
+Terminal diagnostics no longer print input/output, raw socket URLs,
+server close reasons or raw socket connection exceptions. Native server
+selection accepts an HTTP(S) origin without credentials, paths, queries
+or fragments and clears the old stored Access Key before reloading.
+Users must re-enter their key after changing or reselecting the server.
+The Rust SSH credential form retains its existing HTTPS/loopback guard,
+host-trust check and saved-credential request boundary. The shared legacy
+frontend still persists the access key in localStorage and uses legacy
+query-based authentication for some Python-only endpoints; these are not
+XSS-resistant and should not be used over an untrusted network. Remote
+HTTP is retained for legacy LAN compatibility, not recommended for
+credentials. This is a small personal-use closeout, not a browser-wide
+security audit. Full CI pending, then device acceptance and feature
+migration.

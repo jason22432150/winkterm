@@ -666,11 +666,20 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Reviewed run 46254483329: six functional jobs passed, but OSV flagged bundled SQLite (RUSTSEC-2026-0459) and npm audit reported seven vulnerable package entries including Axios and Next.js. Reports exited nonzero despite continue-on-error.
 - [x] Add temporary isolated candidate resolution for rusqlite 0.41 and Axios 1.21.1 plus targeted npm transitive updates. Preserve current manifests and lockfiles until generated candidates are reviewed.
 - [x] Restore both CI-generated candidate locks from run 46255246003 and verify their exact SHA-256 checksums; commit rusqlite 0.41.1 / libsqlite3-sys 0.39.1, Axios 1.21.1 and selected npm transitives, with matching manifests. Remove temporary candidate steps.
-- [ ] Run ordinary locked CI and review new advisory reports. Next.js major upgrade belongs to M3; static export only for personal Rust deployments in the interim. No forced audit fix or enterprise scanning expansion.
+- [x] Locked CI run 46256906430 passed all six jobs after the rusqlite compatibility fix. OSV reported zero matches across 161 locked crate versions; npm still reported two affected package entries (Next.js and PostCSS). Next.js major upgrade belongs to M3; static export only in the interim.
 
 
 ### M1.20.6b — rusqlite 0.41 compatibility
 
 - [x] Run 46256472762: frontend passed; npm audit reduced from seven affected package entries to two (Next.js and PostCSS). Five Rust jobs failed to compile because rusqlite removed DatabaseName and u64 FromSql.
 - [x] Use MAIN_DB and explicit checked conversion from SQLite INTEGER; reject negative/noninteger values and overflow when persisting checkpoint fields. Add regression test.
-- [ ] Full CI and OSV report against the upgraded lock. Defer remaining Next.js/PostCSS framework upgrade to M3; static export only in the interim.
+- [x] Full CI passed and OSV reported zero matches (run 46256906430).
+
+
+## M1.20.7 — Practical frontend security closeout
+
+- [x] Review existing Rust SSH credential request boundaries, HTTPS/loopback guard, trusted host and saved reference matching. Existing unit tests and browser E2E pass. AI Markdown uses ReactMarkdown without raw HTML support.
+- [x] Remove terminal payload, raw WebSocket URL, close-reason and URL-bearing exception diagnostics; keep counters and generic errors only.
+- [x] Validate native backend selection as an HTTP(S) origin without embedded credentials/query/fragment/path and clear the prior stored Access Key before switching/reloading.
+- [x] Add small regression tests for URL validation, key clearing order and log source guards. Preserve existing Python compatibility; legacy access-key storage and query-based auth remain until the Rust feature migration replaces those paths.
+- [ ] Full CI; then M1.21 personal-device acceptance and M2 functional parity. No additional enterprise hardening track.

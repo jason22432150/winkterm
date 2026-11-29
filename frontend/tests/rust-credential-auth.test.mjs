@@ -51,3 +51,30 @@ test("SSH port editing and request validation never coerce empty or invalid inpu
     assert.equal(parseSshPort(input), null);
   }
 });
+
+import { normalizeBackendUrl } from "../src/lib/backend.ts";
+import { readFileSync } from "node:fs";
+
+test("native backend selection accepts origins and rejects credentials or ambiguous paths", () => {
+  assert.equal(normalizeBackendUrl(" https://api.example:8443/ "), "https://api.example:8443");
+  assert.equal(normalizeBackendUrl("http://127.0.0.1:8000"), "http://127.0.0.1:8000");
+  assert.equal(normalizeBackendUrl("https://[::1]:8443/"), "https://[::1]:8443");
+  for (const value of ["", "ftp://localhost", "https://alice:secret@api.example",
+    "https://api.example?key=secret", "https://api.example/#", "https://api.example/path",
+    "https://api.example\\other"]) {
+    assert.throws(() => normalizeBackendUrl(value), value);
+  }
+});
+
+test("backend selection clears the old credential before saving and reloading", () => {
+  const gate = readFileSync(new URL("../src/components/AuthGate/index.tsx", import.meta.url), "utf8");
+  const handler = gate.slice(gate.indexOf("const handleSaveServer"), gate.indexOf("const handleSubmit"));
+  assert.match(handler, /normalizeBackendUrl\(server\);[\s\S]*clearAccessKey\(\);\s*setBackendUrl\(next\);[\s\S]*window\.location\.reload\(\)/);
+});
+
+test("terminal diagnostics do not log input, output, raw socket URLs or close reasons", () => {
+  const source = readFileSync(new URL("../src/lib/websocket.ts", import.meta.url), "utf8");
+  // Lightweight source guard to supplement the existing browser E2E.
+  assert.doesNotMatch(source, /data=\$\{|truncate\(|reason=\$\{|redactUrl\(/);
+  assert.doesNotMatch(source, /log\.(?:info|debug|warn|error)\([^\n]*\b(?:wsUrl|event\.data|event\.reason)\b/);
+});

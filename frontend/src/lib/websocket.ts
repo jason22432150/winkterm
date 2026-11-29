@@ -7,7 +7,6 @@ type ReconnectFailedHandler = () => void;
 
 const RECONNECT_DELAY_MS = 3000;
 const MAX_RECONNECT_ATTEMPTS = 20;
-const redactUrl = (url: string) => url.replace(/([?&](?:key|ticket)=)[^&]*/gi, "$1[REDACTED]");
 
 // Debug logging utilities
 const DEBUG = process.env.NODE_ENV === "development";
@@ -20,12 +19,6 @@ const log = {
     console.warn(`[WS] ${new Date().toISOString()} ${msg}`, ...args),
   error: (msg: string, ...args: unknown[]) =>
     console.error(`[WS] ${new Date().toISOString()} ${msg}`, ...args),
-};
-
-// Truncate and escape control characters for logging
-const truncate = (data: string, maxLen = 80): string => {
-  const escaped = JSON.stringify(data);
-  return escaped.length > maxLen ? escaped.slice(0, maxLen) + '..."' : escaped;
 };
 
 /**
@@ -130,10 +123,11 @@ export class TerminalWebSocket {
       }
       if (this.intentionallyClosed) return;
       const wsUrl = this.getWsUrl(ticket);
-      log.info(`[connect] 开始连接: ${redactUrl(wsUrl)}`);
+      log.info("[connect] 开始连接");
       this._connect(wsUrl);
-    } catch (error) {
-      log.error("[connect] WebSocket authorization failed:", error);
+    } catch {
+      // Do not log URL-bearing errors or raw authentication responses.
+      log.error("[connect] WebSocket authorization failed");
       if (!this.intentionallyClosed) this._scheduleReconnect();
     }
   }
@@ -153,8 +147,8 @@ export class TerminalWebSocket {
     try {
       ws = new WebSocket(wsUrl);
       log.info("[_connect] WebSocket 实例已创建");
-    } catch (err) {
-      log.error("[_connect] 创建失败:", err);
+    } catch {
+      log.error("[_connect] 创建失败");
       this._notifyStatus(false);
       return;
     }
@@ -175,17 +169,13 @@ export class TerminalWebSocket {
           `[onmessage] 统计: msgs=${this._msgCount}, rx=${this._bytesReceived}B, tx=${this._bytesSent}B`
         );
       }
-      // Log first few messages in detail
-      if (this._msgCount <= 3) {
-        log.info(`[onmessage] #${this._msgCount} len=${event.data.length} data=${truncate(event.data)}`);
-      }
       this._notifyMessage(event.data);
     };
 
     ws.onclose = (event: CloseEvent) => {
       const duration = (Date.now() - this._connectTime) / 1000;
       log.info(
-        `[onclose] code=${event.code} reason=${event.reason || "(无)"} ` +
+        `[onclose] code=${event.code} ` +
           `clean=${event.wasClean} duration=${duration.toFixed(1)}s ` +
           `stats: msgs=${this._msgCount} rx=${this._bytesReceived}B tx=${this._bytesSent}B`
       );
@@ -232,8 +222,8 @@ export class TerminalWebSocket {
       this.ws.onerror = null;
       try {
         this.ws.close();
-      } catch (e) {
-        log.warn("[_cleanupWs] close 异常:", e);
+      } catch {
+        log.warn("[_cleanupWs] close 异常");
       }
       this.ws = null;
     }
@@ -258,10 +248,6 @@ export class TerminalWebSocket {
   send(data: string): void {
     if (this.ws?.readyState === WebSocket.OPEN) {
       this._bytesSent += data.length;
-      // Log first few messages in detail
-      if (this._bytesSent <= 200) {
-        log.info(`[send] len=${data.length} data=${truncate(data)}`);
-      }
       this.ws.send(data);
     } else {
       const state = this.ws ? ["CONNECTING", "OPEN", "CLOSING", "CLOSED"][this.ws.readyState] : "null";

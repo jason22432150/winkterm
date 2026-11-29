@@ -19,6 +19,22 @@ export function isNativeApp(): boolean {
   );
 }
 
+/** Reject URL credentials, query/fragment and ambiguous non-origin bases.
+ * Plain HTTP is retained for legacy personal LAN configurations; Rust SSH
+ * credential requests separately enforce HTTPS or explicit loopback HTTP.
+ */
+export function normalizeBackendUrl(value: string): string {
+  const raw = value.trim();
+  const url = new URL(raw);
+  if ((url.protocol !== "http:" && url.protocol !== "https:") ||
+      url.username || url.password || url.search || url.hash ||
+      raw.includes("?") || raw.includes("#") || raw.includes("\\") ||
+      url.pathname !== "/") {
+    throw new Error("Invalid backend origin");
+  }
+  return url.origin;
+}
+
 /** Stored remote backend base URL (e.g. `https://host:8000`); "" if unset. */
 export function getBackendUrl(): string {
   if (typeof window === "undefined") return "";
@@ -27,7 +43,7 @@ export function getBackendUrl(): string {
 
 export function setBackendUrl(url: string): void {
   if (typeof window === "undefined") return;
-  localStorage.setItem(BACKEND_URL_STORAGE, url.trim().replace(/\/+$/, ""));
+  localStorage.setItem(BACKEND_URL_STORAGE, normalizeBackendUrl(url));
 }
 
 export function clearBackendUrl(): void {
