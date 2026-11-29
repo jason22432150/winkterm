@@ -1743,3 +1743,15 @@ update dependencies deliberately with their lockfiles, not forced audit
 fixes. Enterprise scanning infrastructure, SBOM and compliance reports
 are deferred. Return to feature parity after practical frontend and
 platform checks. No scan results are claimed until CI runs.
+
+Advisory review of run 46254483329: all six functional CI jobs passed,
+but the advisory reports exited nonzero. Bundled SQLite via libsqlite3-sys
+0.30.1 is affected by RUSTSEC-2026-0459; rusqlite 0.41 uses the repaired
+SQLite line. npm audit flagged seven package entries including Axios
+1.15.0 and Next.js 14.2.35. Temporary isolated CI steps generate candidate
+lockfiles for rusqlite 0.41 and Axios 1.21.1 plus selected transitives;
+they do not change the tested project's dependency graph. Review generated
+candidates and commit manifests and lockfiles together. Next.js server
+vulnerabilities are not a reason to deploy the old server: use only the
+static export on trusted local/private hosts, and handle the major framework
+upgrade during M3. The remaining advisories have not been cleared.

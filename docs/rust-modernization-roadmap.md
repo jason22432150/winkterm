@@ -663,4 +663,6 @@ Keep this project on its rewrite branch until the above items are addressed.
 
 - [x] Add a standard-library OSV query for locked Rust crate versions and npm's built-in runtime dependency audit in existing CI. Reports are non-blocking but visible, and scan failures are distinct from clean reports.
 - [x] Document reduced personal-use scope and resume functional parity after practical frontend/platform checks.
-- [ ] Review first reports and address actionable runtime issues. Defer standalone Cargo Deny, Trivy, SBOM and enterprise compliance gates unless a concrete need arises.
+- [x] Reviewed run 46254483329: six functional jobs passed, but OSV flagged bundled SQLite (RUSTSEC-2026-0459) and npm audit reported seven vulnerable package entries including Axios and Next.js. Reports exited nonzero despite continue-on-error.
+- [x] Add temporary isolated candidate resolution for rusqlite 0.41 and Axios 1.21.1 plus targeted npm transitive updates. Preserve current manifests and lockfiles until generated candidates are reviewed.
+- [ ] Commit verified candidate lockfiles, run ordinary CI, then remove temporary resolution steps. Next.js major upgrade belongs to M3; static export only for personal Rust deployments in the interim. No forced audit fix or enterprise scanning expansion.
