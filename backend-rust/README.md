@@ -1264,3 +1264,25 @@ stage validation and removes its metadata; there is no automatic remote
 file deletion or indefinite orphan eviction. A clock change across restart
 can affect wall-clock age. Retained records include remote path metadata;
 this is deliberate cleanup evidence. Tests are pending CI.
+
+SFTP retirement and all six CI jobs passed in run 46229788944.
+
+### WebSocket lifecycle limits (M1.18.3)
+
+Authenticated upgrade attempts reserve a socket slot before retrieving
+or creating a terminal. Upgrading and active sockets share a four-per-owner
+and 32-global cap across local/SSH sessions. A full cap returns 429 with
+Retry-After: 1, consuming the one-use ticket; retry with a new ticket.
+The slot is held by the upgrade closure/socket future and released on drop.
+A server Ping carries a random 16-byte challenge approximately every 20
+seconds; a matching Pong must arrive before the 15-second deadline.
+Unsolicited, incorrect or late Pongs do not renew liveness. Browser-native
+WebSocket implementations reply automatically. Existing one-second live
+credential rechecks continue. Replay, output, lagged snapshots and heartbeat
+sends have a five-second deadline; a timed-out sink is abandoned. Incoming
+message/frame size is capped at 64 KiB and tungstenite write buffer at
+512 KiB. Timeouts are approximate: synchronous local PTY writes/resizes,
+SQLite lookups and scheduling delays can delay the socket loop; this does
+not bound those operations or provide a separate input-frame rate limit.
+No new dependencies. Real socket pressure and heartbeat integration tests
+remain separate; this change awaits full regression CI.

@@ -23,3 +23,5 @@ mod rate_limit;
 mod work_limit;
 
 mod session_lifecycle;
+
+mod ws_lifecycle;

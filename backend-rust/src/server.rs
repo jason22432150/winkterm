@@ -12,6 +12,7 @@ use crate::{
     terminal::{parse_input, ClientInput, Sessions, Terminal},
     tickets::Tickets,
     work_limit::WorkLimiter,
+    ws_lifecycle::{SocketLimiter, Heartbeat, HeartbeatAction, send_bounded},
 };
 use axum::{
     extract::{
@@ -23,7 +24,7 @@ use axum::{
     routing::{get, post, put},
     Extension, Json, Router, extract::DefaultBodyLimit,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -142,6 +143,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ws/terminal/{id}", get(terminal_ws))
         .with_state(state)
         .layer(Extension(Arc::new(WorkLimiter::default())))
+        .layer(Extension(Arc::new(SocketLimiter::default())))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(axum::middleware::from_fn_with_state(
             identity_admission, crate::rate_limit::limit_identity,
@@ -1304,6 +1306,7 @@ impl AttachedTerminal {
 
 async fn terminal_ws(
     State(state): State<AppState>,
+    Extension(sockets): Extension<Arc<SocketLimiter>>,
     Path(id): Path<String>,
     Query(args): Query<WsArgs>,
     headers: HeaderMap,
@@ -1333,6 +1336,12 @@ async fn terminal_ws(
     if caller.id != ticket.owner_id || !caller.role.permits(Role::Operator) {
         return unauthorized();
     }
+    // Reserve before obtaining a terminal handle or spawning a local PTY.
+    // Rejected upgrades consume their one-use ticket, never create a shell.
+    let socket_permit = match sockets.acquire(&caller.id) {
+        Ok(permit) => permit,
+        Err(response) => return response,
+    };
     let terminal = match args.r#type.as_deref().unwrap_or("local") {
         "local" => {
             if caller.role != Role::Admin {
@@ -1363,7 +1372,12 @@ async fn terminal_ws(
     let config = state.config.clone();
     let store = state.store.clone();
     ws.max_message_size(64 * 1024)
-        .on_upgrade(move |socket| terminal_socket(socket, terminal, ticket, config, store))
+        .max_frame_size(64 * 1024)
+        .max_write_buffer_size(512 * 1024)
+        .on_upgrade(move |socket| async move {
+            let _permit = socket_permit;
+            terminal_socket(socket, terminal, ticket, config, store).await;
+        })
         .into_response()
 }
 
@@ -1442,13 +1456,14 @@ async fn terminal_socket(
     };
     if !still_authorized(&ticket) { return; }
     let (mut sender, mut receiver) = socket.split();
+    let mut heartbeat = Heartbeat::new(std::time::Instant::now());
     let mut recheck = tokio::time::interval(std::time::Duration::from_secs(1));
     recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut output = session.subscribe();
     let mut decoder = Utf8Decoder::default();
     let replay = session.replay();
     if !replay.is_empty()
-        && sender.send(Message::Text(String::from_utf8_lossy(&replay).into_owned().into())).await.is_err()
+        && !send_bounded(&mut sender, Message::Text(String::from_utf8_lossy(&replay).into_owned().into())).await
     {
         return;
     }
@@ -1460,8 +1475,18 @@ async fn terminal_socket(
                 // within approximately one second. SSH PTY process may
                 // remain running until explicitly closed.
                 if !still_authorized(&ticket) { break; }
+                match heartbeat.poll(std::time::Instant::now()) {
+                    HeartbeatAction::Idle => {}
+                    HeartbeatAction::Expired => break,
+                    HeartbeatAction::Ping(nonce) => {
+                        if !send_bounded(&mut sender, Message::Ping(nonce.to_vec().into())).await { break; }
+                    }
+                }
             },
             next = receiver.next() => match next {
+                Some(Ok(Message::Pong(payload))) => {
+                    heartbeat.pong(std::time::Instant::now(), &payload);
+                }
                 Some(Ok(Message::Text(data))) => {
                     match parse_input(data.as_str()) {
                         ClientInput::Resize { rows, cols } => {
@@ -1486,7 +1511,7 @@ async fn terminal_socket(
                 Ok(bytes) => {
                     // Initial alpha uses text frames to match the existing xterm.js client.
                     let text = decoder.feed(&bytes);
-                    if !text.is_empty() && sender.send(Message::Text(text.into())).await.is_err() {
+                    if !text.is_empty() && !send_bounded(&mut sender, Message::Text(text.into())).await {
                         break;
                     }
                 }
@@ -1494,7 +1519,7 @@ async fn terminal_socket(
                     // Never grow an unbounded per-client queue.
                     decoder = Utf8Decoder::default();
                     let snapshot = session.replay();
-                    if sender.send(Message::Text(String::from_utf8_lossy(&snapshot).into_owned().into())).await.is_err() {
+                    if !send_bounded(&mut sender, Message::Text(String::from_utf8_lossy(&snapshot).into_owned().into())).await {
                         break;
                     }
                 }

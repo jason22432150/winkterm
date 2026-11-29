@@ -428,4 +428,14 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Keep active limits 4 global / 2 per owner; separate total retained limits 16 global / 4 per owner, fail closed if cleanup backlog is full.
 - [x] Restore expired/active classification on startup; avoid subtracting wall-clock age from monotonic clock.
 - [x] Test busy-work protection, expiry, owner visibility, persistence and quota recovery after metadata removal.
-- [ ] Confirm full CI; actual remote orphan cleanup and WebSocket lifecycle remain separate.
+- [x] SFTP retirement and all six CI jobs passed (run 46229788944).
+- [ ] Actual remote orphan cleanup remains separate.
+
+
+## M1.18.3 — WebSocket lifecycle admission and heartbeat
+
+- [x] Reserve authenticated socket capacity before terminal acquisition (4 per owner, 32 globally); RAII release on upgrade failure, cancellation or socket exit.
+- [x] Ping every 20 seconds, require matching random nonce Pong within 15 seconds; one outstanding heartbeat; preserve live token checks.
+- [x] Bound individual socket sends to 5 seconds, frame/message to 64 KiB, write buffer to 512 KiB; abandon timed-out sink.
+- [x] Deterministic capacity/heartbeat tests and stalled sink/cancellation regression.
+- [ ] Full regression CI; real socket heartbeat/slow-peer stress tests and blocking local PTY I/O hardening.
