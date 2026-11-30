@@ -169,6 +169,8 @@ impl Store {
                owner_id TEXT NOT NULL,
                conversation_id TEXT NOT NULL,
                revision TEXT NOT NULL,
+               title TEXT NOT NULL DEFAULT '',
+               updated_at INTEGER NOT NULL DEFAULT 0,
                turns_json TEXT NOT NULL CHECK(length(CAST(turns_json AS BLOB)) <= 800000),
                PRIMARY KEY(owner_id, conversation_id)
              );
@@ -243,6 +245,17 @@ impl Store {
                 "ALTER TABLE sftp_upload_checkpoints
                  ADD COLUMN terminal_intent INTEGER NOT NULL DEFAULT 0 CHECK(terminal_intent IN (0,1));"
             )?;
+        }
+        // Additive migration for databases from the initial chat-history alpha.
+        for (column, sql) in [
+            ("title", "ALTER TABLE ai_chat_history ADD COLUMN title TEXT NOT NULL DEFAULT ''"),
+            ("updated_at", "ALTER TABLE ai_chat_history ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            let exists: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ai_chat_history') WHERE name=?1)",
+                [column], |row| row.get(0),
+            )?;
+            if !exists { db.execute_batch(sql)?; }
         }
         Ok(Self { db: Mutex::new(db), vault: Mutex::new(None),
             auth_slots: Arc::new(tokio::sync::Semaphore::new(64)),
@@ -724,7 +737,7 @@ impl Store {
         let encoded = history.to_json(id)?;
         let next = uuid::Uuid::new_v4().to_string();
         let changed = tx.execute(
-            "UPDATE ai_chat_history SET revision=?1,turns_json=?2 WHERE owner_id=?3 AND conversation_id=?4 AND revision=?5",
+            "UPDATE ai_chat_history SET revision=?1,turns_json=?2,updated_at=unixepoch() WHERE owner_id=?3 AND conversation_id=?4 AND revision=?5",
             params![next,encoded,owner,id,revision],
         )? == 1;
         tx.commit()?;
@@ -740,6 +753,61 @@ impl Store {
             params![lease.owner_id(),id])?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// A bounded, owner-scoped snapshot. Reuse the legacy list wire shape,
+    /// including messages, so the React UI can restore without N+1 requests.
+    pub(crate) fn list_chat(&self, lease: &ApiLease) -> Result<Vec<crate::ai_history::ConversationView>> {
+        let has_vault = self.vault_enabled();
+        let mut db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        Self::check_storage_lease(&tx, Some(lease), has_vault)?;
+        let mut result = Vec::new();
+        {
+            let mut stmt = tx.prepare("SELECT conversation_id,title,turns_json,updated_at
+                FROM ai_chat_history WHERE owner_id=?1 ORDER BY updated_at DESC,conversation_id LIMIT 16")?;
+            let mut rows = stmt.query([lease.owner_id()])?;
+            while let Some(row) = rows.next()? {
+                result.push(crate::ai_history::conversation_view(row.get(0)?, row.get(1)?,
+                    &row.get::<_, String>(2)?, row.get(3)?)?);
+            }
+        }
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn read_chat(&self, lease: &ApiLease, id: &str)
+        -> Result<Option<crate::ai_history::ConversationView>>
+    {
+        let has_vault = self.vault_enabled();
+        let mut db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        Self::check_storage_lease(&tx, Some(lease), has_vault)?;
+        let row: Option<(String,String,i64)> = tx.query_row(
+            "SELECT title,turns_json,updated_at FROM ai_chat_history WHERE owner_id=?1 AND conversation_id=?2",
+            params![lease.owner_id(),id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?;
+        let result = row.map(|(title, encoded, updated)| {
+            crate::ai_history::conversation_view(id.to_owned(), title, &encoded, updated)
+        }).transpose()?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn rename_chat(&self, lease: &ApiLease, id: &str, title: &str) -> Result<bool> {
+        if title.len() > 256 || title.chars().any(char::is_control) {
+            bail!("Invalid conversation title");
+        }
+        let has_vault = self.vault_enabled();
+        let mut db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::check_storage_lease(&tx, Some(lease), has_vault)?;
+        // A title-only edit does not invalidate the inference context revision.
+        // Never create a conversation merely by renaming an unknown ID.
+        let changed = tx.execute("UPDATE ai_chat_history SET title=?1,updated_at=unixepoch()
+            WHERE owner_id=?2 AND conversation_id=?3", params![title,lease.owner_id(),id])? == 1;
+        tx.commit()?;
+        Ok(changed)
     }
 
     pub fn list_routes(&self) -> Result<Vec<ModelRoute>> {

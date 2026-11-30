@@ -1913,3 +1913,13 @@ may be included in database backups. Avoid pasting passwords or secrets;
 OS file permissions still apply. No automatic tool or reasoning history.
 Full CI and actual backend restart test pending; conversation list/read/title
 REST APIs and React integration are not yet implemented.
+
+M2.1c.3b passed run 46539030831. The owner-scoped history REST API now
+supports GET /api/chat/conversations, GET or DELETE /api/chat/conversations/{id},
+and POST /api/chat/conversations/{id}/title with a title of at most 256
+UTF-8 bytes. Operator access key required; admin does not bypass ownership.
+List includes bounded completed messages and title; usage counters are
+zero placeholders and individual message timestamps are not persisted.
+Existing SQLite files gain title/updated_at columns on startup. CI now
+includes an actual backend restart with the same database; results pending.
+React AI Panel integration remains pending.

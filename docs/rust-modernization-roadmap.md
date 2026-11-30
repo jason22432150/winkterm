@@ -748,3 +748,10 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Add SQLite chat history rows keyed by authenticated owner and conversation ID, with bounded JSON of complete turns and an atomic revision comparison. Reserve an empty row before inference; concurrent deletion/recreation or another completed generation rejects stale writes. Use existing live credential check inside Immediate transactions and bounded blocking storage pool. No provider inference while holding DB lock.
 - [x] Retain existing 16 conversations per owner, 16 turns per conversation, 128 KiB content budget. Empty reservations from failed/cancelled requests count until deleted. Text is plaintext SQLite data protected by existing filesystem permissions, not Vault encryption; backups may contain it. No automatic tools or reasoning stored.
 - [x] Add owner/revision/rotation tests and extend live E2E to restore context on a second socket. Full CI and process-restart verification pending; list/read/title REST APIs and React integration remain next.
+
+
+## M2.1c.3c — History REST compatibility
+
+- [x] Run 46539030831 passed all six jobs, including durable context on another socket.
+- [x] Add owner-scoped list/read/title/delete routes, no-store responses, bounded title validation and additive SQLite title/update-time migration. Reuse legacy conversation list shape; historical usage counters are zero until persisted, and individual message timestamps are not yet stored. Rename does not change inference revision; unknown titles cannot create rows.
+- [x] Extend live E2E for REST ownership (including admin isolation), title limits, idempotent delete, actual process restart with same database, persisted content/title and revoked identity denial. CI pending. React ticket integration and UI controls next.

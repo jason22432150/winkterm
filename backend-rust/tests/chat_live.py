@@ -193,6 +193,21 @@ def exercise(port, provider, admin, operator, viewer):
             hello(second)
             complete(second, "one", "reconnect")
         print("PASS: persisted context restored on another socket", flush=True)
+        base = "/api/chat/conversations"
+        expect_http_error(401, lambda: api_request(port, base))
+        expect_http_error(403, lambda: api_request(port, base, viewer))
+        assert api_request(port, base, admin)["conversations"] == []
+        expect_http_error(404, lambda: api_request(port, base + "/one", admin))
+        expect_http_error(404, lambda: api_request(port, base + "/one/title", admin, {"title": "wrong"}))
+        assert api_request(port, base + "/one/title", operator, {"title": "測試歷史"})["success"]
+        expect_http_error(400, lambda: api_request(port, base + "/one/title", operator, {"title": "x" * 257}))
+        conversation = api_request(port, base + "/one", operator)["conversation"]
+        assert conversation["title"] == "測試歷史"
+        assert [m["content"] for m in conversation["messages"]] == ["after-delete", "你好", "reconnect", "你好"]
+        assert api_request(port, base + "/one", admin, method="DELETE")["success"]
+        assert api_request(port, base + "/one", operator)["conversation"] == conversation
+        assert any(c == conversation for c in api_request(port, base, operator)["conversations"])
+        print("PASS: owner-scoped chat history REST list/read/title/delete", flush=True)
 
         provider.release_slow.clear()
         start(sock, "revoked", "slow-revoke")
@@ -222,8 +237,43 @@ def exercise(port, provider, admin, operator, viewer):
     with contextlib.closing(sock):
         hello(sock)
         complete(sock, "one", "after-revoke")
+    assert api_request(port, "/api/chat/conversations/one/title", admin, {"title": "restart fixture"})["success"]
     with provider.mutex:
         assert provider.requests == ["normal", "followup", "isolated", "after-delete", "broken", "after-broken", "reject", "slow-stop", "fresh", "reconnect", "slow-revoke", "after-revoke"]
+
+
+def verify_restart(binary, env, port, admin, operator):
+    # Use the same actual SQLite file and credentials, not an in-memory copy.
+    with subprocess.Popen([binary], env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as server:
+        try:
+            deadline = time.monotonic() + 15
+            while True:
+                assert server.poll() is None, "Restarted backend exited"
+                try:
+                    assert api_request(port, "/health")["engine"] == "rust"
+                    break
+                except (OSError, urllib.error.URLError):
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.1)
+            base = "/api/chat/conversations"
+            conversation = api_request(port, base + "/one", admin)["conversation"]
+            assert conversation["title"] == "restart fixture"
+            assert [m["content"] for m in conversation["messages"]] == ["after-revoke", "你好"]
+            assert api_request(port, base, admin)["conversations"] == [conversation]
+            expect_http_error(401, lambda: api_request(port, base, operator))
+            assert api_request(port, base + "/one", admin, method="DELETE")["success"]
+            assert api_request(port, base, admin)["conversations"] == []
+            print("PASS: actual backend restart preserves chat history/title and revoked-account denial", flush=True)
+        finally:
+            if server.poll() is None:
+                server.terminate()
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait()
 
 
 def main():
@@ -282,6 +332,7 @@ def main():
                         except subprocess.TimeoutExpired:
                             server.kill()
                             server.wait()
+            verify_restart(binary, env, port, admin, operator)
     finally:
         provider.release_slow.set()
         provider.shutdown()

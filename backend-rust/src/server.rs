@@ -129,6 +129,9 @@ pub fn router_with_chat(state: AppState, chat: Option<Arc<crate::ai_ws::ChatRunt
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/{id}", axum::routing::delete(close_session))
         .route("/api/ai/routes", get(list_routes))
+        .route("/api/chat/conversations", get(list_chat_conversations))
+        .route("/api/chat/conversations/{id}", get(read_chat_conversation).delete(delete_chat_conversation))
+        .route("/api/chat/conversations/{id}/title", post(rename_chat_conversation))
         .route("/api/ssh/host-key/probe", post(probe_ssh_host))
         .route("/api/ssh/host-key/trust", post(trust_ssh_host))
         .route("/api/ssh/sessions", post(start_ssh_session))
@@ -1375,6 +1378,80 @@ async fn trust_ssh_host(
         }))).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
+}
+
+// The chat API exposes only the authenticated caller's conversations,
+// including for administrators. No cache of private history at proxies.
+fn chat_response(mut response: Response) -> Response {
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn chat_storage_error(err: anyhow::Error) -> Response {
+    if err.is::<StaleStorageAuthorization>() { unauthorized() }
+    else { StatusCode::INTERNAL_SERVER_ERROR.into_response() }
+}
+
+async fn list_chat_conversations(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let (_, lease) = match require_transfer_lease(&headers, &state).await {
+        Ok(value) => value, Err(response) => return chat_response(response),
+    };
+    chat_response(storage_job(state.store.clone(), move || {
+        match state.store.list_chat(&lease) {
+            Ok(conversations) => Json(json!({"conversations":conversations})).into_response(),
+            Err(err) => chat_storage_error(err),
+        }
+    }).await.unwrap_or_else(|response| response))
+}
+
+async fn read_chat_conversation(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let (_, lease) = match require_transfer_lease(&headers, &state).await {
+        Ok(value) => value, Err(response) => return chat_response(response),
+    };
+    if !crate::ai_chat::valid_conversation_id(&id) { return chat_response(StatusCode::BAD_REQUEST.into_response()); }
+    chat_response(storage_job(state.store.clone(), move || {
+        match state.store.read_chat(&lease, &id) {
+            Ok(Some(conversation)) => Json(json!({"conversation":conversation})).into_response(),
+            Ok(None) => StatusCode::NOT_FOUND.into_response(),
+            Err(err) => chat_storage_error(err),
+        }
+    }).await.unwrap_or_else(|response| response))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatTitle { title: String }
+
+async fn rename_chat_conversation(State(state): State<AppState>, headers: HeaderMap,
+    Path(id): Path<String>, Json(body): Json<ChatTitle>) -> Response
+{
+    let (_, lease) = match require_transfer_lease(&headers, &state).await {
+        Ok(value) => value, Err(response) => return chat_response(response),
+    };
+    if !crate::ai_chat::valid_conversation_id(&id) || body.title.len() > 256
+        || body.title.chars().any(char::is_control) {
+        return chat_response(StatusCode::BAD_REQUEST.into_response());
+    }
+    chat_response(storage_job(state.store.clone(), move || {
+        match state.store.rename_chat(&lease, &id, body.title.trim()) {
+            Ok(true) => Json(json!({"success":true})).into_response(),
+            Ok(false) => StatusCode::NOT_FOUND.into_response(),
+            Err(err) => chat_storage_error(err),
+        }
+    }).await.unwrap_or_else(|response| response))
+}
+
+async fn delete_chat_conversation(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let (_, lease) = match require_transfer_lease(&headers, &state).await {
+        Ok(value) => value, Err(response) => return chat_response(response),
+    };
+    if !crate::ai_chat::valid_conversation_id(&id) { return chat_response(StatusCode::BAD_REQUEST.into_response()); }
+    chat_response(storage_job(state.store.clone(), move || {
+        match state.store.delete_chat(&lease, &id) {
+            Ok(()) => Json(json!({"success":true})).into_response(),
+            Err(err) => chat_storage_error(err),
+        }
+    }).await.unwrap_or_else(|response| response))
 }
 
 async fn list_routes(State(state): State<AppState>, headers: HeaderMap) -> Response {

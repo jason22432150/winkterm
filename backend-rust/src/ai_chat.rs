@@ -29,14 +29,18 @@ pub enum ChatEvent {
     Usage { conv_id: String, input_tokens: u64, output_tokens: u64 },
 }
 
+pub(crate) fn valid_conversation_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 &&
+        id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 pub fn parse_request(frame: &str) -> Result<ChatRequest, &'static str> {
     if frame.len() > MAX_FRAME {
         return Err("Chat frame too large");
     }
     let request: ChatRequest = serde_json::from_str(frame).map_err(|_| "Invalid or unsupported chat request")?;
     if let ChatRequest::Chat { conv_id, .. } | ChatRequest::DeleteConv { conv_id } = &request {
-        if conv_id.is_empty() || conv_id.len() > 128 ||
-            !conv_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        if !valid_conversation_id(conv_id) {
             return Err("Invalid conversation ID");
         }
     }

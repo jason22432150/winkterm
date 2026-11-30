@@ -113,6 +113,31 @@ impl ChatHistory {
     }
 }
 
+#[derive(Serialize)]
+pub(crate) struct ConversationView {
+    pub id: String,
+    pub title: String,
+    pub messages: Vec<ModelMessage>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub updated_at: i64,
+}
+
+pub(crate) fn conversation_view(id: String, title: String, encoded: &str, updated_at: i64)
+    -> anyhow::Result<ConversationView>
+{
+    let mut history = ChatHistory::from_json(&id, encoded)?;
+    let mut messages = Vec::new();
+    if let Some(turns) = history.conversations.remove(&id) {
+        for turn in turns {
+            messages.push(ModelMessage::user(turn.prompt));
+            messages.push(ModelMessage::assistant(turn.answer));
+        }
+    }
+    // Legacy UI expects numeric counters. Historical usage is not yet stored.
+    Ok(ConversationView { id, title, messages, input_tokens: 0, output_tokens: 0, updated_at })
+}
+
 pub(crate) fn validate_messages(messages: &[ModelMessage]) -> Result<(), &'static str> {
     if messages.is_empty() || messages.len() > MAX_TURNS * 2 + 1 || messages.len() % 2 == 0 {
         return Err("Invalid model messages");
