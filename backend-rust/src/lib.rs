@@ -33,3 +33,5 @@ pub mod ai_sse;
 pub mod ai_http;
 
 pub mod ai_ws;
+
+pub mod ai_history;

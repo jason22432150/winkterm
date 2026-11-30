@@ -11,6 +11,7 @@ const MAX_OUTPUT: usize = 1024 * 1024;
 pub enum ChatRequest {
     Chat { conv_id: String, content: String },
     Stop,
+    DeleteConv { conv_id: String },
     SwitchMode { mode: String },
 }
 
@@ -33,12 +34,14 @@ pub fn parse_request(frame: &str) -> Result<ChatRequest, &'static str> {
         return Err("Chat frame too large");
     }
     let request: ChatRequest = serde_json::from_str(frame).map_err(|_| "Invalid or unsupported chat request")?;
+    if let ChatRequest::Chat { conv_id, .. } | ChatRequest::DeleteConv { conv_id } = &request {
+        if conv_id.is_empty() || conv_id.len() > 128 ||
+            !conv_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return Err("Invalid conversation ID");
+        }
+    }
     match &request {
-        ChatRequest::Chat { conv_id, content } => {
-            if conv_id.is_empty() || conv_id.len() > 128 ||
-                !conv_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-                return Err("Invalid conversation ID");
-            }
+        ChatRequest::Chat { content, .. } => {
             if content.trim().is_empty() || content.len() > MAX_PROMPT {
                 return Err("Invalid chat content length");
             }
@@ -124,6 +127,8 @@ mod tests {
         assert_eq!(parse_request(r#"{"type":"chat","conv_id":"123","content":"你好"}"#),
             Ok(ChatRequest::Chat { conv_id: "123".into(), content: "你好".into() }));
         assert_eq!(parse_request(r#"{"type":"stop"}"#), Ok(ChatRequest::Stop));
+        assert_eq!(parse_request(r#"{"type":"delete_conv","conv_id":"123"}"#), Ok(ChatRequest::DeleteConv { conv_id: "123".into() }));
+        assert!(parse_request(r#"{"type":"delete_conv","conv_id":"../x"}"#).is_err());
         assert_eq!(serde_json::to_value(ChatEvent::Start { conv_id: "123".into() }).unwrap(),
             json!({"type":"start","conv_id":"123"}));
         assert_eq!(serde_json::to_value(ChatEvent::End { content: "你好".into() }).unwrap(),

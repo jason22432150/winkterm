@@ -732,3 +732,11 @@ Keep this project on its rewrite branch until the above items are addressed.
 
 - [x] Run 46441808814: five jobs passed; Linux E2E failed at fixture import because the helper named http shadowed the standard-library http package before class definition. Alias the helper as api_request at all three sites and add a CI import/class smoke check. No runtime inference was exercised by that failed step.
 - [ ] Re-run full E2E; later Linux steps were skipped in the failed run. Do not advance until passing.
+
+
+## M2.1c.3a — Bounded multi-turn context
+
+- [x] Run 46445024107 passed all six jobs, including live chat authentication, SSE, incomplete/error handling, stop/restart and revocation E2E.
+- [x] Add socket-local conversation history: 16 conversation IDs, 16 completed turns per conversation, 128 KiB UTF-8 text context per conversation including current prompt. Trim oldest whole turns; if the newest turn alone exceeds the budget, clear that conversation context instead of storing a partial answer. Never include reasoning or cancelled/failed turns. Delete conversation supported; disconnect loses context by design.
+- [x] Send validated alternating user/assistant messages to the configured HTTP model. Three history unit tests and extended E2E verify follow-up payload, separate IDs/sockets, deletion and cancelled/failed-turn exclusion.
+- [ ] Full CI; persistent owner-scoped SQLite history and React integration remain next. No migration of legacy Python data yet.

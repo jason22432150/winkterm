@@ -3,11 +3,10 @@
 //! Dropping the future cancels the local request; remote model cancellation
 //! is provider-dependent. Never expose raw provider errors or credentials.
 use crate::ai_sse::{ModelEvent, SseDecoder};
+use crate::ai_history::{ModelMessage, validate_messages};
 use reqwest::{header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE}, Client, Url};
 use serde_json::json;
 use std::time::Duration;
-
-const MAX_PROMPT: usize = 32 * 1024;
 
 pub struct OpenAiClient {
     client: Client,
@@ -64,7 +63,15 @@ impl OpenAiClient {
         self.stream_async(model, prompt, |event| std::future::ready(emit(event))).await
     }
 
-    pub async fn stream_async<F, Fut>(&self, model: &str, prompt: &str, mut emit: F)
+    pub async fn stream_async<F, Fut>(&self, model: &str, prompt: &str, emit: F)
+        -> Result<(), &'static str>
+    where F: FnMut(ModelEvent) -> Fut,
+          Fut: std::future::Future<Output = Result<(), &'static str>>,
+    {
+        self.stream_messages_async(model, &[ModelMessage::user(prompt.to_owned())], emit).await
+    }
+
+    pub async fn stream_messages_async<F, Fut>(&self, model: &str, messages: &[ModelMessage], mut emit: F)
         -> Result<(), &'static str>
     where F: FnMut(ModelEvent) -> Fut,
           Fut: std::future::Future<Output = Result<(), &'static str>>,
@@ -72,12 +79,10 @@ impl OpenAiClient {
         if model.trim().is_empty() || model.len() > 160 {
             return Err("Invalid model name");
         }
-        if prompt.trim().is_empty() || prompt.len() > MAX_PROMPT {
-            return Err("Invalid chat content length");
-        }
+        validate_messages(messages)?;
         let mut request = self.client.post(self.endpoint.clone())
             .header(reqwest::header::ACCEPT, "text/event-stream")
-            .json(&json!({"model": model, "messages": [{"role": "user", "content": prompt}],
+            .json(&json!({"model": model, "messages": messages,
                 "stream": true}));
         if let Some(key) = &self.authorization {
             request = request.header(AUTHORIZATION, key.clone());

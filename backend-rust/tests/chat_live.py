@@ -108,8 +108,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             assert 0 < length <= 65536
             body = json.loads(self.rfile.read(length))
             assert body["model"] == "fixture" and body["stream"] is True
-            assert len(body["messages"]) == 1 and body["messages"][0]["role"] == "user"
-            prompt = body["messages"][0]["content"]
+            messages = body["messages"]
+            prompt = messages[-1]["content"]
+            expected = [{"role": "user", "content": prompt}]
+            if prompt == "followup":
+                expected = [{"role": "user", "content": "normal"},
+                            {"role": "assistant", "content": "你好"}] + expected
+            assert messages == expected, "Unexpected model conversation context"
         except (ValueError, KeyError, AssertionError, TypeError):
             self.send_error(400)
             return
@@ -157,11 +162,16 @@ def exercise(port, provider, admin, operator, viewer):
         assert connect(port, ticket)[0] == 401
         hello(sock)
         complete(sock, "one", "normal")
-        print("PASS: authenticated chat upgrade, replay denial, SSE text/reasoning/usage/end", flush=True)
+        complete(sock, "one", "followup")
+        complete(sock, "other", "isolated")
+        send(sock, type="delete_conv", conv_id="one")
+        complete(sock, "one", "after-delete")
+        print("PASS: authenticated chat, SSE events, multi-turn context, conversation isolation and deletion", flush=True)
 
         start(sock, "broken", "broken")
         assert event(sock) == {"type": "token", "content": "partial"}
         assert event(sock) == {"type": "error", "message": "Model stream ended before completion"}
+        complete(sock, "broken", "after-broken")
         start(sock, "reject", "reject")
         assert event(sock) == {"type": "error", "message": "Model provider rejected request"}
         print("PASS: incomplete stream and provider error are not successful completions", flush=True)
@@ -172,7 +182,7 @@ def exercise(port, provider, admin, operator, viewer):
         send(sock, type="stop")
         assert event(sock) == {"type": "stopped"}
         provider.release_slow.set()
-        complete(sock, "new", "fresh")
+        complete(sock, "old", "fresh")
         print("PASS: stop and subsequent generation, no stale tokens", flush=True)
 
         provider.release_slow.clear()
@@ -202,9 +212,9 @@ def exercise(port, provider, admin, operator, viewer):
     assert status == 101
     with contextlib.closing(sock):
         hello(sock)
-        complete(sock, "admin", "after-revoke")
+        complete(sock, "one", "after-revoke")
     with provider.mutex:
-        assert provider.requests == ["normal", "broken", "reject", "slow-stop", "fresh", "slow-revoke", "after-revoke"]
+        assert provider.requests == ["normal", "followup", "isolated", "after-delete", "broken", "after-broken", "reject", "slow-stop", "fresh", "slow-revoke", "after-revoke"]
 
 
 def main():

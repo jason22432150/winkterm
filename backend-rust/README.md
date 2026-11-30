@@ -1891,3 +1891,13 @@ before provider startup because its HTTP helper shadowed http.server.
 The helper is now explicitly aliased as api_request and CI checks the
 fixture import before launching the real test. Production Rust code and
 E2E assertions remain unchanged. Re-run pending.
+
+Live chat E2E passed run 46445024107. M2.1c.3a adds bounded
+multi-turn context within one authenticated WebSocket. Up to 16 IDs,
+16 successful turns per ID, 128 KiB UTF-8 content budget including the
+new prompt. Oldest whole turns are omitted as needed. Oversized completed
+turns clear that conversation context rather than retaining partial text.
+Reasoning, failures and stopped generations are not retained. Send
+{"type":"delete_conv","conv_id":"..."} to clear a conversation;
+active generation for that ID stops. Disconnect clears all socket-local
+history. Persistent SQLite history and React integration remain pending.

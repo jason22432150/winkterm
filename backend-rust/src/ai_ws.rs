@@ -3,6 +3,7 @@
 use crate::{
     ai_chat::{parse_request, ChatEvent, ChatRequest, ChatStream},
     ai_http::OpenAiClient,
+    ai_history::ChatHistory,
     ai_sse::ModelEvent,
     auth::ApiLease,
     ws_lifecycle::{Heartbeat, HeartbeatAction, send_bounded},
@@ -53,6 +54,7 @@ impl ChatRuntime {
 struct Generation {
     id: uuid::Uuid,
     conv_id: String,
+    prompt: String,
     events: mpsc::Receiver<Result<ModelEvent, &'static str>>,
     worker: JoinHandle<()>,
 }
@@ -75,6 +77,7 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
         return;
     }
     let mut stream = ChatStream::default();
+    let mut history = ChatHistory::default();
     let mut active: Option<Generation> = None;
     let mut heartbeat = Heartbeat::new(Instant::now());
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -107,6 +110,13 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                             active.take();
                             stream.stop()
                         }
+                        Ok(ChatRequest::DeleteConv { conv_id }) => {
+                            history.delete(&conv_id);
+                            if active.as_ref().is_some_and(|g| g.conv_id == conv_id) {
+                                active.take();
+                                stream.stop()
+                            } else { None }
+                        }
                         Ok(ChatRequest::SwitchMode { .. }) => Some(ChatEvent::ModeChanged { mode: "chat" }),
                         Ok(ChatRequest::Chat { conv_id, content }) => {
                             if active.is_some() {
@@ -114,6 +124,13 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                 stream.stop();
                                 Some(ChatEvent::Error { message: "A chat generation is already running" })
                             } else if let Ok(permit) = runtime.slots.clone().try_acquire_owned() {
+                                let messages = match history.prepare(&conv_id, &content) {
+                                    Ok(messages) => messages,
+                                    Err(message) => {
+                                        if !send_event(&mut sink, ChatEvent::Error { message }).await { break; }
+                                        continue;
+                                    }
+                                };
                                 let (id, start) = match stream.begin(conv_id.clone()) {
                                     Ok(value) => value,
                                     Err(_) => break,
@@ -122,13 +139,13 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                 let (tx, events) = mpsc::channel(16);
                                 let worker = tokio::spawn(async move {
                                     let _permit = permit;
-                                    let result = runtime.client.stream_async(&runtime.model, &content, |event| {
+                                    let result = runtime.client.stream_messages_async(&runtime.model, &messages, |event| {
                                         let tx = tx.clone();
                                         async move { tx.send(Ok(event)).await.map_err(|_| "Chat cancelled") }
                                     }).await;
                                     if let Err(message) = result { let _ = tx.send(Err(message)).await; }
                                 });
-                                active = Some(Generation { id, conv_id, events, worker });
+                                active = Some(Generation { id, conv_id, prompt: content, events, worker });
                                 Some(start)
                             } else {
                                 Some(ChatEvent::Error { message: "Model generation capacity reached" })
@@ -176,7 +193,12 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                     // without moving the handle out of its Drop guard.
                     let mut generation = generation;
                     match (&mut generation.worker).await {
-                        Ok(()) => event,
+                        Ok(()) => {
+                            if let Some(ChatEvent::End { content }) = &event {
+                                history.record(generation.conv_id.clone(), generation.prompt.clone(), content.clone());
+                            }
+                            event
+                        }
                         Err(_) => Some(ChatEvent::Error { message: "Model generation failed" }),
                     }
                 } else { event };
