@@ -715,4 +715,11 @@ Keep this project on its rewrite branch until the above items are addressed.
 
 - [x] Run 46394418142 passed six jobs, including SSE tests and HTTP dependency candidate. Reconstruct 56,215-byte candidate lock, verify SHA-256 7f465c69ebe4b339f112b7953f2cba605aa0d5a4a7ee910b6115f19ac4a03c5f, review 230 package records (no original version removed). Adopt reqwest 0.12.28 and exact candidate lock; remove disposable resolution step.
 - [x] Add server-configured HTTP(S) adapter, optional bearer key, no redirects/proxies, bounded deadlines, content-type and status checks, incremental SSE events and consumer cancellation. Four unit/integration tests with loopback mock providers; no paid keys required.
-- [ ] Full locked CI and advisory report. Adapter remains single-prompt and not exposed as a public API; cancellation of the upstream model itself depends on provider disconnect behavior. Next: authenticated WebSocket and chat history integration.
+- [x] Full locked CI passed (run 46426714121). Adapter remains single-prompt and not exposed as a public API; cancellation of the upstream model itself depends on provider disconnect behavior. Next: authenticated WebSocket and chat history integration.
+
+
+## M2.1c.1 — Opt-in authenticated chat transport
+
+- [x] Server-controlled AI base URL/model/key, disabled unless configured. Reuse one-use identity-bound tickets with a separate fixed chat scope, Origin and live credential checks, heartbeat and bounded sends. Four global active generations, 16 queued events per generation, one generation per socket; abort local HTTP future on stop, disconnect or failure.
+- [x] Async HTTP event delivery and typed text/reasoning/usage/stop/error events. No automatic tools or user-selected provider URL. Add runtime and scope tests.
+- [ ] Full CI; real WebSocket mock-provider E2E, frontend ticket integration and per-conversation history remain next. The current protocol is single-prompt, not original full AI parity.

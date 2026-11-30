@@ -61,6 +61,14 @@ impl OpenAiClient {
         mut emit: impl FnMut(ModelEvent) -> Result<(), &'static str>)
         -> Result<(), &'static str>
     {
+        self.stream_async(model, prompt, |event| std::future::ready(emit(event))).await
+    }
+
+    pub async fn stream_async<F, Fut>(&self, model: &str, prompt: &str, mut emit: F)
+        -> Result<(), &'static str>
+    where F: FnMut(ModelEvent) -> Fut,
+          Fut: std::future::Future<Output = Result<(), &'static str>>,
+    {
         if model.trim().is_empty() || model.len() > 160 {
             return Err("Invalid model name");
         }
@@ -87,7 +95,11 @@ impl OpenAiClient {
         }
         let mut decoder = SseDecoder::default();
         while let Some(chunk) = response.chunk().await.map_err(|_| "Model stream interrupted")? {
-            decoder.feed(&chunk, &mut emit)?;
+            // A chunk is bounded by the decoder's total stream budget.
+            // Await delivery between events instead of growing a socket queue.
+            let mut events = Vec::new();
+            decoder.feed(&chunk, |event| { events.push(event); Ok(()) })?;
+            for event in events { emit(event).await?; }
             if decoder.is_done() { return decoder.eof(); }
         }
         decoder.eof()

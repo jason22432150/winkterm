@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tracing::info;
 use winkterm_rust::{
     config::Config,
-    server::{router, AppState},
+    server::{router_with_chat, AppState},
     storage::Store,
     terminal::Sessions,
     ssh_terminal::RemoteSessions,
@@ -25,6 +25,7 @@ async fn main() -> Result<()> {
         return winkterm_rust::vault_maintenance::run_cli(&args);
     }
     let config = Config::from_env()?;
+    let chat = winkterm_rust::ai_ws::ChatRuntime::from_env()?;
     // Hold the process lock until the listener and all state are dropped.
     let _database_lock = winkterm_rust::vault_maintenance::DatabaseLock::acquire(&config.database_path)?;
     let store = Arc::new(Store::open(&config.database_path)?);
@@ -72,7 +73,7 @@ async fn main() -> Result<()> {
             }
         }
     });
-    let result = axum::serve(listener, router(state).into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
+    let result = axum::serve(listener, router_with_chat(state, chat).into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
     reaper.abort();
     let _ = reaper.await;
     result?;

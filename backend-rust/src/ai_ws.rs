@@ -1,0 +1,206 @@
+//! Opt-in, server-configured, text-only AI WebSocket.
+//! No user-selected endpoints, automatic tools, or persistent history yet.
+use crate::{
+    ai_chat::{parse_request, ChatEvent, ChatRequest, ChatStream},
+    ai_http::OpenAiClient,
+    ai_sse::ModelEvent,
+    auth::ApiLease,
+    ws_lifecycle::{Heartbeat, HeartbeatAction, send_bounded},
+};
+use axum::extract::ws::{Message, WebSocket};
+use futures_util::{Sink, StreamExt};
+use std::{sync::Arc, time::{Duration, Instant}};
+use tokio::{sync::{mpsc, Semaphore}, task::JoinHandle};
+
+pub struct ChatRuntime {
+    client: OpenAiClient,
+    model: String,
+    slots: Arc<Semaphore>,
+}
+
+impl ChatRuntime {
+    pub fn new(base: &str, key: Option<&str>, model: &str) -> Result<Self, &'static str> {
+        if model.trim().is_empty() || model.len() > 160 {
+            return Err("Invalid AI model name");
+        }
+        Ok(Self { client: OpenAiClient::new(base, key)?, model: model.to_owned(),
+            slots: Arc::new(Semaphore::new(4)) })
+    }
+
+    pub fn from_env() -> anyhow::Result<Option<Arc<Self>>> {
+        use std::env;
+        let base = env::var("WINKTERM_AI_BASE_URL");
+        let model = env::var("WINKTERM_AI_MODEL");
+        let key = env::var("WINKTERM_AI_API_KEY");
+        if matches!(&base, Err(env::VarError::NotPresent))
+            && matches!(&model, Err(env::VarError::NotPresent))
+            && matches!(&key, Err(env::VarError::NotPresent)) {
+            return Ok(None);
+        }
+        let base = base.map_err(|_| anyhow::anyhow!("Set WINKTERM_AI_BASE_URL"))?;
+        let model = model.map_err(|_| anyhow::anyhow!("Set WINKTERM_AI_MODEL"))?;
+        let key = match key {
+            Ok(key) => Some(zeroize::Zeroizing::new(key)),
+            Err(env::VarError::NotPresent) => None,
+            Err(_) => anyhow::bail!("Invalid WINKTERM_AI_API_KEY"),
+        };
+        let runtime = Self::new(&base, key.as_ref().map(|s| s.as_str()), &model)
+            .map_err(anyhow::Error::msg)?;
+        Ok(Some(Arc::new(runtime)))
+    }
+}
+
+struct Generation {
+    id: uuid::Uuid,
+    conv_id: String,
+    events: mpsc::Receiver<Result<ModelEvent, &'static str>>,
+    worker: JoinHandle<()>,
+}
+impl Drop for Generation {
+    fn drop(&mut self) { self.worker.abort(); }
+}
+
+async fn send_event<S: Sink<Message> + Unpin>(sink: &mut S, event: ChatEvent) -> bool {
+    match serde_json::to_string(&event) {
+        Ok(text) => send_bounded(sink, Message::Text(text.into())).await,
+        Err(_) => false,
+    }
+}
+
+pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiLease) {
+    let (mut sink, mut input) = ws.split();
+    if lease.check_async().await.is_err() { return; }
+    if !send_event(&mut sink, ChatEvent::ModeChanged { mode: "chat" }).await
+        || !send_event(&mut sink, ChatEvent::ModelChanged { model: runtime.model.clone() }).await {
+        return;
+    }
+    let mut stream = ChatStream::default();
+    let mut active: Option<Generation> = None;
+    let mut heartbeat = Heartbeat::new(Instant::now());
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                if lease.check_async().await.is_err() { break; }
+                match heartbeat.poll(Instant::now()) {
+                    HeartbeatAction::Idle => {},
+                    HeartbeatAction::Expired => break,
+                    HeartbeatAction::Ping(nonce) => {
+                        if !send_bounded(&mut sink, Message::Ping(nonce.to_vec().into())).await { break; }
+                    }
+                }
+            }
+            next = input.next() => match next {
+                Some(Ok(Message::Pong(payload))) => heartbeat.pong(Instant::now(), &payload),
+                Some(Ok(Message::Text(frame))) => {
+                    if lease.check_async().await.is_err() { break; }
+                    let event = match parse_request(frame.as_str()) {
+                        Err(message) => {
+                            // Error is terminal in the legacy UI, so do not
+                            // continue a hidden generation after reporting it.
+                            active.take();
+                            stream.stop();
+                            Some(ChatEvent::Error { message })
+                        }
+                        Ok(ChatRequest::Stop) => {
+                            active.take();
+                            stream.stop()
+                        }
+                        Ok(ChatRequest::SwitchMode { .. }) => Some(ChatEvent::ModeChanged { mode: "chat" }),
+                        Ok(ChatRequest::Chat { conv_id, content }) => {
+                            if active.is_some() {
+                                active.take();
+                                stream.stop();
+                                Some(ChatEvent::Error { message: "A chat generation is already running" })
+                            } else if let Ok(permit) = runtime.slots.clone().try_acquire_owned() {
+                                let (id, start) = match stream.begin(conv_id.clone()) {
+                                    Ok(value) => value,
+                                    Err(_) => break,
+                                };
+                                let runtime = runtime.clone();
+                                let (tx, events) = mpsc::channel(16);
+                                let worker = tokio::spawn(async move {
+                                    let _permit = permit;
+                                    let result = runtime.client.stream_async(&runtime.model, &content, |event| {
+                                        let tx = tx.clone();
+                                        async move { tx.send(Ok(event)).await.map_err(|_| "Chat cancelled") }
+                                    }).await;
+                                    if let Err(message) = result { let _ = tx.send(Err(message)).await; }
+                                });
+                                active = Some(Generation { id, conv_id, events, worker });
+                                Some(start)
+                            } else {
+                                Some(ChatEvent::Error { message: "Model generation capacity reached" })
+                            }
+                        }
+                    };
+                    if let Some(event) = event {
+                        if !send_event(&mut sink, event).await { break; }
+                    }
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                _ => {}
+            },
+            next = async {
+                match active.as_mut() {
+                    Some(generation) => generation.events.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // All deltas use the socket's current generation ID. Dropping
+                // the old receiver discards already-queued stale provider events.
+                let Some(generation) = active.as_ref() else { break; };
+                let id = generation.id;
+                let event = match next {
+                    Some(Ok(ModelEvent::Text(content))) => stream.delta(id, content, false),
+                    Some(Ok(ModelEvent::Thinking(content))) => stream.delta(id, content, true),
+                    Some(Ok(ModelEvent::Usage { input, output })) => Some(ChatEvent::Usage {
+                        conv_id: generation.conv_id.clone(), input_tokens: input, output_tokens: output,
+                    }),
+                    Some(Ok(ModelEvent::Finish { truncated: true })) => {
+                        // Preserve streamed text, but do not claim a complete answer.
+                        stream.fail(id).map(|_| ChatEvent::Error { message: "Model output limit reached" })
+                    }
+                    Some(Ok(ModelEvent::Finish { truncated: false })) | Some(Ok(ModelEvent::Done)) => None,
+                    Some(Err(message)) => stream.fail(id).map(|_| ChatEvent::Error { message }),
+                    // Successful worker completion is communicated by channel
+                    // closure only after the HTTP adapter validates DONE.
+                    None => stream.finish(id),
+                };
+                // A worker that panics or is unexpectedly aborted must not
+                // convert channel closure into a successful generation.
+                let event = if next_is_closed(&event) {
+                    let generation = active.take().unwrap();
+                    // The sender is already dropped. Await the worker outcome
+                    // without moving the handle out of its Drop guard.
+                    let mut generation = generation;
+                    match (&mut generation.worker).await {
+                        Ok(()) => event,
+                        Err(_) => Some(ChatEvent::Error { message: "Model generation failed" }),
+                    }
+                } else { event };
+                if let Some(event) = event {
+                    if matches!(&event, ChatEvent::End { .. } | ChatEvent::Error { .. }) { active.take(); }
+                    if !send_event(&mut sink, event).await { break; }
+                }
+            }
+        }
+    }
+    // Generation::drop aborts the local HTTP future on disconnect.
+}
+
+fn next_is_closed(event: &Option<ChatEvent>) -> bool {
+    matches!(event, Some(ChatEvent::End { .. }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn runtime_requires_model_and_valid_endpoint() {
+        assert!(ChatRuntime::new("http://127.0.0.1:8080/v1", None, " ").is_err());
+        assert!(ChatRuntime::new("ftp://127.0.0.1/v1", None, "fixture").is_err());
+        assert!(ChatRuntime::new("http://127.0.0.1:8080/v1", None, "fixture").is_ok());
+    }
+}

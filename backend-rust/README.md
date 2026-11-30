@@ -1864,3 +1864,16 @@ are 10/120/600 seconds. Provider errors are sanitized. Dropping the future
 or stopping the consumer closes local streaming, not necessarily remote
 inference. Mock-provider tests require no paid keys. Full CI pending;
 no chat WebSocket, persisted history, or actual device model test yet.
+
+M2.1b.2 passed all six CI jobs (run 46426714121). M2.1c.1 adds an
+opt-in text chat WebSocket. Configure WINKTERM_AI_BASE_URL (including API
+version), WINKTERM_AI_MODEL, and optionally WINKTERM_AI_API_KEY in the
+server environment. Do not commit real keys; a LAN plain HTTP endpoint
+must be keyless. If none are set, chat is disabled. Partial/invalid config
+fails startup. POST /api/auth/ws-ticket with X-Access-Key and JSON
+{"session_id":"chat","terminal_type":"chat"}, then connect to
+/ws/chat?ticket=... with an allowed Origin. Chat uses the existing operator
+role and shared socket cap; at most four model requests globally, one per
+socket. Stop/disconnect aborts local generation. This is a single-prompt
+backend alpha; existing React UI, persisted history, real WebSocket E2E
+and multi-provider settings are not yet migrated. Full CI pending.

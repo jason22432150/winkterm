@@ -77,6 +77,7 @@ impl Tickets {
         }
         match terminal_type {
             "local" if connection_id.is_none() => {}
+            "chat" if session_id == "chat" && connection_id.is_none() && owner.is_some() => {}
             "ssh" if connection_id.is_some_and(crate::terminal::valid_session_id) => {}
             _ => bail!("Invalid terminal ticket scope"),
         }
@@ -385,5 +386,22 @@ mod generation_tests {
         assert!(tickets.consume_for(&old, "local", "local", None).is_none());
         assert!(tickets.consume_for(&new, "local", "local", None).is_some());
         assert!(tickets.consume_for(&other, "local", "local", None).is_some());
+    }
+}
+
+#[cfg(test)]
+mod chat_ticket_tests {
+    use super::*;
+    #[test]
+    fn chat_scope_is_identity_bound_and_not_a_terminal_ticket() {
+        let tickets = Tickets::default();
+        assert!(tickets.issue("chat", "chat", None).is_err());
+        assert!(tickets.issue_for("other", "chat", None, "alice", [1;32]).is_err());
+        assert!(tickets.issue_for("chat", "chat", Some("conn"), "alice", [1;32]).is_err());
+        let token = tickets.issue_for("chat", "chat", None, "alice", [1;32]).unwrap();
+        assert!(tickets.consume_for(&token, "chat", "local", None).is_none());
+        let token = tickets.issue_for("chat", "chat", None, "alice", [1;32]).unwrap();
+        assert_eq!(tickets.consume_for(&token, "chat", "chat", None).unwrap().owner_id, "alice");
+        assert!(tickets.consume_for(&token, "chat", "chat", None).is_none());
     }
 }

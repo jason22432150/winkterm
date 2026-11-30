@@ -92,6 +92,10 @@ async fn require_transfer_lease(
 }
 
 pub fn router(state: AppState) -> Router {
+    router_with_chat(state, None)
+}
+
+pub fn router_with_chat(state: AppState, chat: Option<Arc<crate::ai_ws::ChatRuntime>>) -> Router {
     // Explicit browser origins for the separate React dev server and desktop UI.
     // Keep this aligned with the WebSocket Origin allowlist.
     let origins = state
@@ -143,7 +147,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ssh/sftp/chunk/abort", post(abort_chunk_upload))
         .route("/api/ai/routes/{mode}", put(save_route))
         .route("/ws/terminal/{id}", get(terminal_ws))
+        .route("/ws/chat", get(chat_ws))
         .with_state(state)
+        .layer(Extension(chat))
         .layer(Extension(Arc::new(WorkLimiter::default())))
         .layer(Extension(Arc::new(SocketLimiter::default())))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
@@ -1445,6 +1451,43 @@ impl AttachedTerminal {
             Self::Ssh(terminal) => terminal.is_alive(),
         }
     }
+}
+
+async fn chat_ws(
+    State(state): State<AppState>,
+    Extension(sockets): Extension<Arc<SocketLimiter>>,
+    Extension(chat): Extension<Option<Arc<crate::ai_ws::ChatRuntime>>>,
+    Query(args): Query<WsArgs>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !origin_allowed(&headers, &state.config) {
+        return forbidden("WebSocket Origin is not allowed");
+    }
+    let Some(ticket) = state.tickets.consume_for(
+        args.ticket.as_deref().unwrap_or(""), "chat", "chat", None,
+    ) else { return unauthorized(); };
+    let caller = match principal_for_digest_async(&ticket.credential_digest, &state.config, &state.store).await {
+        Ok(Some(caller)) => caller,
+        Ok(None) => return unauthorized(),
+        Err(_) => return auth_unavailable_response(),
+    };
+    if caller.id != ticket.owner_id || !caller.role.permits(Role::Operator) {
+        return unauthorized();
+    }
+    let Some(chat) = chat else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
+    let permit = match sockets.acquire(&caller.id) {
+        Ok(permit) => permit,
+        Err(response) => return response,
+    };
+    let lease = ApiLease::new(state.config.clone(), state.store.clone(),
+        &caller, ticket.credential_digest, Role::Operator);
+    ws.max_message_size(64 * 1024).max_frame_size(64 * 1024)
+        .max_write_buffer_size(2 * 1024 * 1024)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            crate::ai_ws::socket(socket, chat, lease).await;
+        }).into_response()
 }
 
 async fn terminal_ws(
