@@ -25,3 +25,5 @@ mod work_limit;
 mod session_lifecycle;
 
 mod ws_lifecycle;
+
+pub mod ai_chat;

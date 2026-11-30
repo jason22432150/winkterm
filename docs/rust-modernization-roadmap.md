@@ -693,5 +693,12 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Correct the double-escaped resize fixture (actual ESC byte 27), assert real Unix dimensions using stty, initialize a protected Windows database directory through the existing CLI, and configure the container's non-root terminal account with /bin/sh instead of nologin. Add bounded fixture failure diagnostics.
 - [x] Run 46321385427: five of six jobs passed. macOS and Docker both proved real 30-row x 100-column PTY dimensions. Windows private directory, server startup, auth and WebSocket upgrade passed; first shell command timed out.
 - [x] Adapt raw Windows WebSocket fixture to wait for cmd prompt, answer ConPTY cursor-position queries, strip common VT controls when matching output, and verify arithmetic output absent from command echo. Report byte counts and query counts on timeout, not terminal content.
-- [ ] Confirm Windows command/resize/close in CI. ConPTY query or prompt handling is a hypothesis, not a confirmed root cause. Windows resize remains a continued-I/O smoke check; runner tests are not personal-device acceptance.
+- [x] All six jobs passed in run 46322226262, including Windows command/resize/close. Windows resize remains a continued-I/O smoke check; runner tests are not personal-device acceptance.
 - [ ] Keep a short manual acceptance checklist for real devices; proceed with M2 migration after automated baseline, with manual acceptance still required before merge.
+
+
+## M2.1a — Text chat protocol foundation
+
+- [x] Add transport-independent typed requests/events matching the existing React text chat wire format, bounded prompt/output and generation-ID isolation, with four unit tests.
+- [ ] Verify CI. This module is not yet exposed over HTTP/WebSocket and performs no model calls. Unsupported tool modes and model switches fail explicitly.
+- [ ] Next: OpenAI-compatible HTTP/SSE adapter, then authenticated chat transport and frontend integration; keep Python fallback. No enterprise agent framework required.

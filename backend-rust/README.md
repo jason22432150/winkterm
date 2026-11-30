@@ -1838,3 +1838,9 @@ caret-escaped echo. No terminal payload is logged; failure reports give
 byte/query counts. ConPTY startup handling remains a hypothesis until
 CI confirms it. No production PTY implementation or ACL policy changes
 in this iteration. Windows continued-I/O after resize remains pending.
+
+M1.21 automated baseline passed all six jobs in run 46322226262;
+physical-device acceptance remains pending. M2.1a adds a transport-independent
+text chat protocol and bounded generation state. It does not contact any
+provider or expose a chat endpoint yet. Craft/Ask and tool execution remain
+unimplemented in Rust. Next is the OpenAI-compatible streaming adapter.

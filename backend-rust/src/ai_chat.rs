@@ -1,0 +1,181 @@
+//! Transport-independent, text-only AI Chat protocol for the Rust migration.
+//! No provider requests, tool execution, persistence or HTTP routes yet.
+use serde::{Deserialize, Serialize};
+
+const MAX_FRAME: usize = 64 * 1024;
+const MAX_PROMPT: usize = 32 * 1024;
+const MAX_OUTPUT: usize = 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ChatRequest {
+    Chat { conv_id: String, content: String },
+    Stop,
+    SwitchMode { mode: String },
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ChatEvent {
+    Start { conv_id: String },
+    Token { content: String },
+    Thinking { content: String },
+    End { content: String },
+    Stopped,
+    Error { message: &'static str },
+    ModeChanged { mode: &'static str },
+    ModelChanged { model: String },
+    Usage { conv_id: String, input_tokens: u64, output_tokens: u64 },
+}
+
+pub fn parse_request(frame: &str) -> Result<ChatRequest, &'static str> {
+    if frame.len() > MAX_FRAME {
+        return Err("Chat frame too large");
+    }
+    let request: ChatRequest = serde_json::from_str(frame).map_err(|_| "Invalid or unsupported chat request")?;
+    match &request {
+        ChatRequest::Chat { conv_id, content } => {
+            if conv_id.is_empty() || conv_id.len() > 128 ||
+                !conv_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                return Err("Invalid conversation ID");
+            }
+            if content.trim().is_empty() || content.len() > MAX_PROMPT {
+                return Err("Invalid chat content length");
+            }
+        }
+        // Craft and Ask must not silently execute or pretend to support tools.
+        ChatRequest::SwitchMode { mode } if mode != "chat" => {
+            return Err("Only text chat is available");
+        }
+        _ => {}
+    }
+    Ok(request)
+}
+
+#[derive(Default)]
+pub struct ChatStream {
+    active: Option<ActiveStream>,
+}
+
+struct ActiveStream {
+    generation: uuid::Uuid,
+    text: String,
+    bytes: usize,
+}
+
+impl ChatStream {
+    pub fn begin(&mut self, conv_id: String) -> Result<(uuid::Uuid, ChatEvent), &'static str> {
+        if self.active.is_some() {
+            return Err("A chat generation is already running");
+        }
+        let generation = uuid::Uuid::new_v4();
+        self.active = Some(ActiveStream { generation, text: String::new(), bytes: 0 });
+        Ok((generation, ChatEvent::Start { conv_id }))
+    }
+
+    /// A worker from a cancelled request cannot emit events into its successor.
+    /// Count both reasoning and text against one bounded output budget.
+    pub fn delta(&mut self, generation: uuid::Uuid, content: String, thinking: bool)
+        -> Option<ChatEvent> {
+        let active = self.active.as_mut()?;
+        if active.generation != generation || content.is_empty() {
+            return None;
+        }
+        if content.len() > MAX_OUTPUT.saturating_sub(active.bytes) {
+            self.active = None;
+            return Some(ChatEvent::Error { message: "Chat output limit exceeded" });
+        }
+        active.bytes += content.len();
+        if thinking {
+            Some(ChatEvent::Thinking { content })
+        } else {
+            active.text.push_str(&content);
+            Some(ChatEvent::Token { content })
+        }
+    }
+
+    pub fn finish(&mut self, generation: uuid::Uuid) -> Option<ChatEvent> {
+        if self.active.as_ref()?.generation != generation {
+            return None;
+        }
+        self.active.take().map(|active| ChatEvent::End { content: active.text })
+    }
+
+    pub fn fail(&mut self, generation: uuid::Uuid) -> Option<ChatEvent> {
+        if self.active.as_ref()?.generation != generation {
+            return None;
+        }
+        self.active = None;
+        Some(ChatEvent::Error { message: "Model generation failed" })
+    }
+
+    pub fn stop(&mut self) -> Option<ChatEvent> {
+        self.active.take().map(|_| ChatEvent::Stopped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn frontend_wire_contract() {
+        assert_eq!(parse_request(r#"{"type":"chat","conv_id":"123","content":"你好"}"#),
+            Ok(ChatRequest::Chat { conv_id: "123".into(), content: "你好".into() }));
+        assert_eq!(parse_request(r#"{"type":"stop"}"#), Ok(ChatRequest::Stop));
+        assert_eq!(serde_json::to_value(ChatEvent::Start { conv_id: "123".into() }).unwrap(),
+            json!({"type":"start","conv_id":"123"}));
+        assert_eq!(serde_json::to_value(ChatEvent::End { content: "你好".into() }).unwrap(),
+            json!({"type":"end","content":"你好"}));
+    }
+
+    #[test]
+    fn rejects_invalid_or_unimplemented_requests() {
+        for frame in [
+            r#"{"type":"chat","conv_id":"../x","content":"hi"}"#,
+            r#"{"type":"chat","conv_id":"1","content":" "}"#,
+            r#"{"type":"chat","conv_id":"1","content":"hi","provider":"other"}"#,
+            r#"{"type":"switch_mode","mode":"craft"}"#,
+            r#"{"type":"switch_mode","mode":"ask"}"#,
+            r#"{"type":"tool_decision","approved":true}"#,
+            r#"{"type":"switch_model","model":"other"}"#,
+            "[]",
+        ] {
+            assert!(parse_request(frame).is_err(), "{frame}");
+        }
+        assert!(parse_request(&" ".repeat(MAX_FRAME + 1)).is_err());
+        assert!(parse_request(&json!({"type":"chat","conv_id":"1","content":"x".repeat(MAX_PROMPT+1)}).to_string()).is_err());
+        assert!(parse_request(r#"{"type":"switch_mode","mode":"chat"}"#).is_ok());
+    }
+
+    #[test]
+    fn stopped_generation_cannot_contaminate_next() {
+        let mut stream = ChatStream::default();
+        let (old, _) = stream.begin("1".into()).unwrap();
+        assert!(stream.begin("2".into()).is_err());
+        assert_eq!(stream.stop(), Some(ChatEvent::Stopped));
+        assert_eq!(stream.stop(), None);
+        let (new, _) = stream.begin("2".into()).unwrap();
+        assert_eq!(stream.delta(old, "stale".into(), false), None);
+        assert_eq!(stream.finish(old), None);
+        assert_eq!(stream.fail(old), None);
+        assert_eq!(stream.delta(new, "think".into(), true), Some(ChatEvent::Thinking { content: "think".into() }));
+        assert_eq!(stream.delta(new, "你好".into(), false), Some(ChatEvent::Token { content: "你好".into() }));
+        assert_eq!(stream.finish(new), Some(ChatEvent::End { content: "你好".into() }));
+        assert_eq!(stream.finish(new), None);
+    }
+
+    #[test]
+    fn bounded_output_and_terminal_errors() {
+        let mut stream = ChatStream::default();
+        let (id, _) = stream.begin("1".into()).unwrap();
+        assert!(stream.delta(id, "x".repeat(MAX_OUTPUT), true).is_some());
+        assert_eq!(stream.delta(id, "x".into(), false),
+            Some(ChatEvent::Error { message: "Chat output limit exceeded" }));
+        assert_eq!(stream.finish(id), None);
+        let (id, _) = stream.begin("2".into()).unwrap();
+        assert_eq!(stream.fail(id), Some(ChatEvent::Error { message: "Model generation failed" }));
+        assert_eq!(stream.stop(), None);
+    }
+}
