@@ -6,6 +6,7 @@ license = "MIT"
 description = "Security-first Rust backend migration for WinkTerm"
 
 [dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 anyhow = "1"
 axum = { version = "0.8", features = ["ws", "json"] }
 futures-util = "0.3"

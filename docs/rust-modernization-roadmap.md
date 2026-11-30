@@ -709,3 +709,10 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Add incremental SSE byte decoding with split UTF-8, CRLF, multiline data, reasoning, text, usage, finish reason and DONE; distinguish truncated model output from an interrupted stream. Reject unsupported tool calls and malformed/error events. Five unit tests.
 - [x] Resolve reqwest 0.12 with rustls TLS, JSON and streaming in a disposable CI directory seeded with the current lock. Export the exact candidate lock with SHA-256 and JSON lines. The checked-in manifest and lock remain unchanged.
 - [ ] Verify CI and review the candidate dependency delta; commit the verified lock and actual HTTP adapter with mock-provider tests. No live paid model or API key required. SSE decoder is not wired to a network client yet.
+
+
+## M2.1b.2 — OpenAI-compatible HTTP adapter
+
+- [x] Run 46394418142 passed six jobs, including SSE tests and HTTP dependency candidate. Reconstruct 56,215-byte candidate lock, verify SHA-256 7f465c69ebe4b339f112b7953f2cba605aa0d5a4a7ee910b6115f19ac4a03c5f, review 230 package records (no original version removed). Adopt reqwest 0.12.28 and exact candidate lock; remove disposable resolution step.
+- [x] Add server-configured HTTP(S) adapter, optional bearer key, no redirects/proxies, bounded deadlines, content-type and status checks, incremental SSE events and consumer cancellation. Four unit/integration tests with loopback mock providers; no paid keys required.
+- [ ] Full locked CI and advisory report. Adapter remains single-prompt and not exposed as a public API; cancellation of the upstream model itself depends on provider disconnect behavior. Next: authenticated WebSocket and chat history integration.

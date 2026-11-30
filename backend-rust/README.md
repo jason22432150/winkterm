@@ -1853,3 +1853,14 @@ CI directory resolves the reqwest 0.12 Rustls/JSON/stream candidate lock;
 normal builds retain the current locked dependencies. The next commit
 will adopt the verified candidate and connect the HTTP adapter. No live
 model calls or new API endpoint are implemented in this step.
+
+M2.1b.2 adopts the independently verified reqwest 0.12.28 candidate
+lock from run 46394418142 and adds a text-only HTTP/SSE client. Set a
+trusted base URL including /v1 (or a custom version path); the adapter
+appends /chat/completions. Plain HTTP without an API key is supported
+for trusted LAN models; keys require HTTPS or explicit numeric loopback.
+No redirects or implicit environment proxies; connect/read/total deadlines
+are 10/120/600 seconds. Provider errors are sanitized. Dropping the future
+or stopping the consumer closes local streaming, not necessarily remote
+inference. Mock-provider tests require no paid keys. Full CI pending;
+no chat WebSocket, persisted history, or actual device model test yet.
