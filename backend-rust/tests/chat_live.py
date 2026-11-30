@@ -111,8 +111,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             messages = body["messages"]
             prompt = messages[-1]["content"]
             expected = [{"role": "user", "content": prompt}]
-            if prompt == "followup":
-                expected = [{"role": "user", "content": "normal"},
+            if prompt in ("followup", "reconnect"):
+                initial = "normal" if prompt == "followup" else "after-delete"
+                expected = [{"role": "user", "content": initial},
                             {"role": "assistant", "content": "你好"}] + expected
             assert messages == expected, "Unexpected model conversation context"
         except (ValueError, KeyError, AssertionError, TypeError):
@@ -185,6 +186,14 @@ def exercise(port, provider, admin, operator, viewer):
         complete(sock, "old", "fresh")
         print("PASS: stop and subsequent generation, no stale tokens", flush=True)
 
+        # A fresh socket for the same identity must see the durable turn.
+        status, second = connect(port, chat_ticket(port, operator))
+        assert status == 101
+        with contextlib.closing(second):
+            hello(second)
+            complete(second, "one", "reconnect")
+        print("PASS: persisted context restored on another socket", flush=True)
+
         provider.release_slow.clear()
         start(sock, "revoked", "slow-revoke")
         assert event(sock) == {"type": "token", "content": "first"}
@@ -214,7 +223,7 @@ def exercise(port, provider, admin, operator, viewer):
         hello(sock)
         complete(sock, "one", "after-revoke")
     with provider.mutex:
-        assert provider.requests == ["normal", "followup", "isolated", "after-delete", "broken", "after-broken", "reject", "slow-stop", "fresh", "slow-revoke", "after-revoke"]
+        assert provider.requests == ["normal", "followup", "isolated", "after-delete", "broken", "after-broken", "reject", "slow-stop", "fresh", "reconnect", "slow-revoke", "after-revoke"]
 
 
 def main():

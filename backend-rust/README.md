@@ -1901,3 +1901,15 @@ Reasoning, failures and stopped generations are not retained. Send
 {"type":"delete_conv","conv_id":"..."} to clear a conversation;
 active generation for that ID stops. Disconnect clears all socket-local
 history. Persistent SQLite history and React integration remain pending.
+
+M2.1c.3a passed run 46537419743. M2.1c.3b replaces socket-local
+context with owner-scoped SQLite history. Completed turns survive reconnect;
+16 conversations per account (including empty reservations), 16 turns and
+128 KiB text per conversation, oldest whole turns trimmed. Concurrent
+writes/deletes are checked with unique revisions; stale completions fail.
+The authenticated lease is checked in the storage transaction. Chat text
+is stored in ordinary plaintext SQLite, not the encrypted SSH vault, and
+may be included in database backups. Avoid pasting passwords or secrets;
+OS file permissions still apply. No automatic tool or reasoning history.
+Full CI and actual backend restart test pending; conversation list/read/title
+REST APIs and React integration are not yet implemented.

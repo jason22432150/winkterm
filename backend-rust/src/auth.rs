@@ -181,6 +181,8 @@ impl ApiLease {
         }
     }
 
+    pub(crate) fn owner_id(&self) -> &str { &self.owner_id }
+
     pub(crate) fn matches_snapshot(
         &self, overrides: &[ApiTokenOverride], recovered: bool, has_vault: bool,
     ) -> bool {

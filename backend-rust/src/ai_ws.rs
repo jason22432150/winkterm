@@ -1,9 +1,9 @@
 //! Opt-in, server-configured, text-only AI WebSocket.
-//! No user-selected endpoints, automatic tools, or persistent history yet.
+//! No user-selected endpoints or automatic tools.
 use crate::{
     ai_chat::{parse_request, ChatEvent, ChatRequest, ChatStream},
     ai_http::OpenAiClient,
-    ai_history::ChatHistory,
+    storage::Store,
     ai_sse::ModelEvent,
     auth::ApiLease,
     ws_lifecycle::{Heartbeat, HeartbeatAction, send_bounded},
@@ -55,6 +55,7 @@ struct Generation {
     id: uuid::Uuid,
     conv_id: String,
     prompt: String,
+    revision: String,
     events: mpsc::Receiver<Result<ModelEvent, &'static str>>,
     worker: JoinHandle<()>,
 }
@@ -69,7 +70,19 @@ async fn send_event<S: Sink<Message> + Unpin>(sink: &mut S, event: ChatEvent) ->
     }
 }
 
-pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiLease) {
+async fn history_job<T: Send + 'static>(store: &Arc<Store>,
+    job: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> Result<T, &'static str>
+{
+    let permit = store.storage_slots.clone().try_acquire_owned().map_err(|_| "Chat storage busy")?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    }).await.map_err(|_| "Chat storage unavailable")?
+        .map_err(|_| "Chat history unavailable or conversation capacity reached")
+}
+
+pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiLease, store: Arc<Store>) {
+    let lease = Arc::new(lease);
     let (mut sink, mut input) = ws.split();
     if lease.check_async().await.is_err() { return; }
     if !send_event(&mut sink, ChatEvent::ModeChanged { mode: "chat" }).await
@@ -77,7 +90,6 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
         return;
     }
     let mut stream = ChatStream::default();
-    let mut history = ChatHistory::default();
     let mut active: Option<Generation> = None;
     let mut heartbeat = Heartbeat::new(Instant::now());
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -111,11 +123,20 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                             stream.stop()
                         }
                         Ok(ChatRequest::DeleteConv { conv_id }) => {
-                            history.delete(&conv_id);
-                            if active.as_ref().is_some_and(|g| g.conv_id == conv_id) {
+                            let stopped = if active.as_ref().is_some_and(|g| g.conv_id == conv_id) {
                                 active.take();
                                 stream.stop()
-                            } else { None }
+                            } else { None };
+                            let db = store.clone();
+                            let auth = lease.clone();
+                            match history_job(&store, move || db.delete_chat(&auth, &conv_id)).await {
+                                Ok(()) => stopped,
+                                Err(message) => {
+                                    active.take();
+                                    stream.stop();
+                                    Some(ChatEvent::Error { message })
+                                }
+                            }
                         }
                         Ok(ChatRequest::SwitchMode { .. }) => Some(ChatEvent::ModeChanged { mode: "chat" }),
                         Ok(ChatRequest::Chat { conv_id, content }) => {
@@ -124,8 +145,12 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                 stream.stop();
                                 Some(ChatEvent::Error { message: "A chat generation is already running" })
                             } else if let Ok(permit) = runtime.slots.clone().try_acquire_owned() {
-                                let messages = match history.prepare(&conv_id, &content) {
-                                    Ok(messages) => messages,
+                                let db = store.clone();
+                                let auth = lease.clone();
+                                let request_id = conv_id.clone();
+                                let prompt = content.clone();
+                                let (revision, messages) = match history_job(&store, move || db.prepare_chat(&auth, &request_id, &prompt)).await {
+                                    Ok(result) => result,
                                     Err(message) => {
                                         if !send_event(&mut sink, ChatEvent::Error { message }).await { break; }
                                         continue;
@@ -145,7 +170,7 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                     }).await;
                                     if let Err(message) = result { let _ = tx.send(Err(message)).await; }
                                 });
-                                active = Some(Generation { id, conv_id, prompt: content, events, worker });
+                                active = Some(Generation { id, conv_id, prompt: content, revision, events, worker });
                                 Some(start)
                             } else {
                                 Some(ChatEvent::Error { message: "Model generation capacity reached" })
@@ -195,9 +220,18 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                     match (&mut generation.worker).await {
                         Ok(()) => {
                             if let Some(ChatEvent::End { content }) = &event {
-                                history.record(generation.conv_id.clone(), generation.prompt.clone(), content.clone());
-                            }
-                            event
+                                let db = store.clone();
+                                let auth = lease.clone();
+                                let id = generation.conv_id.clone();
+                                let prompt = generation.prompt.clone();
+                                let revision = generation.revision.clone();
+                                let answer = content.clone();
+                                match history_job(&store, move || db.record_chat(&auth, &id, &revision, prompt, answer)).await {
+                                    Ok(true) => event,
+                                    Ok(false) => Some(ChatEvent::Error { message: "Conversation changed during generation; please retry" }),
+                                    Err(message) => Some(ChatEvent::Error { message }),
+                                }
+                            } else { event }
                         }
                         Err(_) => Some(ChatEvent::Error { message: "Model generation failed" }),
                     }

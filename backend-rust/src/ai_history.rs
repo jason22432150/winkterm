@@ -1,9 +1,10 @@
-//! Bounded, socket-local history. Only completed user/assistant turns are
-//! retained. No reasoning, tool events, credentials or disk writes.
-use serde::Serialize;
+//! Bounded text history and SQLite serialization for completed turns.
+//! No reasoning or tool events are retained.
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
-const MAX_CONVERSATIONS: usize = 16;
+pub(crate) const MAX_CONVERSATIONS: usize = 16;
+pub(crate) const MAX_HISTORY_JSON: usize = 800_000;
 const MAX_TURNS: usize = 16;
 pub(crate) const MAX_CONTEXT_BYTES: usize = 128 * 1024;
 pub(crate) const MAX_PROMPT_BYTES: usize = 32 * 1024;
@@ -23,6 +24,8 @@ impl ModelMessage {
     fn assistant(content: String) -> Self { Self { role: MessageRole::Assistant, content } }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Turn { prompt: String, answer: String }
 impl Turn {
     fn bytes(&self) -> usize { self.prompt.len() + self.answer.len() }
@@ -82,7 +85,32 @@ impl ChatHistory {
         turns.push_back(turn);
     }
 
+    #[cfg(test)]
     pub(crate) fn delete(&mut self, id: &str) { self.conversations.remove(id); }
+
+    pub(crate) fn from_json(id: &str, encoded: &str) -> anyhow::Result<Self> {
+        if encoded.len() > MAX_HISTORY_JSON { anyhow::bail!("Stored chat history too large"); }
+        let turns: VecDeque<Turn> = serde_json::from_str(encoded)
+            .map_err(|_| anyhow::anyhow!("Invalid stored chat history"))?;
+        if turns.len() > MAX_TURNS
+            || turns.iter().any(|turn| turn.prompt.trim().is_empty()
+                || turn.prompt.len() > MAX_PROMPT_BYTES || turn.answer.trim().is_empty())
+            || turns.iter().map(Turn::bytes).sum::<usize>() > MAX_CONTEXT_BYTES {
+            anyhow::bail!("Invalid stored chat history");
+        }
+        let mut history = Self::default();
+        history.conversations.insert(id.to_owned(), turns);
+        Ok(history)
+    }
+
+    pub(crate) fn to_json(&self, id: &str) -> anyhow::Result<String> {
+        let encoded = match self.conversations.get(id) {
+            Some(turns) => serde_json::to_string(turns)?,
+            None => "[]".to_owned(),
+        };
+        if encoded.len() > MAX_HISTORY_JSON { anyhow::bail!("Stored chat history too large"); }
+        Ok(encoded)
+    }
 }
 
 pub(crate) fn validate_messages(messages: &[ModelMessage]) -> Result<(), &'static str> {

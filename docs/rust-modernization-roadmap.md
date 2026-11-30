@@ -740,3 +740,11 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Add socket-local conversation history: 16 conversation IDs, 16 completed turns per conversation, 128 KiB UTF-8 text context per conversation including current prompt. Trim oldest whole turns; if the newest turn alone exceeds the budget, clear that conversation context instead of storing a partial answer. Never include reasoning or cancelled/failed turns. Delete conversation supported; disconnect loses context by design.
 - [x] Send validated alternating user/assistant messages to the configured HTTP model. Three history unit tests and extended E2E verify follow-up payload, separate IDs/sockets, deletion and cancelled/failed-turn exclusion.
 - [ ] Full CI; persistent owner-scoped SQLite history and React integration remain next. No migration of legacy Python data yet.
+
+
+## M2.1c.3b — Durable owner-scoped chat history
+
+- [x] Run 46537419743 passed all six jobs including multi-turn live E2E.
+- [x] Add SQLite chat history rows keyed by authenticated owner and conversation ID, with bounded JSON of complete turns and an atomic revision comparison. Reserve an empty row before inference; concurrent deletion/recreation or another completed generation rejects stale writes. Use existing live credential check inside Immediate transactions and bounded blocking storage pool. No provider inference while holding DB lock.
+- [x] Retain existing 16 conversations per owner, 16 turns per conversation, 128 KiB content budget. Empty reservations from failed/cancelled requests count until deleted. Text is plaintext SQLite data protected by existing filesystem permissions, not Vault encryption; backups may contain it. No automatic tools or reasoning stored.
+- [x] Add owner/revision/rotation tests and extend live E2E to restore context on a second socket. Full CI and process-restart verification pending; list/read/title REST APIs and React integration remain next.

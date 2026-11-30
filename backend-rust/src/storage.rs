@@ -165,6 +165,13 @@ impl Store {
                model TEXT NOT NULL,
                approval TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS ai_chat_history (
+               owner_id TEXT NOT NULL,
+               conversation_id TEXT NOT NULL,
+               revision TEXT NOT NULL,
+               turns_json TEXT NOT NULL CHECK(length(CAST(turns_json AS BLOB)) <= 800000),
+               PRIMARY KEY(owner_id, conversation_id)
+             );
              CREATE TABLE IF NOT EXISTS ssh_host_keys (
                host TEXT NOT NULL,
                port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
@@ -662,6 +669,77 @@ impl Store {
             }, terminal == 1))
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Reserve a durable conversation revision and load only this account's
+    /// context. No database lock is held while a model generates.
+    pub(crate) fn prepare_chat(&self, lease: &ApiLease, id: &str, prompt: &str)
+        -> Result<(String, Vec<crate::ai_history::ModelMessage>)>
+    {
+        use crate::ai_history::{ChatHistory, MAX_CONVERSATIONS};
+        let has_vault = self.vault_enabled();
+        let mut db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::check_storage_lease(&tx, Some(lease), has_vault)?;
+        let owner = lease.owner_id();
+        let existing: Option<(String, String)> = tx.query_row(
+            "SELECT revision,turns_json FROM ai_chat_history WHERE owner_id=?1 AND conversation_id=?2",
+            params![owner, id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        let (revision, encoded) = match existing {
+            Some(value) => value,
+            None => {
+                let count: i64 = tx.query_row("SELECT COUNT(*) FROM ai_chat_history WHERE owner_id=?1",
+                    [owner], |row| row.get(0))?;
+                if count >= MAX_CONVERSATIONS as i64 { bail!("Conversation capacity reached; delete a conversation first"); }
+                let revision = uuid::Uuid::new_v4().to_string();
+                tx.execute("INSERT INTO ai_chat_history(owner_id,conversation_id,revision,turns_json) VALUES (?1,?2,?3,'[]')",
+                    params![owner,id,revision])?;
+                (revision, "[]".to_owned())
+            }
+        };
+        let history = ChatHistory::from_json(id, &encoded)?;
+        let messages = history.prepare(id, prompt).map_err(anyhow::Error::msg)?;
+        tx.commit()?;
+        Ok((revision, messages))
+    }
+
+    /// Compare and replace the exact conversation version used for inference.
+    /// A concurrent delete or successful generation invalidates old results.
+    pub(crate) fn record_chat(&self, lease: &ApiLease, id: &str, revision: &str,
+        prompt: String, answer: String) -> Result<bool>
+    {
+        let has_vault = self.vault_enabled();
+        let mut db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::check_storage_lease(&tx, Some(lease), has_vault)?;
+        let owner = lease.owner_id();
+        let encoded: Option<String> = tx.query_row(
+            "SELECT turns_json FROM ai_chat_history WHERE owner_id=?1 AND conversation_id=?2 AND revision=?3",
+            params![owner,id,revision], |row| row.get(0),
+        ).optional()?;
+        let Some(encoded) = encoded else { return Ok(false); };
+        let mut history = crate::ai_history::ChatHistory::from_json(id, &encoded)?;
+        history.record(id.to_owned(), prompt, answer);
+        let encoded = history.to_json(id)?;
+        let next = uuid::Uuid::new_v4().to_string();
+        let changed = tx.execute(
+            "UPDATE ai_chat_history SET revision=?1,turns_json=?2 WHERE owner_id=?3 AND conversation_id=?4 AND revision=?5",
+            params![next,encoded,owner,id,revision],
+        )? == 1;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    pub(crate) fn delete_chat(&self, lease: &ApiLease, id: &str) -> Result<()> {
+        let has_vault = self.vault_enabled();
+        let mut db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::check_storage_lease(&tx, Some(lease), has_vault)?;
+        tx.execute("DELETE FROM ai_chat_history WHERE owner_id=?1 AND conversation_id=?2",
+            params![lease.owner_id(),id])?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn list_routes(&self) -> Result<Vec<ModelRoute>> {
@@ -1367,5 +1445,52 @@ mod host_pin_transaction_tests {
         assert_eq!(store.pin_ssh_host_key(&key).unwrap(), PinResult::Added);
         let audits: i64 = store.db.lock().unwrap().query_row("SELECT COUNT(*) FROM audit_log", [], |row| row.get(0)).unwrap();
         assert_eq!(audits, 1);
+    }
+}
+
+#[cfg(test)]
+mod chat_storage_tests {
+    use super::*;
+    use sha2::{Digest,Sha256};
+
+    #[test]
+    fn persistent_context_owner_and_revision_isolation() {
+        let cfg = Arc::new(Config {
+            bind: "127.0.0.1:0".parse().unwrap(), access_key: String::new(),
+            allowed_origins: vec![], database_path: ":memory:".into(),
+            rbac_accounts: Some(crate::config::parse_rbac_accounts(&serde_json::json!([
+                {"id":"alice","role":"admin","token":"A".repeat(40)},
+                {"id":"bob","role":"operator","token":"B".repeat(40)}
+            ]).to_string()).unwrap()),
+        });
+        let store = Arc::new(Store::in_memory().unwrap());
+        let lease = |key: &str| {
+            let hash: [u8;32] = Sha256::digest(key.repeat(40).as_bytes()).into();
+            let principal = crate::auth::principal_for_digest_live(&hash, &cfg, &store).unwrap();
+            ApiLease::new(cfg.clone(), store.clone(), &principal, hash, Role::Operator)
+        };
+        let alice = lease("A");
+        let bob = lease("B");
+        let (rev, _) = store.prepare_chat(&alice, "same", "first").unwrap();
+        let (concurrent, _) = store.prepare_chat(&alice, "same", "other").unwrap();
+        assert_eq!(rev, concurrent);
+        assert!(store.record_chat(&alice,"same",&rev,"first".into(),"answer".into()).unwrap());
+        assert!(!store.record_chat(&alice,"same",&concurrent,"other".into(),"stale".into()).unwrap());
+        let (rev, messages) = store.prepare_chat(&alice,"same","next").unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1].content, "answer");
+        assert_eq!(store.prepare_chat(&bob,"same","next").unwrap().1.len(),1);
+        store.delete_chat(&bob,"same").unwrap();
+        assert_eq!(store.prepare_chat(&alice,"same","next").unwrap().1.len(),3);
+        store.delete_chat(&alice,"same").unwrap();
+        assert!(!store.record_chat(&alice,"same",&rev,"next".into(),"stale".into()).unwrap());
+        let (new, _) = store.prepare_chat(&alice,"same","new").unwrap();
+        assert_ne!(new, rev);
+        assert!(!store.record_chat(&alice,"same",&rev,"next".into(),"stale".into()).unwrap());
+        let (bob_rev, _) = store.prepare_chat(&bob,"same","next").unwrap();
+        let changed: [u8;32] = Sha256::digest("C".repeat(40).as_bytes()).into();
+        store.rotate_api_token(&cfg,"bob",changed).unwrap();
+        assert!(store.record_chat(&bob,"same",&bob_rev,"next".into(),"answer".into()).unwrap_err().is::<StaleStorageAuthorization>());
+        assert!(store.delete_chat(&bob,"same").unwrap_err().is::<StaleStorageAuthorization>());
     }
 }
