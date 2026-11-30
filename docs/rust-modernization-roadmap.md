@@ -722,4 +722,10 @@ Keep this project on its rewrite branch until the above items are addressed.
 
 - [x] Server-controlled AI base URL/model/key, disabled unless configured. Reuse one-use identity-bound tickets with a separate fixed chat scope, Origin and live credential checks, heartbeat and bounded sends. Four global active generations, 16 queued events per generation, one generation per socket; abort local HTTP future on stop, disconnect or failure.
 - [x] Async HTTP event delivery and typed text/reasoning/usage/stop/error events. No automatic tools or user-selected provider URL. Add runtime and scope tests.
-- [ ] Full CI; real WebSocket mock-provider E2E, frontend ticket integration and per-conversation history remain next. The current protocol is single-prompt, not original full AI parity.
+- [x] Full CI passed (run 46430921133). The current protocol is single-prompt, not original full AI parity.
+
+
+## M2.1c.2 — Live chat WebSocket E2E
+
+- [x] Add a disposable loopback backend and HTTP mock LLM using standard-library Python; verify operator ticket, viewer denial, Origin rejection, terminal/chat scope separation, ticket replay, Chinese text/reasoning/usage/end, truncated HTTP stream, sanitized upstream error, stop/restart isolation and live revocation with pending-ticket denial. A separate admin remains usable. Existing Linux workflow runs the test with a hard deadline.
+- [ ] CI verification. No paid credentials or actual LLM required. This tests local stop semantics, not remote model compute cancellation. Frontend and conversation history remain next.

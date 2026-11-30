@@ -1877,3 +1877,11 @@ role and shared socket cap; at most four model requests globally, one per
 socket. Stop/disconnect aborts local generation. This is a single-prompt
 backend alpha; existing React UI, persisted history, real WebSocket E2E
 and multi-provider settings are not yet migrated. Full CI pending.
+
+M2.1c.1 passed all six CI jobs (run 46430921133). The next E2E
+fixture tests the actual Rust binary and WebSocket against a loopback mock
+provider, using disposable RBAC tokens and a temporary database. It checks
+ticket/Origin/role denial, Chinese SSE events, incomplete/provider errors,
+stop and new generation isolation, and operator revocation while streaming.
+No internet or paid model key required; Linux CI result pending. This does
+not verify remote model compute cancellation, browser UI, or real devices.

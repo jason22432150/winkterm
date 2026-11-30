@@ -1,0 +1,274 @@
+"""Loopback-only real Rust chat WebSocket + mock OpenAI-compatible HTTP E2E.
+No internet, third-party Python dependency, real API key or paid inference.
+"""
+import contextlib
+import http.server
+import json
+import os
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+
+from ws_live import http, issue, upgrade, recv_frame, send_control
+
+
+def expect_http_error(status, call):
+    try:
+        call()
+    except urllib.error.HTTPError as error:
+        assert error.code == status, (error.code, status)
+    else:
+        raise AssertionError(f"Expected HTTP {status}")
+
+
+def chat_ticket(port, token):
+    return http(port, "/api/auth/ws-ticket", token, {
+        "session_id": "chat", "terminal_type": "chat",
+    })["ticket"]
+
+
+def connect(port, ticket, origin=None):
+    kwargs = {"path": f"/ws/chat?ticket={ticket}"}
+    if origin is not None:
+        kwargs["origin"] = origin
+    return upgrade(port, ticket, **kwargs)
+
+
+def send(sock, **message):
+    send_control(sock, 1, json.dumps(message, ensure_ascii=False).encode("utf-8"))
+
+
+def event(sock, timeout=10):
+    deadline = time.monotonic() + timeout
+    while True:
+        opcode, payload = recv_frame(sock, deadline)
+        if opcode == 9:
+            send_control(sock, 10, payload)
+        elif opcode == 1:
+            return json.loads(payload)
+        else:
+            raise AssertionError(f"Unexpected WebSocket opcode {opcode}")
+
+
+def hello(sock):
+    assert event(sock) == {"type": "mode_changed", "mode": "chat"}
+    assert event(sock) == {"type": "model_changed", "model": "fixture"}
+
+
+def start(sock, conv, prompt):
+    send(sock, type="chat", conv_id=conv, content=prompt)
+    assert event(sock) == {"type": "start", "conv_id": conv}
+
+
+def complete(sock, conv, prompt):
+    start(sock, conv, prompt)
+    assert event(sock) == {"type": "thinking", "content": "思考"}
+    assert event(sock) == {"type": "token", "content": "你好"}
+    assert event(sock) == {"type": "usage", "conv_id": conv,
+                          "input_tokens": 2, "output_tokens": 3}
+    assert event(sock) == {"type": "end", "content": "你好"}
+
+
+class Provider(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, key):
+        self.key = key
+        self.release_slow = threading.Event()
+        self.requests = []
+        self.mutex = threading.Lock()
+        super().__init__(("127.0.0.1", 0), Handler)
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def packet(self, value):
+        payload = "data: " + json.dumps(value, ensure_ascii=False) + "\r\n\r\n"
+        # Exercise split UTF-8/CRLF at the transport boundary.
+        for offset in range(0, len(payload.encode()), 5):
+            self.wfile.write(payload.encode()[offset:offset + 5])
+            self.wfile.flush()
+
+    def choice(self, delta, finish=None):
+        self.packet({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+
+    def do_POST(self):
+        if self.path != "/v1/chat/completions" or self.headers.get("Authorization") != "Bearer " + self.server.key:
+            self.send_error(403)
+            return
+        try:
+            length = int(self.headers["Content-Length"])
+            assert 0 < length <= 65536
+            body = json.loads(self.rfile.read(length))
+            assert body["model"] == "fixture" and body["stream"] is True
+            assert len(body["messages"]) == 1 and body["messages"][0]["role"] == "user"
+            prompt = body["messages"][0]["content"]
+        except (ValueError, KeyError, AssertionError, TypeError):
+            self.send_error(400)
+            return
+        with self.server.mutex:
+            self.server.requests.append(prompt)
+        if prompt == "reject":
+            self.send_error(502, "fixture-private-error")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            if prompt.startswith("slow"):
+                self.choice({"content": "first"})
+                self.server.release_slow.wait(15)
+                self.choice({"content": "STALE"})
+                self.choice({}, "stop")
+            elif prompt == "broken":
+                self.choice({"content": "partial"})
+                return
+            else:
+                self.choice({"reasoning_content": "思考"})
+                self.choice({"content": "你好"})
+                self.choice({}, "stop")
+                self.packet({"choices": [], "usage": {"prompt_tokens": 2, "completion_tokens": 3}})
+            self.wfile.write(b"data: [DONE]\r\n\r\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            # Cancellation closes the local HTTP body. A provider need not
+            # stop its own inference immediately.
+            pass
+
+
+def exercise(port, provider, admin, operator, viewer):
+    expect_http_error(401, lambda: chat_ticket(port, None))
+    expect_http_error(403, lambda: chat_ticket(port, viewer))
+    assert connect(port, "missing")[0] == 401
+    assert connect(port, issue(port, admin))[0] == 401
+    ticket = chat_ticket(port, operator)
+    assert connect(port, ticket, "https://invalid.example")[0] == 403
+    status, sock = connect(port, ticket)
+    assert status == 101
+    with contextlib.closing(sock):
+        assert connect(port, ticket)[0] == 401
+        hello(sock)
+        complete(sock, "one", "normal")
+        print("PASS: authenticated chat upgrade, replay denial, SSE text/reasoning/usage/end", flush=True)
+
+        start(sock, "broken", "broken")
+        assert event(sock) == {"type": "token", "content": "partial"}
+        assert event(sock) == {"type": "error", "message": "Model stream ended before completion"}
+        start(sock, "reject", "reject")
+        assert event(sock) == {"type": "error", "message": "Model provider rejected request"}
+        print("PASS: incomplete stream and provider error are not successful completions", flush=True)
+
+        provider.release_slow.clear()
+        start(sock, "old", "slow-stop")
+        assert event(sock) == {"type": "token", "content": "first"}
+        send(sock, type="stop")
+        assert event(sock) == {"type": "stopped"}
+        provider.release_slow.set()
+        complete(sock, "new", "fresh")
+        print("PASS: stop and subsequent generation, no stale tokens", flush=True)
+
+        provider.release_slow.clear()
+        start(sock, "revoked", "slow-revoke")
+        assert event(sock) == {"type": "token", "content": "first"}
+        pending = chat_ticket(port, operator)
+        result = http(port, "/api/admin/accounts/operator/revoke", admin, method="POST")
+        assert result["revoked"]
+        deadline = time.monotonic() + 8
+        try:
+            while True:
+                opcode, payload = recv_frame(sock, deadline)
+                if opcode == 8:
+                    break
+                if opcode == 9:
+                    send_control(sock, 10, payload)
+                else:
+                    raise AssertionError("Revoked socket emitted unexpected data")
+        except (EOFError, ConnectionResetError):
+            pass
+        provider.release_slow.set()
+        assert connect(port, pending)[0] == 401
+        expect_http_error(401, lambda: chat_ticket(port, operator))
+        print("PASS: revoke disconnects active chat and denies pending ticket", flush=True)
+    # A different live identity can still use the provider after revocation.
+    status, sock = connect(port, chat_ticket(port, admin))
+    assert status == 101
+    with contextlib.closing(sock):
+        hello(sock)
+        complete(sock, "admin", "after-revoke")
+    with provider.mutex:
+        assert provider.requests == ["normal", "broken", "reject", "slow-stop", "fresh", "slow-revoke", "after-revoke"]
+
+
+def main():
+    binary = os.path.abspath(sys.argv[1])
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    admin, operator, viewer, provider_key = [secrets.token_hex(32) for _ in range(4)]
+    provider = Provider(provider_key)
+    thread = threading.Thread(target=provider.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with tempfile.TemporaryDirectory(prefix="winkterm-chat-ci-") as directory:
+            env = {key: value for key, value in os.environ.items() if not key.upper().startswith("WINKTERM_")}
+            env.update({
+                "WINKTERM_BIND": f"127.0.0.1:{port}",
+                "WINKTERM_DB_PATH": os.path.join(directory, "chat.sqlite3"),
+                "WINKTERM_RBAC_USERS_JSON": json.dumps([
+                    {"id": "admin", "role": "admin", "token": admin},
+                    {"id": "operator", "role": "operator", "token": operator},
+                    {"id": "viewer", "role": "viewer", "token": viewer},
+                ]),
+                "WINKTERM_AI_BASE_URL": f"http://127.0.0.1:{provider.server_port}/v1",
+                "WINKTERM_AI_MODEL": "fixture",
+                "WINKTERM_AI_API_KEY": provider_key,
+                "RUST_LOG": "winkterm_rust=info",
+            })
+            log = os.path.join(directory, "backend.log")
+            with open(log, "wb") as output, subprocess.Popen([binary], env=env,
+                    stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT) as server:
+                try:
+                    deadline = time.monotonic() + 15
+                    while True:
+                        assert server.poll() is None, "Backend exited before readiness"
+                        try:
+                            assert http(port, "/health")["engine"] == "rust"
+                            break
+                        except (OSError, urllib.error.URLError):
+                            if time.monotonic() >= deadline:
+                                raise
+                            time.sleep(0.1)
+                    exercise(port, provider, admin, operator, viewer)
+                except Exception:
+                    with open(log, "rb") as diagnostics:
+                        diagnostics.seek(max(0, os.path.getsize(log) - 8192))
+                        summary = diagnostics.read().decode("utf-8", errors="replace")
+                    for secret in (admin, operator, viewer, provider_key):
+                        summary = summary.replace(secret, "[REDACTED]")
+                    print(summary, flush=True)
+                    raise
+                finally:
+                    if server.poll() is None:
+                        server.terminate()
+                        try:
+                            server.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            server.kill()
+                            server.wait()
+    finally:
+        provider.release_slow.set()
+        provider.shutdown()
+        provider.server_close()
+        thread.join(timeout=2)
+
+
+if __name__ == "__main__":
+    main()

@@ -60,7 +60,7 @@ def exact(sock, count, deadline):
     return bytes(result)
 
 
-def upgrade(port, ticket, session=SESSION, receive_buffer=None):
+def upgrade(port, ticket, session=SESSION, receive_buffer=None, path=None, origin=ORIGIN):
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         sock.settimeout(5)
@@ -69,9 +69,10 @@ def upgrade(port, ticket, session=SESSION, receive_buffer=None):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_buffer)
         sock.connect(("127.0.0.1", port))
         key = base64.b64encode(secrets.token_bytes(16)).decode()
+        target = path if path is not None else f"/ws/terminal/{session}?type=local&ticket={ticket}"
         sock.sendall((
-            f"GET /ws/terminal/{session}?type=local&ticket={ticket} HTTP/1.1\r\n"
-            f"Host: 127.0.0.1:{port}\r\nOrigin: {ORIGIN}\r\n"
+            f"GET {target} HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\nOrigin: {origin}\r\n"
             "Upgrade: websocket\r\nConnection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
         ).encode())

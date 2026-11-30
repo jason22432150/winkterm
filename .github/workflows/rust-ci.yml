@@ -46,6 +46,9 @@ jobs:
         run: |
           cargo build --locked
           timeout 120s python3 tests/ws_live.py target/debug/winkterm-rust
+      - name: Real AI chat WebSocket and mock provider
+        working-directory: backend-rust
+        run: timeout 90s python3 tests/chat_live.py target/debug/winkterm-rust
       - name: Real WebSocket slow-reader backpressure
         working-directory: backend-rust
         run: timeout 60s python3 tests/ws_live.py target/debug/winkterm-rust --backpressure
