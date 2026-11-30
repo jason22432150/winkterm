@@ -700,5 +700,12 @@ Keep this project on its rewrite branch until the above items are addressed.
 ## M2.1a — Text chat protocol foundation
 
 - [x] Add transport-independent typed requests/events matching the existing React text chat wire format, bounded prompt/output and generation-ID isolation, with four unit tests.
-- [ ] Verify CI. This module is not yet exposed over HTTP/WebSocket and performs no model calls. Unsupported tool modes and model switches fail explicitly.
+- [x] Run 46383986365 passed all six jobs. The module is not yet exposed over HTTP/WebSocket and performs no model calls. Unsupported tool modes and model switches fail explicitly.
 - [ ] Next: OpenAI-compatible HTTP/SSE adapter, then authenticated chat transport and frontend integration; keep Python fallback. No enterprise agent framework required.
+
+
+## M2.1b.1 — OpenAI-compatible SSE decoding and HTTP dependency candidate
+
+- [x] Add incremental SSE byte decoding with split UTF-8, CRLF, multiline data, reasoning, text, usage, finish reason and DONE; distinguish truncated model output from an interrupted stream. Reject unsupported tool calls and malformed/error events. Five unit tests.
+- [x] Resolve reqwest 0.12 with rustls TLS, JSON and streaming in a disposable CI directory seeded with the current lock. Export the exact candidate lock with SHA-256 and JSON lines. The checked-in manifest and lock remain unchanged.
+- [ ] Verify CI and review the candidate dependency delta; commit the verified lock and actual HTTP adapter with mock-provider tests. No live paid model or API key required. SSE decoder is not wired to a network client yet.

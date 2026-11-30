@@ -41,6 +41,33 @@ jobs:
         continue-on-error: true
         timeout-minutes: 3
         run: python3 .github/scripts/check-rust-advisories.py
+      - name: Resolve candidate HTTP client lock in disposable directory
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidate="$(mktemp -d "$RUNNER_TEMP/winkterm-http.XXXXXX")"
+          trap 'rm -rf "$candidate"' EXIT
+          cp backend-rust/Cargo.toml backend-rust/Cargo.lock "$candidate/"
+          cp -R backend-rust/src "$candidate/"
+          python3 - "$candidate" <<'PY'
+          import pathlib, sys
+          path = pathlib.Path(sys.argv[1]) / "Cargo.toml"
+          content = path.read_text()
+          assert content.count("[dependencies]") == 1
+          content = content.replace("[dependencies]", '[dependencies]\nreqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }', 1)
+          path.write_text(content)
+          PY
+          cargo check --manifest-path "$candidate/Cargo.toml" --lib
+          python3 - "$candidate/Cargo.lock" <<'PY'
+          import hashlib, json, pathlib, sys, tomllib
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          packages = tomllib.loads(data.decode())["package"]
+          assert any(p["name"] == "reqwest" for p in packages)
+          print("HTTP_CANDIDATE_SHA256:" + hashlib.sha256(data).hexdigest())
+          for line in data.decode().splitlines(keepends=True):
+              print("HTTP_CANDIDATE_LINE:" + json.dumps(line, ensure_ascii=True))
+          PY
       - name: Real WebSocket capacity and heartbeat
         working-directory: backend-rust
         run: |

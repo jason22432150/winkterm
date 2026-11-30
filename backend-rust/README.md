@@ -1844,3 +1844,12 @@ physical-device acceptance remains pending. M2.1a adds a transport-independent
 text chat protocol and bounded generation state. It does not contact any
 provider or expose a chat endpoint yet. Craft/Ask and tool execution remain
 unimplemented in Rust. Next is the OpenAI-compatible streaming adapter.
+
+M2.1a passed all six jobs (run 46383986365). M2.1b.1 adds an
+incremental OpenAI-compatible SSE decoder with bounded line/event/stream
+sizes, text and reasoning deltas, usage, finish reason and explicit DONE.
+It rejects provider errors, tool calls and premature EOF. A disposable
+CI directory resolves the reqwest 0.12 Rustls/JSON/stream candidate lock;
+normal builds retain the current locked dependencies. The next commit
+will adopt the verified candidate and connect the HTTP adapter. No live
+model calls or new API endpoint are implemented in this step.
