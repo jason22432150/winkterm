@@ -14,7 +14,7 @@ import threading
 import time
 import urllib.error
 
-from ws_live import http, issue, upgrade, recv_frame, send_control
+from ws_live import http as api_request, issue, upgrade, recv_frame, send_control
 
 
 def expect_http_error(status, call):
@@ -27,7 +27,7 @@ def expect_http_error(status, call):
 
 
 def chat_ticket(port, token):
-    return http(port, "/api/auth/ws-ticket", token, {
+    return api_request(port, "/api/auth/ws-ticket", token, {
         "session_id": "chat", "terminal_type": "chat",
     })["ticket"]
 
@@ -179,7 +179,7 @@ def exercise(port, provider, admin, operator, viewer):
         start(sock, "revoked", "slow-revoke")
         assert event(sock) == {"type": "token", "content": "first"}
         pending = chat_ticket(port, operator)
-        result = http(port, "/api/admin/accounts/operator/revoke", admin, method="POST")
+        result = api_request(port, "/api/admin/accounts/operator/revoke", admin, method="POST")
         assert result["revoked"]
         deadline = time.monotonic() + 8
         try:
@@ -240,7 +240,7 @@ def main():
                     while True:
                         assert server.poll() is None, "Backend exited before readiness"
                         try:
-                            assert http(port, "/health")["engine"] == "rust"
+                            assert api_request(port, "/health")["engine"] == "rust"
                             break
                         except (OSError, urllib.error.URLError):
                             if time.monotonic() >= deadline:

@@ -729,3 +729,6 @@ Keep this project on its rewrite branch until the above items are addressed.
 
 - [x] Add a disposable loopback backend and HTTP mock LLM using standard-library Python; verify operator ticket, viewer denial, Origin rejection, terminal/chat scope separation, ticket replay, Chinese text/reasoning/usage/end, truncated HTTP stream, sanitized upstream error, stop/restart isolation and live revocation with pending-ticket denial. A separate admin remains usable. Existing Linux workflow runs the test with a hard deadline.
 - [ ] CI verification. No paid credentials or actual LLM required. This tests local stop semantics, not remote model compute cancellation. Frontend and conversation history remain next.
+
+- [x] Run 46441808814: five jobs passed; Linux E2E failed at fixture import because the helper named http shadowed the standard-library http package before class definition. Alias the helper as api_request at all three sites and add a CI import/class smoke check. No runtime inference was exercised by that failed step.
+- [ ] Re-run full E2E; later Linux steps were skipped in the failed run. Do not advance until passing.

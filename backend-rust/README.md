@@ -1885,3 +1885,9 @@ ticket/Origin/role denial, Chinese SSE events, incomplete/provider errors,
 stop and new generation isolation, and operator revocation while streaming.
 No internet or paid model key required; Linux CI result pending. This does
 not verify remote model compute cancellation, browser UI, or real devices.
+
+Run 46441808814 passed five jobs; the new Linux E2E fixture failed
+before provider startup because its HTTP helper shadowed http.server.
+The helper is now explicitly aliased as api_request and CI checks the
+fixture import before launching the real test. Production Rust code and
+E2E assertions remain unchanged. Re-run pending.
