@@ -1956,3 +1956,14 @@ reconnect notifications and permanent query key on that Rust route.
 Browser E2E now checks pointer hit targets, keyboard submit and absence
 of the legacy stream, with bounded sanitized diagnostics. The specific
 click obstruction is not yet proven; new CI pending.
+
+M2.1 browser acceptance passed run 46585653661. M2.2a adds native Ollama
+text chat via WINKTERM_AI_PROVIDER=ollama and WINKTERM_AI_BASE_URL set to
+an Ollama base such as http://127.0.0.1:11434 (without /api/chat or /v1),
+plus WINKTERM_AI_MODEL. Default provider is openai (openai-compatible
+also accepted), with the existing /v1 base and /chat/completions path.
+Both use the same transport policy and event interface. Ollama NDJSON
+supports text, thinking and available token usage; tool/image output is
+rejected. A configured bearer key requires HTTPS or numeric loopback.
+No automatic model pull, no new dependency. CI pending; only one configured
+provider/model per process until routing and settings are implemented.

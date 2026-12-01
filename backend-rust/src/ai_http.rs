@@ -8,16 +8,10 @@ use reqwest::{header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE}, Client, Url};
 use serde_json::json;
 use std::time::Duration;
 
-pub struct OpenAiClient {
-    client: Client,
-    endpoint: Url,
-    authorization: Option<HeaderValue>,
-}
-
-impl OpenAiClient {
-    /// Base URL includes the API version, e.g. http://127.0.0.1:8080/v1.
-    /// Only trusted server configuration may select this URL or credential.
-    pub fn new(base: &str, api_key: Option<&str>) -> Result<Self, &'static str> {
+/// Shared transport policy for trusted, server-configured model endpoints.
+pub(crate) fn model_transport(base: &str, api_key: Option<&str>, suffix: &str)
+    -> Result<(Client, Url, Option<HeaderValue>), &'static str>
+{
         let url = Url::parse(base).map_err(|_| "Invalid model base URL")?;
         if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none()
             || !url.username().is_empty() || url.password().is_some()
@@ -26,7 +20,7 @@ impl OpenAiClient {
         {
             return Err("Invalid model base URL");
         }
-        let endpoint = Url::parse(&format!("{}/chat/completions", url.as_str().trim_end_matches('/')))
+        let endpoint = Url::parse(&format!("{}/{}", url.as_str().trim_end_matches('/'), suffix))
             .map_err(|_| "Invalid model endpoint")?;
         let authorization = match api_key {
             None => None,
@@ -51,6 +45,20 @@ impl OpenAiClient {
             .read_timeout(Duration::from_secs(120))
             .timeout(Duration::from_secs(600))
             .build().map_err(|_| "Cannot initialize model HTTP client")?;
+    Ok((client, endpoint, authorization))
+}
+
+pub struct OpenAiClient {
+    client: Client,
+    endpoint: Url,
+    authorization: Option<HeaderValue>,
+}
+
+impl OpenAiClient {
+    /// Base URL includes the API version, e.g. http://127.0.0.1:8080/v1.
+    /// Only trusted server configuration may select this URL or credential.
+    pub fn new(base: &str, api_key: Option<&str>) -> Result<Self, &'static str> {
+        let (client, endpoint, authorization) = model_transport(base, api_key, "chat/completions")?;
         Ok(Self { client, endpoint, authorization })
     }
 

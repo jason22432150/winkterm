@@ -110,7 +110,7 @@ impl SseDecoder {
         if field == b"data" {
             let value = value.strip_prefix(b" ").unwrap_or(value);
             let separator = usize::from(self.has_data);
-            if value.len() > MAX_EVENT.saturating_sub(self.data.len() + separator) {
+            if value.len() + separator > MAX_EVENT.saturating_sub(self.data.len()) {
                 return Err("Model SSE event too large");
             }
             if self.has_data { self.data.push(b'\n'); }
@@ -248,5 +248,15 @@ mod tests {
         let error = decoder.feed(b"data: [DONE]\n\n", |_| Err("Cancelled"));
         assert_eq!(error, Err("Cancelled"));
         assert!(!decoder.is_done());
+    }
+}
+
+#[cfg(test)]
+mod exact_event_bound {
+    use super::*;
+    #[test]
+    fn empty_multiline_data_cannot_exceed_event_budget() {
+        let mut decoder = SseDecoder { data: vec![b'x'; MAX_EVENT], has_data:true, ..SseDecoder::default() };
+        assert_eq!(decoder.feed(b"data:\n", |_| Ok(())), Err("Model SSE event too large"));
     }
 }

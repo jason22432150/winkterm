@@ -1,0 +1,54 @@
+//! A small explicit provider dispatch. No dynamic client-supplied URLs.
+use crate::{ai_history::ModelMessage, ai_http::OpenAiClient, ai_ollama::OllamaClient, ai_sse::ModelEvent};
+use std::future::Future;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderKind { OpenAiCompatible, Ollama }
+
+impl ProviderKind {
+    pub fn parse(value: &str) -> Result<Self, &'static str> {
+        match value {
+            "openai" | "openai-compatible" => Ok(Self::OpenAiCompatible),
+            "ollama" => Ok(Self::Ollama),
+            _ => Err("Unsupported WINKTERM_AI_PROVIDER"),
+        }
+    }
+}
+
+pub enum ModelClient {
+    OpenAi(OpenAiClient),
+    Ollama(OllamaClient),
+}
+
+impl ModelClient {
+    pub fn new(kind: ProviderKind, base: &str, key: Option<&str>) -> Result<Self, &'static str> {
+        match kind {
+            ProviderKind::OpenAiCompatible => Ok(Self::OpenAi(OpenAiClient::new(base, key)?)),
+            ProviderKind::Ollama => Ok(Self::Ollama(OllamaClient::new(base, key)?)),
+        }
+    }
+
+    pub async fn stream_messages_async<F, Fut>(&self, model: &str, messages: &[ModelMessage], emit: F)
+        -> Result<(), &'static str>
+    where F: FnMut(ModelEvent) -> Fut,
+          Fut: Future<Output = Result<(), &'static str>>,
+    {
+        match self {
+            Self::OpenAi(client) => client.stream_messages_async(model, messages, emit).await,
+            Self::Ollama(client) => client.stream_messages_async(model, messages, emit).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn explicit_provider_selection() {
+        assert_eq!(ProviderKind::parse("openai"), Ok(ProviderKind::OpenAiCompatible));
+        assert_eq!(ProviderKind::parse("openai-compatible"), Ok(ProviderKind::OpenAiCompatible));
+        assert_eq!(ProviderKind::parse("ollama"), Ok(ProviderKind::Ollama));
+        assert!(ProviderKind::parse("anthropic").is_err());
+        assert!(ProviderKind::parse("").is_err());
+    }
+}

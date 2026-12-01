@@ -35,3 +35,6 @@ pub mod ai_http;
 pub mod ai_ws;
 
 pub mod ai_history;
+
+pub mod ai_provider;
+pub mod ai_ollama;

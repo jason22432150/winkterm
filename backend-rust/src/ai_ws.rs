@@ -2,7 +2,7 @@
 //! No user-selected endpoints or automatic tools.
 use crate::{
     ai_chat::{parse_request, ChatEvent, ChatRequest, ChatStream},
-    ai_http::OpenAiClient,
+    ai_provider::{ModelClient, ProviderKind},
     storage::Store,
     ai_sse::ModelEvent,
     auth::ApiLease,
@@ -14,17 +14,21 @@ use std::{sync::Arc, time::{Duration, Instant}};
 use tokio::{sync::{mpsc, Semaphore}, task::JoinHandle};
 
 pub struct ChatRuntime {
-    client: OpenAiClient,
+    client: ModelClient,
     model: String,
     slots: Arc<Semaphore>,
 }
 
 impl ChatRuntime {
     pub fn new(base: &str, key: Option<&str>, model: &str) -> Result<Self, &'static str> {
+        Self::with_provider(ProviderKind::OpenAiCompatible, base, key, model)
+    }
+
+    pub fn with_provider(kind: ProviderKind, base: &str, key: Option<&str>, model: &str) -> Result<Self, &'static str> {
         if model.trim().is_empty() || model.len() > 160 {
             return Err("Invalid AI model name");
         }
-        Ok(Self { client: OpenAiClient::new(base, key)?, model: model.to_owned(),
+        Ok(Self { client: ModelClient::new(kind, base, key)?, model: model.to_owned(),
             slots: Arc::new(Semaphore::new(4)) })
     }
 
@@ -33,9 +37,11 @@ impl ChatRuntime {
         let base = env::var("WINKTERM_AI_BASE_URL");
         let model = env::var("WINKTERM_AI_MODEL");
         let key = env::var("WINKTERM_AI_API_KEY");
+        let provider = env::var("WINKTERM_AI_PROVIDER");
         if matches!(&base, Err(env::VarError::NotPresent))
             && matches!(&model, Err(env::VarError::NotPresent))
-            && matches!(&key, Err(env::VarError::NotPresent)) {
+            && matches!(&key, Err(env::VarError::NotPresent))
+            && matches!(&provider, Err(env::VarError::NotPresent)) {
             return Ok(None);
         }
         let base = base.map_err(|_| anyhow::anyhow!("Set WINKTERM_AI_BASE_URL"))?;
@@ -45,7 +51,12 @@ impl ChatRuntime {
             Err(env::VarError::NotPresent) => None,
             Err(_) => anyhow::bail!("Invalid WINKTERM_AI_API_KEY"),
         };
-        let runtime = Self::new(&base, key.as_ref().map(|s| s.as_str()), &model)
+        let kind = match provider {
+            Ok(value) => ProviderKind::parse(&value).map_err(anyhow::Error::msg)?,
+            Err(env::VarError::NotPresent) => ProviderKind::OpenAiCompatible,
+            Err(_) => anyhow::bail!("Invalid WINKTERM_AI_PROVIDER"),
+        };
+        let runtime = Self::with_provider(kind, &base, key.as_ref().map(|s| s.as_str()), &model)
             .map_err(anyhow::Error::msg)?;
         Ok(Some(Arc::new(runtime)))
     }
