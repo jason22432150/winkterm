@@ -782,3 +782,11 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Shared provider dispatch and HTTP transport policy; default OpenAI-compatible remains unchanged (including llama.cpp-compatible services). Add opt-in WINKTERM_AI_PROVIDER=ollama with native /api/chat NDJSON, optional bearer credentials, text/thinking/usage/finish, bounded stream and sanitized errors. Reject tool/image payloads. No new dependencies. Protocol reference https://docs.ollama.com/api/chat and https://docs.ollama.com/api/streaming.
 - [x] Add decoder, real mock HTTP, cancellation, validation and provider selection tests; fix SSE multiline separator boundary with regression test.
 - [ ] Full CI; native provider WebSocket E2E and actual Ollama acceptance still pending. Anthropic and selectable persisted provider/model profiles next. One configured provider/model per backend process for now.
+
+
+## M2.2b — Native Anthropic text provider
+
+- [x] Run 46589002874 passed all six jobs including Ollama decoder/mock HTTP tests and existing OpenAI-compatible browser regression.
+- [x] Add explicit anthropic provider to the common dispatch, native /v1/messages SSE, server-only workspace-scoped developer key via bearer auth, pinned API version 2023-06-01, fixed max_tokens=4096. Text only: ordered content block validation, cached input plus uncached input usage, cumulative output usage, end_turn/stop_sequence vs truncated stop reasons, required message_stop. Reject tools/thinking/signatures and unexpected event types; no signed thinking state is stored. Reuse existing HTTPS/loopback/no-redirect/timeout policy. Official references: https://platform.claude.com/docs/en/build-with-claude/streaming and https://platform.claude.com/docs/en/api/versioning.
+- [x] Add five decoder/transport/mock HTTP tests and extend provider selection test. No new dependencies or workflows.
+- [ ] Full CI, provider-specific WebSocket E2E and real Anthropic account acceptance pending. Workspace header for organization-scoped keys, configurable output limits, thinking and tools remain future work. Multi-profile configuration/routing next.

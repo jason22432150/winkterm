@@ -38,3 +38,5 @@ pub mod ai_history;
 
 pub mod ai_provider;
 pub mod ai_ollama;
+
+pub mod ai_anthropic;

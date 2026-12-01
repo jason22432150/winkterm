@@ -1,15 +1,16 @@
 //! A small explicit provider dispatch. No dynamic client-supplied URLs.
-use crate::{ai_history::ModelMessage, ai_http::OpenAiClient, ai_ollama::OllamaClient, ai_sse::ModelEvent};
+use crate::{ai_anthropic::AnthropicClient, ai_history::ModelMessage, ai_http::OpenAiClient, ai_ollama::OllamaClient, ai_sse::ModelEvent};
 use std::future::Future;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProviderKind { OpenAiCompatible, Ollama }
+pub enum ProviderKind { OpenAiCompatible, Ollama, Anthropic }
 
 impl ProviderKind {
     pub fn parse(value: &str) -> Result<Self, &'static str> {
         match value {
             "openai" | "openai-compatible" => Ok(Self::OpenAiCompatible),
             "ollama" => Ok(Self::Ollama),
+            "anthropic" => Ok(Self::Anthropic),
             _ => Err("Unsupported WINKTERM_AI_PROVIDER"),
         }
     }
@@ -18,6 +19,7 @@ impl ProviderKind {
 pub enum ModelClient {
     OpenAi(OpenAiClient),
     Ollama(OllamaClient),
+    Anthropic(AnthropicClient),
 }
 
 impl ModelClient {
@@ -25,6 +27,7 @@ impl ModelClient {
         match kind {
             ProviderKind::OpenAiCompatible => Ok(Self::OpenAi(OpenAiClient::new(base, key)?)),
             ProviderKind::Ollama => Ok(Self::Ollama(OllamaClient::new(base, key)?)),
+            ProviderKind::Anthropic => Ok(Self::Anthropic(AnthropicClient::new(base, key)?)),
         }
     }
 
@@ -36,6 +39,7 @@ impl ModelClient {
         match self {
             Self::OpenAi(client) => client.stream_messages_async(model, messages, emit).await,
             Self::Ollama(client) => client.stream_messages_async(model, messages, emit).await,
+            Self::Anthropic(client) => client.stream_messages_async(model, messages, emit).await,
         }
     }
 }
@@ -48,7 +52,8 @@ mod tests {
         assert_eq!(ProviderKind::parse("openai"), Ok(ProviderKind::OpenAiCompatible));
         assert_eq!(ProviderKind::parse("openai-compatible"), Ok(ProviderKind::OpenAiCompatible));
         assert_eq!(ProviderKind::parse("ollama"), Ok(ProviderKind::Ollama));
-        assert!(ProviderKind::parse("anthropic").is_err());
+        assert_eq!(ProviderKind::parse("anthropic"), Ok(ProviderKind::Anthropic));
+        assert!(ProviderKind::parse("unknown").is_err());
         assert!(ProviderKind::parse("").is_err());
     }
 }

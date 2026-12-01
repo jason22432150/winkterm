@@ -1967,3 +1967,13 @@ supports text, thinking and available token usage; tool/image output is
 rejected. A configured bearer key requires HTTPS or numeric loopback.
 No automatic model pull, no new dependency. CI pending; only one configured
 provider/model per process until routing and settings are implemented.
+
+M2.2a passed run 46589002874. For native Anthropic text chat set
+WINKTERM_AI_PROVIDER=anthropic, WINKTERM_AI_BASE_URL=https://api.anthropic.com/v1,
+WINKTERM_AI_MODEL to the desired supported model, and WINKTERM_AI_API_KEY
+ to a workspace-scoped developer API key (do not commit it). The adapter
+uses bearer authentication, pinned anthropic-version 2023-06-01 and a
+4096 output-token ceiling. It accepts text blocks only; extended thinking,
+tools, organization-scoped keys requiring a workspace header and other
+cloud platform authentication are not supported yet. No new dependencies.
+CI and actual provider acceptance pending; one provider/model per process.
