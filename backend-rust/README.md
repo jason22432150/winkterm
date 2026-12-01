@@ -1940,3 +1940,10 @@ existing static build, temporary SQLite DB, disposable RBAC tokens and
 loopback mock provider. It verifies the actual chat socket ticket,
 streaming, multi-turn, rename, cancellation, reload, deletion and identity
 isolation. Browser CI result pending; no real API/model needed.
+
+Run 46555712632 passed five jobs; browser E2E timed out at the first
+rendered answer. Exact cause was not established by the original log.
+Rust text events now use immutable snapshots and authoritative end text,
+with unique message IDs. Browser checks distinguish input, outgoing chat
+frame, response events and rendering; failure diagnostics contain counts,
+booleans, event types and status codes only. CI re-run pending.

@@ -260,6 +260,40 @@ export function useChatWs() {
     conv_id?: string;
     approval_id?: string;
   }) => {
+    if (engineRef.current === "rust" &&
+        (data.type === "thinking" || data.type === "token" || data.type === "end")) {
+      const convId = streamingConvIdRef.current;
+      if (data.type === "thinking") currentThinkingRef.current += data.content || "";
+      if (data.type === "token") currentMessageRef.current += data.content || "";
+      if (data.type === "end") {
+        currentMessageRef.current = data.content ?? currentMessageRef.current;
+        isStreamingRef.current = false;
+      }
+      const content = currentMessageRef.current;
+      const thinking = currentThinkingRef.current;
+      const ended = data.type === "end";
+      const timestamp = Date.now();
+      const message: ChatMessage = {
+        id: newChatId(), role: "assistant", content, timestamp,
+        thinking: thinking || undefined,
+      };
+      setState((s) => {
+        const updated = updateConv(s, convId, (conv) => {
+          const messages = [...conv.messages];
+          const last = messages[messages.length - 1];
+          if (last?.role === "assistant") {
+            messages[messages.length - 1] = {
+              ...last, content, thinking: thinking || undefined, contentBlocks: undefined,
+            };
+          } else {
+            messages.push(message);
+          }
+          return { ...conv, messages };
+        });
+        return ended ? { ...updated, isStreaming: false, pendingApproval: null } : updated;
+      });
+      return;
+    }
     switch (data.type) {
       case "start":
         currentMessageRef.current = "";
@@ -501,24 +535,30 @@ export function useChatWs() {
     }
 
     // Bind this stream to the initiating conversation to avoid cross-talk after new/switch
-    streamingConvIdRef.current = activeConvIdRef.current;
+    const convId = activeConvIdRef.current;
+    streamingConvIdRef.current = convId;
 
     const userMsg: ChatMessage = {
-      id: Date.now().toString(),
+      id: engineRef.current === "rust" ? newChatId() : Date.now().toString(),
       role: "user",
       content,
       timestamp: Date.now(),
     };
 
     setState((s) =>
-      updateActiveConv(s, (conv) => ({
+      updateConv(s, convId, (conv) => ({
         ...conv,
         messages: [...conv.messages, userMsg],
       }))
     );
     setState((s) => ({ ...s, error: null }));
 
-    wsRef.current.send(JSON.stringify({ type: "chat", content, conv_id: activeConvIdRef.current }));
+    try {
+      wsRef.current.send(JSON.stringify({ type: "chat", content, conv_id: convId }));
+    } catch {
+      isStreamingRef.current = false;
+      setState((s) => ({ ...s, isStreaming: false, error: "Chat send failed" }));
+    }
   }, []);
 
   // Send message: queue if streaming, otherwise send directly

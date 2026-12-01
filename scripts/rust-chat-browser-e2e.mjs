@@ -12,6 +12,7 @@ for (const value of [operator, admin, viewer, process.env.CHROME_PATH]) {
   assert.ok(value, "Missing disposable chat browser fixture configuration");
 }
 let stage = "initialization";
+let diagnosticRecord;
 const browser = await puppeteer.launch({
   executablePath: process.env.CHROME_PATH,
   headless: true,
@@ -48,9 +49,13 @@ async function openPage(token, userId) {
   await session.send("Network.enable");
   const chatSockets = [];
   const forbiddenRequests = [];
-  session.on("Network.webSocketCreated", ({url}) => {
+  const chatRequestIds = new Set();
+  const frameTypes = { sent: [], received: [] };
+  const historyStatuses = [];
+  session.on("Network.webSocketCreated", ({url, requestId}) => {
     const parsed = new URL(url);
     if (parsed.pathname === "/ws/chat") {
+      chatRequestIds.add(requestId);
       chatSockets.push({
         origin: parsed.origin,
         keys: [...parsed.searchParams.keys()],
@@ -58,6 +63,22 @@ async function openPage(token, userId) {
         permanentKeyPresent: url.includes(token),
       });
     }
+  });
+  for (const [eventName, target] of [
+    ["Network.webSocketFrameSent", frameTypes.sent],
+    ["Network.webSocketFrameReceived", frameTypes.received],
+  ]) {
+    session.on(eventName, ({requestId, response}) => {
+      if (!chatRequestIds.has(requestId) || response.opcode !== 1) return;
+      try {
+        const frame = JSON.parse(response.payloadData);
+        const known = ["chat","stop","delete_conv","start","token","thinking","usage","end","stopped","error","mode_changed","model_changed"];
+        if (target.length < 80) target.push(known.includes(frame.type) ? frame.type : "other");
+      } catch { if (target.length < 80) target.push("invalid"); }
+    });
+  }
+  page.on("response", response => {
+    if (new URL(response.url()).pathname === "/api/chat/conversations") historyStatuses.push(response.status());
   });
   page.on("request", request => {
     const path = new URL(request.url()).pathname;
@@ -70,7 +91,9 @@ async function openPage(token, userId) {
   assert.equal(identity.authenticated, true);
   assert.equal(identity.user_id, userId);
   await page.waitForSelector(".ai-panel", { visible: true });
-  return { context, page, chatSockets, forbiddenRequests };
+  const record = { context, page, chatSockets, forbiddenRequests, frameTypes, historyStatuses };
+  diagnosticRecord = record;
+  return record;
 }
 async function ready(page) {
   await page.waitForSelector(".ai-panel .ai-input:not([disabled])", { visible: true });
@@ -81,9 +104,19 @@ async function ready(page) {
 }
 async function send(page, prompt) {
   await page.waitForSelector(".ai-input:not([disabled])", { visible: true });
+  await page.click(".ai-input");
   await page.type(".ai-input", prompt);
+  assert.equal(await page.$eval(".ai-input", (el, expected) => el.value === expected, prompt), true,
+    "Composer did not receive the expected text");
   await page.waitForSelector(".ai-send-btn:not([disabled])", { visible: true });
+  const count = diagnosticRecord.frameTypes.sent.filter(type => type === "chat").length;
   await page.click(".ai-send-btn");
+  // Distinguish a UI submission failure from provider/response rendering.
+  const deadline = Date.now() + 5000;
+  while (diagnosticRecord.frameTypes.sent.filter(type => type === "chat").length === count) {
+    if (Date.now() >= deadline) throw new Error("Send button did not emit a chat WebSocket frame");
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
 }
 async function answer(page, count) {
   await page.waitForFunction(n =>
@@ -182,6 +215,25 @@ try {
 } catch (error) {
   // No DOM, storage, URL, request body or credential dump.
   console.error("Chat browser E2E failed at stage: " + stage);
+  if (diagnosticRecord) {
+    const { page, frameTypes, historyStatuses } = diagnosticRecord;
+    let ui;
+    try {
+      ui = await page.evaluate(() => ({
+        connected: !!document.querySelector(".ai-status-dot:not(.disconnected)"),
+        stopVisible: !!document.querySelector(".ai-stop-btn"),
+        userCount: document.querySelectorAll(".ai-message.user").length,
+        assistantCount: document.querySelectorAll(".ai-message.assistant").length,
+        answerBlocks: document.querySelectorAll(".ai-message.assistant .md-content").length,
+        expectedAnswerBlocks: [...document.querySelectorAll(".ai-message.assistant .md-content")]
+          .filter(el => el.textContent.trim() === "你好").length,
+        errorVisible: !!document.querySelector(".ai-error"),
+        inputLength: document.querySelector(".ai-input")?.value.length ?? null,
+      }));
+    } catch { ui = { unavailable: true }; }
+    // Only event kinds, HTTP statuses, counts and booleans; no payloads.
+    console.error("Chat diagnostic: " + JSON.stringify({ frameTypes, historyStatuses, ui }));
+  }
   throw error;
 } finally {
   await browser.close();
