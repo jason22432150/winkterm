@@ -1,11 +1,62 @@
 //! Bounded, administrator-configured model registry. SQLite routes reference
 //! provider/model pairs; they never provide network endpoints or secrets.
 use crate::{ai_provider::{ModelClient, ProviderKind}, storage::ModelRoute};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
+pub(crate) const TASK_MODES: [&str; 5] = ["chat", "craft", "ask", "terminal", "reviewer"];
 const MAX_PROFILES: usize = 16;
+
+#[derive(Serialize)]
+pub(crate) struct ModelSummary {
+    provider: &'static str,
+    model: String,
+    is_default: bool,
+}
+
+#[derive(Serialize)]
+struct EffectiveModel {
+    provider: &'static str,
+    model: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RouteSummary {
+    mode: &'static str,
+    implemented: bool,
+    configured: Option<ModelRoute>,
+    effective: Option<EffectiveModel>,
+    status: &'static str,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ModelInventory {
+    enabled: bool,
+    models: Vec<ModelSummary>,
+    routes: Vec<RouteSummary>,
+}
+
+pub(crate) fn inventory(profiles: Option<&ModelProfiles>, routes: &[ModelRoute]) -> ModelInventory {
+    let models = profiles.map(|registry| registry.entries.iter().enumerate().map(|(index, entry)| {
+        ModelSummary { provider: entry.kind.name(), model: entry.model.clone(),
+            is_default: index == registry.default }
+    }).collect()).unwrap_or_default();
+    let routes = TASK_MODES.into_iter().map(|mode| {
+        let configured = routes.iter().find(|route| route.mode == mode);
+        let (status, effective) = match profiles {
+            None => ("disabled", None),
+            Some(_) if configured.is_none() && mode != "chat" => ("unconfigured", None),
+            Some(registry) => match registry.select(mode, configured) {
+                Ok(selected) => (if configured.is_some() { "configured" } else { "default" },
+                    Some(EffectiveModel { provider: selected.kind.name(), model: selected.model.clone() })),
+                Err(_) => ("unavailable", None),
+            },
+        };
+        RouteSummary { mode, implemented: mode == "chat", configured: configured.cloned(), effective, status }
+    }).collect();
+    ModelInventory { enabled: profiles.is_some(), models, routes }
+}
 const MAX_CONFIG_BYTES: usize = 32 * 1024;
 
 #[derive(Deserialize)]
@@ -123,6 +174,31 @@ mod tests {
         assert!(profiles.select("chat",Some(&route)).is_err());
         route.provider = "codex".into();
         assert!(profiles.select("chat",Some(&route)).is_err());
+    }
+
+    #[test]
+    fn inventory_is_metadata_only_and_reports_unavailable_routes() {
+        let profiles = ModelProfiles::parse(PROFILES,key).unwrap();
+        let routes = vec![
+            ModelRoute { mode:"chat".into(),provider:"openai".into(),model:"missing".into(),approval:"deny".into() },
+            ModelRoute { mode:"reviewer".into(),provider:"ollama".into(),model:"remote".into(),approval:"read_only".into() },
+        ];
+        let value = serde_json::to_value(inventory(Some(&profiles), &routes)).unwrap();
+        assert_eq!(value["enabled"], true);
+        assert_eq!(value["models"][0],serde_json::json!({"provider":"openai","model":"local","is_default":true}));
+        assert_eq!(value["routes"][0]["status"], "unavailable");
+        assert!(value["routes"][0]["effective"].is_null());
+        assert_eq!(value["routes"][1]["status"], "unconfigured");
+        assert_eq!(value["routes"][4]["status"], "configured");
+        assert_eq!(value["routes"][4]["implemented"], false);
+        let encoded = value.to_string();
+        for secret in ["fixture-only","example.test","127.0.0.1","WINKTERM_AI_KEY_REMOTE","base_url","api_key"] {
+            assert!(!encoded.contains(secret));
+        }
+        let disabled = serde_json::to_value(inventory(None,&routes)).unwrap();
+        assert_eq!(disabled["enabled"],false);
+        assert_eq!(disabled["models"],serde_json::json!([]));
+        assert_eq!(disabled["routes"][0]["status"],"disabled");
     }
 
     #[test]

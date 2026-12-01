@@ -41,7 +41,8 @@ impl ModelRoute {
         ) {
             bail!("Unsupported provider");
         }
-        if self.model.trim().is_empty() || self.model.len() > 160 {
+        if self.model.trim().is_empty() || self.model.len() > 160
+            || self.model.trim() != self.model || self.model.chars().any(char::is_control) {
             bail!("Invalid model name");
         }
         if !matches!(self.approval.as_str(), "deny" | "ask" | "read_only") {
@@ -848,6 +849,20 @@ impl Store {
             "INSERT INTO audit_log (action, outcome) VALUES ('ai.route.update', 'success')",
             [],
         )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Remove a saved route. Chat returns to its explicitly configured default;
+    /// other modes become unconfigured. No provider call is made here.
+    pub(crate) fn delete_route_checked(&self, mode: &str, lease: &ApiLease) -> Result<()> {
+        if !crate::ai_profiles::TASK_MODES.contains(&mode) { bail!("Unsupported AI task mode"); }
+        let has_vault = self.vault_enabled();
+        let mut db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::check_storage_lease(&tx, Some(lease), has_vault)?;
+        tx.execute("DELETE FROM ai_routes WHERE mode=?1", [mode])?;
+        tx.execute("INSERT INTO audit_log (action, outcome) VALUES ('ai.route.delete', 'success')", [])?;
         tx.commit()?;
         Ok(())
     }

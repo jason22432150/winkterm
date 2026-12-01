@@ -1999,3 +1999,15 @@ new provider; change only to an endpoint you trust with that history.
 The profile list itself is startup configuration, not yet editable in UI;
 API keys are not stored in SQLite. Full CI and actual provider acceptance
 pending.
+
+M2.2c.1 passed run 46593764733. GET /api/ai/models now returns authenticated
+model inventory (provider/model/is_default only), enabled flag, and five
+mode records with implemented, configured, effective and status fields.
+Status is configuration validity, NOT a provider connectivity check. No
+endpoint or credentials are returned and no inference is triggered.
+Admin DELETE /api/ai/routes/{mode} explicitly removes a saved route; Chat
+then uses the startup default (which may be a paid provider), other modes
+remain unconfigured. This is idempotent and checked against the live
+admin credential inside SQLite. PUT still permits staged unavailable
+routes, which cannot generate until matched to a configured profile.
+CI pending. Frontend settings and encrypted key persistence not yet added.

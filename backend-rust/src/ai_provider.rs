@@ -6,6 +6,14 @@ use std::future::Future;
 pub enum ProviderKind { OpenAiCompatible, Ollama, Anthropic }
 
 impl ProviderKind {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::OpenAiCompatible => "openai",
+            Self::Ollama => "ollama",
+            Self::Anthropic => "anthropic",
+        }
+    }
+
     pub fn parse(value: &str) -> Result<Self, &'static str> {
         match value {
             "openai" | "openai-compatible" | "custom" => Ok(Self::OpenAiCompatible),

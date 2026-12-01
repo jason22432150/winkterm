@@ -277,7 +277,7 @@ def verify_restart(binary, env, port, admin, operator):
                     server.wait()
 
 
-def verify_profiles(binary, env, port, admin, provider, provider_key):
+def verify_profiles(binary, env, port, admin, operator, viewer, provider, provider_key):
     alt_key = secrets.token_hex(32)
     alternate = Provider(alt_key, "fixture-alt")
     thread = threading.Thread(target=alternate.serve_forever, daemon=True)
@@ -308,6 +308,24 @@ def verify_profiles(binary, env, port, admin, provider, provider_key):
                         if time.monotonic() >= deadline:
                             raise
                         time.sleep(0.1)
+                expect_http_error(401, lambda: api_request(port, "/api/ai/models"))
+                inventory = api_request(port, "/api/ai/models", admin)
+                assert inventory == api_request(port, "/api/ai/models", viewer)
+                assert inventory["enabled"] is True
+                assert inventory["models"] == [
+                    {"provider":"openai","model":"fixture","is_default":True},
+                    {"provider":"openai","model":"fixture-alt","is_default":False},
+                ]
+                def chat_route():
+                    return next(r for r in api_request(port, "/api/ai/models", operator)["routes"] if r["mode"] == "chat")
+                assert chat_route()["status"] == "default"
+                assert chat_route()["effective"] == {"provider":"openai","model":"fixture"}
+                assert all(not r["implemented"] and r["status"] == "unconfigured"
+                           for r in inventory["routes"] if r["mode"] != "chat")
+                encoded = json.dumps(inventory)
+                assert all(secret not in encoded for secret in (provider_key, alt_key, "127.0.0.1", "WINKTERM_AI_KEY_"))
+                expect_http_error(403, lambda: api_request(port, "/api/ai/routes/chat", operator, method="DELETE"))
+                expect_http_error(400, lambda: api_request(port, "/api/ai/routes/unknown", admin, method="DELETE"))
                 status, sock = connect(port, chat_ticket(port, admin))
                 assert status == 101
                 with contextlib.closing(sock):
@@ -316,10 +334,14 @@ def verify_profiles(binary, env, port, admin, provider, provider_key):
                     path = "/api/ai/routes/chat"
                     route = {"mode":"chat","provider":"openai","model":"missing","approval":"deny"}
                     assert api_request(port, path, admin, route, method="PUT")["saved"]
+                    assert chat_route()["status"] == "unavailable"
+                    assert chat_route()["effective"] is None
                     send(sock, type="chat", conv_id="missing", content="must-not-send")
                     assert event(sock) == {"type":"error","message":"Configured AI route model unavailable"}
                     route["model"] = "fixture-alt"
                     assert api_request(port, path, admin, route, method="PUT")["saved"]
+                    assert chat_route()["status"] == "configured"
+                    assert chat_route()["effective"] == {"provider":"openai","model":"fixture-alt"}
                     send(sock, type="chat", conv_id="alt", content="profile-alt")
                     assert event(sock) == {"type":"model_changed","model":"fixture-alt"}
                     assert event(sock) == {"type":"start","conv_id":"alt"}
@@ -327,8 +349,10 @@ def verify_profiles(binary, env, port, admin, provider, provider_key):
                     assert event(sock) == {"type":"token","content":"你好"}
                     assert event(sock) == {"type":"usage","conv_id":"alt","input_tokens":2,"output_tokens":3}
                     assert event(sock) == {"type":"end","content":"你好"}
-                    route["model"] = "fixture"
-                    assert api_request(port, path, admin, route, method="PUT")["saved"]
+                    assert api_request(port, path, admin, method="DELETE")["success"]
+                    assert api_request(port, path, admin, method="DELETE")["success"]
+                    assert chat_route()["status"] == "default"
+                    assert chat_route()["configured"] is None
                     send(sock, type="chat", conv_id="again", content="profile-again")
                     assert event(sock) == {"type":"model_changed","model":"fixture"}
                     assert event(sock) == {"type":"start","conv_id":"again"}
@@ -413,7 +437,7 @@ def main():
                             server.kill()
                             server.wait()
             verify_restart(binary, env, port, admin, operator)
-            verify_profiles(binary, env, port, admin, provider, provider_key)
+            verify_profiles(binary, env, port, admin, operator, viewer, provider, provider_key)
     finally:
         provider.release_slow.set()
         provider.shutdown()

@@ -20,6 +20,10 @@ pub struct ChatRuntime {
 }
 
 impl ChatRuntime {
+    pub(crate) fn inventory(&self, routes: &[crate::storage::ModelRoute]) -> crate::ai_profiles::ModelInventory {
+        crate::ai_profiles::inventory(Some(&self.profiles), routes)
+    }
+
     pub fn new(base: &str, key: Option<&str>, model: &str) -> Result<Self, &'static str> {
         Self::with_provider(ProviderKind::OpenAiCompatible, base, key, model)
     }

@@ -90,6 +90,26 @@ async fn authorized_client_can_read_ai_routing_settings() {
 }
 
 #[tokio::test]
+async fn disabled_model_inventory_is_authenticated_and_not_cached() {
+    let app = test_app();
+    let response = app.clone().oneshot(Request::builder()
+        .uri("/api/ai/models").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = app.oneshot(Request::builder()
+        .uri("/api/ai/models")
+        .header("x-access-key", "test-secret-over-16-bytes")
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let bytes = axum::body::to_bytes(response.into_body(), 16384).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["enabled"], false);
+    assert_eq!(body["models"], serde_json::json!([]));
+    assert_eq!(body["routes"].as_array().unwrap().len(), 5);
+    assert!(body["routes"].as_array().unwrap().iter().all(|route| route["status"] == "disabled"));
+}
+
+#[tokio::test]
 async fn auto_execution_policy_is_not_available_in_alpha() {
     let response = test_app()
         .oneshot(

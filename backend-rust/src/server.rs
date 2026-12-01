@@ -129,6 +129,7 @@ pub fn router_with_chat(state: AppState, chat: Option<Arc<crate::ai_ws::ChatRunt
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/{id}", axum::routing::delete(close_session))
         .route("/api/ai/routes", get(list_routes))
+        .route("/api/ai/models", get(model_inventory))
         .route("/api/chat/conversations", get(list_chat_conversations))
         .route("/api/chat/conversations/{id}", get(read_chat_conversation).delete(delete_chat_conversation))
         .route("/api/chat/conversations/{id}/title", post(rename_chat_conversation))
@@ -148,7 +149,7 @@ pub fn router_with_chat(state: AppState, chat: Option<Arc<crate::ai_ws::ChatRunt
         .route("/api/ssh/sftp/chunk/list", post(list_chunk_uploads))
         .route("/api/ssh/sftp/chunk/finish", post(finish_chunk_upload))
         .route("/api/ssh/sftp/chunk/abort", post(abort_chunk_upload))
-        .route("/api/ai/routes/{mode}", put(save_route))
+        .route("/api/ai/routes/{mode}", put(save_route).delete(delete_route))
         .route("/ws/terminal/{id}", get(terminal_ws))
         .route("/ws/chat", get(chat_ws))
         .with_state(state)
@@ -1450,6 +1451,53 @@ async fn delete_chat_conversation(State(state): State<AppState>, headers: Header
         match state.store.delete_chat(&lease, &id) {
             Ok(()) => Json(json!({"success":true})).into_response(),
             Err(err) => chat_storage_error(err),
+        }
+    }).await.unwrap_or_else(|response| response))
+}
+
+async fn model_inventory(
+    State(state): State<AppState>,
+    Extension(chat): Extension<Option<Arc<crate::ai_ws::ChatRuntime>>>,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match require_role(&headers, &state, Role::Viewer).await {
+        Ok(caller) => caller, Err(response) => return chat_response(response),
+    };
+    let Some(digest) = token_digest_from_header(&headers) else { return chat_response(unauthorized()); };
+    let lease = ApiLease::new(state.config.clone(), state.store.clone(), &caller, digest, Role::Viewer);
+    chat_response(storage_job(state.store.clone(), move || {
+        if lease.check().is_err() { return unauthorized(); }
+        let routes = match state.store.list_routes() {
+            Ok(routes) => routes,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+        let inventory = match chat {
+            Some(runtime) => runtime.inventory(&routes),
+            None => crate::ai_profiles::inventory(None, &routes),
+        };
+        if lease.check().is_err() { return unauthorized(); }
+        Json(inventory).into_response()
+    }).await.unwrap_or_else(|response| response))
+}
+
+async fn delete_route(
+    State(state): State<AppState>,
+    Path(mode): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match require_role(&headers, &state, Role::Admin).await {
+        Ok(caller) => caller, Err(response) => return chat_response(response),
+    };
+    if !crate::ai_profiles::TASK_MODES.contains(&mode.as_str()) {
+        return chat_response(StatusCode::BAD_REQUEST.into_response());
+    }
+    let Some(digest) = token_digest_from_header(&headers) else { return chat_response(unauthorized()); };
+    let lease = ApiLease::new(state.config.clone(), state.store.clone(), &caller, digest, Role::Admin);
+    chat_response(storage_job(state.store.clone(), move || {
+        match state.store.delete_route_checked(&mode, &lease) {
+            Ok(()) => Json(json!({"success":true})).into_response(),
+            Err(err) if err.is::<StaleStorageAuthorization>() => unauthorized(),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     }).await.unwrap_or_else(|response| response))
 }
