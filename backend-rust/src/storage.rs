@@ -343,6 +343,69 @@ impl Store {
             .ok_or_else(|| anyhow::anyhow!("SSH vault is disabled; configure an explicit master key source"))
     }
 
+    pub(crate) fn save_ai_key_checked(&self, info: &crate::vault::AiKeyInfo, secret: &str, lease: &ApiLease) -> Result<()> {
+        let key = self.require_vault()?;
+        let (nonce,ciphertext) = key.seal_ai_key(info,secret)?;
+        let mut db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::check_storage_lease(&tx, Some(lease), true)?;
+        let records = crate::vault::ai_key_records(&tx)?;
+        if let Some(existing) = records.iter().find(|record| record.info.id == info.id) {
+            if &existing.info != info { bail!("AI credential metadata conflict"); }
+            key.open_ai_key(&existing.info,&existing.nonce,&existing.ciphertext)?;
+            tx.execute("UPDATE ai_provider_keys SET nonce=?1,ciphertext=?2 WHERE id=?3",
+                params![&nonce[..],ciphertext,info.id])?;
+        } else {
+            if records.len() >= 16 { bail!("AI credential capacity reached"); }
+            tx.execute("INSERT INTO ai_provider_keys(id,provider,model,base_url,nonce,ciphertext)
+                VALUES (?1,?2,?3,?4,?5,?6)",
+                params![info.id,info.provider,info.model,info.base_url,&nonce[..],ciphertext])?;
+        }
+        tx.execute("INSERT INTO audit_log(action,outcome) VALUES ('ai.key.save','success')",[])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn load_ai_key_checked(&self, info: &crate::vault::AiKeyInfo, lease: &ApiLease)
+        -> Result<Option<zeroize::Zeroizing<String>>>
+    {
+        let key = self.require_vault()?;
+        let mut db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        Self::check_storage_lease(&tx, Some(lease), true)?;
+        let records = crate::vault::ai_key_records(&tx)?;
+        let result = match records.iter().find(|record| record.info.id == info.id) {
+            None => None,
+            Some(record) => {
+                if &record.info != info { bail!("AI credential metadata conflict"); }
+                Some(key.open_ai_key(info,&record.nonce,&record.ciphertext)?)
+            }
+        };
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn list_ai_key_info_checked(&self, lease: &ApiLease) -> Result<Vec<crate::vault::AiKeyInfo>> {
+        self.require_vault()?;
+        let mut db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        Self::check_storage_lease(&tx,Some(lease),true)?;
+        let result = crate::vault::ai_key_records(&tx)?.into_iter().map(|record| record.info).collect();
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn delete_ai_key_checked(&self, id: &str, lease: &ApiLease) -> Result<()> {
+        self.require_vault()?;
+        let mut db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::check_storage_lease(&tx,Some(lease),true)?;
+        tx.execute("DELETE FROM ai_provider_keys WHERE id=?1",[id])?;
+        tx.execute("INSERT INTO audit_log(action,outcome) VALUES ('ai.key.delete','success')",[])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Credential payload is authenticated against all metadata, including
     /// owner and remote SSH target. Never return the plaintext from HTTP.
     pub fn save_ssh_credential(
@@ -1462,12 +1525,23 @@ mod checked_storage_tests {
         assert!(store.delete_ssh_credential_checked("alice", &info.id, &fresh).unwrap());
         let route = ModelRoute { mode: "chat".into(), provider: "ollama".into(),
             model: "fixture".into(), approval: "read_only".into() };
+        let ai = crate::vault::AiKeyInfo {id:uuid::Uuid::new_v4().to_string(),provider:"openai".into(),
+            model:"fixture".into(),base_url:"https://example.test/v1".into()};
+        store.save_ai_key_checked(&ai,"fixture-secret",&root).unwrap();
         store.rotate_api_token(&cfg, "root", digest("D")).unwrap();
+        assert!(store.save_ai_key_checked(&ai,"replacement",&root).unwrap_err().is::<StaleStorageAuthorization>());
+        assert!(store.delete_ai_key_checked(&ai.id,&root).unwrap_err().is::<StaleStorageAuthorization>());
+        assert!(store.load_ai_key_checked(&ai,&root).unwrap_err().is::<StaleStorageAuthorization>());
         assert!(store.save_route_checked(&route, &root).unwrap_err().is::<StaleStorageAuthorization>());
         assert!(store.list_routes().unwrap().is_empty());
         let fresh_root = lease(digest("D"), Role::Admin);
         store.save_route_checked(&route, &fresh_root).unwrap();
         assert_eq!(store.list_routes().unwrap(), vec![route]);
+        assert_eq!(store.load_ai_key_checked(&ai,&fresh_root).unwrap().unwrap().as_str(),"fixture-secret");
+        store.save_ai_key_checked(&ai,"replacement",&fresh_root).unwrap();
+        assert_eq!(store.load_ai_key_checked(&ai,&fresh_root).unwrap().unwrap().as_str(),"replacement");
+        store.delete_ai_key_checked(&ai.id,&fresh_root).unwrap();
+        assert!(store.load_ai_key_checked(&ai,&fresh_root).unwrap().is_none());
     }
 }
 

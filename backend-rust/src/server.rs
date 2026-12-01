@@ -130,6 +130,8 @@ pub fn router_with_chat(state: AppState, chat: Option<Arc<crate::ai_ws::ChatRunt
         .route("/api/sessions/{id}", axum::routing::delete(close_session))
         .route("/api/ai/routes", get(list_routes))
         .route("/api/ai/models", get(model_inventory))
+        .route("/api/ai/keys", get(list_ai_keys))
+        .route("/api/ai/keys/{id}", put(save_ai_key).delete(delete_ai_key).layer(DefaultBodyLimit::max(8192)))
         .route("/api/chat/conversations", get(list_chat_conversations))
         .route("/api/chat/conversations/{id}", get(read_chat_conversation).delete(delete_chat_conversation))
         .route("/api/chat/conversations/{id}/title", post(rename_chat_conversation))
@@ -1451,6 +1453,93 @@ async fn delete_chat_conversation(State(state): State<AppState>, headers: Header
         match state.store.delete_chat(&lease, &id) {
             Ok(()) => Json(json!({"success":true})).into_response(),
             Err(err) => chat_storage_error(err),
+        }
+    }).await.unwrap_or_else(|response| response))
+}
+
+async fn ai_admin_lease(headers: &HeaderMap, state: &AppState) -> Result<ApiLease, Response> {
+    let caller = require_role(headers,state,Role::Admin).await?;
+    if state.config.rbac_accounts.is_none() || !state.store.vault_enabled() {
+        return Err(forbidden("AI key management requires RBAC and an enabled vault"));
+    }
+    let digest = token_digest_from_header(headers).ok_or_else(unauthorized)?;
+    Ok(ApiLease::new(state.config.clone(),state.store.clone(),&caller,digest,Role::Admin))
+}
+
+fn ai_key_error(err: anyhow::Error) -> Response {
+    if err.is::<StaleStorageAuthorization>() { unauthorized() }
+    else { (StatusCode::CONFLICT,Json(json!({"detail":"AI credential operation failed"}))).into_response() }
+}
+
+async fn list_ai_keys(
+    State(state): State<AppState>,
+    Extension(chat): Extension<Option<Arc<crate::ai_ws::ChatRuntime>>>,
+    headers: HeaderMap,
+) -> Response {
+    let lease = match ai_admin_lease(&headers,&state).await {
+        Ok(lease) => lease, Err(response) => return chat_response(response),
+    };
+    let configured = chat.as_ref().map(|runtime| runtime.vault_infos()).unwrap_or_default();
+    chat_response(storage_job(state.store.clone(),move || {
+        let records = match state.store.list_ai_key_info_checked(&lease) {
+            Ok(records) => records, Err(err) => return ai_key_error(err),
+        };
+        let mut keys: Vec<_> = configured.iter().map(|info| {
+            let status = match records.iter().find(|record| record.id == info.id) {
+                None => "missing",
+                Some(record) if record == info => "stored",
+                Some(_) => "conflict",
+            };
+            json!({"id":info.id,"provider":info.provider,"model":info.model,"status":status})
+        }).collect();
+        keys.extend(records.iter().filter(|record| !configured.iter().any(|info| info.id == record.id))
+            .map(|info| json!({"id":info.id,"provider":info.provider,"model":info.model,"status":"orphaned"})));
+        if lease.check().is_err() { return unauthorized(); }
+        Json(json!({"keys":keys})).into_response()
+    }).await.unwrap_or_else(|response| response))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AiKeyWrite { api_key: String }
+impl Drop for AiKeyWrite {
+    fn drop(&mut self) { use zeroize::Zeroize; self.api_key.zeroize(); }
+}
+
+async fn save_ai_key(
+    State(state): State<AppState>,
+    Extension(chat): Extension<Option<Arc<crate::ai_ws::ChatRuntime>>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<AiKeyWrite>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let lease = match ai_admin_lease(&headers,&state).await {
+        Ok(lease) => lease, Err(response) => return chat_response(response),
+    };
+    let Ok(Json(body)) = body else { return chat_response(StatusCode::BAD_REQUEST.into_response()); };
+    let Some(info) = chat.and_then(|runtime| runtime.vault_infos().into_iter().find(|info| info.id == id))
+        else { return chat_response(StatusCode::NOT_FOUND.into_response()); };
+    if body.api_key.is_empty() || body.api_key.len() > 4096 ||
+        !body.api_key.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
+        return chat_response(StatusCode::BAD_REQUEST.into_response());
+    }
+    chat_response(storage_job(state.store.clone(),move || {
+        match state.store.save_ai_key_checked(&info,&body.api_key,&lease) {
+            Ok(()) => Json(json!({"success":true})).into_response(),
+            Err(err) => ai_key_error(err),
+        }
+    }).await.unwrap_or_else(|response| response))
+}
+
+async fn delete_ai_key(State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap) -> Response {
+    let lease = match ai_admin_lease(&headers,&state).await {
+        Ok(lease) => lease, Err(response) => return chat_response(response),
+    };
+    if uuid::Uuid::parse_str(&id).is_err() { return chat_response(StatusCode::BAD_REQUEST.into_response()); }
+    chat_response(storage_job(state.store.clone(),move || {
+        match state.store.delete_ai_key_checked(&id,&lease) {
+            Ok(()) => Json(json!({"success":true})).into_response(),
+            Err(err) => ai_key_error(err),
         }
     }).await.unwrap_or_else(|response| response))
 }

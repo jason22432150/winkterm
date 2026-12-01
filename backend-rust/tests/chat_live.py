@@ -287,12 +287,16 @@ def verify_profiles(binary, env, port, admin, operator, viewer, provider, provid
     for key in ("WINKTERM_AI_BASE_URL", "WINKTERM_AI_MODEL", "WINKTERM_AI_API_KEY"):
         env.pop(key)
     env["WINKTERM_AI_KEY_PRIMARY"] = provider_key
-    env["WINKTERM_AI_KEY_SECONDARY"] = alt_key
+    vault_id = "11111111-1111-4111-8111-111111111111"
+    keyfile = env["WINKTERM_DB_PATH"] + ".key"
+    with os.fdopen(os.open(keyfile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as output:
+        output.write(secrets.token_bytes(32))
+    env["WINKTERM_VAULT_KEY_FILE"] = keyfile
     env["WINKTERM_AI_PROFILES_JSON"] = json.dumps([
         {"provider":"openai","model":"fixture","default":True,
          "base_url":f"http://127.0.0.1:{provider.server_port}/v1","api_key_env":"WINKTERM_AI_KEY_PRIMARY"},
         {"provider":"openai","model":"fixture-alt",
-         "base_url":f"http://127.0.0.1:{alternate.server_port}/v1","api_key_env":"WINKTERM_AI_KEY_SECONDARY"},
+         "base_url":f"http://127.0.0.1:{alternate.server_port}/v1","api_key_vault_id":vault_id},
     ])
     try:
         with subprocess.Popen([binary], env=env, stdin=subprocess.DEVNULL,
@@ -326,6 +330,17 @@ def verify_profiles(binary, env, port, admin, operator, viewer, provider, provid
                 assert all(secret not in encoded for secret in (provider_key, alt_key, "127.0.0.1", "WINKTERM_AI_KEY_"))
                 expect_http_error(403, lambda: api_request(port, "/api/ai/routes/chat", operator, method="DELETE"))
                 expect_http_error(400, lambda: api_request(port, "/api/ai/routes/unknown", admin, method="DELETE"))
+                keys_path = "/api/ai/keys"
+                key_path = keys_path + "/" + vault_id
+                expect_http_error(401, lambda: api_request(port, keys_path))
+                expect_http_error(403, lambda: api_request(port, keys_path, viewer))
+                expect_http_error(403, lambda: api_request(port, key_path, operator, {"api_key":alt_key}, method="PUT"))
+                assert api_request(port, keys_path, admin)["keys"] == [
+                    {"id":vault_id,"provider":"openai","model":"fixture-alt","status":"missing"}
+                ]
+                expect_http_error(404, lambda: api_request(port, keys_path + "/22222222-2222-4222-8222-222222222222",
+                    admin, {"api_key":alt_key}, method="PUT"))
+                expect_http_error(400, lambda: api_request(port, key_path, admin, {"api_key":"bad key"}, method="PUT"))
                 status, sock = connect(port, chat_ticket(port, admin))
                 assert status == 101
                 with contextlib.closing(sock):
@@ -342,13 +357,23 @@ def verify_profiles(binary, env, port, admin, operator, viewer, provider, provid
                     assert api_request(port, path, admin, route, method="PUT")["saved"]
                     assert chat_route()["status"] == "configured"
                     assert chat_route()["effective"] == {"provider":"openai","model":"fixture-alt"}
-                    send(sock, type="chat", conv_id="alt", content="profile-alt")
+                    send(sock, type="chat", conv_id="missing-key", content="must-not-send")
                     assert event(sock) == {"type":"model_changed","model":"fixture-alt"}
+                    assert event(sock) == {"type":"error","message":"AI credential unavailable"}
+                    assert api_request(port, key_path, admin, {"api_key":alt_key}, method="PUT") == {"success":True}
+                    assert api_request(port, keys_path, admin)["keys"] == [
+                        {"id":vault_id,"provider":"openai","model":"fixture-alt","status":"stored"}
+                    ]
+                    send(sock, type="chat", conv_id="alt", content="profile-alt")
                     assert event(sock) == {"type":"start","conv_id":"alt"}
                     assert event(sock) == {"type":"thinking","content":"思考"}
                     assert event(sock) == {"type":"token","content":"你好"}
                     assert event(sock) == {"type":"usage","conv_id":"alt","input_tokens":2,"output_tokens":3}
                     assert event(sock) == {"type":"end","content":"你好"}
+                    expect_http_error(403, lambda: api_request(port, key_path, operator, method="DELETE"))
+                    assert api_request(port, key_path, admin, method="DELETE") == {"success":True}
+                    send(sock, type="chat", conv_id="deleted-key", content="must-not-send")
+                    assert event(sock) == {"type":"error","message":"AI credential unavailable"}
                     assert api_request(port, path, admin, method="DELETE")["success"]
                     assert api_request(port, path, admin, method="DELETE")["success"]
                     assert chat_route()["status"] == "default"

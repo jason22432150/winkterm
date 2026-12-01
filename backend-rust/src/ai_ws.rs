@@ -20,6 +20,10 @@ pub struct ChatRuntime {
 }
 
 impl ChatRuntime {
+    pub fn requires_vault(&self) -> bool { !self.profiles.vault_infos().is_empty() }
+
+    pub(crate) fn vault_infos(&self) -> Vec<crate::vault::AiKeyInfo> { self.profiles.vault_infos() }
+
     pub(crate) fn inventory(&self, routes: &[crate::storage::ModelRoute]) -> crate::ai_profiles::ModelInventory {
         crate::ai_profiles::inventory(Some(&self.profiles), routes)
     }
@@ -196,6 +200,16 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                     displayed_model = selected.model.clone();
                                     if !send_event(&mut sink, ChatEvent::ModelChanged { model: displayed_model.clone() }).await { break; }
                                 }
+                                let profile = selected.clone();
+                                let db = store.clone();
+                                let auth = lease.clone();
+                                let client = match history_job(&store, move || profile.client_for(&db, &auth)).await {
+                                    Ok(client) => client,
+                                    Err(_) => {
+                                        if !send_event(&mut sink, ChatEvent::Error { message: "AI credential unavailable" }).await { break; }
+                                        continue;
+                                    }
+                                };
                                 let db = store.clone();
                                 let auth = lease.clone();
                                 let request_id = conv_id.clone();
@@ -216,7 +230,7 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                 let (tx, events) = mpsc::channel(16);
                                 let worker = tokio::spawn(async move {
                                     let _permit = permit;
-                                    let result = selected.client.stream_messages_async(&selected.model, &messages, |event| {
+                                    let result = client.stream_messages_async(&selected.model, &messages, |event| {
                                         let tx = tx.clone();
                                         async move { tx.send(Ok(event)).await.map_err(|_| "Chat cancelled") }
                                     }).await;

@@ -68,13 +68,16 @@ struct ProfileSpec {
     #[serde(default)]
     api_key_env: Option<String>,
     #[serde(default)]
+    api_key_vault_id: Option<String>,
+    #[serde(default)]
     default: bool,
 }
 
 pub(crate) struct ConfiguredModel {
     pub(crate) kind: ProviderKind,
     pub(crate) model: String,
-    pub(crate) client: ModelClient,
+    client: Option<Arc<ModelClient>>,
+    vault: Option<crate::vault::AiKeyInfo>,
 }
 
 impl ConfiguredModel {
@@ -84,7 +87,25 @@ impl ConfiguredModel {
             return Err("Invalid AI model name");
         }
         if base.len() > 2048 { return Err("Invalid model base URL"); }
-        Ok(Self { kind, model: model.to_owned(), client: ModelClient::new(kind, base, key)? })
+        Ok(Self { kind, model: model.to_owned(), client: Some(Arc::new(ModelClient::new(kind, base, key)?)), vault: None })
+    }
+    fn with_vault(kind: ProviderKind, base: &str, model: &str, id: String) -> Result<Self, &'static str> {
+        let uuid = uuid::Uuid::parse_str(&id).map_err(|_| "Invalid AI vault UUID")?;
+        if uuid.to_string() != id { return Err("AI vault UUID must be canonical"); }
+        let info = crate::vault::AiKeyInfo { id, provider: kind.name().into(), model: model.into(), base_url: base.into() };
+        info.validate().map_err(|_| "Invalid AI vault profile metadata")?;
+        Ok(Self { kind, model: model.into(), client: None, vault: Some(info) })
+    }
+
+    pub(crate) fn client_for(&self, store: &crate::storage::Store, lease: &crate::auth::ApiLease)
+        -> anyhow::Result<Arc<ModelClient>>
+    {
+        if let Some(client) = &self.client { return Ok(client.clone()); }
+        let info = self.vault.as_ref().ok_or_else(|| anyhow::anyhow!("AI credential unavailable"))?;
+        let secret = store.load_ai_key_checked(info, lease)?
+            .ok_or_else(|| anyhow::anyhow!("AI credential unavailable"))?;
+        Ok(Arc::new(ModelClient::new(self.kind, &info.base_url, Some(secret.as_str()))
+            .map_err(anyhow::Error::msg)?))
     }
 }
 
@@ -111,6 +132,9 @@ impl ModelProfiles {
             if entries.iter().any(|entry| entry.kind == kind && entry.model == spec.model) {
                 return Err("Duplicate AI provider/model pair");
             }
+            if spec.api_key_env.is_some() && spec.api_key_vault_id.is_some() {
+                return Err("Choose one AI key source");
+            }
             let key = match spec.api_key_env {
                 Some(name) => {
                     let suffix = name.strip_prefix("WINKTERM_AI_KEY_").ok_or("Invalid AI key environment reference")?;
@@ -125,9 +149,21 @@ impl ModelProfiles {
             if spec.default && default.replace(entries.len()).is_some() {
                 return Err("Multiple default AI profiles");
             }
-            entries.push(Arc::new(ConfiguredModel::new(kind, &spec.base_url, key.as_deref().map(String::as_str), &spec.model)?));
+            let entry = if let Some(id) = spec.api_key_vault_id {
+                if entries.iter().any(|entry| entry.vault.as_ref().is_some_and(|info| info.id == id)) {
+                    return Err("Duplicate AI vault UUID");
+                }
+                ConfiguredModel::with_vault(kind, &spec.base_url, &spec.model, id)?
+            } else {
+                ConfiguredModel::new(kind, &spec.base_url, key.as_deref().map(String::as_str), &spec.model)?
+            };
+            entries.push(Arc::new(entry));
         }
         Ok(Self { entries, default: default.ok_or("Set exactly one default AI profile")? })
+    }
+
+    pub(crate) fn vault_infos(&self) -> Vec<crate::vault::AiKeyInfo> {
+        self.entries.iter().filter_map(|entry| entry.vault.clone()).collect()
     }
 
     pub(crate) fn select(&self, mode: &str, route: Option<&ModelRoute>) -> Result<Arc<ConfiguredModel>, &'static str> {
@@ -199,6 +235,19 @@ mod tests {
         assert_eq!(disabled["enabled"],false);
         assert_eq!(disabled["models"],serde_json::json!([]));
         assert_eq!(disabled["routes"][0]["status"],"disabled");
+    }
+
+    #[test]
+    fn vault_profile_references_are_explicit_and_unique() {
+        let spec = r#"[{"provider":"anthropic","model":"fixture","base_url":"https://example.test/v1",
+            "api_key_vault_id":"11111111-1111-4111-8111-111111111111","default":true}]"#;
+        let profiles = ModelProfiles::parse(spec,key).unwrap();
+        assert_eq!(profiles.vault_infos().len(),1);
+        assert!(profiles.select("chat",None).unwrap().client.is_none());
+        assert!(ModelProfiles::parse(&spec.replace("\"default\":true",
+            "\"default\":true,\"api_key_env\":\"WINKTERM_AI_KEY_REMOTE\""),key).is_err());
+        assert!(ModelProfiles::parse(&spec.replace("https://example.test","http://192.168.1.20"),key).is_err());
+        assert!(ModelProfiles::parse(&spec.replace("11111111-1111-4111-8111-111111111111","bad"),key).is_err());
     }
 
     #[test]

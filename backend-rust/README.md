@@ -2020,3 +2020,15 @@ No runtime API or profile key reference yet; existing environment keys
 remain unchanged. Older snapshots without the AI table are accepted by
 updated maintenance tools; never run older maintenance binaries after
 AI envelopes exist. CI pending.
+
+M2.2d.1 passed run 46599413192. Profile specs may use
+`"api_key_vault_id":"<canonical-uuid>"` instead of `api_key_env`.
+This requires RBAC and the configured vault master key. Admin GET
+/api/ai/keys returns only id/provider/model/status; PUT /api/ai/keys/{id}
+accepts {"api_key":"..."} for a configured profile only; DELETE removes
+stored keys including orphaned records. No plaintext response, no provider
+probe on save. Vault keys resolve anew per generation; missing or deleted
+key fails closed. An active request may finish with its prior credential.
+Use HTTPS or trusted loopback for credential administration; do not log
+request bodies. Startup profile changes still require restart. Inventory
+reports routing validity, not live provider or key status. CI pending.

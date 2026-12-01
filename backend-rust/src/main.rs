@@ -40,6 +40,9 @@ async fn main() -> Result<()> {
         store.enable_vault(source.load()?)?;
         info!("Encrypted SSH credential vault enabled (master key not logged)");
     }
+    if chat.as_ref().is_some_and(|runtime| runtime.requires_vault()) && !store.vault_enabled() {
+        bail!("AI vault profiles require RBAC and a configured master key source");
+    }
     store.ensure_recovery_authorization(&config)?;
     let upload_sessions = Arc::new(UploadRegistry::persistent(store.clone())?);
     let state = AppState {
