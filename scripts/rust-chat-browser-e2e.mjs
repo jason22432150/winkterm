@@ -1,0 +1,188 @@
+import assert from "node:assert/strict";
+import puppeteer from "puppeteer-core";
+
+// Only disposable loopback fixture credentials; no real provider calls.
+const web = "http://127.0.0.1:3000/";
+const api = "http://127.0.0.1:8001";
+const timeout = 30000;
+const operator = process.env.E2E_OPERATOR_TOKEN;
+const admin = process.env.E2E_ADMIN_TOKEN;
+const viewer = process.env.E2E_VIEWER_TOKEN;
+for (const value of [operator, admin, viewer, process.env.CHROME_PATH]) {
+  assert.ok(value, "Missing disposable chat browser fixture configuration");
+}
+let stage = "initialization";
+const browser = await puppeteer.launch({
+  executablePath: process.env.CHROME_PATH,
+  headless: true,
+  args: ["--no-sandbox", "--disable-dev-shm-usage"],
+  defaultViewport: { width: 1500, height: 1000 },
+});
+function step(name) {
+  stage = name;
+  console.log("Chat E2E: " + name);
+}
+async function apiCall(token, path, method = "GET", body) {
+  const result = await fetch(api + path, {
+    method,
+    headers: { "X-Access-Key": token, "Content-Type": "application/json" },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  assert.equal(result.status, 200, "Fixture history API failed");
+  return result.json();
+}
+async function openPage(token, userId) {
+  const context = await browser.createBrowserContext();
+  const page = await context.newPage();
+  page.setDefaultTimeout(timeout);
+  await page.evaluateOnNewDocument((key, backend, webOrigin) => {
+    if (location.origin !== webOrigin) return;
+    localStorage.setItem("winkterm-backend-url", backend);
+    localStorage.setItem("winkterm-access-key", key);
+    localStorage.setItem("winkterm-language", "en");
+    localStorage.setItem("winkterm-theme", "dark");
+    localStorage.setItem("winkterm-ai-visible", "true");
+  }, token, api, new URL(web).origin);
+  // Inspect only the structure of chat socket URLs, never print tickets or keys.
+  const session = await page.createCDPSession();
+  await session.send("Network.enable");
+  const chatSockets = [];
+  const forbiddenRequests = [];
+  session.on("Network.webSocketCreated", ({url}) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/ws/chat") {
+      chatSockets.push({
+        origin: parsed.origin,
+        keys: [...parsed.searchParams.keys()],
+        ticketValid: /^[0-9a-f-]{36}$/i.test(parsed.searchParams.get("ticket") || ""),
+        permanentKeyPresent: url.includes(token),
+      });
+    }
+  });
+  page.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (["/api/chat/title", "/api/chat/suggestions"].includes(path)) forbiddenRequests.push(path);
+  });
+  const status = page.waitForResponse(r => r.url() === api + "/api/auth/status" &&
+    r.request().method() === "GET", { timeout });
+  await page.goto(web, { waitUntil: "load" });
+  const identity = await (await status).json();
+  assert.equal(identity.authenticated, true);
+  assert.equal(identity.user_id, userId);
+  await page.waitForSelector(".ai-panel", { visible: true });
+  return { context, page, chatSockets, forbiddenRequests };
+}
+async function ready(page) {
+  await page.waitForSelector(".ai-panel .ai-input:not([disabled])", { visible: true });
+  await page.waitForFunction(() =>
+    document.querySelector(".ai-model-selector .ai-mode-btn-text")?.textContent.trim() === "fixture");
+  assert.equal(await page.$eval(".ai-model-selector button.ai-mode-btn", b => b.disabled), true);
+  assert.equal(await page.$eval(".ai-mode-selector:not(.ai-model-selector) button.ai-mode-btn", b => b.disabled), true);
+}
+async function send(page, prompt) {
+  await page.waitForSelector(".ai-input:not([disabled])", { visible: true });
+  await page.type(".ai-input", prompt);
+  await page.waitForSelector(".ai-send-btn:not([disabled])", { visible: true });
+  await page.click(".ai-send-btn");
+}
+async function answer(page, count) {
+  await page.waitForFunction(n =>
+    [...document.querySelectorAll(".ai-message.assistant .md-content")]
+      .filter(el => el.textContent.trim() === "你好").length === n &&
+    !document.querySelector(".ai-stop-btn"), {}, count);
+}
+async function history(token) {
+  return (await apiCall(token, "/api/chat/conversations")).conversations;
+}
+function assertSocket(record) {
+  assert.ok(record.chatSockets.length > 0, "No real chat WebSocket");
+  for (const socket of record.chatSockets) {
+    assert.equal(socket.origin, "ws://127.0.0.1:8001");
+    assert.deepEqual(socket.keys, ["ticket"]);
+    assert.equal(socket.ticketValid, true);
+    assert.equal(socket.permanentKeyPresent, false);
+  }
+  assert.equal(record.forbiddenRequests.length, 0, "Rust UI invoked a legacy inference endpoint");
+}
+
+try {
+  step("authenticated Rust text mode and first answer");
+  const record = await openPage(operator, "operator");
+  const { context, page } = record;
+  await ready(page);
+  await send(page, "normal");
+  await answer(page, 1);
+  await page.click(".ai-thinking-header");
+  await page.waitForFunction(() => document.querySelector(".ai-thinking-content")?.textContent === "思考");
+  assertSocket(record);
+
+  step("multi-turn and title persistence");
+  await send(page, "followup");
+  await answer(page, 2);
+  const conversations = await history(operator);
+  assert.equal(conversations.length, 1);
+  const first = conversations[0];
+  assert.deepEqual(first.messages.map(m => m.content), ["normal", "你好", "followup", "你好"]);
+  page.once("dialog", dialog => void dialog.accept("CI chat title"));
+  const rename = page.waitForResponse(r => r.url() === api + "/api/chat/conversations/" + first.id + "/title" &&
+    r.request().method() === "POST", { timeout });
+  await page.click(".ai-tab.active .ai-tab-regen");
+  assert.equal((await rename).status(), 200);
+  await page.waitForFunction(() => document.querySelector(".ai-tab.active .ai-tab-title")?.textContent === "CI chat title");
+
+  step("stop isolated conversation and regenerate");
+  await page.click(".ai-tab-new");
+  await page.waitForFunction(() => document.querySelectorAll(".ai-tab").length === 2 &&
+    document.querySelectorAll(".ai-message").length === 0);
+  await send(page, "slow-stop");
+  await page.waitForFunction(() => document.querySelector(".ai-message.assistant .md-content")?.textContent === "first");
+  await page.click(".ai-stop-btn");
+  await page.waitForSelector(".ai-stop-btn", { hidden: true });
+  await send(page, "fresh");
+  await answer(page, 1);
+  const saved = await history(operator);
+  const second = saved.find(c => c.id !== first.id);
+  assert.ok(second, "Second conversation missing");
+  assert.deepEqual(second.messages.map(m => m.content), ["fresh", "你好"], "Cancelled turn must not be durable");
+  assertSocket(record);
+
+  step("reload durable history and delete");
+  await page.reload({ waitUntil: "load" });
+  await ready(page);
+  await page.waitForFunction(() => document.querySelectorAll(".ai-tab").length === 2);
+  const titleTab = await page.waitForFunction(() =>
+    [...document.querySelectorAll(".ai-tab")].find(el => el.querySelector(".ai-tab-title")?.textContent === "CI chat title"));
+  await titleTab.asElement().click();
+  await titleTab.dispose();
+  await answer(page, 2);
+  assert.equal(await page.$eval(".ai-panel", el => el.textContent.includes("STALE")), false);
+  assert.equal(await page.$(".ai-thinking-content"), null);
+  const deletion = page.waitForResponse(r => r.url() === api + "/api/chat/conversations/" + first.id &&
+    r.request().method() === "DELETE", { timeout });
+  await page.click(".ai-tab.active .ai-tab-close");
+  assert.equal((await deletion).status(), 200);
+  await page.waitForFunction(() => document.querySelectorAll(".ai-tab").length === 1);
+  assert.deepEqual((await history(operator)).map(c => c.id), [second.id]);
+  assertSocket(record);
+  await context.close();
+
+  step("admin isolation and viewer denial");
+  const other = await openPage(admin, "admin");
+  await ready(other.page);
+  assert.equal(await other.page.$(".ai-message"), null);
+  assert.deepEqual(await history(admin), []);
+  assertSocket(other);
+  await other.context.close();
+  const denied = await openPage(viewer, "viewer");
+  await denied.page.waitForSelector(".ai-error", { visible: true });
+  assert.equal(await denied.page.$eval(".ai-input", el => el.disabled), true);
+  assert.equal(denied.chatSockets.length, 0, "Viewer must not open a chat socket");
+  await denied.context.close();
+  console.log("PASS: real browser ticket, text/thinking, multi-turn, title, stop, reload, deletion and owner/role isolation");
+} catch (error) {
+  // No DOM, storage, URL, request body or credential dump.
+  console.error("Chat browser E2E failed at stage: " + stage);
+  throw error;
+} finally {
+  await browser.close();
+}

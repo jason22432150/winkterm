@@ -2,7 +2,7 @@ name: Rust backend CI
 
 on:
   pull_request:
-    paths: ["backend-rust/**", "frontend/**", ".github/workflows/rust-ci.yml", "Dockerfile.rust", "docker-compose.rust.yml", "scripts/rust-vault-browser-e2e.mjs", "scripts/package*.json", ".github/scripts/setup-sshd-test.sh", ".github/scripts/check-rust-advisories.py"]
+    paths: ["backend-rust/**", "frontend/**", ".github/workflows/rust-ci.yml", "Dockerfile.rust", "docker-compose.rust.yml", "scripts/rust-vault-browser-e2e.mjs", "scripts/rust-chat-browser-e2e.mjs", "scripts/package*.json", ".github/scripts/setup-sshd-test.sh", ".github/scripts/check-rust-advisories.py"]
   workflow_dispatch:
 
 permissions:
@@ -163,6 +163,59 @@ jobs:
           kill -0 "$rust_pid" "$web_pid"
           export CHROME_PATH="$(command -v google-chrome || command -v chromium)"
           node scripts/rust-vault-browser-e2e.mjs
+      - name: Browser AI chat E2E (real Rust and mock model)
+        timeout-minutes: 6
+        env:
+          WINKTERM_BIND: "127.0.0.1:8001"
+          WINKTERM_ALLOWED_ORIGINS: "http://127.0.0.1:3000"
+        run: |
+          set -euo pipefail
+          umask 077
+          fixture="$(mktemp -d "$RUNNER_TEMP/winkterm-chat-browser.XXXXXX")"
+          provider_pid=""
+          rust_pid=""
+          web_pid=""
+          cleanup() {
+            for pid in "$web_pid" "$rust_pid" "$provider_pid"; do
+              if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+            done
+            rm -rf "$fixture"
+          }
+          trap cleanup EXIT
+          export WINKTERM_DB_PATH="$fixture/chat.sqlite3"
+          export E2E_ADMIN_TOKEN="$(openssl rand -hex 32)"
+          export E2E_OPERATOR_TOKEN="$(openssl rand -hex 32)"
+          export E2E_VIEWER_TOKEN="$(openssl rand -hex 32)"
+          export WINKTERM_AI_API_KEY="$(openssl rand -hex 32)"
+          for key in "$E2E_ADMIN_TOKEN" "$E2E_OPERATOR_TOKEN" "$E2E_VIEWER_TOKEN" "$WINKTERM_AI_API_KEY"; do echo "::add-mask::$key"; done
+          export WINKTERM_RBAC_USERS_JSON="$(node -e 'console.log(JSON.stringify([{id:"admin",role:"admin",token:process.env.E2E_ADMIN_TOKEN},{id:"operator",role:"operator",token:process.env.E2E_OPERATOR_TOKEN},{id:"viewer",role:"viewer",token:process.env.E2E_VIEWER_TOKEN}]))')"
+          export WINKTERM_AI_MODEL="fixture"
+          PYTHONPATH=backend-rust/tests python3 -u -c 'import os; from chat_live import Provider; server=Provider(os.environ["WINKTERM_AI_API_KEY"]); print(server.server_port, flush=True); server.serve_forever()' > "$fixture/provider.port" 2> "$fixture/provider.log" &
+          provider_pid=$!
+          for attempt in $(seq 1 50); do
+            if [ -s "$fixture/provider.port" ]; then break; fi
+            kill -0 "$provider_pid"
+            sleep 0.2
+          done
+          port="$(head -n 1 "$fixture/provider.port")"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          export WINKTERM_AI_BASE_URL="http://127.0.0.1:$port/v1"
+          test -f frontend/out/index.html
+          backend-rust/target/debug/winkterm-rust > "$fixture/rust.log" 2>&1 &
+          rust_pid=$!
+          python3 -m http.server 3000 --bind 127.0.0.1 --directory frontend/out > "$fixture/web.log" 2>&1 &
+          web_pid=$!
+          for url in http://127.0.0.1:8001/health http://127.0.0.1:3000/; do
+            ready=0
+            for attempt in $(seq 1 30); do
+              if curl -fsS --max-time 2 "$url" >/dev/null 2>&1; then ready=1; break; fi
+              sleep 1
+            done
+            test "$ready" = 1
+          done
+          kill -0 "$provider_pid" "$rust_pid" "$web_pid"
+          export CHROME_PATH="$(command -v google-chrome || command -v chromium)"
+          node scripts/rust-chat-browser-e2e.mjs
   container:
     name: Build experimental container
     runs-on: ubuntu-latest

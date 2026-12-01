@@ -763,3 +763,10 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Detect Rust/Python health explicitly; Rust restores history before connecting and obtains a separate one-use chat ticket from the configured API origin. No permanent query key fallback for Rust. Add transport boundary tests. Retain legacy Python transport only after verified legacy health.
 - [x] Rust text-only UI with manual title/delete REST calls, generated conversation IDs, no concurrent prompt queue, no legacy automatic titles/suggestions/settings or tool/model mode switches. Unknown context limit is not fabricated. Local partial messages may disappear on reconnect because only complete turns are stored. Existing trusted LAN HTTP policy retained.
 - [ ] Full CI, browser E2E and actual model acceptance; no claim of full Python AI feature parity.
+
+
+## M2.1c.3e — Real browser chat E2E
+
+- [x] Run 46550676896 passed all six jobs, including frontend transport boundary tests, typecheck and static build.
+- [x] Reuse Puppeteer, the existing static export, Rust binary and loopback Python mock provider in the Linux workflow. Add isolated temporary DB, disposable RBAC credentials, and separate teardown. Test real ticket URL (no permanent key), text/reasoning, multi-turn request context, rename, stop/restart, reload, delete, admin isolation and viewer denial; no paid inference or new packages.
+- [ ] Verify browser E2E and full CI. Actual personal model and device acceptance remain pending. No new workflow.

@@ -1933,3 +1933,10 @@ Rust. Trusted LAN HTTP remains supported, but use HTTPS on untrusted
 networks. Partial messages are not durable; reconnect restores completed
 turns. Unknown context limit is not displayed as a fake token capacity.
 Full CI and real browser E2E pending.
+
+M2.1c.3d passed run 46550676896, including frontend typecheck/build and
+transport tests. M2.1c.3e adds a real Puppeteer browser test using the
+existing static build, temporary SQLite DB, disposable RBAC tokens and
+loopback mock provider. It verifies the actual chat socket ticket,
+streaming, multi-turn, rename, cancellation, reload, deletion and identity
+isolation. Browser CI result pending; no real API/model needed.
