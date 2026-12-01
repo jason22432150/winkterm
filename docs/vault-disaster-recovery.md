@@ -189,4 +189,4 @@ credential is still authorized. Profile configuration is not included in
 the SQLite backup. The loopback-only `tests/ai_vault_live.py` fixture tests
 restart, raw and encrypted restore/activation, old-account denial and
 rotation with actual chat inference and mixed-envelope verification.
-CI pending; no real provider credentials or remote SSH hosts are used.
+Run 46635555650 passed all six jobs (macOS 15 runner). No real provider credentials or remote SSH hosts are used.

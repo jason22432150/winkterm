@@ -1,0 +1,195 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import axios from "@/lib/axios";
+import { getAccessKey } from "@/lib/auth";
+import { getApiBaseUrl } from "@/lib/config";
+import { useI18n } from "@/lib/i18n";
+import { assertSafeTransport } from "@/components/RustSSHPanel/credentialAuth";
+import { chatApiOrigin } from "@/lib/chatTransport";
+import "@/components/SettingsPanel/SettingsPanel.css";
+import "./RustAISettings.css";
+
+type Model = { provider: string; model: string; is_default: boolean };
+type Configured = { provider: string; model: string; approval: string };
+type Route = { mode: string; implemented: boolean; configured: Configured | null;
+  effective: { provider: string; model: string } | null; status: string };
+type Inventory = { enabled: boolean; models: Model[]; routes: Route[] };
+type Key = { id: string; provider: string; model: string; status: "missing" | "stored" | "conflict" | "orphaned" };
+type Identity = { authenticated: boolean; role: string; rbac_enabled: boolean };
+const modelValue = (m: { provider: string; model: string }) => JSON.stringify([m.provider, m.model]);
+
+export default function RustAISettings() {
+  const { locale } = useI18n();
+  const zh = locale === "zh";
+  const tr = (en: string, tw: string) => zh ? tw : en;
+  const [inventory, setInventory] = useState<Inventory | null>(null);
+  const [admin, setAdmin] = useState(false);
+  const [keys, setKeys] = useState<Key[] | null>(null);
+  const [busy, setBusy] = useState(true);
+  const [message, setMessage] = useState("");
+  const [editing, setEditing] = useState<string | null>(null);
+  const [secret, setSecret] = useState("");
+  const scope = useRef<{ origin: string; token: string } | null>(null);
+  const active = useRef(false);
+  const running = useRef(false);
+
+  function guard() {
+    const configured = getApiBaseUrl();
+    const actual = axios.defaults.baseURL || "";
+    assertSafeTransport(window.location.href, configured, actual);
+    const origin = chatApiOrigin(window.location.href, configured, actual);
+    if (!scope.current || scope.current.origin !== origin || scope.current.token !== getAccessKey())
+      throw new Error("Backend or identity changed");
+  }
+
+  async function refresh(signal?: AbortSignal) {
+    guard();
+    const [auth, models] = await Promise.all([
+      axios.get<Identity>("/api/auth/status", { signal }),
+      axios.get<Inventory>("/api/ai/models", { signal }),
+    ]);
+    guard();
+    if (!auth.data.authenticated) throw new Error("Authentication required");
+    const isAdmin = auth.data.role === "admin";
+    let nextKeys: Key[] | null = null;
+    if (isAdmin && auth.data.rbac_enabled) {
+      const result = await axios.get<{ keys: Key[] }>("/api/ai/keys", {
+        signal, validateStatus: status => status === 200 || status === 403,
+      });
+      if (result.status === 200) nextKeys = result.data.keys;
+    }
+    guard();
+    if (active.current && !signal?.aborted) {
+      setAdmin(isAdmin);
+      setInventory(models.data);
+      setKeys(nextKeys);
+    }
+  }
+
+  useEffect(() => {
+    const controller = new AbortController();
+    active.current = true;
+    async function load() {
+      try {
+        scope.current = { origin: chatApiOrigin(window.location.href, getApiBaseUrl(), axios.defaults.baseURL || ""), token: getAccessKey() };
+        await refresh(controller.signal);
+      } catch {
+        if (!controller.signal.aborted) setMessage(tr("Settings unavailable. Check authentication and HTTPS or loopback.", "無法讀取設定，請確認登入及 HTTPS 或本機連線。"));
+      } finally {
+        if (!controller.signal.aborted) setBusy(false);
+      }
+    }
+    void load();
+    return () => { active.current = false; controller.abort(); scope.current = null; };
+    // Capture the backend and credentials once per mount; a change requires reopening settings.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function mutate(action: () => Promise<unknown>) {
+    if (running.current || busy || !admin) return;
+    running.current = true;
+    setBusy(true);
+    setMessage("");
+    setSecret("");
+    setEditing(null);
+    try {
+      guard();
+      await action();
+      await refresh();
+      if (active.current) setMessage(tr("Saved.", "已儲存。"));
+    } catch {
+      if (active.current) {
+        // A request may have committed before a failed refresh. Do not display stale state as current.
+        setInventory(null);
+        setKeys(null);
+        setAdmin(false);
+        setMessage(tr("Operation or refresh failed. Reopen settings to verify the current state.", "操作或重新讀取失敗，請重新開啟設定確認目前狀態。"));
+      }
+    } finally {
+      running.current = false;
+      if (active.current) setBusy(false);
+    }
+  }
+
+  function changeRoute(route: Route, value: string) {
+    if (route.mode === "chat" && !window.confirm(tr(
+      "Changing Chat models may send existing conversation context to a different provider. Continue?",
+      "變更 Chat 模型可能將現有對話傳送至其他 Provider，是否繼續？"))) return;
+    const path = "/api/ai/routes/" + encodeURIComponent(route.mode);
+    if (!value) { void mutate(() => axios.delete(path)); return; }
+    const model = inventory?.models.find(m => modelValue(m) === value);
+    if (!model) return;
+    void mutate(() => axios.put(path, { mode: route.mode, provider: model.provider, model: model.model,
+      approval: route.configured?.approval || "deny" }));
+  }
+
+  function saveKey(item: Key) {
+    if (item.status === "orphaned" || !/^[!-~]{1,4096}$/.test(secret)) return;
+    const value = secret;
+    void mutate(() => axios.put("/api/ai/keys/" + encodeURIComponent(item.id), { api_key: value }));
+  }
+
+  function deleteKey(item: Key) {
+    if (!window.confirm(tr("Delete this stored key? Future requests may fail.", "刪除這組金鑰？之後的推論可能失敗。"))) return;
+    void mutate(() => axios.delete("/api/ai/keys/" + encodeURIComponent(item.id)));
+  }
+
+  const statusLabel = (status: string) => ({
+    default: tr("Default", "預設"), configured: tr("Configured", "已設定"),
+    unavailable: tr("Unavailable", "無法使用"), unconfigured: tr("Not configured", "未設定"),
+    disabled: tr("Disabled", "已停用"), missing: tr("Missing", "缺少金鑰"),
+    stored: tr("Stored", "已儲存"), conflict: tr("Metadata conflict", "中繼資料衝突"),
+    orphaned: tr("Orphaned", "無對應模型"),
+  } as Record<string, string>)[status] || status;
+
+  return <section className="settings-panel rust-ai-settings" aria-busy={busy}>
+    <div className="settings-header"><span className="settings-header-title">{tr("Rust AI settings", "Rust AI 設定")}</span></div>
+    <div className="rust-ai-content">
+      {message && <p role="status">{message}</p>}
+      {inventory && <>
+        <p>{tr("Models are configured at backend startup. Settings below show configuration, not live connectivity.",
+          "模型由 Backend 啟動設定載入。以下顯示配置狀態，不代表已連線。")}</p>
+        {!admin && <p>{tr("Read only", "唯讀")}</p>}
+        {!inventory.enabled && <p>{tr("AI is disabled.", "AI 尚未啟用。")}</p>}
+        <h3>{tr("Models", "模型清單")}</h3>
+        <ul>{inventory.models.map(m => <li key={modelValue(m)}>{m.provider} / {m.model}{m.is_default && " — " + statusLabel("default")}</li>)}</ul>
+        <h3>{tr("Task model routing", "各功能模型路由")}</h3>
+        {inventory.routes.map(route => {
+          const selected = route.configured ? modelValue(route.configured) : "";
+          const unavailable = !!selected && !inventory.models.some(m => modelValue(m) === selected);
+          return <div className="rust-ai-row" key={route.mode} data-mode={route.mode}>
+            <label htmlFor={"rust-route-" + route.mode}>{route.mode} — {statusLabel(route.status)}</label>
+            <span>{route.effective && route.effective.provider + " / " + route.effective.model}
+              {!route.implemented && " · " + tr("Not implemented yet", "功能尚未實作")}</span>
+            <select id={"rust-route-" + route.mode} className="settings-select" value={selected}
+              disabled={busy || !admin || !inventory.enabled} onChange={e => changeRoute(route, e.target.value)}>
+              <option value="">{route.mode === "chat" ? tr("Startup default", "啟動預設模型") : tr("Not configured", "未設定")}</option>
+              {unavailable && <option value={selected} disabled>{route.configured?.provider} / {route.configured?.model} ({statusLabel("unavailable")})</option>}
+              {inventory.models.map(m => <option key={modelValue(m)} value={modelValue(m)}>{m.provider} / {m.model}</option>)}
+            </select>
+          </div>;
+        })}
+        <h3>{tr("Encrypted API keys", "加密 API Key")}</h3>
+        {keys === null ? <p>{tr("Key management requires an administrator and enabled vault.", "金鑰管理需要管理員及已啟用的 Vault。")}</p>
+          : keys.length === 0 ? <p>{tr("No vault-backed profiles.", "沒有使用 Vault 的模型。")}</p>
+          : keys.map(item => <div className="rust-ai-row" key={item.id} data-key-id={item.id}>
+            <span>{item.provider} / {item.model} — <span className="rust-key-status">{statusLabel(item.status)}</span></span>
+            <div className="settings-inline-actions">
+              {item.status !== "orphaned" && <button className="settings-btn settings-btn-secondary rust-key-edit" disabled={busy}
+                onClick={() => { setSecret(""); setEditing(item.id); }}>{tr("Set key", "設定金鑰")}</button>}
+              {item.status !== "missing" && <button className="settings-btn settings-btn-secondary rust-key-delete" disabled={busy}
+                onClick={() => deleteKey(item)}>{tr("Delete key", "刪除金鑰")}</button>}
+            </div>
+            {editing === item.id && <form onSubmit={e => { e.preventDefault(); saveKey(item); }}>
+              <label htmlFor="rust-api-key">{tr("New API key", "新 API Key")}</label>
+              <input id="rust-api-key" className="settings-input" type="password" autoComplete="off"
+                spellCheck={false} maxLength={4096} value={secret} onChange={e => setSecret(e.target.value)} disabled={busy}/>
+              <button className="settings-btn settings-btn-primary rust-key-save" disabled={busy || !/^[!-~]{1,4096}$/.test(secret)}>{tr("Save key", "儲存金鑰")}</button>
+              <button type="button" className="settings-btn settings-btn-secondary" onClick={() => { setSecret(""); setEditing(null); }}>{tr("Cancel", "取消")}</button>
+            </form>}
+          </div>)}
+      </>}
+    </div>
+  </section>;
+}

@@ -7,7 +7,7 @@ import { useBreakpoint } from "@/hooks/useBreakpoint";
 import { useI18n } from "@/lib/i18n";
 import { useToast } from "@/lib/toast";
 import Terminal from "@/components/Terminal";
-import SettingsPanel from "@/components/SettingsPanel";
+import SettingsPanel from "@/components/RustAISettings/BackendSettings";
 import SSHPanel from "@/components/SSHPanel";
 import RustSSHPanel from "@/components/RustSSHPanel";
 import TitleBar from "@/components/TitleBar";

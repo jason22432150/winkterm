@@ -224,11 +224,41 @@ try {
   assert.equal(await other.page.$(".ai-message"), null);
   assert.deepEqual(await history(admin), []);
   assertSocket(other);
+  step("Rust AI settings route and vault operations");
+  const keyId = "11111111-1111-4111-8111-111111111111";
+  const keyRow = '[data-key-id="' + keyId + '"]';
+  await other.page.click(".activity-bar-bottom .activity-item");
+  await other.page.waitForSelector(".rust-ai-settings " + keyRow);
+  await other.page.select("#rust-route-craft", JSON.stringify(["openai", "fixture"]));
+  await other.page.waitForFunction(() => document.querySelector("#rust-route-craft")?.value === JSON.stringify(["openai", "fixture"]) &&
+    document.querySelector('[data-mode="craft"] label')?.textContent.includes("Configured") &&
+    document.querySelector(".rust-ai-settings")?.getAttribute("aria-busy") === "false");
+  assert.equal((await apiCall(admin, "/api/ai/routes")).routes.find(r => r.mode === "craft").model, "fixture");
+  await other.page.select("#rust-route-craft", "");
+  await other.page.waitForFunction(() => document.querySelector('[data-mode="craft"] label')?.textContent.includes("Not configured") &&
+    document.querySelector(".rust-ai-settings")?.getAttribute("aria-busy") === "false");
+  other.page.once("dialog", dialog => void dialog.accept());
+  await other.page.click(keyRow + " .rust-key-delete");
+  await other.page.waitForFunction(sel => document.querySelector(sel + " .rust-key-status")?.textContent === "Missing" &&
+    document.querySelector(".rust-ai-settings")?.getAttribute("aria-busy") === "false", {}, keyRow);
+  await other.page.click(keyRow + " .rust-key-edit");
+  await other.page.waitForSelector("#rust-api-key");
+  assert.ok(process.env.E2E_PROVIDER_KEY);
+  await other.page.type("#rust-api-key", process.env.E2E_PROVIDER_KEY);
+  await other.page.click(keyRow + " .rust-key-save");
+  await other.page.waitForFunction(sel => document.querySelector(sel + " .rust-key-status")?.textContent === "Stored" &&
+    !document.querySelector("#rust-api-key") &&
+    document.querySelector(".rust-ai-settings")?.getAttribute("aria-busy") === "false", {}, keyRow);
+  assert.equal((await apiCall(admin, "/api/ai/keys")).keys[0].status, "stored");
   await other.context.close();
   const denied = await openPage(viewer, "viewer");
   await denied.page.waitForSelector(".ai-error", { visible: true });
   assert.equal(await denied.page.$eval(".ai-input", el => el.disabled), true);
   assert.equal(denied.chatSockets.length, 0, "Viewer must not open a chat socket");
+  await denied.page.click(".activity-bar-bottom .activity-item");
+  await denied.page.waitForSelector(".rust-ai-settings #rust-route-chat");
+  assert.equal(await denied.page.$eval("#rust-route-chat", el => el.disabled), true);
+  assert.equal(await denied.page.$(".rust-key-edit"), null);
   await denied.context.close();
   console.log("PASS: real browser ticket, text/thinking, multi-turn, title, stop, reload, deletion and owner/role isolation");
 } catch (error) {

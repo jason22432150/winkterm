@@ -1,0 +1,9 @@
+.rust-ai-settings { min-width: 0; overflow: hidden; }
+.rust-ai-content { flex: 1; min-height: 0; overflow: auto; padding: 16px; font-size: 13px; overflow-wrap: anywhere; }
+.rust-ai-content h3 { margin: 18px 0 8px; font-size: 14px; }
+.rust-ai-content p, .rust-ai-content ul { margin: 8px 0; }
+.rust-ai-content ul { padding-left: 20px; }
+.rust-ai-row { display: grid; gap: 6px; padding: 10px 0; border-bottom: 1px solid var(--border-default); }
+.rust-ai-row select, .rust-ai-row input { width: 100%; min-width: 0; }
+.rust-ai-row form { display: grid; gap: 6px; }
+.rust-ai-row .settings-inline-actions { flex-wrap: wrap; }

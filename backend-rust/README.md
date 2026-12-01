@@ -2043,5 +2043,15 @@ environment API key or re-entry. Offline verification authenticates both
 SSH and AI records; SSH metadata and separate existing SSH tests cover
 regressions. The pre-rotation encrypted archive still needs the original
 master key. External profile configuration and key-source files are not
-included in backups. Lifecycle CI pending; no paid inference or external
+included in backups. Lifecycle CI passed run 46635555650; no paid inference or external
 network access is required.
+
+M2.2e.1 introduces a backend-aware settings screen in the shared React UI.
+Rust exposes the startup model inventory, explicit per-mode routes and
+administrator-only vault key management using the existing APIs. It
+does not retrieve plaintext keys or use the legacy Python settings API.
+An unavailable model is shown as unavailable, not as connected. Editing
+provider endpoints, startup default and running a provider probe remain
+pending. Profile configuration still lives in WINKTERM_AI_PROFILES_JSON
+or the legacy startup variables. Use HTTPS or local loopback for settings.
+Browser CI pending.
