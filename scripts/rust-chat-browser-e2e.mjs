@@ -229,6 +229,10 @@ try {
   const keyRow = '[data-key-id="' + keyId + '"]';
   await other.page.click(".activity-bar-bottom .activity-item");
   await other.page.waitForSelector(".rust-ai-settings " + keyRow);
+  other.page.once("dialog", dialog => void dialog.accept());
+  await other.page.click(".rust-model-probe");
+  await other.page.waitForFunction(() => document.querySelector(".rust-ai-settings [role=status]")?.textContent === "Model connection test passed." && document.querySelector(".rust-ai-settings")?.getAttribute("aria-busy") === "false");
+  assert.deepEqual(await history(admin), []);
   await other.page.select("#rust-route-craft", JSON.stringify(["openai", "fixture"]));
   await other.page.waitForFunction(() => document.querySelector("#rust-route-craft")?.value === JSON.stringify(["openai", "fixture"]) &&
     document.querySelector('[data-mode="craft"] label')?.textContent.includes("Configured") &&
@@ -259,6 +263,9 @@ try {
   await denied.page.waitForSelector(".rust-ai-settings #rust-route-chat");
   assert.equal(await denied.page.$eval("#rust-route-chat", el => el.disabled), true);
   assert.equal(await denied.page.$(".rust-key-edit"), null);
+  assert.equal(await denied.page.$(".rust-model-probe"), null);
+  const deniedProbe = await fetch(api + "/api/ai/models/probe", {method:"POST", headers:{"X-Access-Key":viewer,"Content-Type":"application/json"}, body:JSON.stringify({provider:"openai",model:"fixture"})});
+  assert.equal(deniedProbe.status, 403);
   await denied.context.close();
   console.log("PASS: real browser ticket, text/thinking, multi-turn, title, stop, reload, deletion and owner/role isolation");
 } catch (error) {

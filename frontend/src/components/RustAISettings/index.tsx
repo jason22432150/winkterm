@@ -112,6 +112,27 @@ export default function RustAISettings() {
     }
   }
 
+  async function probe(model: Model) {
+    if (running.current || busy || !admin) return;
+    if (!window.confirm(tr("Send a small test prompt to this model? Provider charges may apply.", "傳送測試提示詞至此模型？Provider 可能收費。"))) return;
+    running.current = true;
+    setBusy(true);
+    setMessage("");
+    setSecret("");
+    setEditing(null);
+    try {
+      guard();
+      await axios.post("/api/ai/models/probe", { provider: model.provider, model: model.model });
+      guard();
+      if (active.current) setMessage(tr("Model connection test passed.", "模型連線測試成功。"));
+    } catch {
+      if (active.current) setMessage(tr("Model connection test failed.", "模型連線測試失敗。"));
+    } finally {
+      running.current = false;
+      if (active.current) setBusy(false);
+    }
+  }
+
   function changeRoute(route: Route, value: string) {
     if (route.mode === "chat" && !window.confirm(tr(
       "Changing Chat models may send existing conversation context to a different provider. Continue?",
@@ -153,7 +174,7 @@ export default function RustAISettings() {
         {!admin && <p>{tr("Read only", "唯讀")}</p>}
         {!inventory.enabled && <p>{tr("AI is disabled.", "AI 尚未啟用。")}</p>}
         <h3>{tr("Models", "模型清單")}</h3>
-        <ul>{inventory.models.map(m => <li key={modelValue(m)}>{m.provider} / {m.model}{m.is_default && " — " + statusLabel("default")}</li>)}</ul>
+        <ul>{inventory.models.map(m => <li key={modelValue(m)}>{m.provider} / {m.model}{m.is_default && " — " + statusLabel("default")} {admin && <button className="settings-btn settings-btn-secondary rust-model-probe" disabled={busy} onClick={() => void probe(m)}>{tr("Test connection", "測試連線")}</button>}</li>)}</ul>
         <h3>{tr("Task model routing", "各功能模型路由")}</h3>
         {inventory.routes.map(route => {
           const selected = route.configured ? modelValue(route.configured) : "";

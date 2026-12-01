@@ -28,6 +28,29 @@ impl ChatRuntime {
         crate::ai_profiles::inventory(Some(&self.profiles), routes)
     }
 
+    pub(crate) async fn probe(&self, store: Arc<Store>, lease: ApiLease, provider: &str, model: &str) -> Result<(), &'static str> {
+        let selected = self.profiles.exact(provider, model).ok_or("Model unavailable")?;
+        let _permit = self.slots.clone().try_acquire_owned().map_err(|_| "Model capacity reached")?;
+        let db = store.clone();
+        let auth = lease.clone();
+        let profile = selected.clone();
+        let client = history_job(&store, move || { auth.check()?; profile.client_for(&db, &auth) }).await?;
+        lease.check_async().await.map_err(|_| "Authorization changed")?;
+        let messages = [crate::ai_history::ModelMessage::user("Reply with OK only.".into())];
+        let mut text_seen = false;
+        let mut done = false;
+        tokio::time::timeout(Duration::from_secs(15), client.stream_messages_async(&selected.model, &messages, |event| {
+            match event {
+                ModelEvent::Text(text) if !text.trim().is_empty() => text_seen = true,
+                ModelEvent::Done => done = true,
+                _ => {}
+            }
+            std::future::ready(Ok(()))
+        })).await.map_err(|_| "Model probe timed out")??;
+        lease.check_async().await.map_err(|_| "Authorization changed")?;
+        if text_seen && done { Ok(()) } else { Err("Incomplete model response") }
+    }
+
     pub fn new(base: &str, key: Option<&str>, model: &str) -> Result<Self, &'static str> {
         Self::with_provider(ProviderKind::OpenAiCompatible, base, key, model)
     }

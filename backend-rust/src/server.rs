@@ -130,6 +130,7 @@ pub fn router_with_chat(state: AppState, chat: Option<Arc<crate::ai_ws::ChatRunt
         .route("/api/sessions/{id}", axum::routing::delete(close_session))
         .route("/api/ai/routes", get(list_routes))
         .route("/api/ai/models", get(model_inventory))
+        .route("/api/ai/models/probe", post(probe_ai_model).layer(DefaultBodyLimit::max(2048)))
         .route("/api/ai/keys", get(list_ai_keys))
         .route("/api/ai/keys/{id}", put(save_ai_key).delete(delete_ai_key).layer(DefaultBodyLimit::max(8192)))
         .route("/api/chat/conversations", get(list_chat_conversations))
@@ -1542,6 +1543,27 @@ async fn delete_ai_key(State(state): State<AppState>, Path(id): Path<String>, he
             Err(err) => ai_key_error(err),
         }
     }).await.unwrap_or_else(|response| response))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AiProbe { provider: String, model: String }
+
+async fn probe_ai_model(State(state): State<AppState>,
+    Extension(chat): Extension<Option<Arc<crate::ai_ws::ChatRuntime>>>, headers: HeaderMap,
+    Json(body): Json<AiProbe>) -> Response {
+    let caller = match require_role(&headers, &state, Role::Admin).await {
+        Ok(caller) => caller, Err(response) => return chat_response(response),
+    };
+    let Some(digest) = token_digest_from_header(&headers) else { return chat_response(unauthorized()); };
+    let lease = ApiLease::new(state.config.clone(), state.store.clone(), &caller, digest, Role::Admin);
+    let Some(runtime) = chat else { return chat_response(StatusCode::SERVICE_UNAVAILABLE.into_response()); };
+    let result = runtime.probe(state.store.clone(), lease.clone(), &body.provider, &body.model).await;
+    if lease.check_async().await.is_err() { return chat_response(unauthorized()); }
+    chat_response(match result {
+        Ok(()) => Json(json!({"success":true})).into_response(),
+        Err(_) => (StatusCode::BAD_GATEWAY, Json(json!({"detail":"Model probe failed"}))).into_response(),
+    })
 }
 
 async fn model_inventory(

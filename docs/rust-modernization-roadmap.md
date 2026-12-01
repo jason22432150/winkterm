@@ -835,4 +835,10 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Show configured model inventory, startup default, five routes, effective model, configured/unavailable status and implemented flag. Admin can select a configured model or reset a route; preserve existing approval policy, default to deny. Warn before changing Chat routing because conversation context may be transmitted to the newly selected provider.
 - [x] Admin vault key metadata and write/delete controls; no plaintext read, no local storage, no orphan replacement, confirm deletion. Require HTTPS or loopback and the original backend/identity for credential operations. Viewer/operator get read-only routing inventory. Key status is not a connection test.
 - [x] Extend existing real-browser Chat CI with route save/reset, password entry, delete/restore, read-only viewer. No new workflow or dependencies.
-- [ ] Full CI pending. Runtime provider/endpoint/model CRUD, default editing and explicit connectivity probe require new backend support (M2.2e.2). Profiles remain startup-configured; no unsupported Python settings API calls from the Rust panel.
+- [x] Run 46640587625 passed all six jobs including browser settings E2E and macOS 15. Runtime provider/endpoint/model CRUD, default editing and explicit connectivity probe require new backend support (M2.2e.2). Profiles remain startup-configured; no unsupported Python settings API calls from the Rust panel.
+
+## M2.2e.2a — Explicit model connectivity probe
+
+- [x] Add admin-only POST /api/ai/models/probe selecting an exact existing provider/model pair, never a request-supplied URL. Resolve the configured credential through the existing vault path, share the generation semaphore, bound inference to 15 seconds, require nonempty text and completed stream, and return generic status without provider response or conversation persistence.
+- [x] Add explicit UI confirmation (possible provider cost) and browser fixture success/role denial checks.
+- [ ] CI pending. Next: persistent administrator-managed registry, endpoint validation and default selection with safe credential binding; no dynamic endpoint writes in this step.

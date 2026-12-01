@@ -162,6 +162,10 @@ impl ModelProfiles {
         Ok(Self { entries, default: default.ok_or("Set exactly one default AI profile")? })
     }
 
+    pub(crate) fn exact(&self, provider: &str, model: &str) -> Option<Arc<ConfiguredModel>> {
+        self.entries.iter().find(|entry| entry.kind.name() == provider && entry.model == model).cloned()
+    }
+
     pub(crate) fn vault_infos(&self) -> Vec<crate::vault::AiKeyInfo> {
         self.entries.iter().filter_map(|entry| entry.vault.clone()).collect()
     }
