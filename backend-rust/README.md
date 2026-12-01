@@ -1923,3 +1923,13 @@ zero placeholders and individual message timestamps are not persisted.
 Existing SQLite files gain title/updated_at columns on startup. CI now
 includes an actual backend restart with the same database; results pending.
 React AI Panel integration remains pending.
+
+M2.1c.3c passed run 46541039816, including actual restart history E2E.
+The shared React panel now detects the backend via health, loads Rust
+history before opening a one-use ticket socket, and limits Rust to text
+chat and the configured server model. Manual rename/delete use REST.
+Python-only titles/suggestions/settings/tool switching are disabled in
+Rust. Trusted LAN HTTP remains supported, but use HTTPS on untrusted
+networks. Partial messages are not durable; reconnect restores completed
+turns. Unknown context limit is not displayed as a fake token capacity.
+Full CI and real browser E2E pending.

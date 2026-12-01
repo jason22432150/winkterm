@@ -755,3 +755,11 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Run 46539030831 passed all six jobs, including durable context on another socket.
 - [x] Add owner-scoped list/read/title/delete routes, no-store responses, bounded title validation and additive SQLite title/update-time migration. Reuse legacy conversation list shape; historical usage counters are zero until persisted, and individual message timestamps are not yet stored. Rename does not change inference revision; unknown titles cannot create rows.
 - [x] Extend live E2E for REST ownership (including admin isolation), title limits, idempotent delete, actual process restart with same database, persisted content/title and revoked identity denial. CI pending. React ticket integration and UI controls next.
+
+
+## M2.1c.3d — React text chat integration
+
+- [x] Run 46541039816 passed all six jobs including real backend restart/history REST E2E.
+- [x] Detect Rust/Python health explicitly; Rust restores history before connecting and obtains a separate one-use chat ticket from the configured API origin. No permanent query key fallback for Rust. Add transport boundary tests. Retain legacy Python transport only after verified legacy health.
+- [x] Rust text-only UI with manual title/delete REST calls, generated conversation IDs, no concurrent prompt queue, no legacy automatic titles/suggestions/settings or tool/model mode switches. Unknown context limit is not fabricated. Local partial messages may disappear on reconnect because only complete turns are stored. Existing trusted LAN HTTP policy retained.
+- [ ] Full CI, browser E2E and actual model acceptance; no claim of full Python AI feature parity.

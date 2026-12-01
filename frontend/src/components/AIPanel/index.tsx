@@ -244,6 +244,8 @@ function ConvTabs({
   onNew,
   onDelete,
   onRegenerateTitle,
+  rustMode = false,
+  busy = false,
 }: {
   conversations: Conversation[];
   activeConvId: string;
@@ -251,6 +253,8 @@ function ConvTabs({
   onNew: () => void;
   onDelete: (id: string) => void;
   onRegenerateTitle: (id: string) => void;
+  rustMode?: boolean;
+  busy?: boolean;
 }) {
   const { t } = useI18n();
   const listRef = useRef<HTMLDivElement>(null);
@@ -298,7 +302,7 @@ function ConvTabs({
 
   /** Middle-click close (same as terminal tab bar) */
   const handleTabMouseDown = (e: React.MouseEvent, convId: string) => {
-    if (e.button !== 1 || conversations.length <= 1) return;
+    if (e.button !== 1 || busy || (!rustMode && conversations.length <= 1)) return;
     e.preventDefault();
     e.stopPropagation();
     onDelete(convId);
@@ -328,7 +332,8 @@ function ConvTabs({
             {conv.messages.length > 0 && (
               <button
                 className="ai-tab-regen"
-                title={t("ai.regenerateTitle")}
+                title={rustMode ? "Rename conversation" : t("ai.regenerateTitle")}
+                disabled={busy}
                 onClick={(e) => {
                   e.stopPropagation();
                   onRegenerateTitle(conv.id);
@@ -347,9 +352,10 @@ function ConvTabs({
                 </svg>
               </button>
             )}
-            {conversations.length > 1 && (
+            {(rustMode || conversations.length > 1) && (
               <button
                 className="ai-tab-close"
+                disabled={busy}
                 onClick={(e) => {
                   e.stopPropagation();
                   onDelete(conv.id);
@@ -368,7 +374,7 @@ function ConvTabs({
           </svg>
         </button>
       )}
-      <button className="ai-tab-new" onClick={onNew} title={t("ai.newConversation")}>
+      <button className="ai-tab-new" disabled={busy} onClick={onNew} title={t("ai.newConversation")}>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" width="12" height="12">
           <line x1="12" y1="5" x2="12" y2="19" />
           <line x1="5" y1="12" x2="19" y2="12" />
@@ -380,7 +386,7 @@ function ConvTabs({
 
 export default function AIPanel({ onClose }: { onClose?: () => void }) {
   const { t } = useI18n();
-  const { conversations, activeConvId, messages, isStreaming, isConnected, error, mode, model, inputTokens, outputTokens, maxContext, messageQueue, pendingApproval, sendMessage, stopGeneration, sendToolDecision, interruptAndSend, removeFromQueue, newConversation, switchConversation, deleteConversation, updateConvTitle, switchMode, switchModel, reconnect } = useChatWs();
+  const { engine, conversations, activeConvId, messages, isStreaming, isConnected, error, mode, model, inputTokens, outputTokens, maxContext, messageQueue, pendingApproval, sendMessage, stopGeneration, sendToolDecision, interruptAndSend, removeFromQueue, newConversation, switchConversation, deleteConversation, updateConvTitle, switchMode, switchModel, reconnect } = useChatWs();
   const [input, setInput] = useState("");
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [modeDropdownOpen, setModeDropdownOpen] = useState(false);
@@ -392,13 +398,14 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
   const isComposingRef = useRef(false);
 
   const fetchModels = useCallback(() => {
+    if (engine !== "python") { setModels([]); return; }
     axios.get("/api/settings").then((res) => {
       setModels(res.data.models || []);
       if (!model && res.data.selected_model) {
         switchModel(res.data.selected_model);
       }
     }).catch(() => {});
-  }, [model, switchModel]);
+  }, [engine, model, switchModel]);
 
   useEffect(() => {
     fetchModels();
@@ -419,6 +426,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
   useEffect(() => {
     const wasStreaming = prevIsStreamingRef.current;
     prevIsStreamingRef.current = isStreaming;
+    if (engine !== "python") { setSuggestions([]); return; }
     if (wasStreaming && !isStreaming && messages.length > 0) {
       // Streaming just finished — fetch follow-up suggestions
       const payload = messages.slice(-6).map((m) => ({
@@ -432,7 +440,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
     if (isStreaming) {
       setSuggestions([]);
     }
-  }, [isStreaming, messages]);
+  }, [engine, isStreaming, messages]);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -449,7 +457,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (isComposingRef.current) return;
+    if (isComposingRef.current || !isConnected || (engine === "rust" && isStreaming)) return;
     const text = input.trim();
     if (!text) return;
 
@@ -461,7 +469,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
     setInput("");
     setSuggestions([]);
 
-    if (isFirstMessage) {
+    if (engine === "python" && isFirstMessage) {
       axios.post("/api/chat/title", { messages: [{ role: "user", content: text }] })
         .then((res) => {
           if (res.data.title) updateConvTitle(convId, res.data.title);
@@ -473,6 +481,13 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
   const handleRegenerateTitle = useCallback((convId: string) => {
     const conv = conversations.find((c) => c.id === convId);
     if (!conv || conv.messages.length === 0) return;
+    if (engine === "rust") {
+      if (isStreaming || !isConnected) return;
+      const title = window.prompt("Conversation title", conv.title);
+      if (title !== null) updateConvTitle(convId, title);
+      return;
+    }
+    if (engine !== "python") return;
     const payload = conv.messages.slice(0, 8).map((m) => ({
       role: m.role,
       content: typeof m.content === "string" ? m.content : "",
@@ -482,7 +497,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
         if (res.data.title) updateConvTitle(convId, res.data.title);
       })
       .catch(() => {});
-  }, [conversations, updateConvTitle]);
+  }, [engine, isStreaming, isConnected, conversations, updateConvTitle]);
 
   const handleModeSelect = (m: ChatMode) => {
     switchMode(m);
@@ -543,6 +558,8 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
         onNew={newConversation}
         onDelete={deleteConversation}
         onRegenerateTitle={handleRegenerateTitle}
+        rustMode={engine === "rust"}
+        busy={engine === "rust" && (isStreaming || !isConnected)}
       />
 
       <div className="ai-messages">
@@ -696,8 +713,8 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
           )}
           <button
             className="ai-mode-btn"
-            onClick={() => isConnected && setModeDropdownOpen(!modeDropdownOpen)}
-            disabled={!isConnected}
+            onClick={() => isConnected && engine === "python" && setModeDropdownOpen(!modeDropdownOpen)}
+            disabled={!isConnected || engine !== "python"}
           >
             {MODE_ICONS[mode]}
             <span className="ai-mode-btn-text">{t(modeKeys.label)}</span>
@@ -725,7 +742,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
           <button
             className="ai-mode-btn"
             onClick={() => models.length > 0 && setModelDropdownOpen(!modelDropdownOpen)}
-            disabled={models.length === 0}
+            disabled={engine !== "python" || models.length === 0}
             title={model || "Select model"}
           >
             <span className="ai-mode-btn-text">
@@ -736,7 +753,10 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
         </div>
 
         <div className="ai-toolbar-right">
-          <ContextMeter inputTokens={inputTokens} outputTokens={outputTokens} maxContext={maxContext} />
+          {maxContext > 0 && <ContextMeter inputTokens={inputTokens} outputTokens={outputTokens} maxContext={maxContext} />}
+          {engine === "rust" && (inputTokens > 0 || outputTokens > 0) && (
+            <span title="Token usage (model context limit unknown)">{formatTokens(inputTokens)} / {formatTokens(outputTokens)}</span>
+          )}
           {isStreaming ? (
             <button
               type="button"

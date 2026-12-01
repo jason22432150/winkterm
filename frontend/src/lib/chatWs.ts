@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getWsBaseUrl } from "./config";
+import { getApiBaseUrl, getWsBaseUrl } from "./config";
+import { chatApiOrigin, chatEngine, newChatId, rustChatUrl, type ChatEngine } from "./chatTransport";
 import { getAccessKey } from "./auth";
 import axios from "./axios";
 
@@ -49,6 +50,7 @@ export interface Conversation {
 }
 
 export interface ChatState {
+  engine: ChatEngine;
   conversations: Conversation[];
   activeConvId: string;
   messages: ChatMessage[];      // derived: active conversation messages
@@ -62,6 +64,25 @@ export interface ChatState {
   maxContext: number;
   messageQueue: string[];       // pending messages queued during streaming
   pendingApproval: ToolApproval | null;  // ask mode: tool call awaiting user approval
+}
+
+type StoredConversation = {
+  id: string;
+  title: string;
+  messages: Array<{ role: "user" | "assistant"; content: string; thinking?: string; timestamp?: number }>;
+  input_tokens: number;
+  output_tokens: number;
+};
+
+function restoreConversations(value: unknown): Conversation[] {
+  if (!Array.isArray(value)) throw new Error("Invalid history response");
+  return (value as StoredConversation[]).map((c) => ({
+    id: c.id, title: c.title, messages: (c.messages || []).map((m, i) => ({
+      id: c.id + "-" + i, role: m.role, content: m.content, thinking: m.thinking,
+      timestamp: m.timestamp ? Math.round(m.timestamp * 1000) : Date.now(),
+    })),
+    inputTokens: c.input_tokens || 0, outputTokens: c.output_tokens || 0,
+  }));
 }
 
 function makeConversation(id?: string): Conversation {
@@ -99,6 +120,7 @@ const initialConv = makeConversation("1");
 
 export function useChatWs() {
   const [state, setState] = useState<ChatState>({
+    engine: "unknown",
     conversations: [initialConv],
     activeConvId: initialConv.id,
     messages: [],
@@ -115,6 +137,10 @@ export function useChatWs() {
   });
 
   const wsRef = useRef<WebSocket | null>(null);
+  const engineRef = useRef<ChatEngine>("unknown");
+  const connectAttempt = useRef(0);
+  const connecting = useRef(false);
+  const historyMutation = useRef(false);
   const currentMessageRef = useRef<string>("");
   const currentThinkingRef = useRef<string>("");
   const toolCallsRef = useRef<ToolCall[]>([]);
@@ -125,41 +151,97 @@ export function useChatWs() {
   const activeConvIdRef = useRef<string>(initialConv.id);
   const streamingConvIdRef = useRef<string>("");
 
-  // Connect WebSocket
-  const connect = useCallback(() => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) return;
-
+  // Verify backend identity before choosing legacy or ticket transport.
+  const connect = useCallback(async () => {
+    if (connecting.current || historyMutation.current || wsRef.current?.readyState === WebSocket.OPEN ||
+        wsRef.current?.readyState === WebSocket.CONNECTING) return;
+    connecting.current = true;
+    const attempt = ++connectAttempt.current;
     const accessKey = getAccessKey();
-    const baseUrl = getChatWSUrl();
-    const wsUrl = accessKey ? `${baseUrl}?key=${encodeURIComponent(accessKey)}` : baseUrl;
-    const ws = new WebSocket(wsUrl);
-
-    ws.onopen = () => {
-      console.log("[ChatWS] Connected");
-      setState((s) => ({ ...s, isConnected: true, error: null }));
-    };
-
-    ws.onclose = () => {
-      console.log("[ChatWS] Disconnected");
-      setState((s) => ({ ...s, isConnected: false }));
-    };
-
-    ws.onerror = () => {
-      console.error("[ChatWS] Error");
-      const lang = localStorage.getItem("winkterm-language");
-      setState((s) => ({ ...s, error: lang === "zh" ? "连接失败" : lang === "fr" ? "Échec de la connexion" : "Connection failed" }));
-    };
-
-    ws.onmessage = (event) => {
+    const current = () => connectAttempt.current === attempt && getAccessKey() === accessKey;
+    setState((s) => ({ ...s, isConnected: false, error: null }));
+    try {
+      const origin = chatApiOrigin(window.location.href, getApiBaseUrl(), axios.defaults.baseURL || "");
+      const abort = new AbortController();
+      const timeout = window.setTimeout(() => abort.abort(), 10000);
+      let engine: Exclude<ChatEngine, "unknown">;
       try {
-        const data = JSON.parse(event.data);
-        handleMessage(data);
-      } catch (e) {
-        console.error("[ChatWS] Parse error:", e);
+        const response = await fetch(new URL("/health", origin), {
+          signal: abort.signal, cache: "no-store", credentials: "omit", redirect: "error",
+        });
+        if (!response.ok) throw new Error("Backend health unavailable");
+        engine = chatEngine(await response.json());
+      } finally {
+        window.clearTimeout(timeout);
       }
-    };
-
-    wsRef.current = ws;
+      if (!current()) return;
+      const verifyOrigin = () => {
+        if (!current() || chatApiOrigin(window.location.href, getApiBaseUrl(), axios.defaults.baseURL || "") !== origin) {
+          throw new Error("Backend changed");
+        }
+      };
+      engineRef.current = engine;
+      setState((s) => ({ ...s, engine, mode: engine === "rust" ? "chat" : s.mode }));
+      let wsUrl: string;
+      if (engine === "rust") {
+        verifyOrigin();
+        const history = await axios.get("/api/chat/conversations");
+        verifyOrigin();
+        const convs = restoreConversations(history.data?.conversations);
+        const restored = convs.length ? convs : [makeConversation(newChatId())];
+        const active = restored[0];
+        activeConvIdRef.current = active.id;
+        messageQueueRef.current = [];
+        isStreamingRef.current = false;
+        setState((s) => ({
+          ...s, conversations: restored, activeConvId: active.id, messages: active.messages,
+          inputTokens: active.inputTokens, outputTokens: active.outputTokens,
+          maxContext: 0, isStreaming: false, messageQueue: [], pendingApproval: null,
+        }));
+        const ticket = await axios.post("/api/auth/ws-ticket", {
+          session_id: "chat", terminal_type: "chat",
+        });
+        verifyOrigin();
+        wsUrl = rustChatUrl(origin, ticket.data?.ticket);
+      } else {
+        // Explicit legacy health only; preserve the Python transport.
+        const baseUrl = getChatWSUrl();
+        wsUrl = accessKey ? baseUrl + "?key=" + encodeURIComponent(accessKey) : baseUrl;
+      }
+      if (!current()) return;
+      const ws = new WebSocket(wsUrl);
+      wsRef.current = ws;
+      const live = () => current() && wsRef.current === ws;
+      ws.onopen = () => {
+        if (!live()) { ws.close(); return; }
+        setState((s) => ({ ...s, isConnected: true, error: null }));
+      };
+      ws.onclose = () => {
+        if (!live()) return;
+        wsRef.current = null;
+        isStreamingRef.current = false;
+        messageQueueRef.current = [];
+        setState((s) => ({ ...s, isConnected: false, isStreaming: false,
+          messageQueue: [], pendingApproval: null }));
+      };
+      ws.onerror = () => {
+        if (!live()) return;
+        const lang = localStorage.getItem("winkterm-language");
+        setState((s) => ({ ...s, error: lang === "zh" ? "连接失败" : lang === "fr" ? "Échec de la connexion" : "Connection failed" }));
+      };
+      ws.onmessage = (event) => {
+        if (!live()) return;
+        try { handleMessage(JSON.parse(event.data)); }
+        catch { setState((s) => ({ ...s, error: "Invalid chat response" })); }
+      };
+    } catch {
+      if (current()) setState((s) => ({ ...s, isConnected: false,
+        error: "Chat connection unavailable; check backend and AI configuration" }));
+    } finally {
+      if (connectAttempt.current === attempt) connecting.current = false;
+    }
+  // handleMessage is a stable callback using refs.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Handle incoming messages
@@ -408,6 +490,16 @@ export function useChatWs() {
   const rawSend = useCallback((content: string) => {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
 
+    if (engineRef.current === "rust") {
+      if (isStreamingRef.current || historyMutation.current) return;
+      if (!content.trim() || new TextEncoder().encode(content).length > 32768) {
+        setState((s) => ({ ...s, error: "Message exceeds the 32 KiB chat limit" }));
+        return;
+      }
+      isStreamingRef.current = true;
+      setState((s) => ({ ...s, isStreaming: true }));
+    }
+
     // Bind this stream to the initiating conversation to avoid cross-talk after new/switch
     streamingConvIdRef.current = activeConvIdRef.current;
 
@@ -438,6 +530,7 @@ export function useChatWs() {
     }
 
     if (isStreamingRef.current) {
+      if (engineRef.current === "rust") return;
       const next = [...messageQueueRef.current, content];
       messageQueueRef.current = next;
       setState((s) => ({ ...s, messageQueue: next }));
@@ -449,7 +542,7 @@ export function useChatWs() {
 
   // Auto-send first queued message when streaming ends
   useEffect(() => {
-    if (!state.isStreaming && messageQueueRef.current.length > 0) {
+    if (engineRef.current !== "rust" && !state.isStreaming && messageQueueRef.current.length > 0) {
       const [next, ...rest] = messageQueueRef.current;
       messageQueueRef.current = rest;
       setState((s) => ({ ...s, messageQueue: rest }));
@@ -460,6 +553,7 @@ export function useChatWs() {
 
   // Interrupt generation and send the given message (it takes priority over other queued items)
   const interruptAndSend = useCallback((content: string) => {
+    if (engineRef.current === "rust") return;
     messageQueueRef.current = [content];
     setState((s) => ({ ...s, messageQueue: [content] }));
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -476,10 +570,16 @@ export function useChatWs() {
 
   // Create a new conversation
   const newConversation = useCallback(() => {
+    if (engineRef.current === "unknown" || (engineRef.current === "rust" && (isStreamingRef.current || historyMutation.current || connecting.current))) return;
     messageQueueRef.current = [];
     isStreamingRef.current = false;
-    const conv = makeConversation();
-    setState((s) => ({
+    const conv = makeConversation(engineRef.current === "rust" ? newChatId() : undefined);
+    setState((s) => {
+      if (engineRef.current === "rust" && s.conversations.length >= 16) {
+        return { ...s, error: "Conversation limit reached; delete a conversation first" };
+      }
+      activeConvIdRef.current = conv.id;
+      return ({
       ...s,
       conversations: [...s.conversations, conv],
       activeConvId: conv.id,
@@ -489,15 +589,18 @@ export function useChatWs() {
       isStreaming: false,
       messageQueue: [],
       error: null,
-    }));
+    });
+    });
   }, []);
 
   // Switch active conversation
   const switchConversation = useCallback((id: string) => {
+    if (engineRef.current === "rust" && (isStreamingRef.current || historyMutation.current || connecting.current)) return;
     messageQueueRef.current = [];
     setState((s) => {
       const conv = s.conversations.find((c) => c.id === id);
       if (!conv || conv.id === s.activeConvId) return s;
+      activeConvIdRef.current = id;
       return {
         ...s,
         activeConvId: id,
@@ -511,7 +614,30 @@ export function useChatWs() {
   }, []);
 
   // Delete conversation
-  const deleteConversation = useCallback((id: string) => {
+  const deleteConversation = useCallback(async (id: string) => {
+    if (engineRef.current === "unknown") return;
+    if (engineRef.current === "rust") {
+      if (isStreamingRef.current || historyMutation.current || connecting.current) return;
+      historyMutation.current = true;
+      const attempt = connectAttempt.current;
+      const key = getAccessKey();
+      try {
+        chatApiOrigin(window.location.href, getApiBaseUrl(), axios.defaults.baseURL || "");
+        await axios.delete("/api/chat/conversations/" + encodeURIComponent(id));
+        if (attempt !== connectAttempt.current || key !== getAccessKey()) return;
+        setState((s) => {
+          const remaining = s.conversations.filter((c) => c.id !== id);
+          const conversations = remaining.length ? remaining : [makeConversation(newChatId())];
+          const active = conversations.find((c) => c.id === s.activeConvId) || conversations[0];
+          activeConvIdRef.current = active.id;
+          return { ...s, conversations, activeConvId: active.id, messages: active.messages,
+            inputTokens: active.inputTokens, outputTokens: active.outputTokens, error: null };
+        });
+      } catch {
+        if (attempt === connectAttempt.current) setState((s) => ({ ...s, error: "Cannot delete conversation" }));
+      } finally { historyMutation.current = false; }
+      return;
+    }
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: "delete_conv", conv_id: id }));
     }
@@ -539,6 +665,7 @@ export function useChatWs() {
 
   // Switch mode
   const switchMode = useCallback((mode: ChatMode) => {
+    if (engineRef.current !== "python") return;
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
       const lang = localStorage.getItem("winkterm-language");
       setState((s) => ({ ...s, error: lang === "zh" ? "未连接" : lang === "fr" ? "Non connecté" : "Not connected" }));
@@ -549,6 +676,7 @@ export function useChatWs() {
 
   // Switch model
   const switchModel = useCallback((model: string) => {
+    if (engineRef.current !== "python") return;
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
       const lang = localStorage.getItem("winkterm-language");
       setState((s) => ({ ...s, error: lang === "zh" ? "未连接" : lang === "fr" ? "Non connecté" : "Not connected" }));
@@ -559,7 +687,28 @@ export function useChatWs() {
   }, []);
 
   // Update conversation title
-  const updateConvTitle = useCallback((id: string, title: string) => {
+  const updateConvTitle = useCallback(async (id: string, title: string) => {
+    if (engineRef.current === "unknown") return;
+    if (engineRef.current === "rust") {
+      if (historyMutation.current || isStreamingRef.current || connecting.current) return;
+      if (new TextEncoder().encode(title).length > 256) {
+        setState((s) => ({ ...s, error: "Invalid conversation title" }));
+        return;
+      }
+      historyMutation.current = true;
+      const attempt = connectAttempt.current;
+      const key = getAccessKey();
+      try {
+        chatApiOrigin(window.location.href, getApiBaseUrl(), axios.defaults.baseURL || "");
+        await axios.post("/api/chat/conversations/" + encodeURIComponent(id) + "/title", { title });
+        if (attempt === connectAttempt.current && key === getAccessKey()) {
+          setState((s) => updateConv(s, id, (c) => ({ ...c, title: title.trim() })));
+        }
+      } catch {
+        if (attempt === connectAttempt.current) setState((s) => ({ ...s, error: "Cannot rename conversation" }));
+      } finally { historyMutation.current = false; }
+      return;
+    }
     setState((s) => {
       const conversations = s.conversations.map((c) =>
         c.id === id ? { ...c, title } : c
@@ -587,6 +736,7 @@ export function useChatWs() {
 
   // ask mode: approve or deny the pending tool call
   const sendToolDecision = useCallback((approvalId: string, approved: boolean) => {
+    if (engineRef.current !== "python") return;
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: "tool_decision", approval_id: approvalId, approved }));
     }
@@ -602,12 +752,17 @@ export function useChatWs() {
   useEffect(() => {
     connect();
     return () => {
-      wsRef.current?.close();
+      ++connectAttempt.current;
+      connecting.current = false;
+      const ws = wsRef.current;
+      wsRef.current = null;
+      ws?.close();
     };
   }, [connect]);
 
   // On mount, load conversation history from backend chat_store (restore after page refresh)
   useEffect(() => {
+    if (state.engine !== "python") return;
     let cancelled = false;
     axios.get("/api/chat/conversations")
       .then((res) => {
@@ -651,7 +806,7 @@ export function useChatWs() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [state.engine]);
 
   return {
     ...state,
