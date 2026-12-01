@@ -806,3 +806,11 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Add authenticated GET /api/ai/models: enabled flag, canonical provider/model/default metadata and five task-mode states (default/configured/unavailable/unconfigured/disabled), configured/effective route and implemented flag. No endpoint, key, key-env name or network probe. Viewer read access, live lease recheck, bounded storage worker, no-store response. Only Chat implemented; configuration status does not imply provider connectivity.
 - [x] Add admin-only idempotent DELETE /api/ai/routes/{mode}, transactionally authorized using existing lease and audit. Explicit Chat reset selects the configured startup default; other modes become unconfigured. Preserve existing PUT route staging even for unavailable models, displayed as unavailable; inference fails closed. Reject control/outer whitespace in new model route names.
 - [x] Add metadata/redaction/disabled-state tests and extend real multi-endpoint E2E for role checks, status transitions and explicit reset. No new dependencies or workflows. Full CI pending. Encrypted provider key persistence and frontend settings next.
+
+
+## M2.2d.1 — AI credential envelope and maintenance foundation
+
+- [x] Run 46594925307 passed all six jobs including model inventory, explicit route reset and role checks.
+- [x] Add dedicated AES-256-GCM AI key envelope, domain-separated AAD binding UUID, canonical provider, exact endpoint and model. Limit keys to 1–4096 visible ASCII bytes; HTTPS or numeric loopback only. Add bounded additive SQLite table, startup verification and combined SSH/AI offline verification and atomic rotation. Older snapshots without the table remain compatible; never use older maintenance binaries after storing AI keys.
+- [x] Add envelope tamper/cross-domain/wrong-key tests, mixed-vault rotation rollback, startup verification, AI-only vault and old-schema compatibility tests. Existing backup/restore validation now verifies AI envelopes via the shared verifier. No new dependencies/workflow. Full CI pending.
+- [ ] Add transactional admin write/delete API, safe profile-key references and actual restart/inference/backup restore E2E. No runtime writes or key retrieval endpoint exposed yet. Environment-configured keys still work unchanged. Metadata is plaintext; no downgrade after AI keys are stored.

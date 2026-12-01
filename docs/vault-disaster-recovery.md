@@ -171,3 +171,8 @@ same recovery marker. It does not detect historical secrets absent from
 the snapshot, protect against malicious local database edits or downgrade
 to an older binary, or authenticate the configuration's role assignments.
 A normal database without a recovery marker retains its existing policy.
+
+
+### AI provider key envelopes (M2.2d.1)
+
+The additive `ai_provider_keys` table stores AES-256-GCM envelopes bound to canonical provider, model, exact base URL and UUID under the separate `winkterm-ai-key-v1` AAD domain. Updated startup verification and offline vault verification/rotation/snapshot validation cover both SSH and AI envelopes, including an AI-only vault. Old snapshots lacking the table remain readable. Credential counts now include both record types. No HTTP write/read API or runtime profile reference exists yet. Do not downgrade the binary or run older vault maintenance tools once AI envelopes exist: older versions do not verify or rotate them. The base URL and model metadata are not encrypted. Backups still require the correct vault master key and existing recovery process. Full CI pending.

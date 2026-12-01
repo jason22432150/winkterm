@@ -211,6 +211,15 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS idx_ssh_credentials_owner
                ON ssh_saved_credentials(owner_id, label, id);
+             CREATE TABLE IF NOT EXISTS ai_provider_keys (
+               id TEXT PRIMARY KEY NOT NULL,
+               provider TEXT NOT NULL CHECK(provider IN ('openai','ollama','anthropic')),
+               model TEXT NOT NULL CHECK(length(CAST(model AS BLOB)) BETWEEN 1 AND 160),
+               base_url TEXT NOT NULL CHECK(length(CAST(base_url AS BLOB)) BETWEEN 1 AND 2048),
+               nonce BLOB NOT NULL CHECK(length(nonce)=12),
+               ciphertext BLOB NOT NULL CHECK(length(ciphertext) BETWEEN 17 AND 4112),
+               UNIQUE(provider,model,base_url)
+             );
              CREATE TABLE IF NOT EXISTS api_token_overrides (
                user_id TEXT PRIMARY KEY NOT NULL,
                token_sha256 BLOB,
@@ -318,6 +327,7 @@ impl Store {
             key.open(&info, &nonce, &ciphertext)
                 .map_err(|_| anyhow::anyhow!("SSH vault startup validation failed; check the original master key and database integrity"))?;
         }
+        crate::vault::verify_ai_keys(&db, &key)?;
         *lock = Some(Arc::new(key));
         Ok(())
     }

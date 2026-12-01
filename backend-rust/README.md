@@ -2011,3 +2011,12 @@ remain unconfigured. This is idempotent and checked against the live
 admin credential inside SQLite. PUT still permits staged unavailable
 routes, which cannot generate until matched to a configured profile.
 CI pending. Frontend settings and encrypted key persistence not yet added.
+
+M2.2c.2 passed run 46594925307. M2.2d.1 introduces dedicated AI key
+AES-256-GCM envelopes, additive SQLite storage and combined SSH/AI vault
+startup verification and offline rotation/snapshot validation. Metadata
+(provider, model, endpoint and UUID) is authenticated but not encrypted.
+No runtime API or profile key reference yet; existing environment keys
+remain unchanged. Older snapshots without the AI table are accepted by
+updated maintenance tools; never run older maintenance binaries after
+AI envelopes exist. CI pending.

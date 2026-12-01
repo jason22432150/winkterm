@@ -102,6 +102,84 @@ impl WireCredential {
     }
 }
 
+/// Server-wide model credential metadata. Bind the secret to the exact
+/// configured endpoint and model, not merely the provider's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiKeyInfo {
+    pub id: String,
+    pub provider: String,
+    pub model: String,
+    pub base_url: String,
+}
+
+impl AiKeyInfo {
+    pub fn validate(&self) -> Result<()> {
+        if uuid::Uuid::parse_str(&self.id).is_err()
+            || self.model.trim().is_empty() || self.model.len() > 160
+            || self.model.trim() != self.model || self.model.chars().any(char::is_control)
+            || self.base_url.len() > 2048 || self.base_url.chars().any(char::is_control)
+            || self.base_url.trim() != self.base_url || self.base_url.contains('\\')
+        { bail!("Invalid AI credential metadata"); }
+        let kind = crate::ai_provider::ProviderKind::parse(&self.provider)
+            .map_err(|_| anyhow!("Invalid AI credential provider"))?;
+        if kind.name() != self.provider { bail!("AI credential provider must be canonical"); }
+        let url = reqwest::Url::parse(&self.base_url).map_err(|_| anyhow!("Invalid AI credential endpoint"))?;
+        if url.host_str().is_none() || !url.username().is_empty() || url.password().is_some()
+            || url.query().is_some() || url.fragment().is_some()
+            || !matches!(url.scheme(), "http" | "https")
+            || (url.scheme() != "https" && !matches!(url.host_str(), Some("127.0.0.1" | "[::1]")))
+        { bail!("AI credential endpoint requires HTTPS or explicit loopback"); }
+        Ok(())
+    }
+
+    fn aad(&self) -> Vec<u8> {
+        format!("winkterm-ai-key-v1\0{}\0{}\0{}\0{}", self.id, self.provider,
+            self.model, self.base_url).into_bytes()
+    }
+}
+
+fn validate_ai_secret(secret: &str) -> Result<()> {
+    if secret.is_empty() || secret.len() > 4096 ||
+        !secret.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+    { bail!("Invalid AI API key"); }
+    Ok(())
+}
+
+/// Bounded maintenance snapshot; no plaintext is retained in these records.
+pub(crate) struct AiKeyEnvelope {
+    pub(crate) info: AiKeyInfo,
+    pub(crate) nonce: Vec<u8>,
+    pub(crate) ciphertext: Vec<u8>,
+}
+
+pub(crate) fn ai_key_records(db: &rusqlite::Connection) -> Result<Vec<AiKeyEnvelope>> {
+    // Older snapshots predate this table and must remain readable.
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='ai_provider_keys' AND type='table')",
+        [], |row| row.get(0),
+    )?;
+    if !exists { return Ok(Vec::new()); }
+    let mut stmt = db.prepare("SELECT id,provider,model,base_url,nonce,ciphertext
+        FROM ai_provider_keys ORDER BY id LIMIT 17")?;
+    let rows = stmt.query_map([], |row| Ok(AiKeyEnvelope {
+        info: AiKeyInfo { id: row.get(0)?, provider: row.get(1)?,
+            model: row.get(2)?, base_url: row.get(3)? },
+        nonce: row.get(4)?, ciphertext: row.get(5)?,
+    }))?;
+    let records = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    if records.len() > 16 { bail!("AI credential capacity exceeded"); }
+    Ok(records)
+}
+
+pub(crate) fn verify_ai_keys(db: &rusqlite::Connection, key: &VaultKey) -> Result<usize> {
+    let records = ai_key_records(db)?;
+    for record in &records {
+        key.open_ai_key(&record.info, &record.nonce, &record.ciphertext)
+            .map_err(|_| anyhow!("AI vault verification failed: wrong key or damaged record"))?;
+    }
+    Ok(records.len())
+}
+
 pub struct VaultKey(Zeroizing<[u8; 32]>);
 
 impl VaultKey {
@@ -167,6 +245,41 @@ impl VaultKey {
         Ok(Self::from_bytes(arr))
     }
 
+    /// Dedicated domain-separated AI credential envelope. No plaintext
+    /// enters SQL, and the exact endpoint is authenticated with the key.
+    pub fn seal_ai_key(&self, info: &AiKeyInfo, secret: &str)
+        -> Result<([u8; 12], Vec<u8>)>
+    {
+        info.validate()?;
+        validate_ai_secret(secret)?;
+        let cipher = Aes256Gcm::new_from_slice(&self.0[..])
+            .map_err(|_| anyhow!("Invalid AES-256 vault key"))?;
+        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+        let ciphertext = cipher.encrypt(&nonce, Payload {
+            msg: secret.as_bytes(), aad: &info.aad(),
+        }).map_err(|_| anyhow!("AI credential encryption failed"))?;
+        let mut bytes = [0u8; 12];
+        bytes.copy_from_slice(&nonce);
+        Ok((bytes, ciphertext))
+    }
+
+    pub fn open_ai_key(&self, info: &AiKeyInfo, nonce: &[u8], ciphertext: &[u8])
+        -> Result<Zeroizing<String>>
+    {
+        info.validate()?;
+        if nonce.len() != 12 || !(17..=4112).contains(&ciphertext.len()) {
+            bail!("Malformed AI credential envelope");
+        }
+        let cipher = Aes256Gcm::new_from_slice(&self.0[..])
+            .map_err(|_| anyhow!("Invalid AES-256 vault key"))?;
+        let plaintext = Zeroizing::new(cipher.decrypt(Nonce::from_slice(nonce), Payload {
+            msg: ciphertext, aad: &info.aad(),
+        }).map_err(|_| anyhow!("AI vault authentication failed"))?);
+        let secret = std::str::from_utf8(plaintext.as_slice()).map_err(|_| anyhow!("Invalid AI credential payload"))?;
+        validate_ai_secret(secret)?;
+        Ok(Zeroizing::new(secret.to_owned()))
+    }
+
     pub fn seal(&self, info: &CredentialInfo, credential: &SshCredential)
         -> Result<([u8; 12], Vec<u8>)>
     {
@@ -221,6 +334,42 @@ mod tests {
             label: "Test server".into(), host: "example.org".into(),
             port: 22, username: "remote".into(), auth_type: "password".into(),
         }
+    }
+
+    #[test]
+    fn ai_key_envelope_authenticates_all_metadata_and_rejects_cross_domain() {
+        let key = VaultKey::from_bytes([9;32]);
+        let info = AiKeyInfo { id: uuid::Uuid::new_v4().to_string(),
+            provider:"openai".into(), model:"fixture".into(), base_url:"https://example.test/v1".into() };
+        let secret = "fixture-private-api-key";
+        let (nonce, ciphertext) = key.seal_ai_key(&info,secret).unwrap();
+        let (other_nonce, other_ciphertext) = key.seal_ai_key(&info,secret).unwrap();
+        assert_ne!(nonce,other_nonce);
+        assert_ne!(ciphertext,other_ciphertext);
+        assert!(!ciphertext.windows(secret.len()).any(|part| part == secret.as_bytes()));
+        assert_eq!(key.open_ai_key(&info,&nonce,&ciphertext).unwrap().as_str(),secret);
+        for changed in [
+            AiKeyInfo {id:uuid::Uuid::new_v4().to_string(), ..info.clone()},
+            AiKeyInfo {provider:"anthropic".into(), ..info.clone()},
+            AiKeyInfo {model:"other".into(), ..info.clone()},
+            AiKeyInfo {base_url:"https://other.test/v1".into(), ..info.clone()},
+        ] {
+            assert!(key.open_ai_key(&changed,&nonce,&ciphertext).is_err());
+        }
+        assert!(VaultKey::from_bytes([8;32]).open_ai_key(&info,&nonce,&ciphertext).is_err());
+        let mut bad = ciphertext.clone();
+        bad[0] ^= 1;
+        assert!(key.open_ai_key(&info,&nonce,&bad).is_err());
+        assert!(key.open(&example(),&nonce,&ciphertext).is_err());
+        let (ssh_nonce, ssh_ciphertext) = key.seal(&example(),
+            &SshCredential::Password(Zeroizing::new("fixture".into()))).unwrap();
+        assert!(key.open_ai_key(&info,&ssh_nonce,&ssh_ciphertext).is_err());
+        for invalid in ["", "bad key", "bad\nkey"] {
+            assert!(key.seal_ai_key(&info,invalid).is_err());
+        }
+        assert!(key.seal_ai_key(&info,&"x".repeat(4097)).is_err());
+        let lan = AiKeyInfo {base_url:"http://192.168.1.2:8080/v1".into(), ..info.clone()};
+        assert!(key.seal_ai_key(&lan,secret).is_err());
     }
 
     #[test]

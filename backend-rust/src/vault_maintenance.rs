@@ -102,6 +102,7 @@ fn verify_records(db: &Connection, key: &VaultKey) -> Result<usize> {
         previous = Some(record.info.id);
         count += 1;
     }
+    count += crate::vault::verify_ai_keys(db, key)?;
     Ok(count)
 }
 
@@ -141,6 +142,16 @@ fn rotate_transaction(
         count += 1;
         after_update(count)?;
     }
+    for record in crate::vault::ai_key_records(&tx)? {
+        let secret = old.open_ai_key(&record.info, &record.nonce, &record.ciphertext)?;
+        let (nonce, ciphertext) = new.seal_ai_key(&record.info, secret.as_str())?;
+        if tx.execute("UPDATE ai_provider_keys SET nonce=?1,ciphertext=?2 WHERE id=?3",
+            params![&nonce[..],ciphertext,record.info.id])? != 1 {
+            bail!("AI vault record disappeared during rotation");
+        }
+        count += 1;
+        after_update(count)?;
+    }
     if count != expected || verify_records(&tx, new)? != expected {
         bail!("Vault rotation verification failed; transaction rolled back");
     }
@@ -158,7 +169,7 @@ fn existing_database(path: &Path) -> Result<PathBuf> {
 
 fn validate_snapshot(db: &Connection, key: &VaultKey) -> Result<usize> {
     // SQLite integrity is structural, not cryptographic authentication of
-    // the entire database. AES-GCM authenticates each saved SSH envelope.
+    // the entire database. AES-GCM authenticates each SSH and AI envelope.
     db.execute_batch("PRAGMA trusted_schema = OFF;")?;
     let integrity: String = db.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     if integrity != "ok" { bail!("SQLite backup integrity check failed"); }
@@ -668,6 +679,70 @@ mod vault_maintenance_tests {
             }).unwrap();
         }
         (Fixture(dir), path, a, b)
+    }
+
+    fn insert_ai_fixture(db: &Connection, key: &VaultKey) -> crate::vault::AiKeyInfo {
+        let info = crate::vault::AiKeyInfo {
+            id: uuid::Uuid::new_v4().to_string(), provider:"anthropic".into(),
+            model:"fixture".into(), base_url:"https://example.test/v1".into(),
+        };
+        let (nonce, ciphertext) = key.seal_ai_key(&info,"fixture-api-key").unwrap();
+        db.execute("INSERT INTO ai_provider_keys(id,provider,model,base_url,nonce,ciphertext)
+            VALUES (?1,?2,?3,?4,?5,?6)",
+            params![info.id,info.provider,info.model,info.base_url,&nonce[..],ciphertext]).unwrap();
+        info
+    }
+
+    #[test]
+    fn mixed_vault_rotation_is_atomic_and_startup_validates_ai_keys() {
+        let (_fixture,path,_,_) = fixture();
+        let old = VaultKey::from_bytes([11;32]);
+        let new = VaultKey::from_bytes([22;32]);
+        {
+            let mut db = Connection::open(&path).unwrap();
+            let info = insert_ai_fixture(&db,&old);
+            assert_eq!(validate_snapshot(&db,&old).unwrap(),3);
+            db.execute_batch("CREATE TRIGGER inject_ai_failure BEFORE UPDATE ON ai_provider_keys
+                BEGIN SELECT RAISE(ABORT,'injected failure'); END;").unwrap();
+            assert!(rotate(&mut db,&old,&new).is_err());
+            assert_eq!(verify_records(&db,&old).unwrap(),3);
+            assert!(verify_records(&db,&new).is_err());
+            db.execute_batch("DROP TRIGGER inject_ai_failure").unwrap();
+            assert_eq!(rotate(&mut db,&old,&new).unwrap(),3);
+            assert_eq!(validate_snapshot(&db,&new).unwrap(),3);
+            let records = crate::vault::ai_key_records(&db).unwrap();
+            assert_eq!(records[0].info,info);
+            assert_eq!(new.open_ai_key(&info,&records[0].nonce,&records[0].ciphertext)
+                .unwrap().as_str(),"fixture-api-key");
+            assert!(verify_records(&db,&old).is_err());
+        }
+        {
+            let store = Store::open(&path).unwrap();
+            assert!(store.enable_vault(old).is_err());
+            store.enable_vault(new).unwrap();
+        }
+        let db = Connection::open(&path).unwrap();
+        db.execute("UPDATE ai_provider_keys SET base_url='https://tampered.test/v1'",[]).unwrap();
+        assert!(validate_snapshot(&db,&VaultKey::from_bytes([22;32])).is_err());
+        drop(db);
+        assert!(Store::open(&path).unwrap().enable_vault(VaultKey::from_bytes([22;32])).is_err());
+    }
+
+    #[test]
+    fn ai_only_vault_and_older_snapshot_verification() {
+        let (_fixture,path,_,_) = fixture();
+        let old = VaultKey::from_bytes([11;32]);
+        let new = VaultKey::from_bytes([22;32]);
+        let mut db = Connection::open(&path).unwrap();
+        insert_ai_fixture(&db,&old);
+        db.execute("DELETE FROM ssh_saved_credentials",[]).unwrap();
+        assert_eq!(validate_snapshot(&db,&old).unwrap(),1);
+        assert_eq!(rotate(&mut db,&old,&new).unwrap(),1);
+        assert_eq!(validate_snapshot(&db,&new).unwrap(),1);
+        // Older schema-version-1 databases did not have the AI table.
+        db.execute_batch("DROP TABLE ai_provider_keys").unwrap();
+        assert_eq!(crate::vault::verify_ai_keys(&db,&new).unwrap(),0);
+        assert!(validate_snapshot(&db,&new).is_err());
     }
 
     #[test]
