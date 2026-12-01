@@ -1947,3 +1947,12 @@ Rust text events now use immutable snapshots and authoritative end text,
 with unique message IDs. Browser checks distinguish input, outgoing chat
 frame, response events and rendering; failure diagnostics contain counts,
 booleans, event types and status codes only. CI re-run pending.
+
+Run 46566868478 confirmed the first browser chat request was never sent
+although Rust mode/model initialization succeeded. Disable unsupported
+legacy session EventSource for Rust after a credential-free health check;
+only verified Python retains the legacy stream. This also prevents the
+reconnect notifications and permanent query key on that Rust route.
+Browser E2E now checks pointer hit targets, keyboard submit and absence
+of the legacy stream, with bounded sanitized diagnostics. The specific
+click obstruction is not yet proven; new CI pending.

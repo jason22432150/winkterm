@@ -3,6 +3,7 @@
 import { useEffect, useRef } from "react";
 import { getApiBaseUrl } from "@/lib/config";
 import { getAccessKey } from "@/lib/auth";
+import { chatEngine } from "@/lib/chatTransport";
 
 export interface SessionInfo {
   id: string;
@@ -49,8 +50,39 @@ export function useSessionsStream({
     let reconnectTimer: number | null = null;
     let reconnectAttempts = 0;
 
-    const connect = () => {
+    let healthAbort: AbortController | null = null;
+
+    const connect = async () => {
+      if (stopped) return;
       const base = getApiBaseUrl();
+      // Rust does not implement the legacy session EventSource endpoint.
+      // Do not send a permanent access key in a query string until the
+      // backend has positively identified itself as legacy Python.
+      let origin: string;
+      try {
+        origin = new URL(base || window.location.origin, window.location.href).origin;
+        {
+          const abort = new AbortController();
+          healthAbort = abort;
+          const timer = window.setTimeout(() => abort.abort(), 10000);
+          try {
+            const response = await fetch(new URL("/health", origin), {
+              signal: abort.signal, credentials: "omit", cache: "no-store", redirect: "error",
+            });
+            if (!response.ok) throw new Error("Session backend health unavailable");
+            const engine = chatEngine(await response.json());
+            if (stopped) return;
+            if (engine === "rust") return;
+          } finally {
+            window.clearTimeout(timer);
+            if (healthAbort === abort) healthAbort = null;
+          }
+        }
+      } catch {
+        if (!stopped) scheduleReconnect();
+        return;
+      }
+      if (stopped || getApiBaseUrl() !== base) return;
       const key = getAccessKey();
       const url = `${base}/api/sessions/stream${key ? `?key=${encodeURIComponent(key)}` : ""}`;
       try {
@@ -119,6 +151,7 @@ export function useSessionsStream({
 
     return () => {
       stopped = true;
+      healthAbort?.abort();
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;

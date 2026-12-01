@@ -82,7 +82,7 @@ async function openPage(token, userId) {
   });
   page.on("request", request => {
     const path = new URL(request.url()).pathname;
-    if (["/api/chat/title", "/api/chat/suggestions"].includes(path)) forbiddenRequests.push(path);
+    if (["/api/chat/title", "/api/chat/suggestions", "/api/sessions/stream"].includes(path)) forbiddenRequests.push(path);
   });
   const status = page.waitForResponse(r => r.url() === api + "/api/auth/status" &&
     r.request().method() === "GET", { timeout });
@@ -102,7 +102,21 @@ async function ready(page) {
   assert.equal(await page.$eval(".ai-model-selector button.ai-mode-btn", b => b.disabled), true);
   assert.equal(await page.$eval(".ai-mode-selector:not(.ai-model-selector) button.ai-mode-btn", b => b.disabled), true);
 }
-async function send(page, prompt) {
+// Wait until the actual pointer target is the button or its SVG child.
+// Unlike DOM .click(), this verifies an ordinary user can reach the control.
+async function clickReachable(page, selector) {
+  await page.waitForSelector(selector, { visible: true });
+  await page.waitForFunction(sel => {
+    const button = document.querySelector(sel);
+    if (!button || button.disabled) return false;
+    const box = button.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+    return !!hit && button.contains(hit);
+  }, {}, selector);
+  await page.click(selector);
+}
+
+async function send(page, prompt, keyboard = false) {
   await page.waitForSelector(".ai-input:not([disabled])", { visible: true });
   await page.click(".ai-input");
   await page.type(".ai-input", prompt);
@@ -110,7 +124,12 @@ async function send(page, prompt) {
     "Composer did not receive the expected text");
   await page.waitForSelector(".ai-send-btn:not([disabled])", { visible: true });
   const count = diagnosticRecord.frameTypes.sent.filter(type => type === "chat").length;
-  await page.click(".ai-send-btn");
+  if (keyboard) {
+    await page.focus(".ai-input");
+    await page.keyboard.press("Enter");
+  } else {
+    await clickReachable(page, ".ai-send-btn");
+  }
   // Distinguish a UI submission failure from provider/response rendering.
   const deadline = Date.now() + 5000;
   while (diagnosticRecord.frameTypes.sent.filter(type => type === "chat").length === count) {
@@ -150,7 +169,7 @@ try {
   assertSocket(record);
 
   step("multi-turn and title persistence");
-  await send(page, "followup");
+  await send(page, "followup", true);
   await answer(page, 2);
   const conversations = await history(operator);
   assert.equal(conversations.length, 1);
@@ -169,7 +188,7 @@ try {
     document.querySelectorAll(".ai-message").length === 0);
   await send(page, "slow-stop");
   await page.waitForFunction(() => document.querySelector(".ai-message.assistant .md-content")?.textContent === "first");
-  await page.click(".ai-stop-btn");
+  await clickReachable(page, ".ai-stop-btn");
   await page.waitForSelector(".ai-stop-btn", { hidden: true });
   await send(page, "fresh");
   await answer(page, 1);
@@ -229,6 +248,15 @@ try {
           .filter(el => el.textContent.trim() === "你好").length,
         errorVisible: !!document.querySelector(".ai-error"),
         inputLength: document.querySelector(".ai-input")?.value.length ?? null,
+        toastCount: document.querySelectorAll(".toast").length,
+        sendHit: (() => {
+          const button = document.querySelector(".ai-send-btn");
+          if (!button) return "absent";
+          const box = button.getBoundingClientRect();
+          const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+          return !hit ? "outside" : button.contains(hit) ? "button" :
+            hit.closest(".toast") ? "toast" : hit.closest(".update-banner") ? "update-banner" : "other";
+        })(),
       }));
     } catch { ui = { unavailable: true }; }
     // Only event kinds, HTTP statuses, counts and booleans; no payloads.
