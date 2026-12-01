@@ -31,7 +31,7 @@ impl ModelRoute {
     pub fn validate(&self) -> Result<()> {
         if !matches!(
             self.mode.as_str(),
-            "chat" | "craft" | "terminal" | "reviewer"
+            "chat" | "craft" | "ask" | "terminal" | "reviewer"
         ) {
             bail!("Unsupported AI task mode");
         }

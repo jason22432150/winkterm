@@ -8,7 +8,7 @@ pub enum ProviderKind { OpenAiCompatible, Ollama, Anthropic }
 impl ProviderKind {
     pub fn parse(value: &str) -> Result<Self, &'static str> {
         match value {
-            "openai" | "openai-compatible" => Ok(Self::OpenAiCompatible),
+            "openai" | "openai-compatible" | "custom" => Ok(Self::OpenAiCompatible),
             "ollama" => Ok(Self::Ollama),
             "anthropic" => Ok(Self::Anthropic),
             _ => Err("Unsupported WINKTERM_AI_PROVIDER"),

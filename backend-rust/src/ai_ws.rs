@@ -2,7 +2,8 @@
 //! No user-selected endpoints or automatic tools.
 use crate::{
     ai_chat::{parse_request, ChatEvent, ChatRequest, ChatStream},
-    ai_provider::{ModelClient, ProviderKind},
+    ai_provider::ProviderKind,
+    ai_profiles::{ConfiguredModel, ModelProfiles},
     storage::Store,
     ai_sse::ModelEvent,
     auth::ApiLease,
@@ -14,8 +15,7 @@ use std::{sync::Arc, time::{Duration, Instant}};
 use tokio::{sync::{mpsc, Semaphore}, task::JoinHandle};
 
 pub struct ChatRuntime {
-    client: ModelClient,
-    model: String,
+    profiles: ModelProfiles,
     slots: Arc<Semaphore>,
 }
 
@@ -25,10 +25,7 @@ impl ChatRuntime {
     }
 
     pub fn with_provider(kind: ProviderKind, base: &str, key: Option<&str>, model: &str) -> Result<Self, &'static str> {
-        if model.trim().is_empty() || model.len() > 160 {
-            return Err("Invalid AI model name");
-        }
-        Ok(Self { client: ModelClient::new(kind, base, key)?, model: model.to_owned(),
+        Ok(Self { profiles: ModelProfiles::single(kind, base, key, model)?,
             slots: Arc::new(Semaphore::new(4)) })
     }
 
@@ -38,6 +35,19 @@ impl ChatRuntime {
         let model = env::var("WINKTERM_AI_MODEL");
         let key = env::var("WINKTERM_AI_API_KEY");
         let provider = env::var("WINKTERM_AI_PROVIDER");
+        match env::var("WINKTERM_AI_PROFILES_JSON") {
+            Ok(encoded) => {
+                if [&base, &model, &key, &provider].iter().any(|value| !matches!(value, Err(env::VarError::NotPresent))) {
+                    anyhow::bail!("Use AI profiles or legacy single-model configuration, not both");
+                }
+                let profiles = ModelProfiles::parse(&encoded, |name| {
+                    env::var(name).map(zeroize::Zeroizing::new).map_err(|_| "Missing AI profile key")
+                }).map_err(anyhow::Error::msg)?;
+                return Ok(Some(Arc::new(Self { profiles, slots: Arc::new(Semaphore::new(4)) })));
+            }
+            Err(env::VarError::NotPresent) => {}
+            Err(_) => anyhow::bail!("Invalid AI profile configuration"),
+        }
         if matches!(&base, Err(env::VarError::NotPresent))
             && matches!(&model, Err(env::VarError::NotPresent))
             && matches!(&key, Err(env::VarError::NotPresent))
@@ -92,13 +102,28 @@ async fn history_job<T: Send + 'static>(store: &Arc<Store>,
         .map_err(|_| "Chat history unavailable or conversation capacity reached")
 }
 
+async fn selected_chat(runtime: &Arc<ChatRuntime>, store: &Arc<Store>) -> Result<Arc<ConfiguredModel>, &'static str> {
+    let db = store.clone();
+    let route = history_job(store, move || db.get_route("chat")).await?;
+    runtime.profiles.select("chat", route.as_ref())
+}
+
 pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiLease, store: Arc<Store>) {
     let lease = Arc::new(lease);
     let (mut sink, mut input) = ws.split();
     if lease.check_async().await.is_err() { return; }
-    if !send_event(&mut sink, ChatEvent::ModeChanged { mode: "chat" }).await
-        || !send_event(&mut sink, ChatEvent::ModelChanged { model: runtime.model.clone() }).await {
-        return;
+    if !send_event(&mut sink, ChatEvent::ModeChanged { mode: "chat" }).await { return; }
+    let mut displayed_model = String::new();
+    match selected_chat(&runtime, &store).await {
+        Ok(selected) => {
+            displayed_model = selected.model.clone();
+            if !send_event(&mut sink, ChatEvent::ModelChanged { model: displayed_model.clone() }).await { return; }
+        }
+        Err(message) => {
+            // Keep the socket usable after an administrator corrects a route.
+            // Never silently fall back to a different provider.
+            if !send_event(&mut sink, ChatEvent::Error { message }).await { return; }
+        }
     }
     let mut stream = ChatStream::default();
     let mut active: Option<Generation> = None;
@@ -156,6 +181,17 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                 stream.stop();
                                 Some(ChatEvent::Error { message: "A chat generation is already running" })
                             } else if let Ok(permit) = runtime.slots.clone().try_acquire_owned() {
+                                let selected = match selected_chat(&runtime, &store).await {
+                                    Ok(selected) => selected,
+                                    Err(message) => {
+                                        if !send_event(&mut sink, ChatEvent::Error { message }).await { break; }
+                                        continue;
+                                    }
+                                };
+                                if displayed_model != selected.model {
+                                    displayed_model = selected.model.clone();
+                                    if !send_event(&mut sink, ChatEvent::ModelChanged { model: displayed_model.clone() }).await { break; }
+                                }
                                 let db = store.clone();
                                 let auth = lease.clone();
                                 let request_id = conv_id.clone();
@@ -171,11 +207,12 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                     Ok(value) => value,
                                     Err(_) => break,
                                 };
-                                let runtime = runtime.clone();
+                                // Snapshot the selected profile for this generation.
+                                // A route change affects the next request, not an active stream.
                                 let (tx, events) = mpsc::channel(16);
                                 let worker = tokio::spawn(async move {
                                     let _permit = permit;
-                                    let result = runtime.client.stream_messages_async(&runtime.model, &messages, |event| {
+                                    let result = selected.client.stream_messages_async(&selected.model, &messages, |event| {
                                         let tx = tx.clone();
                                         async move { tx.send(Ok(event)).await.map_err(|_| "Chat cancelled") }
                                     }).await;

@@ -1977,3 +1977,25 @@ uses bearer authentication, pinned anthropic-version 2023-06-01 and a
 tools, organization-scoped keys requiring a workspace header and other
 cloud platform authentication are not supported yet. No new dependencies.
 CI and actual provider acceptance pending; one provider/model per process.
+
+M2.2b passed run 46591694077. Multi-profile mode is enabled by setting
+WINKTERM_AI_PROFILES_JSON instead of all four legacy WINKTERM_AI_* single
+model variables (BASE_URL, MODEL, API_KEY, PROVIDER). Example:
+
+```json
+[{"provider":"openai","model":"local-model","base_url":"http://127.0.0.1:8080/v1","default":true},
+ {"provider":"anthropic","model":"your-model-id","base_url":"https://api.anthropic.com/v1","api_key_env":"WINKTERM_AI_KEY_CLAUDE"}]
+```
+
+Set WINKTERM_AI_KEY_CLAUDE separately in private server configuration.
+Do not commit keys. Up to 16 profiles, exactly one default, unique
+canonical provider/model pairs (custom aliases OpenAI-compatible).
+The existing admin PUT /api/ai/routes/chat selects a configured provider
+and model on the next generation; missing explicit routes fail closed.
+Other task modes (including ask) are reserved and require explicit routes
+when implemented. All profiles share four generation slots. Changing a
+Chat route may transmit the existing bounded conversation context to the
+new provider; change only to an endpoint you trust with that history.
+The profile list itself is startup configuration, not yet editable in UI;
+API keys are not stored in SQLite. Full CI and actual provider acceptance
+pending.

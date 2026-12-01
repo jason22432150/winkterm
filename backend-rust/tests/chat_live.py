@@ -77,8 +77,9 @@ def complete(sock, conv, prompt):
 class Provider(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, key):
+    def __init__(self, key, model="fixture"):
         self.key = key
+        self.model = model
         self.release_slow = threading.Event()
         self.requests = []
         self.mutex = threading.Lock()
@@ -107,7 +108,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             length = int(self.headers["Content-Length"])
             assert 0 < length <= 65536
             body = json.loads(self.rfile.read(length))
-            assert body["model"] == "fixture" and body["stream"] is True
+            assert body["model"] == self.server.model and body["stream"] is True
             messages = body["messages"]
             prompt = messages[-1]["content"]
             expected = [{"role": "user", "content": prompt}]
@@ -276,6 +277,85 @@ def verify_restart(binary, env, port, admin, operator):
                     server.wait()
 
 
+def verify_profiles(binary, env, port, admin, provider, provider_key):
+    alt_key = secrets.token_hex(32)
+    alternate = Provider(alt_key, "fixture-alt")
+    thread = threading.Thread(target=alternate.serve_forever, daemon=True)
+    thread.start()
+    env = env.copy()
+    env["WINKTERM_DB_PATH"] += ".profiles"
+    for key in ("WINKTERM_AI_BASE_URL", "WINKTERM_AI_MODEL", "WINKTERM_AI_API_KEY"):
+        env.pop(key)
+    env["WINKTERM_AI_KEY_PRIMARY"] = provider_key
+    env["WINKTERM_AI_KEY_SECONDARY"] = alt_key
+    env["WINKTERM_AI_PROFILES_JSON"] = json.dumps([
+        {"provider":"openai","model":"fixture","default":True,
+         "base_url":f"http://127.0.0.1:{provider.server_port}/v1","api_key_env":"WINKTERM_AI_KEY_PRIMARY"},
+        {"provider":"openai","model":"fixture-alt",
+         "base_url":f"http://127.0.0.1:{alternate.server_port}/v1","api_key_env":"WINKTERM_AI_KEY_SECONDARY"},
+    ])
+    try:
+        with subprocess.Popen([binary], env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as server:
+            try:
+                deadline = time.monotonic() + 15
+                while True:
+                    assert server.poll() is None, "Profile backend exited"
+                    try:
+                        assert api_request(port, "/health")["engine"] == "rust"
+                        break
+                    except (OSError, urllib.error.URLError):
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.1)
+                status, sock = connect(port, chat_ticket(port, admin))
+                assert status == 101
+                with contextlib.closing(sock):
+                    hello(sock)
+                    complete(sock, "default", "profile-default")
+                    path = "/api/ai/routes/chat"
+                    route = {"mode":"chat","provider":"openai","model":"missing","approval":"deny"}
+                    assert api_request(port, path, admin, route, method="PUT")["saved"]
+                    send(sock, type="chat", conv_id="missing", content="must-not-send")
+                    assert event(sock) == {"type":"error","message":"Configured AI route model unavailable"}
+                    route["model"] = "fixture-alt"
+                    assert api_request(port, path, admin, route, method="PUT")["saved"]
+                    send(sock, type="chat", conv_id="alt", content="profile-alt")
+                    assert event(sock) == {"type":"model_changed","model":"fixture-alt"}
+                    assert event(sock) == {"type":"start","conv_id":"alt"}
+                    assert event(sock) == {"type":"thinking","content":"思考"}
+                    assert event(sock) == {"type":"token","content":"你好"}
+                    assert event(sock) == {"type":"usage","conv_id":"alt","input_tokens":2,"output_tokens":3}
+                    assert event(sock) == {"type":"end","content":"你好"}
+                    route["model"] = "fixture"
+                    assert api_request(port, path, admin, route, method="PUT")["saved"]
+                    send(sock, type="chat", conv_id="again", content="profile-again")
+                    assert event(sock) == {"type":"model_changed","model":"fixture"}
+                    assert event(sock) == {"type":"start","conv_id":"again"}
+                    assert event(sock)["type"] == "thinking"
+                    assert event(sock)["type"] == "token"
+                    assert event(sock)["type"] == "usage"
+                    assert event(sock)["type"] == "end"
+                with provider.mutex:
+                    assert provider.requests[-2:] == ["profile-default", "profile-again"]
+                    assert "must-not-send" not in provider.requests
+                with alternate.mutex:
+                    assert alternate.requests == ["profile-alt"]
+                print("PASS: explicit multi-model routing, separate endpoint/key, live route change and no implicit fallback", flush=True)
+            finally:
+                if server.poll() is None:
+                    server.terminate()
+                    try:
+                        server.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        server.kill()
+                        server.wait()
+    finally:
+        alternate.shutdown()
+        alternate.server_close()
+        thread.join(timeout=2)
+
+
 def main():
     binary = os.path.abspath(sys.argv[1])
     with socket.socket() as probe:
@@ -333,6 +413,7 @@ def main():
                             server.kill()
                             server.wait()
             verify_restart(binary, env, port, admin, operator)
+            verify_profiles(binary, env, port, admin, provider, provider_key)
     finally:
         provider.release_slow.set()
         provider.shutdown()
