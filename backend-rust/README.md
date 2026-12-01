@@ -2031,4 +2031,17 @@ probe on save. Vault keys resolve anew per generation; missing or deleted
 key fails closed. An active request may finish with its prior credential.
 Use HTTPS or trusted loopback for credential administration; do not log
 request bodies. Startup profile changes still require restart. Inventory
-reports routing validity, not live provider or key status. CI pending.
+reports routing validity, not live provider or key status. Run 46606857072
+attempt 3 passed all six jobs.
+
+M2.2d.3 adds `tests/ai_vault_live.py` to the existing Linux CI. It starts
+and stops the actual backend using a temporary mixed vault and local mock
+provider, exercises both backup formats and explicit recovery activation,
+then rotates the original master key offline. Successful inference after
+restart, restore and rotation must use the persisted AI key with no
+environment API key or re-entry. Offline verification authenticates both
+SSH and AI records; SSH metadata and separate existing SSH tests cover
+regressions. The pre-rotation encrypted archive still needs the original
+master key. External profile configuration and key-source files are not
+included in backups. Lifecycle CI pending; no paid inference or external
+network access is required.

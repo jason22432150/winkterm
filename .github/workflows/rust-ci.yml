@@ -52,6 +52,9 @@ jobs:
           # Import the fixture first to catch module shadowing and class-definition errors.
           PYTHONPATH=tests python3 -c 'import chat_live; assert issubclass(chat_live.Provider, chat_live.http.server.ThreadingHTTPServer)'
           timeout 90s python3 tests/chat_live.py target/debug/winkterm-rust
+      - name: Real mixed AI and SSH vault maintenance lifecycle
+        working-directory: backend-rust
+        run: timeout 120s python3 tests/ai_vault_live.py target/debug/winkterm-rust
       - name: Real WebSocket slow-reader backpressure
         working-directory: backend-rust
         run: timeout 60s python3 tests/ws_live.py target/debug/winkterm-rust --backpressure

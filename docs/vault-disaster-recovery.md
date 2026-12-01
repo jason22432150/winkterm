@@ -175,4 +175,18 @@ A normal database without a recovery marker retains its existing policy.
 
 ### AI provider key envelopes (M2.2d.1)
 
-The additive `ai_provider_keys` table stores AES-256-GCM envelopes bound to canonical provider, model, exact base URL and UUID under the separate `winkterm-ai-key-v1` AAD domain. Updated startup verification and offline vault verification/rotation/snapshot validation cover both SSH and AI envelopes, including an AI-only vault. Old snapshots lacking the table remain readable. Credential counts now include both record types. No HTTP write/read API or runtime profile reference exists yet. Do not downgrade the binary or run older vault maintenance tools once AI envelopes exist: older versions do not verify or rotate them. The base URL and model metadata are not encrypted. Backups still require the correct vault master key and existing recovery process. Full CI pending.
+The additive `ai_provider_keys` table stores AES-256-GCM envelopes bound to canonical provider, model, exact base URL and UUID under the separate `winkterm-ai-key-v1` AAD domain. Updated startup verification and offline vault verification/rotation/snapshot validation cover both SSH and AI envelopes, including an AI-only vault. Old snapshots lacking the table remain readable. Credential counts now include both record types. M2.2d.2 adds administrator key management and explicit runtime profile references; see the backend README. Do not downgrade the binary or run older vault maintenance tools once AI envelopes exist: older versions do not verify or rotate them. The base URL and model metadata are not encrypted. Backups still require the correct vault master key and existing recovery process. M2.2d.1 and M2.2d.2 passed runs 46599413192 and 46606857072 (attempt 3).
+
+### Mixed SSH/AI lifecycle verification (M2.2d.3)
+
+The existing offline commands authenticate both credential types. The
+archive key is independent of the shared SSH/AI master key. Keep the
+original master key for pre-rotation archives. A restored database stays
+quarantined until explicit recovery activation with a new administrator;
+AI keys and model routes are preserved. Before activation, independently
+review the matching profile configuration and whether the restored provider
+credential is still authorized. Profile configuration is not included in
+the SQLite backup. The loopback-only `tests/ai_vault_live.py` fixture tests
+restart, raw and encrypted restore/activation, old-account denial and
+rotation with actual chat inference and mixed-envelope verification.
+CI pending; no real provider credentials or remote SSH hosts are used.
