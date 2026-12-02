@@ -2184,3 +2184,8 @@ caller drops its future. This is not a sandbox or complete descendant
 containment: processes can escape the group, and runtime shutdown is
 best effort. Windows and WebSocket execution are still disabled.
 CI pending.
+
+The waitid polling helper keeps native siginfo_t entirely within a
+synchronous call; the async supervisor carries only its boolean result.
+This preserves the Send bound without changing process-group cleanup.
+The full Linux/macOS validation is still required.
