@@ -109,6 +109,7 @@ impl ConfiguredModel {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ModelProfiles {
     entries: Vec<Arc<ConfiguredModel>>,
     default: usize,
@@ -184,6 +185,34 @@ impl ModelProfiles {
             // terminal/reviewer content to an implicit default model.
             Err("AI task requires an explicit model route")
         }
+    }
+}
+
+/// Managed configuration contains only metadata, never raw or environment keys.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ManagedProfile {
+    pub provider: String,
+    pub model: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub default: bool,
+    #[serde(default)]
+    pub api_key_vault_id: Option<String>,
+}
+
+impl ModelProfiles {
+    pub(crate) fn managed(specs: &[ManagedProfile]) -> Result<Option<Self>, &'static str> {
+        if specs.is_empty() { return Ok(None); }
+        for spec in specs {
+            let kind = ProviderKind::parse(&spec.provider)?;
+            if kind.name() != spec.provider { return Err("Use canonical provider name"); }
+            if spec.base_url.trim() != spec.base_url || spec.base_url.chars().any(char::is_control) {
+                return Err("Invalid model base URL");
+            }
+        }
+        let encoded = serde_json::to_string(specs).map_err(|_| "Invalid AI profiles")?;
+        Self::parse(&encoded, |_| Err("Environment keys are not allowed in managed profiles")).map(Some)
     }
 }
 

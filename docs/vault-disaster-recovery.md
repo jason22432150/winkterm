@@ -190,3 +190,10 @@ the SQLite backup. The loopback-only `tests/ai_vault_live.py` fixture tests
 restart, raw and encrypted restore/activation, old-account denial and
 rotation with actual chat inference and mixed-envelope verification.
 Run 46635555650 passed all six jobs (macOS 15 runner). No real provider credentials or remote SSH hosts are used.
+
+Managed AI mode (M2.2e.2b.1) persists profile metadata in SQLite snapshots.
+Retain the external WINKTERM_AI_MANAGED flag and vault key-source settings.
+Review every restored endpoint and default before enabling inference.
+The registry itself is not an encrypted credential envelope; AI secrets
+remain separately bound to their original UUID, provider, model and URL.
+Do not use an older binary that does not understand managed mode.

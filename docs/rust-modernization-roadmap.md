@@ -841,4 +841,12 @@ Keep this project on its rewrite branch until the above items are addressed.
 
 - [x] Add admin-only POST /api/ai/models/probe selecting an exact existing provider/model pair, never a request-supplied URL. Resolve the configured credential through the existing vault path, share the generation semaphore, bound inference to 15 seconds, require nonempty text and completed stream, and return generic status without provider response or conversation persistence.
 - [x] Add explicit UI confirmation (possible provider cost) and browser fixture success/role denial checks.
-- [ ] CI pending. Next: persistent administrator-managed registry, endpoint validation and default selection with safe credential binding; no dynamic endpoint writes in this step.
+- [x] Run 46642326088 passed all six jobs including explicit connectivity probe.
+
+## M2.2e.2b.1 — Opt-in persistent managed AI registry (backend)
+
+- [x] Add WINKTERM_AI_MANAGED=1, mutually exclusive with startup AI configuration and requiring the existing RBAC/vault. Empty registry disables inference, with no implicit fallback.
+- [x] Add bounded SQLite metadata-only registry, revision-checked atomic replace via administrator GET/PUT /api/ai/profiles. No raw or environment keys in profile payloads. Validate providers, endpoints, unique provider/model and explicit default; reject reuse of stored key UUID for changed metadata. Removing profiles does not delete keys.
+- [x] Read managed registry for each new generation, inventory, key operation and probe. In-flight requests may finish using prior configuration. Only trusted administrators may configure endpoints; changing endpoints/defaults can change the destination of subsequent conversation context.
+- [x] Add loopback test for persistent configuration, revision conflicts, role checks, key rebind rejection, inference and restart.
+- [ ] CI pending. Browser profile editor and E2E next; startup-mode migration is manual. No new dependencies or workflows.

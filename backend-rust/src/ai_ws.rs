@@ -15,22 +15,47 @@ use std::{sync::Arc, time::{Duration, Instant}};
 use tokio::{sync::{mpsc, Semaphore}, task::JoinHandle};
 
 pub struct ChatRuntime {
-    profiles: ModelProfiles,
+    // None represents explicitly enabled database-managed mode.
+    profiles: Option<ModelProfiles>,
     slots: Arc<Semaphore>,
 }
 
 impl ChatRuntime {
-    pub fn requires_vault(&self) -> bool { !self.profiles.vault_infos().is_empty() }
-
-    pub(crate) fn vault_infos(&self) -> Vec<crate::vault::AiKeyInfo> { self.profiles.vault_infos() }
-
-    pub(crate) fn inventory(&self, routes: &[crate::storage::ModelRoute]) -> crate::ai_profiles::ModelInventory {
-        crate::ai_profiles::inventory(Some(&self.profiles), routes)
+    pub fn requires_vault(&self) -> bool {
+        self.profiles.as_ref().is_none_or(|profiles| !profiles.vault_infos().is_empty())
     }
 
-    pub(crate) async fn probe(&self, store: Arc<Store>, lease: ApiLease, provider: &str, model: &str) -> Result<(), &'static str> {
-        let selected = self.profiles.exact(provider, model).ok_or("Model unavailable")?;
+    pub(crate) fn is_managed(&self) -> bool { self.profiles.is_none() }
+
+    fn profiles_for(&self, store: &Store) -> anyhow::Result<Option<ModelProfiles>> {
+        if let Some(profiles) = &self.profiles { return Ok(Some(profiles.clone())); }
+        let (_, specs) = store.managed_profiles()?;
+        ModelProfiles::managed(&specs).map_err(anyhow::Error::msg)
+    }
+
+    pub fn validate_startup(&self, store: &Store) -> anyhow::Result<()> {
+        self.profiles_for(store).map(|_| ())
+    }
+
+    pub(crate) fn vault_infos(&self, store: &Store) -> anyhow::Result<Vec<crate::vault::AiKeyInfo>> {
+        Ok(self.profiles_for(store)?.map(|profiles| profiles.vault_infos()).unwrap_or_default())
+    }
+
+    pub(crate) fn inventory(&self, store: &Store, routes: &[crate::storage::ModelRoute])
+        -> anyhow::Result<crate::ai_profiles::ModelInventory>
+    {
+        let profiles = self.profiles_for(store)?;
+        Ok(crate::ai_profiles::inventory(profiles.as_ref(), routes))
+    }
+
+    pub(crate) async fn probe(self: &Arc<Self>, store: Arc<Store>, lease: ApiLease, provider: &str, model: &str) -> Result<(), &'static str> {
         let _permit = self.slots.clone().try_acquire_owned().map_err(|_| "Model capacity reached")?;
+        let runtime = self.clone();
+        let db = store.clone();
+        let (provider, model) = (provider.to_owned(), model.to_owned());
+        let selected = history_job(&store, move || {
+            Ok(runtime.profiles_for(&db)?.and_then(|p| p.exact(&provider, &model)))
+        }).await?.ok_or("Model unavailable")?;
         let db = store.clone();
         let auth = lease.clone();
         let profile = selected.clone();
@@ -56,7 +81,7 @@ impl ChatRuntime {
     }
 
     pub fn with_provider(kind: ProviderKind, base: &str, key: Option<&str>, model: &str) -> Result<Self, &'static str> {
-        Ok(Self { profiles: ModelProfiles::single(kind, base, key, model)?,
+        Ok(Self { profiles: Some(ModelProfiles::single(kind, base, key, model)?),
             slots: Arc::new(Semaphore::new(4)) })
     }
 
@@ -66,6 +91,17 @@ impl ChatRuntime {
         let model = env::var("WINKTERM_AI_MODEL");
         let key = env::var("WINKTERM_AI_API_KEY");
         let provider = env::var("WINKTERM_AI_PROVIDER");
+        match env::var("WINKTERM_AI_MANAGED") {
+            Ok(value) if value == "1" => {
+                if [&base, &model, &key, &provider].iter().any(|value| !matches!(value, Err(env::VarError::NotPresent)))
+                    || !matches!(env::var("WINKTERM_AI_PROFILES_JSON"), Err(env::VarError::NotPresent)) {
+                    anyhow::bail!("Managed AI profiles cannot be mixed with startup model configuration");
+                }
+                return Ok(Some(Arc::new(Self { profiles: None, slots: Arc::new(Semaphore::new(4)) })));
+            }
+            Err(env::VarError::NotPresent) => {}
+            _ => anyhow::bail!("Set WINKTERM_AI_MANAGED=1 or leave it unset"),
+        }
         match env::var("WINKTERM_AI_PROFILES_JSON") {
             Ok(encoded) => {
                 if [&base, &model, &key, &provider].iter().any(|value| !matches!(value, Err(env::VarError::NotPresent))) {
@@ -74,7 +110,7 @@ impl ChatRuntime {
                 let profiles = ModelProfiles::parse(&encoded, |name| {
                     env::var(name).map(zeroize::Zeroizing::new).map_err(|_| "Missing AI profile key")
                 }).map_err(anyhow::Error::msg)?;
-                return Ok(Some(Arc::new(Self { profiles, slots: Arc::new(Semaphore::new(4)) })));
+                return Ok(Some(Arc::new(Self { profiles: Some(profiles), slots: Arc::new(Semaphore::new(4)) })));
             }
             Err(env::VarError::NotPresent) => {}
             Err(_) => anyhow::bail!("Invalid AI profile configuration"),
@@ -135,8 +171,15 @@ async fn history_job<T: Send + 'static>(store: &Arc<Store>,
 
 async fn selected_chat(runtime: &Arc<ChatRuntime>, store: &Arc<Store>) -> Result<Arc<ConfiguredModel>, &'static str> {
     let db = store.clone();
-    let route = history_job(store, move || db.get_route("chat")).await?;
-    runtime.profiles.select("chat", route.as_ref())
+    let runtime = runtime.clone();
+    history_job(store, move || {
+        let route = db.get_route("chat")?;
+        let profiles = runtime.profiles_for(&db)?;
+        Ok(match profiles {
+            Some(profiles) => profiles.select("chat", route.as_ref()),
+            None => Err("AI model not configured"),
+        })
+    }).await?
 }
 
 pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiLease, store: Arc<Store>) {

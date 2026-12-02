@@ -2055,3 +2055,32 @@ provider endpoints, startup default and running a provider probe remain
 pending. Profile configuration still lives in WINKTERM_AI_PROFILES_JSON
 or the legacy startup variables. Use HTTPS or local loopback for settings.
 Browser CI pending.
+
+### Managed model registry (M2.2e.2b.1, experimental)
+
+Set `WINKTERM_AI_MANAGED=1` in the service configuration and unset
+WINKTERM_AI_PROFILES_JSON and the four legacy single-model variables
+(WINKTERM_AI_PROVIDER, WINKTERM_AI_MODEL, WINKTERM_AI_BASE_URL,
+WINKTERM_AI_API_KEY). Configure RBAC and the existing vault master key.
+Initial opt-in requires a restart; subsequent registry changes do not.
+No automatic import from startup configuration occurs.
+
+Administrator GET /api/ai/profiles returns {revision, profiles}. PUT
+accepts the same shape and atomically replaces the registry if its
+revision is current. Each profile has provider (openai, ollama, anthropic),
+model, base_url, default, optional api_key_vault_id. An empty array
+disables inference; otherwise exactly one default is required. Only
+trusted administrators may select endpoints. Metadata is plaintext;
+never embed secrets in URLs. The existing encrypted key API stores keys;
+no plaintext key or environment-key reference is accepted by the registry.
+Changing a bound endpoint/model requires a new UUID or explicit removal
+of the obsolete key; removing profiles does not delete stored keys.
+Existing routes may become unavailable; there is no automatic fallback.
+In-flight requests may finish using the earlier selected configuration.
+Changing endpoints/defaults may send subsequent conversation context to
+another service.
+
+Profiles are included in database snapshots; the mode flag and key-source
+configuration are external. Review restored endpoints before recovery
+activation. Do not downgrade to a binary unaware of managed profiles.
+Browser editor and CI validation of the new backend fixture are pending.

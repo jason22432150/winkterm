@@ -166,6 +166,11 @@ impl Store {
                model TEXT NOT NULL,
                approval TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS ai_managed_profiles (
+               singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+               revision INTEGER NOT NULL CHECK(revision > 0),
+               profiles_json TEXT NOT NULL CHECK(length(CAST(profiles_json AS BLOB)) <= 32768)
+             );
              CREATE TABLE IF NOT EXISTS ai_chat_history (
                owner_id TEXT NOT NULL,
                conversation_id TEXT NOT NULL,
@@ -882,6 +887,53 @@ impl Store {
             WHERE owner_id=?2 AND conversation_id=?3", params![title,lease.owner_id(),id])? == 1;
         tx.commit()?;
         Ok(changed)
+    }
+
+    pub(crate) fn managed_profiles(&self) -> Result<(i64, Vec<crate::ai_profiles::ManagedProfile>)> {
+        let db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let row: Option<(i64,String)> = db.query_row(
+            "SELECT revision, profiles_json FROM ai_managed_profiles WHERE singleton=1",
+            [], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+        match row {
+            None => Ok((0, Vec::new())),
+            Some((revision, encoded)) => {
+                if revision <= 0 || encoded.len() > 32768 { bail!("Invalid managed AI registry"); }
+                let specs: Vec<crate::ai_profiles::ManagedProfile> = serde_json::from_str(&encoded)?;
+                Ok((revision, specs))
+            }
+        }
+    }
+
+    pub(crate) fn replace_managed_profiles(&self, revision: i64,
+        specs: &[crate::ai_profiles::ManagedProfile], lease: &ApiLease) -> Result<i64>
+    {
+        self.require_vault()?;
+        let profiles = crate::ai_profiles::ModelProfiles::managed(specs).map_err(anyhow::Error::msg)?;
+        let encoded = serde_json::to_string(specs)?;
+        if encoded.len() > 32768 { bail!("Managed AI registry too large"); }
+        let mut db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::check_storage_lease(&tx, Some(lease), true)?;
+        let current: Option<i64> = tx.query_row(
+            "SELECT revision FROM ai_managed_profiles WHERE singleton=1", [], |row| row.get(0)).optional()?;
+        if revision != current.unwrap_or(0) { bail!("Managed AI registry changed; reload"); }
+        let next = revision.checked_add(1).ok_or_else(|| anyhow::anyhow!("Registry revision exhausted"))?;
+        let infos = profiles.map(|p| p.vault_infos()).unwrap_or_default();
+        let records = crate::vault::ai_key_records(&tx)?;
+        for info in &infos {
+            if records.iter().any(|record| {
+                let old = &record.info;
+                (old.id == info.id && old != info) ||
+                (old.id != info.id && old.provider == info.provider &&
+                    old.model == info.model && old.base_url == info.base_url)
+            }) { bail!("AI credential binding conflict; delete the obsolete key explicitly"); }
+        }
+        tx.execute("INSERT INTO ai_managed_profiles(singleton,revision,profiles_json) VALUES (1,?1,?2)
+            ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision,profiles_json=excluded.profiles_json",
+            params![next,encoded])?;
+        tx.execute("INSERT INTO audit_log(action,outcome) VALUES ('ai.profiles.replace','success')",[])?;
+        tx.commit()?;
+        Ok(next)
     }
 
     pub fn list_routes(&self) -> Result<Vec<ModelRoute>> {

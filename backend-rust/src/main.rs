@@ -43,6 +43,7 @@ async fn main() -> Result<()> {
     if chat.as_ref().is_some_and(|runtime| runtime.requires_vault()) && !store.vault_enabled() {
         bail!("AI vault profiles require RBAC and a configured master key source");
     }
+    if let Some(runtime) = &chat { runtime.validate_startup(&store)?; }
     store.ensure_recovery_authorization(&config)?;
     let upload_sessions = Arc::new(UploadRegistry::persistent(store.clone())?);
     let state = AppState {

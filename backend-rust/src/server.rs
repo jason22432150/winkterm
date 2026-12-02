@@ -130,6 +130,7 @@ pub fn router_with_chat(state: AppState, chat: Option<Arc<crate::ai_ws::ChatRunt
         .route("/api/sessions/{id}", axum::routing::delete(close_session))
         .route("/api/ai/routes", get(list_routes))
         .route("/api/ai/models", get(model_inventory))
+        .route("/api/ai/profiles", get(get_managed_profiles).put(put_managed_profiles).layer(DefaultBodyLimit::max(65536)))
         .route("/api/ai/models/probe", post(probe_ai_model).layer(DefaultBodyLimit::max(2048)))
         .route("/api/ai/keys", get(list_ai_keys))
         .route("/api/ai/keys/{id}", put(save_ai_key).delete(delete_ai_key).layer(DefaultBodyLimit::max(8192)))
@@ -1480,8 +1481,10 @@ async fn list_ai_keys(
     let lease = match ai_admin_lease(&headers,&state).await {
         Ok(lease) => lease, Err(response) => return chat_response(response),
     };
-    let configured = chat.as_ref().map(|runtime| runtime.vault_infos()).unwrap_or_default();
     chat_response(storage_job(state.store.clone(),move || {
+        let configured = match chat.as_ref().map(|runtime| runtime.vault_infos(&state.store)).transpose() {
+            Ok(infos) => infos.unwrap_or_default(), Err(err) => return ai_key_error(err),
+        };
         let records = match state.store.list_ai_key_info_checked(&lease) {
             Ok(records) => records, Err(err) => return ai_key_error(err),
         };
@@ -1518,13 +1521,16 @@ async fn save_ai_key(
         Ok(lease) => lease, Err(response) => return chat_response(response),
     };
     let Ok(Json(body)) = body else { return chat_response(StatusCode::BAD_REQUEST.into_response()); };
-    let Some(info) = chat.and_then(|runtime| runtime.vault_infos().into_iter().find(|info| info.id == id))
-        else { return chat_response(StatusCode::NOT_FOUND.into_response()); };
     if body.api_key.is_empty() || body.api_key.len() > 4096 ||
         !body.api_key.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
         return chat_response(StatusCode::BAD_REQUEST.into_response());
     }
     chat_response(storage_job(state.store.clone(),move || {
+        let infos = match chat.as_ref().map(|runtime| runtime.vault_infos(&state.store)).transpose() {
+            Ok(infos) => infos.unwrap_or_default(), Err(err) => return ai_key_error(err),
+        };
+        let Some(info) = infos.into_iter().find(|info| info.id == id)
+            else { return StatusCode::NOT_FOUND.into_response(); };
         match state.store.save_ai_key_checked(&info,&body.api_key,&lease) {
             Ok(()) => Json(json!({"success":true})).into_response(),
             Err(err) => ai_key_error(err),
@@ -1541,6 +1547,57 @@ async fn delete_ai_key(State(state): State<AppState>, Path(id): Path<String>, he
         match state.store.delete_ai_key_checked(&id,&lease) {
             Ok(()) => Json(json!({"success":true})).into_response(),
             Err(err) => ai_key_error(err),
+        }
+    }).await.unwrap_or_else(|response| response))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedProfilesWrite {
+    revision: i64,
+    profiles: Vec<crate::ai_profiles::ManagedProfile>,
+}
+
+async fn get_managed_profiles(State(state): State<AppState>,
+    Extension(chat): Extension<Option<Arc<crate::ai_ws::ChatRuntime>>>, headers: HeaderMap
+) -> Response {
+    let lease = match ai_admin_lease(&headers, &state).await {
+        Ok(lease) => lease, Err(response) => return chat_response(response),
+    };
+    if !chat.as_ref().is_some_and(|runtime| runtime.is_managed()) {
+        return chat_response(StatusCode::CONFLICT.into_response());
+    }
+    chat_response(storage_job(state.store.clone(), move || {
+        if lease.check().is_err() { return unauthorized(); }
+        match state.store.managed_profiles() {
+            Ok((revision, profiles)) if lease.check().is_ok() =>
+                Json(json!({"revision":revision,"profiles":profiles})).into_response(),
+            Ok(_) => unauthorized(),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    }).await.unwrap_or_else(|response| response))
+}
+
+async fn put_managed_profiles(State(state): State<AppState>,
+    Extension(chat): Extension<Option<Arc<crate::ai_ws::ChatRuntime>>>, headers: HeaderMap,
+    body: Result<Json<ManagedProfilesWrite>, axum::extract::rejection::JsonRejection>
+) -> Response {
+    let lease = match ai_admin_lease(&headers, &state).await {
+        Ok(lease) => lease, Err(response) => return chat_response(response),
+    };
+    if !chat.as_ref().is_some_and(|runtime| runtime.is_managed()) {
+        return chat_response(StatusCode::CONFLICT.into_response());
+    }
+    let Ok(Json(body)) = body else { return chat_response(StatusCode::BAD_REQUEST.into_response()); };
+    if body.revision < 0 { return chat_response(StatusCode::BAD_REQUEST.into_response()); }
+    chat_response(storage_job(state.store.clone(), move || {
+        if crate::ai_profiles::ModelProfiles::managed(&body.profiles).is_err() {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        match state.store.replace_managed_profiles(body.revision, &body.profiles, &lease) {
+            Ok(revision) => Json(json!({"success":true,"revision":revision})).into_response(),
+            Err(err) if err.is::<StaleStorageAuthorization>() => unauthorized(),
+            Err(_) => (StatusCode::CONFLICT,Json(json!({"detail":"Registry changed or credential binding conflict"}))).into_response(),
         }
     }).await.unwrap_or_else(|response| response))
 }
@@ -1583,7 +1640,10 @@ async fn model_inventory(
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
         let inventory = match chat {
-            Some(runtime) => runtime.inventory(&routes),
+            Some(runtime) => match runtime.inventory(&state.store, &routes) {
+                Ok(inventory) => inventory,
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            },
             None => crate::ai_profiles::inventory(None, &routes),
         };
         if lease.check().is_err() { return unauthorized(); }
