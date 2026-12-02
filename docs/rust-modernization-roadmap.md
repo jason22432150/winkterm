@@ -886,4 +886,11 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Require done=true and done_reason=stop; accept one terminal_exec proposal or plain text. Reject multiple/unknown tools, nonzero tool index, malformed/duplicate/unknown argument fields, mixed text/tool content and incomplete responses. Reuse command validation.
 - [x] Reuse bounded JSON transport (60 seconds, 64 KiB) across OpenAI-compatible and Ollama; preserve existing text-only streaming. No unsupported parallel/tool_choice options sent to Ollama.
 - [x] Add parser and loopback HTTP tests. Reference: https://docs.ollama.com/capabilities/tool-calling and https://docs.ollama.com/api/chat.
-- [ ] CI pending. Actual Ollama server/model compatibility not yet tested. Anthropic adapter and socket/execution integration remain pending.
+- [x] Run 46826702105 passed all six jobs after fixing image metadata borrowing. Actual Ollama server/model compatibility remains untested.
+
+## M2.3a.4 — Native Anthropic tool proposal adapter
+
+- [x] Add opt-in non-streamed Messages API round with server-owned input_schema, max_tokens=4096 and tool_choice auto with disable_parallel_tool_use=true. Preserve existing bearer/version headers and bounded JSON transport (60 seconds, 64 KiB).
+- [x] Parse a completed assistant message with exactly one text or tool_use block. Require matching stop reason, validate tool ID and typed object arguments, reject mixed/multiple blocks, unknown tools, server tools, thinking, duplicate arguments, and incomplete responses.
+- [x] Reuse canonical CommandProposal validation; provider IDs do not grant approval. Add parser and loopback HTTP tests. Reference: https://platform.claude.com/docs/en/agents-and-tools/tool-use/parallel-tool-use and https://platform.claude.com/docs/en/api/http/messages.
+- [ ] CI pending. All three adapters now have proposal methods; actual provider compatibility remains untested. Next: explicit Craft/Ask routing and approval-event integration, no execution until live authorization and terminal checks are wired.

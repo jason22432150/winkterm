@@ -2130,4 +2130,12 @@ Only completed stop responses containing one validated proposal or plain
 text are accepted. Models that emit mixed content, multiple tools or
 omit the completion reason fail closed. Ordinary streaming Chat is
 unchanged. No command execution, public route or automatic model pull.
-Real Ollama models are not yet tested; CI for the new adapter is pending.
+Real Ollama models are not yet tested; CI run 46826702105 passed.
+
+M2.3a.4 adds native Anthropic tool proposals using Messages API typed
+content, input_schema and disabled parallel calls. Only a single completed
+text or terminal_exec block is accepted; mixed blocks, thinking, server
+tools and incomplete responses are rejected. All three adapters share
+the bounded non-streaming proposal contract. This is not yet a
+user-facing Craft/Ask mode or an execution path. Real provider tests and
+CI validation for the Anthropic adapter remain pending.

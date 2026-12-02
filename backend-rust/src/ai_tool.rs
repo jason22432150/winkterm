@@ -157,9 +157,126 @@ pub(crate) fn parse_ollama_reply(body: &[u8]) -> Result<ToolReply, &'static str>
     }
 }
 
+/// Anthropic Messages uses input_schema and typed content blocks.
+pub(crate) fn anthropic_terminal_schema() -> Value {
+    let schema = terminal_schema();
+    json!({
+        "name": schema["function"]["name"],
+        "description": schema["function"]["description"],
+        "input_schema": schema["function"]["parameters"],
+    })
+}
+
+#[derive(Deserialize)]
+struct AnthropicResponse {
+    #[serde(rename = "type")]
+    kind: String,
+    role: String,
+    stop_reason: String,
+    content: Vec<AnthropicBlock>,
+    error: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum AnthropicBlock {
+    Text { text: String, citations: Option<Vec<Value>> },
+    ToolUse { id: String, name: String, input: Arguments },
+}
+
+/// Exactly one complete block, no thinking, server-side tools, or mixed text.
+/// The provider's tool-use ID is never accepted as an approval ID.
+pub(crate) fn parse_anthropic_reply(body: &[u8]) -> Result<ToolReply, &'static str> {
+    if body.len() > MAX_TOOL_RESPONSE { return Err("Tool response too large"); }
+    let reply: AnthropicResponse = serde_json::from_slice(body).map_err(|_| "Invalid tool response")?;
+    if reply.kind != "message" || reply.role != "assistant" || reply.error.is_some() ||
+        reply.content.len() != 1 {
+        return Err("Invalid or incomplete tool response");
+    }
+    let block = reply.content.into_iter().next().ok_or("Invalid tool response")?;
+    match (reply.stop_reason.as_str(), block) {
+        ("end_turn", AnthropicBlock::Text { text, citations })
+            if !text.trim().is_empty() && citations.as_ref().is_none_or(Vec::is_empty) => Ok(ToolReply::Text(text)),
+        ("tool_use", AnthropicBlock::ToolUse { id, name, input }) => {
+            if id.is_empty() || id.len() > 128 ||
+                !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) ||
+                name != "terminal_exec" {
+                return Err("Invalid terminal tool call");
+            }
+            let encoded = json!({"tool":"terminal_exec","command":input.command}).to_string();
+            Ok(ToolReply::Proposal(CommandProposal::parse(&encoded)?))
+        }
+        _ => Err("Unsupported or incomplete tool response"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn anthropic_response() -> Value {
+        json!({"id":"msg_fixture","type":"message","role":"assistant","model":"fixture",
+            "stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":2,"output_tokens":3},
+            "content":[{"type":"tool_use","id":"toolu_fixture","name":"terminal_exec","input":{"command":"pwd"}}]})
+    }
+
+    #[test]
+    fn anthropic_schema_and_completed_replies() {
+        let schema = anthropic_terminal_schema();
+        assert_eq!(schema["name"], "terminal_exec");
+        assert_eq!(schema["input_schema"], terminal_schema()["function"]["parameters"]);
+        match parse_anthropic_reply(anthropic_response().to_string().as_bytes()).unwrap() {
+            ToolReply::Proposal(p) => assert_eq!(p.command(), "pwd"),
+            ToolReply::Text(_) => panic!("Expected proposal"),
+        }
+        let mut reply = anthropic_response();
+        reply["stop_reason"] = json!("end_turn");
+        reply["content"] = json!([{"type":"text","text":"No command needed.","citations":null}]);
+        match parse_anthropic_reply(reply.to_string().as_bytes()).unwrap() {
+            ToolReply::Text(text) => assert_eq!(text, "No command needed."),
+            ToolReply::Proposal(_) => panic!("Expected text"),
+        }
+    }
+
+    #[test]
+    fn anthropic_rejects_unsafe_or_incomplete_blocks() {
+        for args in [
+            json!({"command":"pwd","terminal_id":"other"}),
+            json!({"command":"pwd","approved":true}),
+            json!({"command":"pwd\nwhoami"}),
+            json!({"command":12}),
+            json!("{\"command\":\"pwd\"}"),
+        ] {
+            let mut reply = anthropic_response();
+            reply["content"][0]["input"] = args;
+            assert!(parse_anthropic_reply(reply.to_string().as_bytes()).is_err());
+        }
+        let duplicate = anthropic_response().to_string().replace("\"command\":\"pwd\"", "\"command\":\"pwd\",\"command\":\"whoami\"");
+        assert!(parse_anthropic_reply(duplicate.as_bytes()).is_err());
+        for reason in ["max_tokens", "end_turn", "stop_sequence", "pause_turn", "refusal"] {
+            let mut reply = anthropic_response();
+            reply["stop_reason"] = json!(reason);
+            assert!(parse_anthropic_reply(reply.to_string().as_bytes()).is_err());
+        }
+        for block in [
+            json!({"type":"text","text":"Pretend approved"}),
+            json!({"type":"thinking","thinking":"secret","signature":"fixture"}),
+            json!({"type":"server_tool_use","id":"srvtoolu_fixture","name":"web_search","input":{}}),
+            anthropic_response()["content"][0].clone(),
+        ] {
+            let mut reply = anthropic_response();
+            reply["content"].as_array_mut().unwrap().push(block);
+            assert!(parse_anthropic_reply(reply.to_string().as_bytes()).is_err());
+        }
+        let mut reply = anthropic_response();
+        reply["content"][0]["name"] = json!("other");
+        assert!(parse_anthropic_reply(reply.to_string().as_bytes()).is_err());
+        let mut reply = anthropic_response();
+        reply["content"][0]["id"] = json!("bad id");
+        assert!(parse_anthropic_reply(reply.to_string().as_bytes()).is_err());
+        assert!(parse_anthropic_reply(b"{").is_err());
+        assert!(parse_anthropic_reply(&vec![b' '; MAX_TOOL_RESPONSE+1]).is_err());
+    }
 
     fn response(args: &str) -> Value {
         json!({"choices":[{"index":0,"finish_reason":"tool_calls","message":{

@@ -1,5 +1,6 @@
-//! Native Anthropic Messages API, text-only. Extended thinking and tools
-//! require preserving typed signed content blocks and are deliberately disabled.
+//! Native Anthropic Messages API. Text SSE stays text-only; a separate
+//! opt-in JSON round accepts one tool proposal, never executes it.
+//! Extended thinking and signed content blocks remain disabled.
 use crate::{ai_history::{ModelMessage, validate_messages}, ai_http::model_transport, ai_sse::ModelEvent};
 use reqwest::{header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE}, Client, Url};
 use serde_json::{json, Value};
@@ -201,6 +202,23 @@ impl AnthropicClient {
         Ok(Self { client, endpoint, authorization: authorization.ok_or("Anthropic API key required")? })
     }
 
+    pub async fn propose_terminal_tool(&self, model: &str, messages: &[ModelMessage])
+        -> Result<crate::ai_tool::ToolReply, &'static str>
+    {
+        if model.trim().is_empty() || model.len() > 160 { return Err("Invalid model name"); }
+        validate_messages(messages)?;
+        let request = self.client.post(self.endpoint.clone())
+            .header(ACCEPT, "application/json")
+            .header(AUTHORIZATION, self.authorization.clone())
+            .header("anthropic-version", API_VERSION)
+            .timeout(std::time::Duration::from_secs(60))
+            .json(&json!({"model":model,"messages":messages,"stream":false,
+                "max_tokens":MAX_OUTPUT_TOKENS,"tools":[crate::ai_tool::anthropic_terminal_schema()],
+                "tool_choice":{"type":"auto","disable_parallel_tool_use":true}}));
+        let body = crate::ai_http::bounded_tool_json(request).await?;
+        crate::ai_tool::parse_anthropic_reply(&body)
+    }
+
     pub async fn stream_messages_async<F, Fut>(&self, model: &str, messages: &[ModelMessage], mut emit: F)
         -> Result<(), &'static str>
     where F: FnMut(ModelEvent) -> Fut,
@@ -323,6 +341,29 @@ mod tests {
         }).await.unwrap();
         assert_eq!(events,expected());
         assert_eq!(client.stream_messages_async("fixture",&messages,|_| std::future::ready(Err("Cancelled"))).await,Err("Cancelled"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn native_tool_round_uses_messages_schema_and_version_header() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1",listener.local_addr().unwrap());
+        let router = Router::new().route("/v1/messages",post(|headers: HeaderMap,Json(body):Json<Value>| async move {
+            assert_eq!(headers[AUTHORIZATION],"Bearer fixture-only");
+            assert_eq!(headers["anthropic-version"],API_VERSION);
+            assert_eq!(body,json!({"model":"fixture","messages":[{"role":"user","content":"Current directory"}],
+                "stream":false,"max_tokens":4096,"tools":[crate::ai_tool::anthropic_terminal_schema()],
+                "tool_choice":{"type":"auto","disable_parallel_tool_use":true}}));
+            Json(json!({"id":"msg_fixture","type":"message","role":"assistant","model":"fixture",
+                "content":[{"type":"tool_use","id":"toolu_fixture","name":"terminal_exec","input":{"command":"pwd"}}],
+                "stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":2,"output_tokens":3}}))
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener,router).await.unwrap(); });
+        let client = AnthropicClient::new(&base,Some("fixture-only")).unwrap();
+        match client.propose_terminal_tool("fixture",&[ModelMessage::user("Current directory".into())]).await.unwrap() {
+            crate::ai_tool::ToolReply::Proposal(p) => assert_eq!(p.command(),"pwd"),
+            crate::ai_tool::ToolReply::Text(_) => panic!("Expected proposal"),
+        }
         server.abort();
     }
 

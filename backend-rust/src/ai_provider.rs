@@ -39,14 +39,14 @@ impl ModelClient {
         }
     }
 
-    /// OpenAI-compatible and native Ollama implement opt-in proposals.
+    /// All three adapters support separate, opt-in tool proposals.
     pub async fn propose_terminal_tool(&self, model: &str, messages: &[ModelMessage])
         -> Result<crate::ai_tool::ToolReply, &'static str>
     {
         match self {
             Self::OpenAi(client) => client.propose_terminal_tool(model, messages).await,
             Self::Ollama(client) => client.propose_terminal_tool(model, messages).await,
-            Self::Anthropic(_) => Err("Terminal tools are not supported by this provider"),
+            Self::Anthropic(client) => client.propose_terminal_tool(model, messages).await,
         }
     }
 
