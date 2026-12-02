@@ -44,3 +44,5 @@ pub mod ai_anthropic;
 mod ai_profiles;
 
 pub mod ai_approval;
+
+pub mod ai_tool;

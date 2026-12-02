@@ -39,6 +39,16 @@ impl ModelClient {
         }
     }
 
+    /// Only the OpenAI-compatible adapter implements this opt-in round today.
+    pub async fn propose_terminal_tool(&self, model: &str, messages: &[ModelMessage])
+        -> Result<crate::ai_tool::ToolReply, &'static str>
+    {
+        match self {
+            Self::OpenAi(client) => client.propose_terminal_tool(model, messages).await,
+            _ => Err("Terminal tools are not supported by this provider"),
+        }
+    }
+
     pub async fn stream_messages_async<F, Fut>(&self, model: &str, messages: &[ModelMessage], emit: F)
         -> Result<(), &'static str>
     where F: FnMut(ModelEvent) -> Fut,

@@ -62,6 +62,37 @@ impl OpenAiClient {
         Ok(Self { client, endpoint, authorization })
     }
 
+    /// Separate opt-in tool proposal round; ordinary Chat never sends tools.
+    /// Bounded JSON response, no execution, no provider-controlled destination.
+    pub async fn propose_terminal_tool(&self, model: &str, messages: &[ModelMessage])
+        -> Result<crate::ai_tool::ToolReply, &'static str>
+    {
+        if model.trim().is_empty() || model.len() > 160 { return Err("Invalid model name"); }
+        validate_messages(messages)?;
+        let mut request = self.client.post(self.endpoint.clone())
+            .header(reqwest::header::ACCEPT, "application/json")
+            .timeout(Duration::from_secs(60))
+            .json(&json!({"model":model,"messages":messages,"stream":false,
+                "tools":[crate::ai_tool::terminal_schema()],"tool_choice":"auto",
+                "parallel_tool_calls":false}));
+        if let Some(key) = &self.authorization { request = request.header(AUTHORIZATION, key.clone()); }
+        let mut response = request.send().await.map_err(|_| "Model connection failed")?;
+        if !response.status().is_success() { return Err("Model provider rejected request"); }
+        let content_type = response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next()).unwrap_or("");
+        if !content_type.trim().eq_ignore_ascii_case("application/json") {
+            return Err("Model provider did not return JSON");
+        }
+        let limit = crate::ai_tool::MAX_TOOL_RESPONSE;
+        if response.content_length().is_some_and(|n| n > limit as u64) { return Err("Tool response too large"); }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| "Model response interrupted")? {
+            if chunk.len() > limit.saturating_sub(body.len()) { return Err("Tool response too large"); }
+            body.extend_from_slice(&chunk);
+        }
+        crate::ai_tool::parse_openai_reply(&body)
+    }
+
     /// One prompt per request in this first adapter. Conversation history,
     /// authorization and async WebSocket forwarding belong to the next layer.
     pub async fn stream(&self, model: &str, prompt: &str,
@@ -164,6 +195,38 @@ mod tests {
         client.stream("fixture", "測試", |event| { events.push(event); Ok(()) }).await.unwrap();
         assert_eq!(events, vec![ModelEvent::Thinking("思考".into()), ModelEvent::Text("你好".into()),
             ModelEvent::Finish { truncated: false }, ModelEvent::Usage { input: 2, output: 3 }, ModelEvent::Done]);
+    }
+
+    #[tokio::test]
+    async fn opt_in_tool_round_uses_only_server_schema_and_returns_proposal() {
+        let server = fixture(Router::new().route("/v1/chat/completions",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers[AUTHORIZATION], "Bearer fixture-only");
+                assert_eq!(body, json!({"model":"fixture","messages":[{"role":"user","content":"List files"}],
+                    "stream":false,"tools":[crate::ai_tool::terminal_schema()],
+                    "tool_choice":"auto","parallel_tool_calls":false}));
+                Json(json!({"choices":[{"index":0,"finish_reason":"tool_calls","message":{
+                    "role":"assistant","content":null,"tool_calls":[{"id":"call_fixture","type":"function",
+                    "function":{"name":"terminal_exec","arguments":r#"{"command":"ls"}"#}}]
+                }}]}))
+            }))).await;
+        let client = OpenAiClient::new(&server.base, Some("fixture-only")).unwrap();
+        match client.propose_terminal_tool("fixture", &[ModelMessage::user("List files".into())]).await.unwrap() {
+            crate::ai_tool::ToolReply::Proposal(p) => assert_eq!(p.command(), "ls"),
+            crate::ai_tool::ToolReply::Text(_) => panic!("Expected proposal"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_round_rejects_oversized_chunked_body() {
+        let server = fixture(Router::new().route("/v1/chat/completions", post(|| async {
+            let chunks = vec![Ok::<_,std::convert::Infallible>(Bytes::from(vec![b' '; 32768])); 3];
+            Response::builder().header(CONTENT_TYPE,"application/json")
+                .body(Body::from_stream(futures_util::stream::iter(chunks))).unwrap()
+        }))).await;
+        let client = OpenAiClient::new(&server.base, None).unwrap();
+        assert!(matches!(client.propose_terminal_tool("fixture",&[ModelMessage::user("List files".into())]).await,
+            Err("Tool response too large")));
     }
 
     #[tokio::test]

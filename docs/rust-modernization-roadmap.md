@@ -871,4 +871,11 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Add a strict, bounded terminal command proposal schema. Only a single-line command is accepted; provider-supplied target/identity/approval fields and unknown tools are rejected. Command validation is not a shell safety classifier.
 - [x] Add a connection-owned single pending approval slot with random one-use ID, 60-second monotonic expiration, generation/conversation/owner binding and server-selected terminal instance binding. Require ask policy and explicit approve; deny/read_only never authorize command execution. Mismatched IDs and contexts do not consume another valid approval.
 - [x] Add cancellation and replay/expiry/mismatch/invalid payload tests. Approval decisions only return the exact approved proposal; no PTY or shell side effects, no network or persistence.
-- [ ] CI pending. Next: integrate a bounded provider tool-call proposal adapter and approval events into Craft/Ask, then connect the live authorization and exact terminal-instance checks before any side effect. Existing Chat rejects tool calls. Do not advertise Craft/Ask as implemented until integrated.
+- [x] Run 46806812708 passed all six jobs after fixing UUID wire serialization.
+
+## M2.3a.2 — OpenAI-compatible tool proposal adapter
+
+- [x] Add separate opt-in, non-streaming native function-calling request with a server-owned terminal_exec schema, one command argument, tool_choice auto and parallel calls disabled. Ordinary Chat remains streaming text-only.
+- [x] Limit response to 64 KiB and request to 60 seconds; reuse existing transport and credentials. Parse exactly one completed assistant choice, either text or one supported tool call. Reject incomplete/multiple/legacy/refused calls and unknown arguments, including target and approval fields; use canonical CommandProposal validation.
+- [x] Add parser and loopback HTTP tests, including oversized chunked body. ModelClient dispatch rejects unsupported native providers instead of falling back.
+- [ ] CI pending. Native Ollama/Anthropic tool adapters and Craft/Ask socket integration remain pending; no execution or new public endpoint in this step.

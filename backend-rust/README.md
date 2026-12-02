@@ -2112,3 +2112,13 @@ bind the exact live terminal instance, invalidate on stop/disconnect or
 mode/target/authorization changes, and recheck the live lease and target
 immediately before dispatch. Tool output and command text are untrusted;
 no approval or command content is persisted by this module. CI pending.
+
+M2.3a.1 passed CI run 46806812708. M2.3a.2 adds an opt-in OpenAI-compatible
+native function-calling round with one server-defined terminal_exec
+proposal, 60-second deadline and 64 KiB response cap. This is a separate
+non-streamed request, not the text Chat SSE protocol. It returns text or
+an untrusted validated proposal, never executes or grants approval.
+Native Ollama/Anthropic tool support and socket integration remain
+pending; unsupported providers fail explicitly. Compatibility with
+individual OpenAI-compatible servers has not been validated beyond the
+loopback fixture. CI pending.
