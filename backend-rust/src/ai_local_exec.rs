@@ -87,11 +87,33 @@ impl GroupChild {
         // The leader is not reaped until after signaling; its PID cannot be
         // reused while it remains our unreaped child.
         let result = unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
-        if result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-            Ok(())
-        } else { Err("Local process group cleanup failed") }
+        if result == 0 { return Ok(()); }
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        if errno == Some(libc::ESRCH) { return Ok(()); }
+        // Darwin can report EPERM for a group containing only an exited,
+        // unreaped leader. Do not treat EPERM itself as successful cleanup.
+        #[cfg(target_os = "macos")]
+        if errno == Some(libc::EPERM) && darwin_only_exited_leader(self.pgid) {
+            return Ok(());
+        }
+        Err("Local process group cleanup failed")
     }
 }
+/// XNU proc_listpids with PROC_PGRP_ONLY includes live and zombie PIDs.
+/// A positive, exact single-PID result is required; zero, errors, other
+/// members or truncation all fail closed. The leader stays unreaped.
+#[cfg(target_os = "macos")]
+fn darwin_only_exited_leader(pgid: libc::pid_t) -> bool {
+    if pgid <= 1 || !matches!(poll_unreaped(pgid), Ok(true)) { return false; }
+    const PROC_PGRP_ONLY: u32 = 2;
+    let mut members = [0 as libc::pid_t; 2];
+    // SAFETY: aligned writable PID storage; buffersize is in bytes.
+    let bytes = unsafe { libc::proc_listpids(PROC_PGRP_ONLY, pgid as u32,
+        members.as_mut_ptr().cast(), std::mem::size_of_val(&members) as libc::c_int) };
+    bytes == std::mem::size_of::<libc::pid_t>() as libc::c_int && members[0] == pgid
+        && matches!(poll_unreaped(pgid), Ok(true))
+}
+
 #[cfg(unix)]
 impl Drop for GroupChild {
     fn drop(&mut self) {
@@ -255,6 +277,31 @@ mod tests {
         let _held = executor.slots.try_acquire_many(MAX_CONCURRENT as u32).unwrap();
         assert!(matches!(executor.execute(grant(&ctx,"printf nope"),&ctx,ApprovalPolicy::Ask,&cwd,|| true).await,
             Err("Local execution capacity reached")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn darwin_cleanup_requires_exited_leader_without_other_members() {
+        let cwd = std::env::temp_dir();
+        let mut group = spawn_unix("exit 7", &cwd).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), wait_unreaped(group.pgid)).await.unwrap().unwrap();
+        assert!(darwin_only_exited_leader(group.pgid));
+        group.signal_group().unwrap();
+        group.armed = false;
+        assert_eq!(group.child.wait().await.unwrap().code(), Some(7));
+
+        let mut group = spawn_unix("sleep 5 & wait", &cwd).unwrap();
+        assert!(!darwin_only_exited_leader(group.pgid));
+        group.signal_group().unwrap();
+        group.armed = false;
+        group.child.wait().await.unwrap();
+
+        let mut group = spawn_unix("sleep 5 </dev/null >/dev/null 2>&1 & exit 0", &cwd).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), wait_unreaped(group.pgid)).await.unwrap().unwrap();
+        assert!(!darwin_only_exited_leader(group.pgid));
+        group.signal_group().unwrap();
+        group.armed = false;
+        group.child.wait().await.unwrap();
     }
 
     #[test]
