@@ -914,4 +914,10 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Add standalone Unix local executor that consumes an ApprovedCommand, checks the original context/policy/deadline and caller preflight, accepts only a server-selected absolute working directory, and runs /bin/sh -c without writing to an existing PTY.
 - [x] Clear inherited environment; fixed system PATH, null stdin, separate piped stdout/stderr with 32 KiB each, 30-second execution budget, at most two concurrent direct children per shared executor. Collect actual exit status and bounded byte output.
 - [x] Kill/reap the direct child on timeout or pipe error; kill_on_drop is a best-effort direct-child fallback on future cancellation. Add isolated Unix tests and run them on existing macOS 15 job. Non-Unix returns unsupported.
-- [ ] CI pending. Do not connect to WebSocket execution yet: descendant/process-group lifecycle, cancellation accounting, Windows containment, live route/lease/target dispatch checks and explicit user-facing independent-shell semantics remain open. This is not a sandbox and does not inherit interactive PTY cwd, variables or shell state.
+- [x] Run 46899221918 passed all six jobs. Execution remains disconnected from WebSocket.
+
+## M2.3c.2 — Unix process-group supervision
+
+- [x] Start each approved shell in a fresh process group, observe leader termination without reaping via waitid/WNOWAIT, signal same-group descendants before reaping even on successful completion, and retain the capacity permit in a separate supervisor on caller cancellation.
+- [x] Add cancellation and background-child marker tests; preserve existing timeout/output/authorization tests on Linux and macOS 15.
+- [ ] CI pending. This is not hostile-code containment: setsid/setpgid descendants may escape, signal failure and runtime termination are not full containment, and Windows remains unsupported. Do not wire execution to the WebSocket until live dispatch checks and explicit independent-shell semantics are implemented.

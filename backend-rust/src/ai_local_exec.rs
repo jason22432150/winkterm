@@ -5,6 +5,7 @@
 use crate::ai_approval::{ApprovalContext, ApprovalPolicy, ApprovedCommand};
 use std::path::Path;
 use tokio::sync::Semaphore;
+use std::sync::Arc;
 
 const MAX_CONCURRENT: usize = 2;
 #[cfg(unix)]
@@ -20,12 +21,12 @@ pub struct LocalOutput {
 }
 
 /// Share one executor across the service when integrating it.
-/// The semaphore limits active execution futures, not escaped descendants.
+/// The supervisor owns its permit until cleanup, even when the caller cancels.
 pub struct LocalExecutor {
-    slots: Semaphore,
+    slots: Arc<Semaphore>,
 }
 impl Default for LocalExecutor {
-    fn default() -> Self { Self { slots: Semaphore::new(MAX_CONCURRENT) } }
+    fn default() -> Self { Self { slots: Arc::new(Semaphore::new(MAX_CONCURRENT)) } }
 }
 
 impl LocalExecutor {
@@ -44,10 +45,18 @@ impl LocalExecutor {
         #[cfg(unix)]
         {
             if !cwd.is_absolute() { return Err("Invalid local execution directory"); }
-            let _permit = self.slots.try_acquire().map_err(|_| "Local execution capacity reached")?;
+            let permit = self.slots.clone().try_acquire_owned().map_err(|_| "Local execution capacity reached")?;
             if !preflight() { return Err("Local execution authorization changed"); }
             let (_, proposal) = grant.into_parts(current, policy, std::time::Instant::now())?;
-            run_unix(proposal.command(), cwd, EXECUTION_TIMEOUT).await
+            // Spawn synchronously after the grant/preflight checks. No queued
+            // detached worker may start a command after the caller disappears.
+            let child = spawn_unix(proposal.command(), cwd)?;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let _permit = permit;
+                supervise_unix(child, EXECUTION_TIMEOUT, tx).await;
+            });
+            rx.await.map_err(|_| "Local execution supervisor unavailable")?
         }
     }
 }
@@ -66,50 +75,115 @@ async fn capture(mut pipe: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8>,
 }
 
 #[cfg(unix)]
-async fn reap_direct_child(child: &mut tokio::process::Child) -> Result<(), &'static str> {
-    if matches!(child.try_wait(), Ok(Some(_))) { return Ok(()); }
-    child.start_kill().map_err(|_| "Local command cleanup failed")?;
-    tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await
-        .map_err(|_| "Local command cleanup timed out")?
-        .map_err(|_| "Local command cleanup failed")?;
-    Ok(())
+struct GroupChild {
+    child: tokio::process::Child,
+    pgid: libc::pid_t,
+    armed: bool,
+}
+#[cfg(unix)]
+impl GroupChild {
+    fn signal_group(&self) -> Result<(), &'static str> {
+        // SAFETY: pgid is the positive PID of our newly spawned group leader.
+        // The leader is not reaped until after signaling; its PID cannot be
+        // reused while it remains our unreaped child.
+        let result = unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
+        if result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else { Err("Local process group cleanup failed") }
+    }
+}
+#[cfg(unix)]
+impl Drop for GroupChild {
+    fn drop(&mut self) {
+        if self.armed { let _ = self.signal_group(); }
+        // Tokio kill_on_drop is a direct-child fallback at runtime shutdown.
+    }
 }
 
 #[cfg(unix)]
-async fn run_unix(command: &str, cwd: &Path, deadline: std::time::Duration)
-    -> Result<LocalOutput, &'static str>
-{
+fn spawn_unix(command: &str, cwd: &Path) -> Result<GroupChild, &'static str> {
     use std::process::Stdio;
-    let mut child = tokio::process::Command::new("/bin/sh")
-        .arg("-c").arg(command)
+    let mut command_builder = tokio::process::Command::new("/bin/sh");
+    command_builder.arg("-c").arg(command)
         .current_dir(cwd)
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn().map_err(|_| "Cannot start independent local command")?;
+        .kill_on_drop(true);
+    command_builder.process_group(0);
+    let child = command_builder.spawn().map_err(|_| "Cannot start independent local command")?;
+    let pgid = child.id().and_then(|id| libc::pid_t::try_from(id).ok())
+        .filter(|id| *id > 1).ok_or("Invalid local process group")?;
+    Ok(GroupChild { child, pgid, armed: true })
+}
 
-    let result = match (child.stdout.take(), child.stderr.take()) {
+/// Observe termination without reaping the leader (WNOWAIT), so the group
+/// remains pinned while output pipes drain and cleanup signals are sent.
+#[cfg(unix)]
+async fn wait_unreaped(pid: libc::pid_t) -> Result<(), &'static str> {
+    loop {
+        // SAFETY: zeroed siginfo_t is writable output storage for waitid.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+        if result != 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) { continue; }
+            return Err("Local command wait failed");
+        }
+        // SAFETY: successful waitid initializes siginfo; zero means no event.
+        if unsafe { info.si_pid() } == pid { return Ok(()); }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(unix)]
+async fn supervise_unix(mut group: GroupChild, deadline: std::time::Duration,
+    mut tx: tokio::sync::oneshot::Sender<Result<LocalOutput, &'static str>>)
+{
+    let result = match (group.child.stdout.take(), group.child.stderr.take()) {
         (Some(stdout), Some(stderr)) => {
             let work = async {
-                let (status, stdout, stderr) = tokio::try_join!(
-                    async { child.wait().await.map_err(|_| "Local command wait failed") },
-                    capture(stdout),
-                    capture(stderr),
-                )?;
-                Ok(LocalOutput { exit_code: status.code(), stdout, stderr })
+                let (_, stdout, stderr) = tokio::try_join!(wait_unreaped(group.pgid), capture(stdout), capture(stderr))?;
+                Ok::<_, &'static str>((stdout, stderr))
             };
-            match tokio::time::timeout(deadline, work).await {
-                Ok(result) => result,
-                Err(_) => Err("Local command timed out"),
+            tokio::select! {
+                biased;
+                _ = tx.closed() => Err("Local command cancelled"),
+                result = tokio::time::timeout(deadline, work) => match result {
+                    Ok(result) => result,
+                    Err(_) => Err("Local command timed out"),
+                }
             }
         }
         _ => Err("Local command output unavailable"),
     };
-    if result.is_err() { reap_direct_child(&mut child).await?; }
-    result
+    // Kill remaining same-group descendants even on successful shell exit.
+    // Never signal a numeric group ID again once the leader has been reaped.
+    let cleanup = group.signal_group();
+    group.armed = false;
+    if cleanup.is_err() { let _ = group.child.start_kill(); }
+    // Retain the capacity permit in the supervisor until actual direct-child
+    // reaping. A stuck kernel task may retain a slot indefinitely: fail closed.
+    let status = group.child.wait().await.map_err(|_| "Local command cleanup failed");
+    let result = match (cleanup, status, result) {
+        (Err(message), _, _) | (_, Err(message), _) => Err(message),
+        (Ok(()), Ok(status), Ok((stdout, stderr))) =>
+            Ok(LocalOutput { exit_code: status.code(), stdout, stderr }),
+        (Ok(()), Ok(_), Err(message)) => Err(message),
+    };
+    let _ = tx.send(result);
+}
+
+#[cfg(all(test, unix))]
+async fn run_unix(command: &str, cwd: &Path, deadline: std::time::Duration)
+    -> Result<LocalOutput, &'static str>
+{
+    let child = spawn_unix(command, cwd)?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(supervise_unix(child, deadline, tx));
+    rx.await.map_err(|_| "Local execution supervisor unavailable")?
 }
 
 #[cfg(all(test, unix))]
@@ -172,6 +246,46 @@ mod tests {
         let _held = executor.slots.try_acquire_many(MAX_CONCURRENT as u32).unwrap();
         assert!(matches!(executor.execute(grant(&ctx,"printf nope"),&ctx,ApprovalPolicy::Ask,&cwd,|| true).await,
             Err("Local execution capacity reached")));
+    }
+
+    #[tokio::test]
+    async fn same_group_background_child_cannot_write_after_cleanup() {
+        let dir = std::env::temp_dir().join(format!("winkterm-group-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let command = "(sleep 1; printf late > marker) </dev/null >/dev/null 2>&1 & exit 0";
+        let output = run_unix(command, &dir, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(output.exit_code, Some(0));
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(!dir.join("marker").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancellation_retains_capacity_until_supervisor_cleanup() {
+        let dir = std::env::temp_dir().join(format!("winkterm-cancel-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let executor = Arc::new(LocalExecutor::default());
+        let ctx = context();
+        let cwd = dir.clone();
+        let worker = executor.clone();
+        let task = tokio::spawn(async move {
+            worker.execute(grant(&ctx, "printf ready > ready; (sleep 2; printf late > marker) & wait"),
+                &ctx, ApprovalPolicy::Ask, &cwd, || true).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !dir.join("ready").exists() { tokio::time::sleep(Duration::from_millis(20)).await; }
+        }).await.unwrap();
+        assert_eq!(executor.slots.available_permits(), MAX_CONCURRENT - 1);
+        task.abort();
+        let _ = task.await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while executor.slots.available_permits() != MAX_CONCURRENT {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        assert!(!dir.join("marker").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

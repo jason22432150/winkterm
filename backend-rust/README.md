@@ -2175,3 +2175,12 @@ containment, cancellation accounting, Windows support and integration
 with live authorization must be completed before exposing execution.
 The WebSocket still returns approved_not_executed; no new API or UI.
 CI pending.
+
+M2.3c.1 passed run 46899221918. M2.3c.2 adds Unix process-group
+supervision and cancellation cleanup. Same-group children are signaled
+before the leader is reaped, including after normal completion. A
+supervisor retains capacity until direct-child wait completes even if the
+caller drops its future. This is not a sandbox or complete descendant
+containment: processes can escape the group, and runtime shutdown is
+best effort. Windows and WebSocket execution are still disabled.
+CI pending.
