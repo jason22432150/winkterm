@@ -298,7 +298,7 @@ try {
   await ready(profilePage);
   await profilePage.click(".activity-bar-bottom .activity-item");
   await profilePage.waitForSelector(".rust-managed-row");
-  assert.equal(await profilePage.$eval(".rust-managed-row", rows => rows.length), 1);
+  assert.equal(await profilePage.$$eval(".rust-managed-row", rows => rows.length), 1);
   assert.equal(await profilePage.$eval("#managed-model-0", el => el.value), "fixture");
   await other.context.close();
   const denied = await openPage(viewer, "viewer");
