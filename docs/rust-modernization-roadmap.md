@@ -907,4 +907,11 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Accept optional explicit client-selected target for preview_tool (local session or SSH session/connection). Existing unbound preview remains inert. Resolve existing live handles only; local requires admin, SSH requires exact owner even for admin. Bind weak handle identity and per-binding UUID; never spawn or retain idle PTYs.
 - [x] Issue tool_approval with exact target, command and 60-second one-use approval ID; tool_decision consumes it with live lease, current route/managed revision and same-handle checks. Stop/new request/disconnect/expiry invalidate outstanding approval. No command dispatch; approval returns approved_not_executed.
 - [x] Extend existing process fixture with local target denial, missing target, approve/deny, replay, route invalidation, stop and same-ID replacement. No new workflow.
-- [ ] CI pending; SSH target integration test remains pending, as do true execution, output isolation and frontend. Route equality checks current state rather than historical changes; execution must recheck at dispatch and handle interactive shell safety.
+- [x] Run 46895947750 passed all six jobs after fixing extended WebSocket test frame encoding. SSH target integration test remains pending. Route equality checks current state, not historical changes.
+
+## M2.3c.1 — Independent local command executor foundation
+
+- [x] Add standalone Unix local executor that consumes an ApprovedCommand, checks the original context/policy/deadline and caller preflight, accepts only a server-selected absolute working directory, and runs /bin/sh -c without writing to an existing PTY.
+- [x] Clear inherited environment; fixed system PATH, null stdin, separate piped stdout/stderr with 32 KiB each, 30-second execution budget, at most two concurrent direct children per shared executor. Collect actual exit status and bounded byte output.
+- [x] Kill/reap the direct child on timeout or pipe error; kill_on_drop is a best-effort direct-child fallback on future cancellation. Add isolated Unix tests and run them on existing macOS 15 job. Non-Unix returns unsupported.
+- [ ] CI pending. Do not connect to WebSocket execution yet: descendant/process-group lifecycle, cancellation accounting, Windows containment, live route/lease/target dispatch checks and explicit user-facing independent-shell semantics remain open. This is not a sandbox and does not inherit interactive PTY cwd, variables or shell state.

@@ -2160,3 +2160,18 @@ terminal write. Current route and managed registry revision are checked
 again; prior route changes that have already been reverted are not tracked.
 No terminal output is sent to a provider. CI and SSH integration tests
 remain pending; the existing UI is unchanged.
+
+M2.3b.2 passed CI run 46895947750. M2.3c.1 adds a standalone local
+executor foundation for Linux/macOS. It consumes a one-shot approved
+command and runs a separate /bin/sh process with null stdin, a cleared
+environment and fixed system PATH, explicit server-selected absolute cwd,
+30-second timeout and up to 32 KiB per output pipe. A shared executor
+limits direct-child concurrency to two. It never types into an
+interactive terminal, and it does not share that terminal's working
+directory, environment or shell state. This is not a filesystem or
+network sandbox; a command has the service account's permissions.
+Timeout/error cleanup targets the direct child only. Descendant
+containment, cancellation accounting, Windows support and integration
+with live authorization must be completed before exposing execution.
+The WebSocket still returns approved_not_executed; no new API or UI.
+CI pending.
