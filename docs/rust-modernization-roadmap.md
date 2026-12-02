@@ -857,4 +857,11 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Validate local drafts, require confirmation before replacing the registry, preserve unchanged key bindings, allocate a new UUID when bound metadata changes, and leave removed keys for explicit cleanup.
 - [x] Reuse existing key management and probe actions. Never place API keys in profile drafts.
 - [x] Extend existing browser fixture to managed mode, including draft isolation, create, edit, default change, remove, reload and viewer denial.
-- [ ] CI pending. Next: verify browser behavior and remaining managed-registry recovery/default-routing integration.
+- [x] Run 46795292660 passed all six jobs after correcting the Puppeteer collection assertion on reload.
+
+## M2.2e.2c — Managed model lifecycle acceptance
+
+- [x] Extend process-level fixture with separate loopback providers and keys: default change on an open socket, explicit override, missing key denial, removed route denial, explicit reset and restart.
+- [x] Exercise raw and sealed backup/restore with recovery quarantine and fresh administrator activation; compare registry revision, route and key status, then infer through each provider. Verify original vault rotation and reject old key.
+- [x] Assert exact successful provider request lists; blocked requests never reach either provider. Update recovery and backend documentation.
+- [ ] Full CI pending. Real external provider and personal-device checks remain outstanding; next development milestone is M2.3.

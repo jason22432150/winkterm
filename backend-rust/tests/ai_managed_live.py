@@ -1,4 +1,5 @@
 """Loopback-only test of persistent managed model registry and live inference."""
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -8,13 +9,13 @@ import sys
 import tempfile
 import threading
 
-from ai_vault_live import backend, key_file, infer, offline, KEY_ID, KEYS
-from chat_live import Provider, api_request, expect_http_error
+from ai_vault_live import accounts, backend, key_file, infer, offline, KEY_ID, KEYS
+from chat_live import Provider, api_request, chat_ticket, connect, complete, event, hello, send, expect_http_error
 
 PROFILES = "/api/ai/profiles"
 
 
-def exercise(binary, directory, port, provider, provider_key):
+def exercise(binary, directory, port, provider, provider_key, alternate, alternate_key):
     admin, viewer = secrets.token_hex(32), secrets.token_hex(32)
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("WINKTERM_")}
     env.update({
@@ -22,6 +23,7 @@ def exercise(binary, directory, port, provider, provider_key):
         "WINKTERM_DB_PATH": str(directory / "managed.sqlite3"),
         "WINKTERM_VAULT_KEY_FILE": key_file(directory / "master.key"),
         "WINKTERM_AI_MANAGED": "1",
+        "WINKTERM_VAULT_BACKUP_KEY_FILE": key_file(directory / "archive.key"),
         "WINKTERM_RBAC_USERS_JSON": json.dumps([
             {"id": "admin", "role": "admin", "token": admin},
             {"id": "viewer", "role": "viewer", "token": viewer},
@@ -66,6 +68,133 @@ def exercise(binary, directory, port, provider, provider_key):
     with provider.mutex:
         assert provider.requests == ["managed-initial", "managed-restarted", "managed-reenabled"]
     print("PASS: managed registry revisions, live inference, persistence, disable and key binding", flush=True)
+    exercise_routing(binary, directory, port, env, admin, profile, replace, provider, alternate, alternate_key)
+
+
+def exercise_routing(binary, directory, port, env, admin, profile, replace, provider, alternate, alternate_key):
+    alt_id = "22222222-2222-4222-8222-222222222222"
+    primary = {**profile, "default": False}
+    secondary = {
+        "provider": "openai", "model": "fixture-alt", "default": True,
+        "base_url": f"http://127.0.0.1:{alternate.server_port}/v1",
+        "api_key_vault_id": alt_id,
+    }
+    routes = "/api/ai/routes/chat"
+    route = {"mode": "chat", "provider": "openai", "model": "fixture", "approval": "deny"}
+
+    def open_chat(token, expected_model):
+        status, sock = connect(port, chat_ticket(port, token))
+        assert status == 101
+        try:
+            assert event(sock) == {"type": "mode_changed", "mode": "chat"}
+            assert event(sock) == {"type": "model_changed", "model": expected_model}
+        except BaseException:
+            sock.close()
+            raise
+        return contextlib.closing(sock)
+
+    def switched(sock, model, prompt):
+        send(sock, type="chat", conv_id=prompt, content=prompt)
+        assert event(sock) == {"type": "model_changed", "model": model}
+        assert event(sock) == {"type": "start", "conv_id": prompt}
+        assert event(sock) == {"type": "thinking", "content": "思考"}
+        assert event(sock) == {"type": "token", "content": "你好"}
+        assert event(sock) == {"type": "usage", "conv_id": prompt,
+                              "input_tokens": 2, "output_tokens": 3}
+        assert event(sock) == {"type": "end", "content": "你好"}
+
+    def current_route(token):
+        return next(r for r in api_request(port, "/api/ai/models", token)["routes"]
+                    if r["mode"] == "chat")
+
+    with backend(binary, env, port):
+        with open_chat(admin, "fixture") as sock:
+            complete(sock, "routing-primary", "routing-primary")
+            assert replace(3, [primary, secondary]) == {"success": True, "revision": 4}
+            assert current_route(admin)["effective"]["model"] == "fixture-alt"
+            send(sock, type="chat", conv_id="missing-alt", content="must-not-send")
+            assert event(sock) == {"type": "model_changed", "model": "fixture-alt"}
+            assert event(sock) == {"type": "error", "message": "AI credential unavailable"}
+            assert api_request(port, KEYS + "/" + alt_id, admin,
+                               {"api_key": alternate_key}, method="PUT") == {"success": True}
+            complete(sock, "routing-secondary", "routing-secondary")
+            assert api_request(port, routes, admin, route, method="PUT")["saved"]
+            switched(sock, "fixture", "routing-override")
+            # Removing a routed model must not silently select the default.
+            assert replace(4, [secondary]) == {"success": True, "revision": 5}
+            assert current_route(admin)["status"] == "unavailable"
+            assert current_route(admin)["effective"] is None
+            send(sock, type="chat", conv_id="removed-route", content="must-not-send")
+            assert event(sock) == {"type": "error", "message": "Configured AI route model unavailable"}
+            assert api_request(port, routes, admin, method="DELETE")["success"]
+            switched(sock, "fixture-alt", "routing-reset")
+            assert replace(5, [primary, secondary]) == {"success": True, "revision": 6}
+            assert api_request(port, routes, admin, route, method="PUT")["saved"]
+            switched(sock, "fixture", "routing-before-backup")
+        registry = api_request(port, PROFILES, admin)
+        assert registry == {"revision": 6, "profiles": [primary, secondary]}
+        keys = api_request(port, KEYS, admin)
+        assert {k["id"]: k["status"] for k in keys["keys"]} == {KEY_ID: "stored", alt_id: "stored"}
+
+    with backend(binary, env, port):
+        assert api_request(port, PROFILES, admin) == registry
+        assert current_route(admin)["configured"] == route
+        with open_chat(admin, "fixture") as sock:
+            complete(sock, "routing-restart", "routing-restart")
+
+    # Real offline backup commands preserve registry, route, and encrypted keys.
+    raw = str(directory / "managed-backup.sqlite3")
+    sealed = str(directory / "managed-backup.wkb")
+    offline(binary, env, "vault-backup", "--output", raw, count=2)
+    offline(binary, env, "vault-backup-encrypted", "--output", sealed, count=2)
+    for archive, suffix, label in ((raw, "", "raw"), (sealed, "-encrypted", "sealed")):
+        source = {**env, "WINKTERM_DB_PATH": archive}
+        offline(binary, source, "vault-verify" + suffix, count=2)
+        destination = str(directory / ("managed-restored-" + label + ".sqlite3"))
+        offline(binary, source, "vault-restore" + suffix, "--output", destination,
+                "--confirm-offline", count=2)
+        restored = {**env, "WINKTERM_DB_PATH": destination}
+        offline(binary, restored, fail=True)
+        fresh = secrets.token_hex(32)
+        restored["WINKTERM_RBAC_USERS_JSON"] = accounts("recovery-admin", fresh)
+        offline(binary, restored, "vault-recovery-activate", "--confirm-fresh-admin-reset-trust")
+        with backend(binary, restored, port):
+            expect_http_error(401, lambda: api_request(port, PROFILES, admin))
+            assert api_request(port, PROFILES, fresh) == registry
+            assert api_request(port, KEYS, fresh) == keys
+            assert current_route(fresh)["configured"] == route
+            with open_chat(fresh, "fixture") as sock:
+                complete(sock, "recovery-" + label, "recovery-" + label)
+                assert api_request(port, routes, fresh, method="DELETE")["success"]
+                switched(sock, "fixture-alt", "recovery-alt-" + label)
+        offline(binary, restored, "vault-verify", count=2)
+
+    replacement = key_file(directory / "managed-new.key")
+    offline(binary, {**env, "WINKTERM_VAULT_NEW_KEY_FILE": replacement},
+            "vault-rotate", "--confirm-offline", count=2)
+    offline(binary, env, "vault-verify", fail=True)
+    rotated = {**env, "WINKTERM_VAULT_KEY_FILE": replacement}
+    offline(binary, rotated, "vault-verify", count=2)
+    with backend(binary, rotated, port):
+        assert api_request(port, PROFILES, admin) == registry
+        assert api_request(port, KEYS, admin) == keys
+        with open_chat(admin, "fixture") as sock:
+            complete(sock, "routing-rotated", "routing-rotated")
+            assert api_request(port, routes, admin, method="DELETE")["success"]
+            switched(sock, "fixture-alt", "routing-rotated-alt")
+
+    with provider.mutex:
+        assert provider.requests == [
+            "managed-initial", "managed-restarted", "managed-reenabled",
+            "routing-primary", "routing-override", "routing-before-backup",
+            "routing-restart", "recovery-raw", "recovery-sealed", "routing-rotated",
+        ]
+    with alternate.mutex:
+        assert alternate.requests == [
+            "routing-secondary", "routing-reset", "recovery-alt-raw",
+            "recovery-alt-sealed", "routing-rotated-alt",
+        ]
+    print("PASS: managed default and explicit route, no fallback, raw/sealed recovery and rotation", flush=True)
 
 
 def main():
@@ -75,15 +204,20 @@ def main():
         port = probe.getsockname()[1]
     provider_key = secrets.token_hex(32)
     provider = Provider(provider_key)
-    thread = threading.Thread(target=provider.serve_forever, daemon=True)
-    thread.start()
+    alternate_key = secrets.token_hex(32)
+    alternate = Provider(alternate_key, "fixture-alt")
+    threads = [threading.Thread(target=p.serve_forever, daemon=True) for p in (provider, alternate)]
+    for thread in threads:
+        thread.start()
     try:
         with tempfile.TemporaryDirectory(prefix="winkterm-managed-ai-") as directory:
-            exercise(binary, Path(directory), port, provider, provider_key)
+            exercise(binary, Path(directory), port, provider, provider_key, alternate, alternate_key)
     finally:
-        provider.shutdown()
-        provider.server_close()
-        thread.join(timeout=2)
+        for p in (provider, alternate):
+            p.shutdown()
+            p.server_close()
+        for thread in threads:
+            thread.join(timeout=2)
 
 
 if __name__ == "__main__":

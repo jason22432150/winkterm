@@ -185,8 +185,8 @@ original master key for pre-rotation archives. A restored database stays
 quarantined until explicit recovery activation with a new administrator;
 AI keys and model routes are preserved. Before activation, independently
 review the matching profile configuration and whether the restored provider
-credential is still authorized. Profile configuration is not included in
-the SQLite backup. The loopback-only `tests/ai_vault_live.py` fixture tests
+credential is still authorized. Startup environment profile configuration is not included in
+the SQLite backup; managed registry metadata is included. The loopback-only `tests/ai_vault_live.py` fixture tests
 restart, raw and encrypted restore/activation, old-account denial and
 rotation with actual chat inference and mixed-envelope verification.
 Run 46635555650 passed all six jobs (macOS 15 runner). No real provider credentials or remote SSH hosts are used.
@@ -197,3 +197,10 @@ Review every restored endpoint and default before enabling inference.
 The registry itself is not an encrypted credential envelope; AI secrets
 remain separately bound to their original UUID, provider, model and URL.
 Do not use an older binary that does not understand managed mode.
+
+M2.2e.2c adds loopback lifecycle coverage for managed registry metadata,
+default model, explicit Chat route, and two independent vault credentials
+across raw and sealed recovery and master-key rotation. Recovery remains
+quarantined until activation by a fresh administrator. Registry metadata
+is not authenticated separately by the vault; raw SQLite backups must
+remain trusted, and restored endpoints must be reviewed. CI pending.
