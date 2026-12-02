@@ -135,7 +135,7 @@ pub(crate) fn parse_ollama_reply(body: &[u8]) -> Result<ToolReply, &'static str>
     if body.len() > MAX_TOOL_RESPONSE { return Err("Tool response too large"); }
     let reply: OllamaResponse = serde_json::from_slice(body).map_err(|_| "Invalid tool response")?;
     if reply.error.is_some() || !reply.done || reply.done_reason.as_deref() != Some("stop")
-        || reply.message.role != "assistant" || reply.message.images.is_some_and(|images| !images.is_empty()) {
+        || reply.message.role != "assistant" || reply.message.images.as_ref().is_some_and(|images| !images.is_empty()) {
         return Err("Invalid or incomplete tool response");
     }
     let message = reply.message;
@@ -217,6 +217,12 @@ mod tests {
             v["done_reason"] = json!(reason);
             assert!(parse_ollama_reply(v.to_string().as_bytes()).is_err());
         }
+        let mut v = ollama_response();
+        v["message"]["images"] = json!(["fixture-image"]);
+        assert!(parse_ollama_reply(v.to_string().as_bytes()).is_err());
+        let mut v = ollama_response();
+        v["message"]["images"] = json!([]);
+        assert!(matches!(parse_ollama_reply(v.to_string().as_bytes()), Ok(ToolReply::Proposal(_))));
         let mut v = ollama_response();
         v["done"] = json!(false);
         assert!(parse_ollama_reply(v.to_string().as_bytes()).is_err());
