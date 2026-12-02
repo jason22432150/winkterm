@@ -111,12 +111,67 @@ def recv_frame(sock, deadline):
     return first & 0x0f, exact(sock, length, deadline)
 
 
-def send_control(sock, opcode, payload=b""):
-    assert len(payload) <= 125
+def send_frame(sock, opcode, payload=b""):
+    """Encode a final masked client frame, including extended data lengths."""
+    assert opcode in (1, 2, 8, 9, 10)
+    length = len(payload)
+    assert length <= 1024 * 1024, "Unexpectedly large test frame"
+    if opcode >= 8:
+        assert length <= 125, "Control frame exceeds 125 bytes"
+    if length <= 125:
+        header = bytes([0x80 | opcode, 0x80 | length])
+    elif length <= 65535:
+        header = bytes([0x80 | opcode, 0x80 | 126]) + struct.pack("!H", length)
+    else:
+        header = bytes([0x80 | opcode, 0x80 | 127]) + struct.pack("!Q", length)
     mask = secrets.token_bytes(4)
     masked = bytes(value ^ mask[i % 4] for i, value in enumerate(payload))
     sock.settimeout(5)
-    sock.sendall(bytes([0x80 | opcode, 0x80 | len(payload)]) + mask + masked)
+    sock.sendall(header + mask + masked)
+
+
+def send_control(sock, opcode, payload=b""):
+    # Legacy callers also use this helper for short terminal text input.
+    assert len(payload) <= 125
+    send_frame(sock, opcode, payload)
+
+
+def verify_frame_encoder():
+    class Capture:
+        def settimeout(self, seconds):
+            assert seconds == 5
+
+        def sendall(self, data):
+            self.data = data
+
+    for size in (0, 125, 126, 65535, 65536):
+        sink = Capture()
+        payload = bytes(i % 256 for i in range(size))
+        send_frame(sink, 1, payload)
+        wire = sink.data
+        assert wire[0] == 0x81 and wire[1] & 0x80
+        tag = wire[1] & 0x7f
+        if size <= 125:
+            assert tag == size
+            offset = 2
+        elif size <= 65535:
+            assert tag == 126 and struct.unpack("!H", wire[2:4])[0] == size
+            offset = 4
+        else:
+            assert tag == 127 and struct.unpack("!Q", wire[2:10])[0] == size
+            offset = 10
+        mask = wire[offset:offset+4]
+        encoded = wire[offset+4:]
+        assert len(encoded) == size
+        assert bytes(value ^ mask[i % 4] for i, value in enumerate(encoded)) == payload
+    for opcode in (8, 9, 10):
+        try:
+            send_frame(Capture(), opcode, b"x" * 126)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("Oversized control frame accepted")
+    print("PASS: masked frame encoding, extended lengths and control limits", flush=True)
 
 
 # The real browser terminal responds to ConPTY cursor-position requests.

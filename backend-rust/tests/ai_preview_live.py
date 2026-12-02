@@ -13,7 +13,7 @@ import tempfile
 import threading
 
 from ai_vault_live import backend
-from ws_live import issue, upgrade
+from ws_live import issue, upgrade, verify_frame_encoder
 from chat_live import api_request, chat_ticket, connect, event, hello, send, expect_http_error
 
 
@@ -205,6 +205,7 @@ def exercise(binary, directory, port, craft, ask):
 
 
 def main():
+    verify_frame_encoder()
     binary = os.path.abspath(sys.argv[1])
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))

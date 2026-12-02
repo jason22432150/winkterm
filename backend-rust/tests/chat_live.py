@@ -14,7 +14,7 @@ import threading
 import time
 import urllib.error
 
-from ws_live import http as api_request, issue, upgrade, recv_frame, send_control
+from ws_live import http as api_request, issue, upgrade, recv_frame, send_control, send_frame
 
 
 def expect_http_error(status, call):
@@ -40,7 +40,7 @@ def connect(port, ticket, origin=None):
 
 
 def send(sock, **message):
-    send_control(sock, 1, json.dumps(message, ensure_ascii=False).encode("utf-8"))
+    send_frame(sock, 1, json.dumps(message, ensure_ascii=False).encode("utf-8"))
 
 
 def event(sock, timeout=10):
