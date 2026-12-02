@@ -864,4 +864,11 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Extend process-level fixture with separate loopback providers and keys: default change on an open socket, explicit override, missing key denial, removed route denial, explicit reset and restart.
 - [x] Exercise raw and sealed backup/restore with recovery quarantine and fresh administrator activation; compare registry revision, route and key status, then infer through each provider. Verify original vault rotation and reject old key.
 - [x] Assert exact successful provider request lists; blocked requests never reach either provider. Update recovery and backend documentation.
-- [ ] Full CI pending. Real external provider and personal-device checks remain outstanding; next development milestone is M2.3.
+- [x] Run 46797153534 passed all six jobs including managed routing, recovery and rotation. Real external provider and personal-device checks remain outstanding.
+
+## M2.3a.1 — Terminal tool proposal and approval foundation
+
+- [x] Add a strict, bounded terminal command proposal schema. Only a single-line command is accepted; provider-supplied target/identity/approval fields and unknown tools are rejected. Command validation is not a shell safety classifier.
+- [x] Add a connection-owned single pending approval slot with random one-use ID, 60-second monotonic expiration, generation/conversation/owner binding and server-selected terminal instance binding. Require ask policy and explicit approve; deny/read_only never authorize command execution. Mismatched IDs and contexts do not consume another valid approval.
+- [x] Add cancellation and replay/expiry/mismatch/invalid payload tests. Approval decisions only return the exact approved proposal; no PTY or shell side effects, no network or persistence.
+- [ ] CI pending. Next: integrate a bounded provider tool-call proposal adapter and approval events into Craft/Ask, then connect the live authorization and exact terminal-instance checks before any side effect. Existing Chat rejects tool calls. Do not advertise Craft/Ask as implemented until integrated.

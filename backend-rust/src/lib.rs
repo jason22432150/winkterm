@@ -42,3 +42,5 @@ pub mod ai_ollama;
 pub mod ai_anthropic;
 
 mod ai_profiles;
+
+pub mod ai_approval;

@@ -2103,3 +2103,12 @@ master-key rotation. The expected provider request lists verify that
 blocked requests do not fall back or cross credential boundaries.
 CI validation of the extended fixture is pending. No external provider
 or physical-device test is implied.
+
+M2.2e.2c passed all six CI jobs in run 46797153534.
+M2.3a.1 adds a standalone terminal-command proposal and one-shot approval
+state machine. It does not execute commands or expose a new HTTP/WS
+operation. Future integration must own one slot per authenticated socket,
+bind the exact live terminal instance, invalidate on stop/disconnect or
+mode/target/authorization changes, and recheck the live lease and target
+immediately before dispatch. Tool output and command text are untrusted;
+no approval or command content is persisted by this module. CI pending.
