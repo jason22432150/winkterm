@@ -254,6 +254,52 @@ try {
     !document.querySelector("#rust-api-key") &&
     document.querySelector(".rust-ai-settings")?.getAttribute("aria-busy") === "false", {}, keyRow);
   assert.equal((await apiCall(admin, "/api/ai/keys")).keys[0].status, "stored");
+  step("managed profile create edit default and remove");
+  const initialRegistry = await apiCall(admin, "/api/ai/profiles");
+  assert.equal(initialRegistry.profiles.length, 1);
+  const profilePage = other.page;
+  const saveProfiles = async () => {
+    const previous = (await apiCall(admin, "/api/ai/profiles")).revision;
+    profilePage.once("dialog", dialog => void dialog.accept());
+    await profilePage.click(".rust-managed-save");
+    await profilePage.waitForFunction(() =>
+      document.querySelector(".rust-ai-settings [role=status]")?.textContent === "Saved." &&
+      document.querySelector(".rust-ai-settings")?.getAttribute("aria-busy") === "false" &&
+      document.querySelector(".rust-managed-save")?.disabled === true);
+    const result = await apiCall(admin, "/api/ai/profiles");
+    assert.equal(result.revision, previous + 1);
+    return result.profiles;
+  };
+  await profilePage.click(".rust-managed-add");
+  await profilePage.type("#managed-model-1", "fixture-secondary");
+  await profilePage.type("#managed-url-1", process.env.E2E_PROVIDER_BASE);
+  assert.equal((await apiCall(admin, "/api/ai/profiles")).profiles.length, 1, "Unsaved drafts must not alter the registry");
+  let profiles = await saveProfiles();
+  assert.equal(profiles.length, 2);
+  assert.equal(profiles[1].model, "fixture-secondary");
+  assert.match(profiles[1].api_key_vault_id, /^[0-9a-f-]{36}$/);
+  const originalSecondaryId = profiles[1].api_key_vault_id;
+  await profilePage.click('[data-profile-row="1"] .rust-managed-default');
+  profiles = await saveProfiles();
+  assert.equal(profiles[0].default, false);
+  assert.equal(profiles[1].default, true);
+  assert.equal(profiles[1].api_key_vault_id, originalSecondaryId, "Default change must preserve the key binding");
+  await profilePage.focus("#managed-url-1");
+  await profilePage.keyboard.press("End");
+  await profilePage.type("#managed-url-1", "/changed");
+  profiles = await saveProfiles();
+  assert.equal(profiles[1].base_url, process.env.E2E_PROVIDER_BASE + "/changed");
+  assert.notEqual(profiles[1].api_key_vault_id, originalSecondaryId, "Endpoint change needs a fresh key binding");
+  await profilePage.click('[data-profile-row="0"] .rust-managed-default');
+  await profilePage.click('[data-profile-row="1"] .rust-managed-remove');
+  profiles = await saveProfiles();
+  assert.deepEqual(profiles, initialRegistry.profiles);
+  await profilePage.reload({ waitUntil: "load" });
+  await ready(profilePage);
+  await profilePage.click(".activity-bar-bottom .activity-item");
+  await profilePage.waitForSelector(".rust-managed-row");
+  assert.equal(await profilePage.$eval(".rust-managed-row", rows => rows.length), 1);
+  assert.equal(await profilePage.$eval("#managed-model-0", el => el.value), "fixture");
   await other.context.close();
   const denied = await openPage(viewer, "viewer");
   await denied.page.waitForSelector(".ai-error", { visible: true });
@@ -264,6 +310,7 @@ try {
   assert.equal(await denied.page.$eval("#rust-route-chat", el => el.disabled), true);
   assert.equal(await denied.page.$(".rust-key-edit"), null);
   assert.equal(await denied.page.$(".rust-model-probe"), null);
+  assert.equal(await denied.page.$(".rust-managed-editor"), null);
   const deniedProbe = await fetch(api + "/api/ai/models/probe", {method:"POST", headers:{"X-Access-Key":viewer,"Content-Type":"application/json"}, body:JSON.stringify({provider:"openai",model:"fixture"})});
   assert.equal(deniedProbe.status, 403);
   await denied.context.close();

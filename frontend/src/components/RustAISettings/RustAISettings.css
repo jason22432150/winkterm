@@ -7,3 +7,7 @@
 .rust-ai-row select, .rust-ai-row input { width: 100%; min-width: 0; }
 .rust-ai-row form { display: grid; gap: 6px; }
 .rust-ai-row .settings-inline-actions { flex-wrap: wrap; }
+
+.rust-managed-row { min-width: 0; margin: 8px 0; padding: 10px; border: 1px solid var(--border-default); }
+.rust-managed-row input[type="checkbox"], .rust-managed-row input[type="radio"] { width: auto; }
+.rust-managed-editor .settings-inline-actions { flex-wrap: wrap; }

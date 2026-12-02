@@ -206,7 +206,8 @@ jobs:
           done
           port="$(head -n 1 "$fixture/provider.port")"
           [[ "$port" =~ ^[0-9]+$ ]]
-          export WINKTERM_AI_PROFILES_JSON="$(node -e 'console.log(JSON.stringify([{provider:"openai",model:"fixture",base_url:process.argv[1],default:true,api_key_vault_id:"11111111-1111-4111-8111-111111111111"}]))' "http://127.0.0.1:$port/v1")"
+          export WINKTERM_AI_MANAGED=1
+          export E2E_PROVIDER_BASE="http://127.0.0.1:$port/v1"
           test -f frontend/out/index.html
           backend-rust/target/debug/winkterm-rust > "$fixture/rust.log" 2>&1 &
           rust_pid=$!
@@ -222,6 +223,7 @@ jobs:
           done
           kill -0 "$provider_pid" "$rust_pid" "$web_pid"
           export CHROME_PATH="$(command -v google-chrome || command -v chromium)"
+          node -e 'fetch("http://127.0.0.1:8001/api/ai/profiles",{method:"PUT",headers:{"Content-Type":"application/json","X-Access-Key":process.env.E2E_ADMIN_TOKEN},body:JSON.stringify({revision:0,profiles:[{provider:"openai",model:"fixture",base_url:process.env.E2E_PROVIDER_BASE,default:true,api_key_vault_id:"11111111-1111-4111-8111-111111111111"}]})}).then(r=>{if(!r.ok)throw Error("Fixture registry seed failed")})'
           node -e 'fetch("http://127.0.0.1:8001/api/ai/keys/11111111-1111-4111-8111-111111111111",{method:"PUT",headers:{"Content-Type":"application/json","X-Access-Key":process.env.E2E_ADMIN_TOKEN},body:JSON.stringify({api_key:process.env.E2E_PROVIDER_KEY})}).then(r=>{if(!r.ok)throw Error("Fixture key seed failed")})'
           node scripts/rust-chat-browser-e2e.mjs
   container:

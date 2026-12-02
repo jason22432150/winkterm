@@ -9,6 +9,7 @@ import { assertSafeTransport } from "@/components/RustSSHPanel/credentialAuth";
 import { chatApiOrigin } from "@/lib/chatTransport";
 import "@/components/SettingsPanel/SettingsPanel.css";
 import "./RustAISettings.css";
+import ManagedProfilesEditor, { type ManagedRegistry, type ManagedProfile } from "./ManagedProfilesEditor";
 
 type Model = { provider: string; model: string; is_default: boolean };
 type Configured = { provider: string; model: string; approval: string };
@@ -26,6 +27,7 @@ export default function RustAISettings() {
   const [inventory, setInventory] = useState<Inventory | null>(null);
   const [admin, setAdmin] = useState(false);
   const [keys, setKeys] = useState<Key[] | null>(null);
+  const [registry, setRegistry] = useState<ManagedRegistry | null>(null);
   const [busy, setBusy] = useState(true);
   const [message, setMessage] = useState("");
   const [editing, setEditing] = useState<string | null>(null);
@@ -53,17 +55,24 @@ export default function RustAISettings() {
     if (!auth.data.authenticated) throw new Error("Authentication required");
     const isAdmin = auth.data.role === "admin";
     let nextKeys: Key[] | null = null;
+    let nextRegistry: ManagedRegistry | null = null;
     if (isAdmin && auth.data.rbac_enabled) {
       const result = await axios.get<{ keys: Key[] }>("/api/ai/keys", {
         signal, validateStatus: status => status === 200 || status === 403,
       });
       if (result.status === 200) nextKeys = result.data.keys;
+      guard();
+      const managed = await axios.get<ManagedRegistry>("/api/ai/profiles", {
+        signal, validateStatus: status => [200, 403, 409].includes(status),
+      });
+      if (managed.status === 200) nextRegistry = managed.data;
     }
     guard();
     if (active.current && !signal?.aborted) {
       setAdmin(isAdmin);
       setInventory(models.data);
       setKeys(nextKeys);
+      setRegistry(nextRegistry);
     }
   }
 
@@ -103,6 +112,7 @@ export default function RustAISettings() {
         // A request may have committed before a failed refresh. Do not display stale state as current.
         setInventory(null);
         setKeys(null);
+        setRegistry(null);
         setAdmin(false);
         setMessage(tr("Operation or refresh failed. Reopen settings to verify the current state.", "操作或重新讀取失敗，請重新開啟設定確認目前狀態。"));
       }
@@ -110,6 +120,12 @@ export default function RustAISettings() {
       running.current = false;
       if (active.current) setBusy(false);
     }
+  }
+
+  function saveProfiles(profiles: ManagedProfile[]) {
+    if (!registry || !admin || busy || running.current) return;
+    if (!window.confirm(tr("Save model configuration? Changing a model, endpoint or default may send subsequent conversation context to another provider. Removed or replaced keys remain in the vault.", "儲存模型設定？修改模型、端點或預設模型可能將後續對話傳送至其他 Provider。移除或替換的金鑰仍會保留在 Vault。"))) return;
+    void mutate(() => axios.put("/api/ai/profiles", { revision: registry.revision, profiles }));
   }
 
   async function probe(model: Model) {
@@ -169,8 +185,8 @@ export default function RustAISettings() {
     <div className="rust-ai-content">
       {message && <p role="status">{message}</p>}
       {inventory && <>
-        <p>{tr("Models are configured at backend startup. Settings below show configuration, not live connectivity.",
-          "模型由 Backend 啟動設定載入。以下顯示配置狀態，不代表已連線。")}</p>
+        <p>{tr("Configuration status does not indicate live connectivity.", "配置狀態不代表已連線。")}</p>
+        {registry ? <ManagedProfilesEditor key={registry.revision} registry={registry} busy={busy} zh={zh} onSave={saveProfiles} /> : admin && <p>{tr("Model profiles are startup-managed or the managed registry is unavailable. Enable WINKTERM_AI_MANAGED=1 with RBAC and vault to edit profiles.", "模型由啟動設定管理，或管理模式無法使用。啟用 WINKTERM_AI_MANAGED=1、RBAC 及 Vault 後即可編輯。")}</p>}
         {!admin && <p>{tr("Read only", "唯讀")}</p>}
         {!inventory.enabled && <p>{tr("AI is disabled.", "AI 尚未啟用。")}</p>}
         <h3>{tr("Models", "模型清單")}</h3>
@@ -185,7 +201,7 @@ export default function RustAISettings() {
               {!route.implemented && " · " + tr("Not implemented yet", "功能尚未實作")}</span>
             <select id={"rust-route-" + route.mode} className="settings-select" value={selected}
               disabled={busy || !admin || !inventory.enabled} onChange={e => changeRoute(route, e.target.value)}>
-              <option value="">{route.mode === "chat" ? tr("Startup default", "啟動預設模型") : tr("Not configured", "未設定")}</option>
+              <option value="">{route.mode === "chat" ? tr("Default model", "預設模型") : tr("Not configured", "未設定")}</option>
               {unavailable && <option value={selected} disabled>{route.configured?.provider} / {route.configured?.model} ({statusLabel("unavailable")})</option>}
               {inventory.models.map(m => <option key={modelValue(m)} value={modelValue(m)}>{m.provider} / {m.model}</option>)}
             </select>

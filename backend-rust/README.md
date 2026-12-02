@@ -2084,3 +2084,13 @@ Profiles are included in database snapshots; the mode flag and key-source
 configuration are external. Review restored endpoints before recovery
 activation. Do not downgrade to a binary unaware of managed profiles.
 Browser editor and CI validation of the new backend fixture are pending.
+
+M2.2e.2b.1 passed CI run 46791456571. M2.2e.2b.2 adds a managed
+profile editor in Rust Settings. After initial managed-mode opt-in,
+administrators can add, edit and remove models, choose the default and
+save metadata without restarting the service. Changes to a bound
+endpoint/model receive a new vault UUID; enter the replacement key in
+the encrypted key section after saving. Old keys remain until explicitly
+deleted. Canceling the editor does not change the server. Startup-mode
+profiles remain read-only. Browser fixture now uses managed mode; CI
+validation for the editor is pending.

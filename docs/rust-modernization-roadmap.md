@@ -849,4 +849,12 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Add bounded SQLite metadata-only registry, revision-checked atomic replace via administrator GET/PUT /api/ai/profiles. No raw or environment keys in profile payloads. Validate providers, endpoints, unique provider/model and explicit default; reject reuse of stored key UUID for changed metadata. Removing profiles does not delete keys.
 - [x] Read managed registry for each new generation, inventory, key operation and probe. In-flight requests may finish using prior configuration. Only trusted administrators may configure endpoints; changing endpoints/defaults can change the destination of subsequent conversation context.
 - [x] Add loopback test for persistent configuration, revision conflicts, role checks, key rebind rejection, inference and restart.
-- [ ] CI pending. Browser profile editor and E2E next; startup-mode migration is manual. No new dependencies or workflows.
+- [x] Run 46791456571 passed all six jobs including the managed registry loopback lifecycle. Startup-mode migration remains manual. No new dependencies or workflows.
+
+## M2.2e.2b.2 — Managed model editor (React)
+
+- [x] Administrator-only editor with Provider, Model ID, Endpoint, optional vault reference and explicit default selection. Startup configuration remains read-only. No implicit save or provider call.
+- [x] Validate local drafts, require confirmation before replacing the registry, preserve unchanged key bindings, allocate a new UUID when bound metadata changes, and leave removed keys for explicit cleanup.
+- [x] Reuse existing key management and probe actions. Never place API keys in profile drafts.
+- [x] Extend existing browser fixture to managed mode, including draft isolation, create, edit, default change, remove, reload and viewer denial.
+- [ ] CI pending. Next: verify browser behavior and remaining managed-registry recovery/default-routing integration.
