@@ -1,5 +1,6 @@
 //! Native Ollama /api/chat adapter. NDJSON, text and thinking only.
-//! No tools, implicit model downloads, or remote cancellation guarantee.
+//! Text streaming stays tool-free. Separate opt-in proposal round; no execution.
+//! No implicit model downloads or remote cancellation guarantee.
 use crate::{ai_history::{ModelMessage, validate_messages}, ai_http::model_transport, ai_sse::ModelEvent};
 use reqwest::{header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE}, Client, Url};
 use serde::Deserialize;
@@ -118,6 +119,21 @@ impl OllamaClient {
         Ok(Self { client, endpoint, authorization })
     }
 
+    pub async fn propose_terminal_tool(&self, model: &str, messages: &[ModelMessage])
+        -> Result<crate::ai_tool::ToolReply, &'static str>
+    {
+        if model.trim().is_empty() || model.len() > 160 { return Err("Invalid model name"); }
+        validate_messages(messages)?;
+        let mut request = self.client.post(self.endpoint.clone())
+            .header(ACCEPT, "application/json")
+            .timeout(std::time::Duration::from_secs(60))
+            .json(&json!({"model":model,"messages":messages,"stream":false,
+                "tools":[crate::ai_tool::terminal_schema()]}));
+        if let Some(key) = &self.authorization { request = request.header(AUTHORIZATION, key.clone()); }
+        let body = crate::ai_http::bounded_tool_json(request).await?;
+        crate::ai_tool::parse_ollama_reply(&body)
+    }
+
     pub async fn stream_messages_async<F, Fut>(&self, model: &str, messages: &[ModelMessage], mut emit: F)
         -> Result<(), &'static str>
     where F: FnMut(ModelEvent) -> Fut,
@@ -226,6 +242,27 @@ mod tests {
         }).await.unwrap();
         assert_eq!(events,expected());
         assert_eq!(client.stream_messages_async("fixture",&messages,|_| std::future::ready(Err("Cancelled"))).await,Err("Cancelled"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn native_tool_round_uses_object_arguments_and_bearer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new().route("/api/chat", post(|headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+            assert_eq!(headers[AUTHORIZATION], "Bearer fixture-only");
+            assert_eq!(body, json!({"model":"fixture","messages":[{"role":"user","content":"Current directory"}],
+                "stream":false,"tools":[crate::ai_tool::terminal_schema()]}));
+            Json(json!({"model":"fixture","done":true,"done_reason":"stop","message":{
+                "role":"assistant","content":"","tool_calls":[{"function":{"name":"terminal_exec","arguments":{"command":"pwd"}}}]
+            }}))
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+        let client = OllamaClient::new(&base,Some("fixture-only")).unwrap();
+        match client.propose_terminal_tool("fixture",&[ModelMessage::user("Current directory".into())]).await.unwrap() {
+            crate::ai_tool::ToolReply::Proposal(p) => assert_eq!(p.command(), "pwd"),
+            crate::ai_tool::ToolReply::Text(_) => panic!("Expected proposal"),
+        }
         server.abort();
     }
 

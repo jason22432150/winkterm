@@ -48,6 +48,25 @@ pub(crate) fn model_transport(base: &str, api_key: Option<&str>, suffix: &str)
     Ok((client, endpoint, authorization))
 }
 
+/// Shared bounded JSON transport for opt-in provider proposal rounds.
+pub(crate) async fn bounded_tool_json(request: reqwest::RequestBuilder) -> Result<Vec<u8>, &'static str> {
+    let mut response = request.send().await.map_err(|_| "Model connection failed")?;
+    if !response.status().is_success() { return Err("Model provider rejected request"); }
+    let content_type = response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next()).unwrap_or("");
+    if !content_type.trim().eq_ignore_ascii_case("application/json") {
+        return Err("Model provider did not return JSON");
+    }
+    let limit = crate::ai_tool::MAX_TOOL_RESPONSE;
+    if response.content_length().is_some_and(|n| n > limit as u64) { return Err("Tool response too large"); }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "Model response interrupted")? {
+        if chunk.len() > limit.saturating_sub(body.len()) { return Err("Tool response too large"); }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 pub struct OpenAiClient {
     client: Client,
     endpoint: Url,
@@ -76,20 +95,7 @@ impl OpenAiClient {
                 "tools":[crate::ai_tool::terminal_schema()],"tool_choice":"auto",
                 "parallel_tool_calls":false}));
         if let Some(key) = &self.authorization { request = request.header(AUTHORIZATION, key.clone()); }
-        let mut response = request.send().await.map_err(|_| "Model connection failed")?;
-        if !response.status().is_success() { return Err("Model provider rejected request"); }
-        let content_type = response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(';').next()).unwrap_or("");
-        if !content_type.trim().eq_ignore_ascii_case("application/json") {
-            return Err("Model provider did not return JSON");
-        }
-        let limit = crate::ai_tool::MAX_TOOL_RESPONSE;
-        if response.content_length().is_some_and(|n| n > limit as u64) { return Err("Tool response too large"); }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| "Model response interrupted")? {
-            if chunk.len() > limit.saturating_sub(body.len()) { return Err("Tool response too large"); }
-            body.extend_from_slice(&chunk);
-        }
+        let body = bounded_tool_json(request).await?;
         crate::ai_tool::parse_openai_reply(&body)
     }
 

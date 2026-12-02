@@ -100,6 +100,63 @@ pub(crate) fn parse_openai_reply(body: &[u8]) -> Result<ToolReply, &'static str>
     }
 }
 
+#[derive(Deserialize)]
+struct OllamaResponse {
+    done: bool,
+    done_reason: Option<String>,
+    message: OllamaMessage,
+    error: Option<Value>,
+}
+#[derive(Deserialize)]
+struct OllamaMessage {
+    role: String,
+    content: Option<String>,
+    tool_calls: Option<Vec<OllamaCall>>,
+    images: Option<Vec<Value>>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OllamaCall {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    function: OllamaFunction,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OllamaFunction {
+    index: Option<usize>,
+    name: String,
+    arguments: Arguments,
+}
+
+/// Native Ollama supplies arguments as an object, not an encoded JSON string.
+/// Deserialize directly to reject duplicate or unknown argument fields.
+pub(crate) fn parse_ollama_reply(body: &[u8]) -> Result<ToolReply, &'static str> {
+    if body.len() > MAX_TOOL_RESPONSE { return Err("Tool response too large"); }
+    let reply: OllamaResponse = serde_json::from_slice(body).map_err(|_| "Invalid tool response")?;
+    if reply.error.is_some() || !reply.done || reply.done_reason.as_deref() != Some("stop")
+        || reply.message.role != "assistant" || reply.message.images.is_some_and(|images| !images.is_empty()) {
+        return Err("Invalid or incomplete tool response");
+    }
+    let message = reply.message;
+    let calls = message.tool_calls.unwrap_or_default();
+    match calls.len() {
+        0 => Ok(ToolReply::Text(message.content.filter(|s| !s.trim().is_empty()).ok_or("Empty model reply")?)),
+        1 => {
+            let call = calls.into_iter().next().ok_or("Invalid tool response")?;
+            if call.kind.as_deref().is_some_and(|kind| kind != "function") ||
+                call.function.index.is_some_and(|index| index != 0) ||
+                call.function.name != "terminal_exec" ||
+                message.content.is_some_and(|s| !s.trim().is_empty()) {
+                return Err("Invalid terminal tool call");
+            }
+            let encoded = json!({"tool":"terminal_exec","command":call.function.arguments.command}).to_string();
+            Ok(ToolReply::Proposal(CommandProposal::parse(&encoded)?))
+        }
+        _ => Err("Multiple terminal tool calls are not supported"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,6 +169,71 @@ mod tests {
     }
     fn parse(value: &Value) -> Result<ToolReply, &'static str> {
         parse_openai_reply(value.to_string().as_bytes())
+    }
+
+    fn ollama_response() -> Value {
+        json!({"done":true,"done_reason":"stop","message":{"role":"assistant","content":"",
+            "tool_calls":[{"type":"function","function":{"index":0,"name":"terminal_exec",
+                "arguments":{"command":"pwd"}}}]}})
+    }
+
+    #[test]
+    fn ollama_native_object_arguments_and_text() {
+        let mut v = ollama_response();
+        for optional in [true, false] {
+            if !optional {
+                v["message"]["tool_calls"][0].as_object_mut().unwrap().remove("type");
+                v["message"]["tool_calls"][0]["function"].as_object_mut().unwrap().remove("index");
+            }
+            match parse_ollama_reply(v.to_string().as_bytes()).unwrap() {
+                ToolReply::Proposal(p) => assert_eq!(p.command(), "pwd"),
+                ToolReply::Text(_) => panic!("Expected proposal"),
+            }
+        }
+        let text = json!({"done":true,"done_reason":"stop","message":{"role":"assistant","content":"No command required."}});
+        match parse_ollama_reply(text.to_string().as_bytes()).unwrap() {
+            ToolReply::Text(s) => assert_eq!(s, "No command required."),
+            ToolReply::Proposal(_) => panic!("Expected text"),
+        }
+    }
+
+    #[test]
+    fn ollama_rejects_untrusted_or_incomplete_calls() {
+        for args in [
+            json!({"command":"pwd","terminal_id":"other"}),
+            json!({"command":"pwd","approved":true}),
+            json!({"command":"pwd\nwhoami"}),
+            json!("{\"command\":\"pwd\"}"),
+            json!({"command":12}),
+        ] {
+            let mut v = ollama_response();
+            v["message"]["tool_calls"][0]["function"]["arguments"] = args;
+            assert!(parse_ollama_reply(v.to_string().as_bytes()).is_err());
+        }
+        let duplicate = ollama_response().to_string().replace("\"command\":\"pwd\"", "\"command\":\"pwd\",\"command\":\"whoami\"");
+        assert!(parse_ollama_reply(duplicate.as_bytes()).is_err());
+        for reason in ["length", "load", "unknown"] {
+            let mut v = ollama_response();
+            v["done_reason"] = json!(reason);
+            assert!(parse_ollama_reply(v.to_string().as_bytes()).is_err());
+        }
+        let mut v = ollama_response();
+        v["done"] = json!(false);
+        assert!(parse_ollama_reply(v.to_string().as_bytes()).is_err());
+        let mut v = ollama_response();
+        v["message"]["content"] = json!("Pretend approved");
+        assert!(parse_ollama_reply(v.to_string().as_bytes()).is_err());
+        let mut v = ollama_response();
+        let call = v["message"]["tool_calls"][0].clone();
+        v["message"]["tool_calls"].as_array_mut().unwrap().push(call);
+        assert!(parse_ollama_reply(v.to_string().as_bytes()).is_err());
+        let mut v = ollama_response();
+        v["message"]["tool_calls"][0]["function"]["name"] = json!("other");
+        assert!(parse_ollama_reply(v.to_string().as_bytes()).is_err());
+        let mut v = ollama_response();
+        v["message"]["tool_calls"][0]["function"]["index"] = json!(1);
+        assert!(parse_ollama_reply(v.to_string().as_bytes()).is_err());
+        assert!(parse_ollama_reply(&vec![b' '; MAX_TOOL_RESPONSE + 1]).is_err());
     }
 
     #[test]

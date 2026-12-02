@@ -2122,3 +2122,12 @@ Native Ollama/Anthropic tool support and socket integration remain
 pending; unsupported providers fail explicitly. Compatibility with
 individual OpenAI-compatible servers has not been validated beyond the
 loopback fixture. CI pending.
+
+M2.3a.2 passed CI run 46819814814. M2.3a.3 adds a native Ollama
+proposal round using /api/chat, stream=false, tools and object arguments.
+The same 60-second/64 KiB bounded JSON transport is shared with OpenAI.
+Only completed stop responses containing one validated proposal or plain
+text are accepted. Models that emit mixed content, multiple tools or
+omit the completion reason fail closed. Ordinary streaming Chat is
+unchanged. No command execution, public route or automatic model pull.
+Real Ollama models are not yet tested; CI for the new adapter is pending.

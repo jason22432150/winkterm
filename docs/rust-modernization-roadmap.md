@@ -878,4 +878,12 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Add separate opt-in, non-streaming native function-calling request with a server-owned terminal_exec schema, one command argument, tool_choice auto and parallel calls disabled. Ordinary Chat remains streaming text-only.
 - [x] Limit response to 64 KiB and request to 60 seconds; reuse existing transport and credentials. Parse exactly one completed assistant choice, either text or one supported tool call. Reject incomplete/multiple/legacy/refused calls and unknown arguments, including target and approval fields; use canonical CommandProposal validation.
 - [x] Add parser and loopback HTTP tests, including oversized chunked body. ModelClient dispatch rejects unsupported native providers instead of falling back.
-- [ ] CI pending. Native Ollama/Anthropic tool adapters and Craft/Ask socket integration remain pending; no execution or new public endpoint in this step.
+- [x] Run 46819814814 passed all six jobs. No execution or public endpoint in this step.
+
+## M2.3a.3 — Native Ollama tool proposal adapter
+
+- [x] Add opt-in non-streamed POST /api/chat with the same server-owned schema, using native object arguments (not OpenAI JSON-string arguments).
+- [x] Require done=true and done_reason=stop; accept one terminal_exec proposal or plain text. Reject multiple/unknown tools, nonzero tool index, malformed/duplicate/unknown argument fields, mixed text/tool content and incomplete responses. Reuse command validation.
+- [x] Reuse bounded JSON transport (60 seconds, 64 KiB) across OpenAI-compatible and Ollama; preserve existing text-only streaming. No unsupported parallel/tool_choice options sent to Ollama.
+- [x] Add parser and loopback HTTP tests. Reference: https://docs.ollama.com/capabilities/tool-calling and https://docs.ollama.com/api/chat.
+- [ ] CI pending. Actual Ollama server/model compatibility not yet tested. Anthropic adapter and socket/execution integration remain pending.
