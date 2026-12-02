@@ -119,10 +119,10 @@ fn spawn_unix(command: &str, cwd: &Path) -> Result<GroupChild, &'static str> {
     Ok(GroupChild { child, pgid, armed: true })
 }
 
-/// Observe termination without reaping the leader (WNOWAIT), so the group
-/// remains pinned while output pipes drain and cleanup signals are sent.
+/// Query the OS synchronously. The native siginfo_t is not Send and must
+/// never be retained across an async suspension point.
 #[cfg(unix)]
-async fn wait_unreaped(pid: libc::pid_t) -> Result<(), &'static str> {
+fn poll_unreaped(pid: libc::pid_t) -> Result<bool, &'static str> {
     loop {
         // SAFETY: zeroed siginfo_t is writable output storage for waitid.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -133,7 +133,16 @@ async fn wait_unreaped(pid: libc::pid_t) -> Result<(), &'static str> {
             return Err("Local command wait failed");
         }
         // SAFETY: successful waitid initializes siginfo; zero means no event.
-        if unsafe { info.si_pid() } == pid { return Ok(()); }
+        return Ok(unsafe { info.si_pid() } == pid);
+    }
+}
+
+/// Observe termination without reaping the leader (WNOWAIT), so the group
+/// remains pinned while output pipes drain and cleanup signals are sent.
+#[cfg(unix)]
+async fn wait_unreaped(pid: libc::pid_t) -> Result<(), &'static str> {
+    loop {
+        if poll_unreaped(pid)? { return Ok(()); }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
@@ -246,6 +255,13 @@ mod tests {
         let _held = executor.slots.try_acquire_many(MAX_CONCURRENT as u32).unwrap();
         assert!(matches!(executor.execute(grant(&ctx,"printf nope"),&ctx,ApprovalPolicy::Ask,&cwd,|| true).await,
             Err("Local execution capacity reached")));
+    }
+
+    #[test]
+    fn supervisor_future_is_send() {
+        fn require_send<T: Send>(_: T) {}
+        require_send(wait_unreaped(2));
+        // The future is dropped without polling; no OS query is performed.
     }
 
     #[tokio::test]
