@@ -81,12 +81,17 @@ impl ApprovalContext {
 
 #[derive(Serialize)]
 pub struct ApprovalNotice<'a> {
+    #[serde(serialize_with = "serialize_uuid")]
     pub approval_id: Uuid,
     pub terminal_id: &'a str,
     pub conversation_id: &'a str,
     pub tool: &'static str,
     pub command: &'a str,
     pub expires_in_seconds: u64,
+}
+
+fn serialize_uuid<S: serde::Serializer>(id: &Uuid, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(id)
 }
 
 struct Pending {
@@ -196,6 +201,20 @@ mod tests {
         assert!(CommandProposal::parse(&json!({"tool":"terminal_exec","command":"x".repeat(MAX_COMMAND_BYTES+1)}).to_string()).is_err());
         assert!(CommandProposal::parse(&" ".repeat(MAX_PROPOSAL_BYTES+1)).is_err());
         assert_eq!(proposal().command(), "printf hello");
+    }
+
+    #[test]
+    fn approval_notice_serializes_uuid_as_wire_string() {
+        let mut slot = ApprovalSlot::default();
+        let notice = slot.propose(ApprovalPolicy::Ask, context(), proposal(), Instant::now()).unwrap();
+        assert_eq!(serde_json::to_value(&notice).unwrap(), json!({
+            "approval_id": notice.approval_id.to_string(),
+            "terminal_id": "terminal-1",
+            "conversation_id": "conv-1",
+            "tool": "terminal_exec",
+            "command": "printf hello",
+            "expires_in_seconds": 60
+        }));
     }
 
     #[test]
