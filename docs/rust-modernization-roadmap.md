@@ -893,4 +893,11 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Add opt-in non-streamed Messages API round with server-owned input_schema, max_tokens=4096 and tool_choice auto with disable_parallel_tool_use=true. Preserve existing bearer/version headers and bounded JSON transport (60 seconds, 64 KiB).
 - [x] Parse a completed assistant message with exactly one text or tool_use block. Require matching stop reason, validate tool ID and typed object arguments, reject mixed/multiple blocks, unknown tools, server tools, thinking, duplicate arguments, and incomplete responses.
 - [x] Reuse canonical CommandProposal validation; provider IDs do not grant approval. Add parser and loopback HTTP tests. Reference: https://platform.claude.com/docs/en/agents-and-tools/tool-use/parallel-tool-use and https://platform.claude.com/docs/en/api/http/messages.
-- [ ] CI pending. All three adapters now have proposal methods; actual provider compatibility remains untested. Next: explicit Craft/Ask routing and approval-event integration, no execution until live authorization and terminal checks are wired.
+- [x] Run 46840766061 passed all six jobs; actual provider compatibility remains untested.
+
+## M2.3b.1 — Explicit Craft/Ask proposal preview over WebSocket
+
+- [x] Add opt-in preview_tool request with mode, conv_id and content only; use explicit Craft/Ask route and ask policy, no fallback to Chat, share generation capacity, preserve authenticated operator lease and cancellation. Send only supplied prompt, not history or terminal content.
+- [x] Return distinct tool_preview_start/tool_preview/tool_preview_text events. No approval ID, target selection, terminal mutation or history writes; ordinary Chat and disabled legacy mode switches remain unchanged. Inventory implemented flags stay false until full integration.
+- [x] Add strict protocol tests and process-level loopback routing/denial/cancellation tests.
+- [ ] CI pending. Next: exact terminal-instance binding and approval events, then execution and UI.

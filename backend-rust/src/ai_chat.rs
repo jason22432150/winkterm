@@ -10,6 +10,7 @@ const MAX_OUTPUT: usize = 1024 * 1024;
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ChatRequest {
     Chat { conv_id: String, content: String },
+    PreviewTool { mode: String, conv_id: String, content: String },
     Stop,
     DeleteConv { conv_id: String },
     SwitchMode { mode: String },
@@ -19,6 +20,9 @@ pub enum ChatRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChatEvent {
     Start { conv_id: String },
+    ToolPreviewStart { mode: String, conv_id: String, provider: String, model: String },
+    ToolPreview { mode: String, conv_id: String, command: String },
+    ToolPreviewText { mode: String, conv_id: String, content: String },
     Token { content: String },
     Thinking { content: String },
     End { content: String },
@@ -39,13 +43,13 @@ pub fn parse_request(frame: &str) -> Result<ChatRequest, &'static str> {
         return Err("Chat frame too large");
     }
     let request: ChatRequest = serde_json::from_str(frame).map_err(|_| "Invalid or unsupported chat request")?;
-    if let ChatRequest::Chat { conv_id, .. } | ChatRequest::DeleteConv { conv_id } = &request {
+    if let ChatRequest::Chat { conv_id, .. } | ChatRequest::PreviewTool { conv_id, .. } | ChatRequest::DeleteConv { conv_id } = &request {
         if !valid_conversation_id(conv_id) {
             return Err("Invalid conversation ID");
         }
     }
     match &request {
-        ChatRequest::Chat { content, .. } => {
+        ChatRequest::Chat { content, .. } | ChatRequest::PreviewTool { content, .. } => {
             if content.trim().is_empty() || content.len() > MAX_PROMPT {
                 return Err("Invalid chat content length");
             }
@@ -55,6 +59,9 @@ pub fn parse_request(frame: &str) -> Result<ChatRequest, &'static str> {
             return Err("Only text chat is available");
         }
         _ => {}
+    }
+    if let ChatRequest::PreviewTool { mode, .. } = &request {
+        if !matches!(mode.as_str(), "craft" | "ask") { return Err("Invalid tool preview mode"); }
     }
     Ok(request)
 }
@@ -137,6 +144,19 @@ mod tests {
             json!({"type":"start","conv_id":"123"}));
         assert_eq!(serde_json::to_value(ChatEvent::End { content: "你好".into() }).unwrap(),
             json!({"type":"end","content":"你好"}));
+    }
+
+    #[test]
+    fn preview_is_explicit_and_cannot_select_target_or_approve() {
+        assert!(matches!(parse_request(r#"{"type":"preview_tool","mode":"ask","conv_id":"1","content":"pwd?"}"#),
+            Ok(ChatRequest::PreviewTool { .. })));
+        for frame in [
+            r#"{"type":"preview_tool","mode":"chat","conv_id":"1","content":"pwd?"}"#,
+            r#"{"type":"preview_tool","mode":"ask","conv_id":"../1","content":"pwd?"}"#,
+            r#"{"type":"preview_tool","mode":"craft","conv_id":"1","content":"pwd?","terminal_id":"other"}"#,
+            r#"{"type":"preview_tool","mode":"craft","conv_id":"1","content":"pwd?","approved":true}"#,
+            r#"{"type":"preview_tool","mode":"ask","conv_id":"1","content":"pwd?","provider":"other"}"#,
+        ] { assert!(parse_request(frame).is_err()); }
     }
 
     #[test]

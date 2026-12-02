@@ -1,5 +1,5 @@
-//! Opt-in, server-configured, text-only AI WebSocket.
-//! No user-selected endpoints or automatic tools.
+//! Opt-in server-configured text Chat and explicit non-executing tool previews.
+//! No user-selected endpoints, terminal data, approval or execution in preview.
 use crate::{
     ai_chat::{parse_request, ChatEvent, ChatRequest, ChatStream},
     ai_provider::ProviderKind,
@@ -139,6 +139,15 @@ impl ChatRuntime {
     }
 }
 
+struct PreviewGeneration {
+    mode: String,
+    conv_id: String,
+    worker: JoinHandle<Result<crate::ai_tool::ToolReply, &'static str>>,
+}
+impl Drop for PreviewGeneration {
+    fn drop(&mut self) { self.worker.abort(); }
+}
+
 struct Generation {
     id: uuid::Uuid,
     conv_id: String,
@@ -182,6 +191,24 @@ async fn selected_chat(runtime: &Arc<ChatRuntime>, store: &Arc<Store>) -> Result
     }).await?
 }
 
+/// Preview is explicit, uses a separate route and never falls back to Chat.
+async fn selected_preview(runtime: &Arc<ChatRuntime>, store: &Arc<Store>, mode: &str)
+    -> Result<Arc<ConfiguredModel>, &'static str>
+{
+    let db = store.clone();
+    let runtime = runtime.clone();
+    let mode = mode.to_owned();
+    history_job(store, move || {
+        let route = db.get_route(&mode)?;
+        let profiles = runtime.profiles_for(&db)?;
+        Ok(match (profiles, route) {
+            (Some(profiles), Some(route)) if route.approval == "ask" => profiles.select(&mode, Some(&route)),
+            (_, Some(_)) => Err("Tool preview requires ask policy"),
+            _ => Err("AI task requires an explicit model route"),
+        })
+    }).await?
+}
+
 pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiLease, store: Arc<Store>) {
     let lease = Arc::new(lease);
     let (mut sink, mut input) = ws.split();
@@ -201,6 +228,7 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
     }
     let mut stream = ChatStream::default();
     let mut active: Option<Generation> = None;
+    let mut preview: Option<PreviewGeneration> = None;
     let mut heartbeat = Heartbeat::new(Instant::now());
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -225,17 +253,21 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                             // Error is terminal in the legacy UI, so do not
                             // continue a hidden generation after reporting it.
                             active.take();
+                            preview.take();
                             stream.stop();
                             Some(ChatEvent::Error { message })
                         }
                         Ok(ChatRequest::Stop) => {
                             active.take();
-                            stream.stop()
+                            if preview.take().is_some() { Some(ChatEvent::Stopped) } else { stream.stop() }
                         }
                         Ok(ChatRequest::DeleteConv { conv_id }) => {
                             let stopped = if active.as_ref().is_some_and(|g| g.conv_id == conv_id) {
                                 active.take();
                                 stream.stop()
+                            } else if preview.as_ref().is_some_and(|g| g.conv_id == conv_id) {
+                                preview.take();
+                                Some(ChatEvent::Stopped)
                             } else { None };
                             let db = store.clone();
                             let auth = lease.clone();
@@ -243,15 +275,63 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                 Ok(()) => stopped,
                                 Err(message) => {
                                     active.take();
+                                    preview.take();
                                     stream.stop();
                                     Some(ChatEvent::Error { message })
                                 }
                             }
                         }
-                        Ok(ChatRequest::SwitchMode { .. }) => Some(ChatEvent::ModeChanged { mode: "chat" }),
-                        Ok(ChatRequest::Chat { conv_id, content }) => {
-                            if active.is_some() {
+                        Ok(ChatRequest::SwitchMode { .. }) => {
+                            if preview.take().is_some() {
+                                if !send_event(&mut sink, ChatEvent::Stopped).await { break; }
+                            }
+                            Some(ChatEvent::ModeChanged { mode: "chat" })
+                        },
+                        Ok(ChatRequest::PreviewTool { mode, conv_id, content }) => {
+                            if active.is_some() || preview.is_some() {
                                 active.take();
+                                preview.take();
+                                stream.stop();
+                                Some(ChatEvent::Error { message: "A chat generation is already running" })
+                            } else if let Ok(permit) = runtime.slots.clone().try_acquire_owned() {
+                                let selected = match selected_preview(&runtime, &store, &mode).await {
+                                    Ok(selected) => selected,
+                                    Err(message) => {
+                                        if !send_event(&mut sink, ChatEvent::Error { message }).await { break; }
+                                        continue;
+                                    }
+                                };
+                                let profile = selected.clone();
+                                let db = store.clone();
+                                let auth = lease.clone();
+                                let client = match history_job(&store, move || {
+                                    auth.check()?;
+                                    profile.client_for(&db, &auth)
+                                }).await {
+                                    Ok(client) => client,
+                                    Err(_) => {
+                                        if !send_event(&mut sink, ChatEvent::Error { message: "AI credential unavailable" }).await { break; }
+                                        continue;
+                                    }
+                                };
+                                if lease.check_async().await.is_err() { break; }
+                                let start = ChatEvent::ToolPreviewStart { mode: mode.clone(), conv_id: conv_id.clone(),
+                                    provider: selected.kind.name().to_owned(), model: selected.model.clone() };
+                                let auth = lease.clone();
+                                let worker = tokio::spawn(async move {
+                                    let _permit = permit;
+                                    auth.check_async().await.map_err(|_| "Authorization changed")?;
+                                    let messages = [crate::ai_history::ModelMessage::user(content)];
+                                    client.propose_terminal_tool(&selected.model, &messages).await
+                                });
+                                preview = Some(PreviewGeneration { mode, conv_id, worker });
+                                Some(start)
+                            } else { Some(ChatEvent::Error { message: "Model generation capacity reached" }) }
+                        }
+                        Ok(ChatRequest::Chat { conv_id, content }) => {
+                            if active.is_some() || preview.is_some() {
+                                active.take();
+                                preview.take();
                                 stream.stop();
                                 Some(ChatEvent::Error { message: "A chat generation is already running" })
                             } else if let Ok(permit) = runtime.slots.clone().try_acquire_owned() {
@@ -316,6 +396,27 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 _ => {}
             },
+            result = async {
+                match preview.as_mut() {
+                    Some(generation) => (&mut generation.worker).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(generation) = preview.take() else { break; };
+                if lease.check_async().await.is_err() { break; }
+                // Preview is not an approval notice and does not persist or execute.
+                // The original provider configuration is a request-time snapshot.
+                let event = match result {
+                    Ok(Ok(crate::ai_tool::ToolReply::Text(content))) =>
+                        ChatEvent::ToolPreviewText { mode: generation.mode.clone(), conv_id: generation.conv_id.clone(), content },
+                    Ok(Ok(crate::ai_tool::ToolReply::Proposal(proposal))) =>
+                        ChatEvent::ToolPreview { mode: generation.mode.clone(), conv_id: generation.conv_id.clone(),
+                            command: proposal.command().to_owned() },
+                    Ok(Err(message)) => ChatEvent::Error { message },
+                    Err(_) => ChatEvent::Error { message: "Model generation failed" },
+                };
+                if !send_event(&mut sink, event).await { break; }
+            }
             next = async {
                 match active.as_mut() {
                     Some(generation) => generation.events.recv().await,

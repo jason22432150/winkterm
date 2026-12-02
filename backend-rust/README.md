@@ -2139,3 +2139,12 @@ tools and incomplete responses are rejected. All three adapters share
 the bounded non-streaming proposal contract. This is not yet a
 user-facing Craft/Ask mode or an execution path. Real provider tests and
 CI validation for the Anthropic adapter remain pending.
+
+M2.3a.4 passed CI run 46840766061. M2.3b.1 introduces the experimental
+authenticated WS request {"type":"preview_tool","mode":"ask","conv_id":"preview-1","content":"..."}.
+Only explicit Craft/Ask routes with ask policy can make a proposal request.
+No stored chat history, terminal output, target identifier, or approval
+credential is included. The terminal preview event is inert; no command
+can execute. Existing text Chat and Python UI are unchanged, and mode
+switches/implemented flags remain disabled until full integration.
+CI pending.
