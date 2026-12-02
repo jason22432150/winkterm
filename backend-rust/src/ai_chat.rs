@@ -10,7 +10,9 @@ const MAX_OUTPUT: usize = 1024 * 1024;
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ChatRequest {
     Chat { conv_id: String, content: String },
-    PreviewTool { mode: String, conv_id: String, content: String },
+    PreviewTool { mode: String, conv_id: String, content: String,
+        #[serde(default)] target: Option<crate::ai_target::TargetSpec> },
+    ToolDecision { approval_id: String, approved: bool },
     Stop,
     DeleteConv { conv_id: String },
     SwitchMode { mode: String },
@@ -23,6 +25,9 @@ pub enum ChatEvent {
     ToolPreviewStart { mode: String, conv_id: String, provider: String, model: String },
     ToolPreview { mode: String, conv_id: String, command: String },
     ToolPreviewText { mode: String, conv_id: String, content: String },
+    ToolApproval { approval_id: String, mode: String, conv_id: String, terminal_id: String,
+        target: crate::ai_target::TargetSpec, tool: &'static str, command: String, expires_in_seconds: u64 },
+    ToolApprovalResult { approval_id: String, status: &'static str },
     Token { content: String },
     Thinking { content: String },
     End { content: String },
@@ -62,6 +67,14 @@ pub fn parse_request(frame: &str) -> Result<ChatRequest, &'static str> {
     }
     if let ChatRequest::PreviewTool { mode, .. } = &request {
         if !matches!(mode.as_str(), "craft" | "ask") { return Err("Invalid tool preview mode"); }
+    }
+    match &request {
+        ChatRequest::PreviewTool { target: Some(target), .. } => target.validate()?,
+        ChatRequest::ToolDecision { approval_id, .. } => {
+            let id = uuid::Uuid::parse_str(approval_id).map_err(|_| "Invalid approval ID")?;
+            if id.is_nil() || id.to_string() != *approval_id { return Err("Invalid approval ID"); }
+        }
+        _ => {}
     }
     Ok(request)
 }

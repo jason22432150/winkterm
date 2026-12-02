@@ -190,6 +190,15 @@ impl ApiLease {
             .is_some_and(|p| p.id == self.owner_id && p.role.permits(self.required_role))
     }
 
+    pub(crate) async fn check_role_async(&self, role: Role) -> Result<()> {
+        let identity = principal_for_digest_async(&self.credential_digest, &self.cfg, &self.store)
+            .await.map_err(|_| anyhow::anyhow!("Authorization unavailable"))?;
+        if !identity.is_some_and(|p| p.id == self.owner_id && p.role.permits(self.required_role) && p.role.permits(role)) {
+            bail!("Request authorization expired or was revoked");
+        }
+        Ok(())
+    }
+
     pub(crate) async fn check_async(&self) -> Result<()> {
         let identity = principal_for_digest_async(&self.credential_digest, &self.cfg, &self.store)
             .await.map_err(|_| anyhow::anyhow!("Authorization unavailable"))?;

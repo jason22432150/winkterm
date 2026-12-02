@@ -1782,7 +1782,8 @@ async fn chat_ws(
         .max_write_buffer_size(2 * 1024 * 1024)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
-            crate::ai_ws::socket(socket, chat, lease, state.store.clone()).await;
+            crate::ai_ws::socket(socket, chat, lease, state.store.clone(),
+                state.sessions.clone(), state.ssh_sessions.clone()).await;
         }).into_response()
 }
 

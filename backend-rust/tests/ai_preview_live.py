@@ -1,5 +1,5 @@
 """Real Rust WebSocket preview routing with two disposable loopback providers.
-No terminal is created, no command executed and no external AI request made.
+A disposable local PTY tests target binding; no proposed command is executed.
 """
 import contextlib
 import http.server
@@ -13,6 +13,7 @@ import tempfile
 import threading
 
 from ai_vault_live import backend
+from ws_live import issue, upgrade
 from chat_live import api_request, chat_ticket, connect, event, hello, send, expect_http_error
 
 
@@ -142,11 +143,65 @@ def exercise(binary, directory, port, craft, ask):
             assert event(sock)["type"] == "error"
             send(sock, type="switch_mode", mode="ask")
             assert event(sock)["type"] == "error"
+        # Targeted proposals must use existing live handles, not spawn shells.
+        target = {"type": "local", "session_id": "approval-fixture"}
+        status, operator_sock = connect(port, chat_ticket(port, operator))
+        assert status == 101
+        with contextlib.closing(operator_sock):
+            hello(operator_sock)
+            send(operator_sock, type="preview_tool", mode="ask", conv_id="denied-target",
+                 content="must-not-send", target=target)
+            assert event(operator_sock) == {"type":"error","message":"Terminal target unavailable"}
+        status, admin_sock = connect(port, chat_ticket(port, admin))
+        assert status == 101
+        with contextlib.closing(admin_sock):
+            hello(admin_sock)
+            send(admin_sock, type="preview_tool", mode="ask", conv_id="missing-target",
+                 content="must-not-send", target=target)
+            assert event(admin_sock) == {"type":"error","message":"Terminal target unavailable"}
+            assert not api_request(port, "/api/sessions", admin)["sessions"]
+            status, terminal = upgrade(port, issue(port, admin, target["session_id"]), target["session_id"])
+            assert status == 101
+
+            def bound(prompt):
+                send(admin_sock, type="preview_tool", mode="ask", conv_id=prompt, content=prompt, target=target)
+                assert event(admin_sock)["type"] == "tool_preview_start"
+                notice = event(admin_sock)
+                assert notice["type"] == "tool_approval"
+                assert notice["command"] == "pwd" and notice["target"] == target
+                assert notice["terminal_id"] == target["session_id"] and notice["expires_in_seconds"] == 60
+                return notice["approval_id"]
+
+            def decide(approval_id, approved, expected):
+                send(admin_sock, type="tool_decision", approval_id=approval_id, approved=approved)
+                assert event(admin_sock) == {"type":"tool_approval_result","approval_id":approval_id,"status":expected}
+
+            with contextlib.closing(terminal):
+                first = bound("bound-approve")
+                decide(first, True, "approved_not_executed")
+                send(admin_sock, type="tool_decision", approval_id=first, approved=True)
+                assert event(admin_sock)["type"] == "error"
+                decide(bound("bound-deny"), False, "denied")
+                changed = bound("bound-route")
+                route("ask", "ask-fixture", "deny")
+                decide(changed, True, "invalidated")
+                route("ask", "ask-fixture", "ask")
+                cancelled = bound("bound-cancel")
+                send(admin_sock, type="stop")
+                assert event(admin_sock) == {"type":"tool_approval_result","approval_id":cancelled,"status":"cancelled"}
+                replaced = bound("bound-replace")
+                assert api_request(port, "/api/sessions/" + target["session_id"], admin, method="DELETE")["ok"]
+                status, replacement = upgrade(port, issue(port, admin, target["session_id"]), target["session_id"])
+                assert status == 101
+                with contextlib.closing(replacement):
+                    decide(replaced, True, "invalidated")
+                    assert api_request(port, "/api/sessions/" + target["session_id"], admin, method="DELETE")["ok"]
     with craft.mutex:
         assert craft.requests == ["plain-preview", "after-stop"]
     with ask.mutex:
-        assert ask.requests == ["ask-preview", "slow-preview"]
-    print("PASS: explicit Craft/Ask routes, policy denial, cancellation and inert preview", flush=True)
+        assert ask.requests == ["ask-preview", "slow-preview", "bound-approve", "bound-deny",
+                                "bound-route", "bound-cancel", "bound-replace"]
+    print("PASS: preview routing, cancellation, local binding, denial, replay and replaced target rejection", flush=True)
 
 
 def main():

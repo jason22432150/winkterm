@@ -46,3 +46,5 @@ mod ai_profiles;
 pub mod ai_approval;
 
 pub mod ai_tool;
+
+mod ai_target;

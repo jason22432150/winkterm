@@ -2148,3 +2148,15 @@ credential is included. The terminal preview event is inert; no command
 can execute. Existing text Chat and Python UI are unchanged, and mode
 switches/implemented flags remain disabled until full integration.
 CI pending.
+
+M2.3b.1 passed run 46849946085. M2.3b.2 adds optional target to
+preview_tool: {"type":"local","session_id":"..."} or
+{"type":"ssh","session_id":"...","connection_id":"..."}.
+Only an existing live local session (admin) or owned SSH session is
+eligible. Tool approvals are bound to the exact weak terminal handle and
+connection-owned context. tool_decision accepts only approval_id and
+approved; the result approved_not_executed intentionally performs no
+terminal write. Current route and managed registry revision are checked
+again; prior route changes that have already been reverted are not tracked.
+No terminal output is sent to a provider. CI and SSH integration tests
+remain pending; the existing UI is unchanged.

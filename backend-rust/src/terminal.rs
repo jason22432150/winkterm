@@ -297,6 +297,14 @@ impl Sessions {
         })
     }
 
+    /// Read an existing live PTY without creating or touching it.
+    pub(crate) fn get_existing(&self, id: &str) -> Option<Arc<Terminal>> {
+        self.sessions.lock().ok().and_then(|slots| match slots.get(id) {
+            Some(LocalSlot::Ready(terminal)) if terminal.is_alive() => Some(terminal.clone()),
+            _ => None,
+        })
+    }
+
     pub fn get_or_create(&self, id: &str) -> Result<Arc<Terminal>> {
         self.get_or_create_checked(id, &|| true)
     }

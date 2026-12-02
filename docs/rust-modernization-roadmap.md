@@ -900,4 +900,11 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Add opt-in preview_tool request with mode, conv_id and content only; use explicit Craft/Ask route and ask policy, no fallback to Chat, share generation capacity, preserve authenticated operator lease and cancellation. Send only supplied prompt, not history or terminal content.
 - [x] Return distinct tool_preview_start/tool_preview/tool_preview_text events. No approval ID, target selection, terminal mutation or history writes; ordinary Chat and disabled legacy mode switches remain unchanged. Inventory implemented flags stay false until full integration.
 - [x] Add strict protocol tests and process-level loopback routing/denial/cancellation tests.
-- [ ] CI pending. Next: exact terminal-instance binding and approval events, then execution and UI.
+- [x] Run 46849946085 passed all six jobs.
+
+## M2.3b.2 — Bound terminal proposal and inert approval events
+
+- [x] Accept optional explicit client-selected target for preview_tool (local session or SSH session/connection). Existing unbound preview remains inert. Resolve existing live handles only; local requires admin, SSH requires exact owner even for admin. Bind weak handle identity and per-binding UUID; never spawn or retain idle PTYs.
+- [x] Issue tool_approval with exact target, command and 60-second one-use approval ID; tool_decision consumes it with live lease, current route/managed revision and same-handle checks. Stop/new request/disconnect/expiry invalidate outstanding approval. No command dispatch; approval returns approved_not_executed.
+- [x] Extend existing process fixture with local target denial, missing target, approve/deny, replay, route invalidation, stop and same-ID replacement. No new workflow.
+- [ ] CI pending; SSH target integration test remains pending, as do true execution, output isolation and frontend. Route equality checks current state rather than historical changes; execution must recheck at dispatch and handle interactive shell safety.

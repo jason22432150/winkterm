@@ -2,6 +2,8 @@
 //! No user-selected endpoints, terminal data, approval or execution in preview.
 use crate::{
     ai_chat::{parse_request, ChatEvent, ChatRequest, ChatStream},
+    ai_approval::{ApprovalContext, ApprovalPolicy, ApprovalSlot},
+    ai_target::BoundTarget,
     ai_provider::ProviderKind,
     ai_profiles::{ConfiguredModel, ModelProfiles},
     storage::Store,
@@ -139,9 +141,22 @@ impl ChatRuntime {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct RouteStamp {
+    route: crate::storage::ModelRoute,
+    registry_revision: Option<i64>,
+}
+struct PendingApproval {
+    id: uuid::Uuid,
+    context: ApprovalContext,
+    target: BoundTarget,
+    stamp: RouteStamp,
+}
 struct PreviewGeneration {
     mode: String,
     conv_id: String,
+    target: Option<BoundTarget>,
+    stamp: RouteStamp,
     worker: JoinHandle<Result<crate::ai_tool::ToolReply, &'static str>>,
 }
 impl Drop for PreviewGeneration {
@@ -193,23 +208,31 @@ async fn selected_chat(runtime: &Arc<ChatRuntime>, store: &Arc<Store>) -> Result
 
 /// Preview is explicit, uses a separate route and never falls back to Chat.
 async fn selected_preview(runtime: &Arc<ChatRuntime>, store: &Arc<Store>, mode: &str)
-    -> Result<Arc<ConfiguredModel>, &'static str>
+    -> Result<(Arc<ConfiguredModel>, RouteStamp), &'static str>
 {
     let db = store.clone();
     let runtime = runtime.clone();
     let mode = mode.to_owned();
     history_job(store, move || {
         let route = db.get_route(&mode)?;
-        let profiles = runtime.profiles_for(&db)?;
+        let (profiles, registry_revision) = if let Some(profiles) = &runtime.profiles {
+            (Some(profiles.clone()), None)
+        } else {
+            let (revision, specs) = db.managed_profiles()?;
+            (ModelProfiles::managed(&specs).map_err(anyhow::Error::msg)?, Some(revision))
+        };
         Ok(match (profiles, route) {
-            (Some(profiles), Some(route)) if route.approval == "ask" => profiles.select(&mode, Some(&route)),
+            (Some(profiles), Some(route)) if route.approval == "ask" => {
+                profiles.select(&mode, Some(&route)).map(|selected| (selected, RouteStamp { route, registry_revision }))
+            }
             (_, Some(_)) => Err("Tool preview requires ask policy"),
             _ => Err("AI task requires an explicit model route"),
         })
     }).await?
 }
 
-pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiLease, store: Arc<Store>) {
+pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiLease, store: Arc<Store>,
+    sessions: Arc<crate::terminal::Sessions>, remote: Arc<crate::ssh_terminal::RemoteSessions>) {
     let lease = Arc::new(lease);
     let (mut sink, mut input) = ws.split();
     if lease.check_async().await.is_err() { return; }
@@ -229,6 +252,8 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
     let mut stream = ChatStream::default();
     let mut active: Option<Generation> = None;
     let mut preview: Option<PreviewGeneration> = None;
+    let mut approvals = ApprovalSlot::default();
+    let mut pending: Option<PendingApproval> = None;
     let mut heartbeat = Heartbeat::new(Instant::now());
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -236,6 +261,11 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
         tokio::select! {
             _ = tick.tick() => {
                 if lease.check_async().await.is_err() { break; }
+                if approvals.expire(Instant::now()) {
+                    if let Some(old) = pending.take() {
+                        if !send_event(&mut sink, ChatEvent::ToolApprovalResult { approval_id: old.id.to_string(), status: "expired" }).await { break; }
+                    }
+                }
                 match heartbeat.poll(Instant::now()) {
                     HeartbeatAction::Idle => {},
                     HeartbeatAction::Expired => break,
@@ -248,7 +278,16 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                 Some(Ok(Message::Pong(payload))) => heartbeat.pong(Instant::now(), &payload),
                 Some(Ok(Message::Text(frame))) => {
                     if lease.check_async().await.is_err() { break; }
-                    let event = match parse_request(frame.as_str()) {
+                    let request = parse_request(frame.as_str());
+                    // Any new request other than a decision invalidates the
+                    // previously displayed approval, including invalid input.
+                    if !matches!(&request, Ok(ChatRequest::ToolDecision { .. })) {
+                        approvals.cancel();
+                        if let Some(old) = pending.take() {
+                            if !send_event(&mut sink, ChatEvent::ToolApprovalResult { approval_id: old.id.to_string(), status: "cancelled" }).await { break; }
+                        }
+                    }
+                    let event = match request {
                         Err(message) => {
                             // Error is terminal in the legacy UI, so do not
                             // continue a hidden generation after reporting it.
@@ -287,14 +326,56 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                             }
                             Some(ChatEvent::ModeChanged { mode: "chat" })
                         },
-                        Ok(ChatRequest::PreviewTool { mode, conv_id, content }) => {
+                        Ok(ChatRequest::ToolDecision { approval_id, approved }) => {
+                            let id = match uuid::Uuid::parse_str(&approval_id) {
+                                Ok(id) => id,
+                                Err(_) => break,
+                            };
+                            if pending.as_ref().is_none_or(|p| p.id != id) {
+                                Some(ChatEvent::Error { message: "No matching tool approval" })
+                            } else {
+                                let current = pending.take().unwrap();
+                                let status = if !current.target.valid(&lease, &sessions, &remote).await ||
+                                    !selected_preview(&runtime, &store, &current.stamp.route.mode).await
+                                        .is_ok_and(|(_, stamp)| stamp == current.stamp)
+                                {
+                                    approvals.cancel();
+                                    "invalidated"
+                                } else {
+                                    let now = Instant::now();
+                                    match approvals.decide(id, &current.context, approved, ApprovalPolicy::Ask, now) {
+                                        Ok(Some(command)) => {
+                                            // This milestone deliberately discards the grant.
+                                            // A future executor must recheck policy, lease and handle at dispatch.
+                                            if command.into_parts(&current.context, ApprovalPolicy::Ask, Instant::now()).is_ok() {
+                                                "approved_not_executed"
+                                            } else { "invalidated" }
+                                        }
+                                        Ok(None) => "denied",
+                                        Err(_) => "invalidated",
+                                    }
+                                };
+                                Some(ChatEvent::ToolApprovalResult { approval_id, status })
+                            }
+                        }
+                        Ok(ChatRequest::PreviewTool { mode, conv_id, content, target }) => {
                             if active.is_some() || preview.is_some() {
                                 active.take();
                                 preview.take();
                                 stream.stop();
                                 Some(ChatEvent::Error { message: "A chat generation is already running" })
                             } else if let Ok(permit) = runtime.slots.clone().try_acquire_owned() {
-                                let selected = match selected_preview(&runtime, &store, &mode).await {
+                                let target = match target {
+                                    Some(spec) => match BoundTarget::resolve(spec, &lease, &sessions, &remote).await {
+                                        Ok(target) => Some(target),
+                                        Err(message) => {
+                                            if !send_event(&mut sink, ChatEvent::Error { message }).await { break; }
+                                            continue;
+                                        }
+                                    },
+                                    None => None,
+                                };
+                                let (selected, stamp) = match selected_preview(&runtime, &store, &mode).await {
                                     Ok(selected) => selected,
                                     Err(message) => {
                                         if !send_event(&mut sink, ChatEvent::Error { message }).await { break; }
@@ -324,7 +405,7 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                     let messages = [crate::ai_history::ModelMessage::user(content)];
                                     client.propose_terminal_tool(&selected.model, &messages).await
                                 });
-                                preview = Some(PreviewGeneration { mode, conv_id, worker });
+                                preview = Some(PreviewGeneration { mode, conv_id, target, stamp, worker });
                                 Some(start)
                             } else { Some(ChatEvent::Error { message: "Model generation capacity reached" }) }
                         }
@@ -402,16 +483,48 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                     None => std::future::pending().await,
                 }
             } => {
-                let Some(generation) = preview.take() else { break; };
+                let Some(mut generation) = preview.take() else { break; };
                 if lease.check_async().await.is_err() { break; }
                 // Preview is not an approval notice and does not persist or execute.
                 // The original provider configuration is a request-time snapshot.
                 let event = match result {
                     Ok(Ok(crate::ai_tool::ToolReply::Text(content))) =>
                         ChatEvent::ToolPreviewText { mode: generation.mode.clone(), conv_id: generation.conv_id.clone(), content },
-                    Ok(Ok(crate::ai_tool::ToolReply::Proposal(proposal))) =>
-                        ChatEvent::ToolPreview { mode: generation.mode.clone(), conv_id: generation.conv_id.clone(),
-                            command: proposal.command().to_owned() },
+                    Ok(Ok(crate::ai_tool::ToolReply::Proposal(proposal))) => {
+                        if let Some(target) = generation.target.take() {
+                            if !target.valid(&lease, &sessions, &remote).await ||
+                                !selected_preview(&runtime, &store, &generation.mode).await
+                                    .is_ok_and(|(_, stamp)| stamp == generation.stamp) {
+                                ChatEvent::Error { message: "Tool target or route changed" }
+                            } else {
+                                let context = match ApprovalContext::new(lease.owner_id().to_owned(),
+                                    generation.conv_id.clone(), uuid::Uuid::new_v4(),
+                                    target.spec.session_id().to_owned(), target.instance) {
+                                    Ok(context) => context,
+                                    Err(message) => {
+                                        if !send_event(&mut sink, ChatEvent::Error { message }).await { break; }
+                                        continue;
+                                    }
+                                };
+                                match approvals.propose(ApprovalPolicy::Ask, context.clone(), proposal, Instant::now()) {
+                                    Ok(notice) => {
+                                        let id = notice.approval_id;
+                                        let event = ChatEvent::ToolApproval { approval_id: id.to_string(),
+                                            mode: generation.mode.clone(), conv_id: generation.conv_id.clone(),
+                                            terminal_id: notice.terminal_id.to_owned(), target: target.spec.clone(),
+                                            tool: notice.tool, command: notice.command.to_owned(),
+                                            expires_in_seconds: notice.expires_in_seconds };
+                                        pending = Some(PendingApproval { id, context, target, stamp: generation.stamp.clone() });
+                                        event
+                                    }
+                                    Err(message) => ChatEvent::Error { message },
+                                }
+                            }
+                        } else {
+                            ChatEvent::ToolPreview { mode: generation.mode.clone(), conv_id: generation.conv_id.clone(),
+                                command: proposal.command().to_owned() }
+                        }
+                    },
                     Ok(Err(message)) => ChatEvent::Error { message },
                     Err(_) => ChatEvent::Error { message: "Model generation failed" },
                 };
