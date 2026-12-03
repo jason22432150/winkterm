@@ -131,10 +131,13 @@ mod tests {
     use std::{os::windows::ffi::OsStrExt, path::PathBuf, time::{Duration, Instant}};
     use windows_sys::Win32::{
         Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
-        System::Threading::{
-            CreateProcessW, GetExitCodeProcess, IsProcessInJob, ResumeThread,
-            WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-            EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION, STARTUPINFOEXW,
+        System::{
+            JobObjects::IsProcessInJob,
+            Threading::{
+                CreateProcessW, GetExitCodeProcess, ResumeThread,
+                WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+                EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION, STARTUPINFOEXW,
+            },
         },
     };
 
