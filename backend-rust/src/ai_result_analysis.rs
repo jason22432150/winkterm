@@ -158,9 +158,15 @@ mod tests {
         slot.record(id, Some(7), b"unselected secret".to_vec(), b"bad hidden".to_vec(), now).unwrap();
         let request = selection(id);
         let message = slot.take_prompt(&request, now).unwrap();
-        assert_eq!(serde_json::from_str::<serde_json::Value>(message.content.strip_prefix(INSTRUCTION).unwrap()).unwrap(),
+        let payload = message.content.strip_prefix(INSTRUCTION).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(payload).unwrap(),
             serde_json::json!({"question":"What failed?","exit_code":7,"stdout":null,"stderr":"bad"}));
-        assert!(!message.content.contains("secret") && !message.content.contains("hidden"));
+        // The fixed instruction itself mentions secrets; distinguish it
+        // from the serialized result and also reject the exact omitted
+        // fixture strings anywhere in the final provider message.
+        assert!(!payload.contains("secret") && !payload.contains("hidden"));
+        assert!(!message.content.contains("unselected secret"));
+        assert!(!message.content.contains("bad hidden"));
         assert!(crate::ai_history::validate_messages(&[message]).is_ok());
         assert!(slot.take_prompt(&request, now).is_err());
     }
