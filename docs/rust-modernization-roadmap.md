@@ -962,3 +962,12 @@ Darwin cleanup stabilization. Apple Silicon acceptance remains pending.
 - [x] Require independent_local scope in LocalExecutor on Unix/Windows so an old preview-only grant cannot be reused as an execution grant.
 - [x] Add protocol, approval, native executor and real WebSocket regressions (legacy behavior, scope downgrade/upgrade, exact scope, invalid targets).
 - [ ] CI pending. Next: explicit server enablement and server-selected cwd, live dispatch checks, independent-shell confirmation and supervised socket execution/result protocol.
+
+CI 47020732102 passed all six jobs for M2.3c.4a.
+
+## M2.3c.4b.1 — Server-selected independent execution directory
+
+- [x] Parse optional WINKTERM_AI_LOCAL_EXEC_CWD once at AI runtime startup; unset means disabled, explicit empty/relative/missing/non-directory or invalid display strings fail closed. Windows requires ordinary absolute drive paths.
+- [x] Recheck canonical resolution before displaying or consuming the approval. Advertise the administrator-selected directory only for a targeted local independent scope. Notices still report execution_available=false; no WebSocket execution.
+- [x] Add native policy tests and preserve the default-off real preview contract. Directory resolution is not sandboxing; same-path inode replacement and the final OS process-creation race are not eliminated.
+- [ ] CI pending. Next: shared executor, live role/target/route checks, cancellable WebSocket dispatch and bounded result frames; then end-to-end tests with explicit enabled/disabled configurations.

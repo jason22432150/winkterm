@@ -2239,3 +2239,14 @@ LocalExecutor rejects preview-only grants. Approval notices expose
 execution_available=false, and all socket approvals remain inert.
 This is a protocol foundation only, not a newly enabled command
 execution API. CI pending.
+
+CI 47020732102 passed all six jobs. M2.3c.4b.1 accepts an optional
+server-configured WINKTERM_AI_LOCAL_EXEC_CWD. It must identify an
+existing absolute directory (ordinary drive path on Windows), and
+requires AI configuration. Unset is disabled; empty is invalid.
+Only targeted independent_local approval notices can expose
+execution_cwd. The path is rechecked before consuming the approval.
+This setting prepares the next milestone; execution_available
+remains false and the WebSocket cannot execute any command yet.
+A fixed starting directory is not containment: commands can access
+other directories under the service account's permissions.

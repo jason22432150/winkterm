@@ -4,6 +4,7 @@ use crate::{
     ai_chat::{parse_request, ChatEvent, ChatRequest, ChatStream},
     ai_approval::{ApprovalContext, ApprovalPolicy, ApprovalSlot, ExecutionScope},
     ai_target::BoundTarget,
+    ai_local_policy::LocalExecutionPolicy,
     ai_provider::ProviderKind,
     ai_profiles::{ConfiguredModel, ModelProfiles},
     storage::Store,
@@ -20,6 +21,7 @@ pub struct ChatRuntime {
     // None represents explicitly enabled database-managed mode.
     profiles: Option<ModelProfiles>,
     slots: Arc<Semaphore>,
+    local_execution: Option<LocalExecutionPolicy>,
 }
 
 impl ChatRuntime {
@@ -36,6 +38,7 @@ impl ChatRuntime {
     }
 
     pub fn validate_startup(&self, store: &Store) -> anyhow::Result<()> {
+        if let Some(policy) = &self.local_execution { policy.validated_cwd().map_err(anyhow::Error::msg)?; }
         self.profiles_for(store).map(|_| ())
     }
 
@@ -84,11 +87,12 @@ impl ChatRuntime {
 
     pub fn with_provider(kind: ProviderKind, base: &str, key: Option<&str>, model: &str) -> Result<Self, &'static str> {
         Ok(Self { profiles: Some(ModelProfiles::single(kind, base, key, model)?),
-            slots: Arc::new(Semaphore::new(4)) })
+            slots: Arc::new(Semaphore::new(4)), local_execution: None })
     }
 
     pub fn from_env() -> anyhow::Result<Option<Arc<Self>>> {
         use std::env;
+        let local_execution = LocalExecutionPolicy::from_env()?;
         let base = env::var("WINKTERM_AI_BASE_URL");
         let model = env::var("WINKTERM_AI_MODEL");
         let key = env::var("WINKTERM_AI_API_KEY");
@@ -99,7 +103,7 @@ impl ChatRuntime {
                     || !matches!(env::var("WINKTERM_AI_PROFILES_JSON"), Err(env::VarError::NotPresent)) {
                     anyhow::bail!("Managed AI profiles cannot be mixed with startup model configuration");
                 }
-                return Ok(Some(Arc::new(Self { profiles: None, slots: Arc::new(Semaphore::new(4)) })));
+                return Ok(Some(Arc::new(Self { profiles: None, slots: Arc::new(Semaphore::new(4)), local_execution })));
             }
             Err(env::VarError::NotPresent) => {}
             _ => anyhow::bail!("Set WINKTERM_AI_MANAGED=1 or leave it unset"),
@@ -112,7 +116,7 @@ impl ChatRuntime {
                 let profiles = ModelProfiles::parse(&encoded, |name| {
                     env::var(name).map(zeroize::Zeroizing::new).map_err(|_| "Missing AI profile key")
                 }).map_err(anyhow::Error::msg)?;
-                return Ok(Some(Arc::new(Self { profiles: Some(profiles), slots: Arc::new(Semaphore::new(4)) })));
+                return Ok(Some(Arc::new(Self { profiles: Some(profiles), slots: Arc::new(Semaphore::new(4)), local_execution })));
             }
             Err(env::VarError::NotPresent) => {}
             Err(_) => anyhow::bail!("Invalid AI profile configuration"),
@@ -121,6 +125,9 @@ impl ChatRuntime {
             && matches!(&model, Err(env::VarError::NotPresent))
             && matches!(&key, Err(env::VarError::NotPresent))
             && matches!(&provider, Err(env::VarError::NotPresent)) {
+            if local_execution.is_some() {
+                anyhow::bail!("Independent local execution directory requires enabled AI configuration");
+            }
             return Ok(None);
         }
         let base = base.map_err(|_| anyhow::anyhow!("Set WINKTERM_AI_BASE_URL"))?;
@@ -135,8 +142,9 @@ impl ChatRuntime {
             Err(env::VarError::NotPresent) => ProviderKind::OpenAiCompatible,
             Err(_) => anyhow::bail!("Invalid WINKTERM_AI_PROVIDER"),
         };
-        let runtime = Self::with_provider(kind, &base, key.as_ref().map(|s| s.as_str()), &model)
+        let mut runtime = Self::with_provider(kind, &base, key.as_ref().map(|s| s.as_str()), &model)
             .map_err(anyhow::Error::msg)?;
+        runtime.local_execution = local_execution;
         Ok(Some(Arc::new(runtime)))
     }
 }
@@ -151,6 +159,7 @@ struct PendingApproval {
     context: ApprovalContext,
     target: BoundTarget,
     stamp: RouteStamp,
+    execution_cwd: Option<String>,
 }
 struct PreviewGeneration {
     mode: String,
@@ -336,7 +345,12 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                 Some(ChatEvent::Error { message: "No matching tool approval" })
                             } else {
                                 let current = pending.take().unwrap();
-                                let status = if scope != current.context.scope() ||
+                                let cwd_unchanged = match &current.execution_cwd {
+                                    Some(cwd) => runtime.local_execution.as_ref()
+                                        .is_some_and(|p| p.display_cwd().is_ok_and(|value| &value == cwd)),
+                                    None => true,
+                                };
+                                let status = if !cwd_unchanged || scope != current.context.scope() ||
                                     !current.target.valid(&lease, &sessions, &remote).await ||
                                     !selected_preview(&runtime, &store, &current.stamp.route.mode).await
                                         .is_ok_and(|(_, stamp)| stamp == current.stamp)
@@ -508,6 +522,17 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                         continue;
                                     }
                                 };
+                                // Only a targeted local administrator can see the
+                                // configured directory. This is still an inert notice.
+                                let execution_cwd = if generation.scope == ExecutionScope::IndependentLocal {
+                                    match runtime.local_execution.as_ref().map(LocalExecutionPolicy::display_cwd).transpose() {
+                                        Ok(cwd) => cwd,
+                                        Err(message) => {
+                                            if !send_event(&mut sink, ChatEvent::Error { message }).await { break; }
+                                            continue;
+                                        }
+                                    }
+                                } else { None };
                                 match approvals.propose(ApprovalPolicy::Ask, context.clone(), proposal, Instant::now()) {
                                     Ok(notice) => {
                                         let id = notice.approval_id;
@@ -516,8 +541,9 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                             terminal_id: notice.terminal_id.to_owned(), target: target.spec.clone(),
                                             tool: notice.tool, command: notice.command.to_owned(),
                                             expires_in_seconds: notice.expires_in_seconds,
-                                            scope: notice.scope, execution_available: false };
-                                        pending = Some(PendingApproval { id, context, target, stamp: generation.stamp.clone() });
+                                            scope: notice.scope, execution_available: false,
+                                            execution_cwd: execution_cwd.clone() };
+                                        pending = Some(PendingApproval { id, context, target, stamp: generation.stamp.clone(), execution_cwd });
                                         event
                                     }
                                     Err(message) => ChatEvent::Error { message },

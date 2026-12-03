@@ -175,6 +175,7 @@ def exercise(binary, directory, port, craft, ask):
                 assert notice["terminal_id"] == target["session_id"] and notice["expires_in_seconds"] == 60
                 assert notice["scope"] == (scope or "preview_only")
                 assert notice["execution_available"] is False
+                assert "execution_cwd" not in notice, "Default-off policy must not advertise a directory"
                 return notice["approval_id"]
 
             def decide(approval_id, approved, expected, scope=None):
