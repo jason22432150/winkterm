@@ -1065,3 +1065,13 @@ WebSocket integration.
 - [x] Verify no automatic sharing, cross-socket isolation, wrong IDs, invalid ranges, consent, replay and route invalidation; verify text-only completed responses without reasoning, oversize/incomplete/tool-call response rejection, stop and in-flight route changes.
 - [x] Assert exact provider request sequence and empty persistent chat history for both local administrator and remote operator. Reuse existing SSH CI fixture and Linux workflow.
 - [ ] CI pending. No production runtime changes. The provider is a loopback mock, not a real paid/cloud model; full browser UI and native Apple Silicon acceptance remain pending. Next: M2.3f frontend.
+
+CI 47074024253 passed all six jobs, including real local/SSH result
+analysis WebSocket E2E against the strict loopback provider.
+
+## M2.3f.1 — Rust frontend tool protocol foundation
+
+- [x] Add independent typed frontend protocol/state machine for explicit preview, target/scope-bound approval, local started versus SSH queued, bounded raw output, completion, and one-shot selected analysis. Reject malformed or out-of-order events, mismatched IDs/targets/routes, repeated decisions and expired local UI deadlines.
+- [x] Construct approval and analysis requests from the original state, never substitute a target or command; analysis sends only selected UTF-8 byte ranges and explicit consent, not raw output. Validate canonical base64, UTF-8 boundaries and prompt size.
+- [x] Extend the existing Node transport test file with positive and negative protocol transitions. No changes to Python or existing React hook/UI in this foundation commit.
+- [ ] CI pending. M2.3f.2 will wire the state machine into the authenticated Rust socket hook with synchronous ref transitions and lifecycle resets, then M2.3f.3 will expose the controls and output selection in the existing AI panel. Server authorization and deadlines remain authoritative; client checks are defensive, not a security boundary.

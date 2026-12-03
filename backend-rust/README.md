@@ -2343,3 +2343,11 @@ sharing, consent/ranges/replay/cross-socket isolation, route changes,
 cancellation, bounded text-only responses and no history persistence.
 The mock receives no tool definitions or unselected output. CI pending;
 this is not live cloud inference or browser UI acceptance.
+
+M2.3f.1 adds a typed frontend Rust tool protocol/state machine
+(frontend/src/lib/rustToolProtocol.ts) and Node transport tests.
+It validates explicit target/scope, approval identity, ordered bounded
+base64 output, result lifetime and consent-based UTF-8 byte selection.
+State is ephemeral; no history or localStorage integration. This is
+the frontend protocol foundation only: existing React hook and UI
+remain unchanged until the next milestone. CI pending.
