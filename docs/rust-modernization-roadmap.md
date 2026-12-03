@@ -991,3 +991,14 @@ model in the enabled WebSocket handshake.
 - [x] Exercise output cap, stop, disconnect, route/target invalidation during execution, global two-command capacity and administrator revocation. Observe fixture readiness and verify delayed files never appear during the bounded observation window.
 - [x] Assert the exact provider prompt list, with no automatic output forwarding.
 - [ ] CI pending. Native Windows/macOS standalone executor coverage remains in their existing jobs; full socket lifecycle E2E here runs on Linux, not physical devices or ARM64. No production runtime changes.
+
+CI 47026289177 passed all six jobs, including the complete Linux
+local execution lifecycle fixture. Native Windows and Intel macOS
+standalone tests passed; ARM64 and physical acceptance remain pending.
+
+## M2.3d.1 — Standalone SSH exec foundation
+
+- [x] Add bounded non-PTY exec on an exclusively owned, already authenticated and host-key-verified SSH transport. Use the exact parsed proposal, separate raw stdout/stderr (32 KiB each), EOF on stdin, 30-second deadline, checked EAGAIN retries and channel close/exit handling.
+- [x] Consume the standalone transport on every result; do not automatically retry or reconnect a failed request. Recheck the supplied cancellation/authorization predicate at each operation.
+- [x] Add unit and loopback OpenSSH fixture tests for pinned host trust, authentication, stdin EOF, nonzero exit, separate streams, output bounds and cancellation. Reuse existing ssh_live CI.
+- [ ] CI pending. This primitive is not wired to the AI socket or existing interactive SSH actor. Next design the exclusive actor operation and failure/close policy, then add explicit independent_ssh scope with owner and live route checks. SSH channel/transport closure does not guarantee remote process termination. libssh2 may report zero if the server omits an exit status.

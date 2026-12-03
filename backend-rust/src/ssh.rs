@@ -237,6 +237,16 @@ impl VerifiedSshSession {
         self.session.set_blocking(false);
     }
 
+    /// Standalone independent exec channel on an already verified and
+    /// authenticated transport. Consumes the transport, including on error:
+    /// an incomplete libssh2 request must not be retried on a reused session.
+    /// This is an internal building block, not a socket approval API.
+    pub fn execute_independent_checked(self, proposal: &crate::ai_approval::CommandProposal,
+        check: impl Fn() -> bool) -> Result<crate::ai_ssh_exec::SshOutput, &'static str>
+    {
+        crate::ai_ssh_exec::execute(&self.session, proposal, check)
+    }
+
     pub fn open_sftp(&self) -> Result<Sftp> {
         if !self.session.authenticated() {
             bail!("SSH authentication required before opening SFTP");

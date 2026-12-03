@@ -1168,3 +1168,58 @@ async fn verified_openssh_shell_and_sftp_work() {
         }
     }).await.expect("SSH actor failed to stop");
 }
+
+
+#[test]
+fn verified_independent_ssh_exec_is_bounded() {
+    if env::var("WINKTERM_SSH_E2E").ok().as_deref() != Some("1") {
+        return;
+    }
+    use winkterm_rust::ai_approval::CommandProposal;
+    use std::time::Instant;
+
+    let target = SshTarget { host: "127.0.0.1".into(), port: 23222 };
+    let password = Zeroizing::new(env::var("WINKTERM_SSH_E2E_PASSWORD").unwrap());
+    let store = Store::in_memory().unwrap();
+    let observed = probe_host(target.clone()).unwrap();
+    assert_eq!(observed.fingerprint_sha256, env::var("WINKTERM_SSH_E2E_FINGERPRINT").unwrap());
+    assert!(VerifiedSshSession::connect(target.clone(), &store).is_err());
+    assert_eq!(store.pin_ssh_host_key(&observed).unwrap(), PinResult::Added);
+    let connect = || {
+        let session = VerifiedSshSession::connect(target.clone(), &store).unwrap();
+        session.authenticate_password("winktermtest", &password).unwrap();
+        session
+    };
+    let proposal = |command: &str| CommandProposal::parse(
+        &serde_json::json!({"tool":"terminal_exec","command":command}).to_string()).unwrap();
+
+    let unauthenticated = VerifiedSshSession::connect(target.clone(), &store).unwrap();
+    assert!(matches!(unauthenticated.execute_independent_checked(&proposal("exit 0"), || true),
+        Err("SSH authentication required")));
+    assert!(matches!(connect().execute_independent_checked(&proposal("exit 0"), || false),
+        Err("SSH command authorization changed or cancelled")));
+
+    // Separate streams, no PTY and EOF on stdin, preserve nonzero status.
+    let output = connect().execute_independent_checked(
+        &proposal("if read line; then exit 9; fi; printf stdout; printf stderr >&2; exit 7"), || true).unwrap();
+    assert_eq!(output.exit_code, Some(7));
+    assert_eq!(output.stdout, b"stdout");
+    assert_eq!(output.stderr, b"stderr");
+
+    let output = connect().execute_independent_checked(&proposal("head -c 32768 /dev/zero"), || true).unwrap();
+    assert_eq!(output.stdout, vec![0u8; 32768]);
+    assert_eq!(output.exit_code, Some(0));
+    for command in ["head -c 32769 /dev/zero", "head -c 32769 /dev/zero >&2"] {
+        assert!(matches!(connect().execute_independent_checked(&proposal(command), || true),
+            Err("SSH command output limit exceeded")));
+    }
+
+    // Cancellation abandons the transport, not a claim of remote kill.
+    let session = connect();
+    let started = Instant::now();
+    let result = session.execute_independent_checked(&proposal("sleep 3"), ||
+        started.elapsed() < Duration::from_millis(300));
+    assert!(matches!(result, Err("SSH command authorization changed or cancelled")));
+    assert!(started.elapsed() < Duration::from_secs(3));
+    println!("PASS: verified standalone SSH exec, stdin EOF, separate output, limits and cancellation");
+}

@@ -2273,3 +2273,12 @@ exit, denial/replay, cross-socket isolation, capacity, stop/disconnect,
 route/target changes and administrator revocation. Delayed file
 markers verify cancellation within the fixture observation window;
 the mock provider receives only the expected prompts. CI pending.
+
+M2.3d.1 adds a standalone independent SSH exec primitive on a verified,
+authenticated transport. It consumes that transport, never injects
+input into an interactive PTY, closes stdin, limits each output to
+32 KiB and checks a 30-second deadline and cancellation predicate.
+It is not exposed through WebSocket or the interactive SSH actor.
+Transport closure on error/cancellation is not a remote kill guarantee;
+libssh2 may return zero when the server does not supply exit status.
+The existing loopback OpenSSH test covers this primitive. CI pending.

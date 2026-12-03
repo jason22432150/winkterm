@@ -58,3 +58,5 @@ pub mod ai_windows_job;
 mod ai_windows_exec;
 
 mod ai_local_policy;
+
+pub mod ai_ssh_exec;
