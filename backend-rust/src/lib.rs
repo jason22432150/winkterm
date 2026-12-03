@@ -53,3 +53,6 @@ pub mod ai_local_exec;
 
 #[cfg(windows)]
 pub mod ai_windows_job;
+
+#[cfg(windows)]
+mod ai_windows_exec;

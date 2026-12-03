@@ -8,9 +8,9 @@ use tokio::sync::Semaphore;
 use std::sync::Arc;
 
 const MAX_CONCURRENT: usize = 2;
-#[cfg(unix)]
-const MAX_PIPE_BYTES: usize = 32 * 1024;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+pub(crate) const MAX_PIPE_BYTES: usize = 32 * 1024;
+#[cfg(any(unix, windows))]
 const EXECUTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub struct LocalOutput {
@@ -37,12 +37,12 @@ impl LocalExecutor {
         &self, grant: ApprovedCommand, current: &ApprovalContext,
         policy: ApprovalPolicy, cwd: &Path, preflight: impl FnOnce() -> bool,
     ) -> Result<LocalOutput, &'static str> {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (&self.slots, grant, current, policy, cwd, preflight);
             Err("Independent local execution is not supported on this platform")
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             if !cwd.is_absolute() { return Err("Invalid local execution directory"); }
             let permit = self.slots.clone().try_acquire_owned().map_err(|_| "Local execution capacity reached")?;
@@ -50,11 +50,17 @@ impl LocalExecutor {
             let (_, proposal) = grant.into_parts(current, policy, std::time::Instant::now())?;
             // Spawn synchronously after the grant/preflight checks. No queued
             // detached worker may start a command after the caller disappears.
+            #[cfg(unix)]
             let child = spawn_unix(proposal.command(), cwd)?;
+            #[cfg(windows)]
+            let child = crate::ai_windows_exec::spawn(proposal.command(), cwd)?;
             let (tx, rx) = tokio::sync::oneshot::channel();
             tokio::spawn(async move {
                 let _permit = permit;
+                #[cfg(unix)]
                 supervise_unix(child, EXECUTION_TIMEOUT, tx).await;
+                #[cfg(windows)]
+                crate::ai_windows_exec::supervise(child, EXECUTION_TIMEOUT, tx).await;
             });
             rx.await.map_err(|_| "Local execution supervisor unavailable")?
         }

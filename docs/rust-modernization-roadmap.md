@@ -938,3 +938,14 @@ CI 46931316939 passed five jobs, including Linux, after the Send fix; macOS fail
 - When the workflow is present on the default branch, the manual Run workflow input `macos_runner` also selects Intel or ARM64. A successful Intel job does not establish ARM64 compatibility.
 - Keep the existing concurrency cancellation policy. Retry only infrastructure failures (up to three attempts) at the job/run level; do not mask genuine tests or retry deterministic compile errors. No automatic retry worker is added, and the current development connector cannot directly cancel or dispatch runs.
 - CI 47009520840: all five non-macOS jobs succeeded; macOS remained queued. Unix/Darwin cleanup and Windows lifecycle still require the final cross-platform CI result.
+
+CI 47013702478 passed all six jobs with the new macOS 15 Intel policy,
+including Darwin process-group cleanup and Windows Job Object fixtures.
+Native ARM64 milestone validation remains outstanding.
+
+## M2.3c.3b — Windows independent local executor
+
+- [x] Connect the standalone LocalExecutor approval/capacity boundary to a Windows cmd.exe subprocess, creation-time job association and explicit three-handle stdio inheritance. Use an OS-selected shell, fixed minimal Unicode environment and server-selected ordinary absolute drive cwd; closed stdin, no AutoRun.
+- [x] Collect separate bounded raw stdout/stderr (32 KiB each) using single-reader pipe polling, preserve the actual leader exit code, enforce 30-second deadline, terminate remaining job members and supervise cancellation with the shared capacity permit.
+- [x] Add native Windows approval, cwd, stdin, environment, output and timeout fixtures to existing CI.
+- [ ] CI pending. General command dispatch remains disconnected from the WebSocket. Windows output is raw bytes, not guaranteed UTF-8; UNC cwd is intentionally unsupported. Job accounting errors use kill-on-close fallback, not proof of cleanup; no sandbox.

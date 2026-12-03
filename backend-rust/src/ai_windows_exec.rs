@@ -1,0 +1,346 @@
+//! Independent Windows shell, owned by a private creation-time Job Object.
+//! This is not a sandbox. It never writes to an existing interactive PTY.
+use crate::{ai_local_exec::{LocalOutput, MAX_PIPE_BYTES}, ai_windows_job::Job};
+use std::{
+    ffi::OsString,
+    io,
+    mem::{size_of, zeroed},
+    os::windows::{ffi::{OsStrExt, OsStringExt}, io::{AsRawHandle, FromRawHandle, OwnedHandle}},
+    path::{Component, Path, PathBuf, Prefix},
+    ptr::{null, null_mut},
+    time::Duration,
+};
+use tokio::{sync::oneshot, time::Instant};
+use windows_sys::Win32::{
+    Foundation::{HANDLE, ERROR_BROKEN_PIPE, ERROR_NO_DATA, HANDLE_FLAG_INHERIT,
+        SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Security::SECURITY_ATTRIBUTES,
+    Storage::FileSystem::ReadFile,
+    System::{
+        Pipes::{CreatePipe, PeekNamedPipe},
+        SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW},
+        Threading::{CreateProcessW, GetExitCodeProcess, WaitForSingleObject,
+            CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+            PROCESS_INFORMATION, STARTUPINFOEXW, STARTF_USESTDHANDLES},
+    },
+};
+
+const POLL: Duration = Duration::from_millis(20);
+const CLEANUP_EXIT: u32 = 1;
+
+fn wide(path: &Path) -> io::Result<Vec<u16>> {
+    let mut value: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if value.contains(&0) { return Err(io::Error::other("Invalid Windows path")); }
+    value.push(0);
+    Ok(value)
+}
+
+fn system_directory(windows_root: bool) -> io::Result<PathBuf> {
+    let mut value = vec![0u16; 32768];
+    // SAFETY: writable UTF-16 storage with the specified capacity.
+    let len = unsafe {
+        if windows_root { GetWindowsDirectoryW(value.as_mut_ptr(), value.len() as u32) }
+        else { GetSystemDirectoryW(value.as_mut_ptr(), value.len() as u32) }
+    } as usize;
+    if len == 0 || len >= value.len() { return Err(io::Error::other("Windows directory unavailable")); }
+    let path = PathBuf::from(OsString::from_wide(&value[..len]));
+    if !path.is_absolute() { return Err(io::Error::other("Invalid Windows directory")); }
+    Ok(path)
+}
+
+fn environment(system: &Path, root: &Path, shell: &Path) -> Vec<u16> {
+    // Case-insensitive sorted, explicit Unicode environment; never inherit
+    // tokens, agent sockets, proxy settings or the backend's PATH.
+    let mut result = Vec::new();
+    for (key, value) in [("COMSPEC", shell), ("PATH", system), ("SystemRoot", root), ("WINDIR", root)] {
+        result.extend(key.encode_utf16());
+        result.push(b'=' as u16);
+        result.extend(value.as_os_str().encode_wide());
+        result.push(0);
+    }
+    result.push(0);
+    result
+}
+
+fn pipe(child_reads: bool) -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let attrs = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: null_mut(), bInheritHandle: 1 };
+    let (mut read, mut write): (HANDLE, HANDLE) = (null_mut(), null_mut());
+    // SAFETY: initialized attributes and writable output handles.
+    if unsafe { CreatePipe(&mut read, &mut write, &attrs, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful CreatePipe transfers both handles.
+    let read = unsafe { OwnedHandle::from_raw_handle(read) };
+    let write = unsafe { OwnedHandle::from_raw_handle(write) };
+    let parent = if child_reads { &write } else { &read };
+    // SAFETY: live parent handle, clear inheritance only.
+    if unsafe { SetHandleInformation(parent.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((read, write))
+}
+
+struct OutputPipe {
+    handle: OwnedHandle,
+    bytes: Vec<u8>,
+    eof: bool,
+}
+
+impl OutputPipe {
+    fn new(handle: OwnedHandle) -> Self { Self { handle, bytes: Vec::new(), eof: false } }
+
+    /// Exactly one reader per pipe; only read bytes already available.
+    /// Bound each polling iteration so a flooding child cannot starve cancel.
+    fn drain(&mut self) -> Result<(), &'static str> {
+        if self.eof { return Ok(()); }
+        let mut buffer = [0u8; 4096];
+        for _ in 0..4 {
+            let mut available = 0u32;
+            // SAFETY: live pipe, only the available-byte output is requested.
+            if unsafe { PeekNamedPipe(self.handle.as_raw_handle(), null_mut(), 0,
+                null_mut(), &mut available, null_mut()) } == 0 {
+                return self.pipe_error();
+            }
+            if available == 0 { return Ok(()); }
+            let n = (available as usize).min(buffer.len());
+            if n > MAX_PIPE_BYTES.saturating_sub(self.bytes.len()) {
+                return Err("Local command output limit exceeded");
+            }
+            let mut actual = 0u32;
+            // SAFETY: sole reader; n bytes were already available and fit
+            // the writable buffer. Anonymous pipes use synchronous byte IO.
+            if unsafe { ReadFile(self.handle.as_raw_handle(), buffer.as_mut_ptr(),
+                n as u32, &mut actual, null_mut()) } == 0 {
+                return self.pipe_error();
+            }
+            if actual == 0 { self.eof = true; return Ok(()); }
+            if actual as usize > n { return Err("Local command output unavailable"); }
+            self.bytes.extend_from_slice(&buffer[..actual as usize]);
+        }
+        Ok(())
+    }
+
+    fn pipe_error(&mut self) -> Result<(), &'static str> {
+        let errno = io::Error::last_os_error().raw_os_error();
+        if errno == Some(ERROR_BROKEN_PIPE as i32) || errno == Some(ERROR_NO_DATA as i32) {
+            self.eof = true;
+            Ok(())
+        } else { Err("Local command output unavailable") }
+    }
+}
+
+pub(crate) struct WindowsChild {
+    job: Job,
+    process: OwnedHandle,
+    stdout: OutputPipe,
+    stderr: OutputPipe,
+}
+
+impl WindowsChild {
+    fn exit_code(&self) -> Result<Option<i32>, &'static str> {
+        // SAFETY: live process handle; zero wait is nonblocking.
+        match unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) } {
+            WAIT_TIMEOUT => Ok(None),
+            WAIT_OBJECT_0 => {
+                let mut code = 0u32;
+                // SAFETY: signaled process and writable DWORD. Do not infer
+                // termination from STILL_ACTIVE, which is also a valid code.
+                if unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) } == 0 {
+                    return Err("Local command wait failed");
+                }
+                Ok(Some(code as i32))
+            }
+            _ => Err("Local command wait failed"),
+        }
+    }
+
+    fn terminate_remaining(&self) -> Result<(), &'static str> {
+        if self.job.active_processes().map_err(|_| "Local job accounting failed")? != 0 {
+            self.job.terminate(CLEANUP_EXIT).map_err(|_| "Local job cleanup failed")?;
+        }
+        Ok(())
+    }
+}
+
+fn spawn_inner(command: &str, cwd: &Path) -> io::Result<WindowsChild> {
+    // cmd.exe cannot reliably honor UNC current directories. Only ordinary
+    // absolute drive paths are accepted; do not silently substitute a cwd.
+    if !cwd.is_absolute() || !matches!(cwd.components().next(),
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_))) {
+        return Err(io::Error::other("Unsupported Windows execution directory"));
+    }
+    if command.contains('\0') { return Err(io::Error::other("Invalid command")); }
+    let system = system_directory(false)?;
+    let root = system_directory(true)?;
+    let shell = system.join("cmd.exe");
+    let application = wide(&shell)?;
+    let cwd = wide(cwd)?;
+    let mut env = environment(&system, &root, &shell);
+    // /D disables AutoRun, /V:OFF disables delayed expansion, /S strips
+    // our outer quotes. The approved command itself is shell syntax.
+    let mut line: Vec<u16> = format!("\"cmd.exe\" /D /S /V:OFF /C \"{command}\"")
+        .encode_utf16().chain(Some(0)).collect();
+
+    let job = Job::new()?;
+    let (stdin, stdin_parent) = pipe(true)?;
+    let (stdout, stdout_child) = pipe(false)?;
+    let (stderr, stderr_child) = pipe(false)?;
+    // The explicit handle list admits only these three inheritable handles.
+    let mut attributes = job.stdio_attributes([&stdin, &stdout_child, &stderr_child])?;
+    // SAFETY: zero is a valid initial value for these Win32 structs.
+    let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = stdin.as_raw_handle();
+    startup.StartupInfo.hStdOutput = stdout_child.as_raw_handle();
+    startup.StartupInfo.hStdError = stderr_child.as_raw_handle();
+    startup.lpAttributeList = attributes.raw();
+    let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
+    // SAFETY: all pointers reference live, initialized storage; the command
+    // line and environment are terminated. The job and stdio attributes
+    // remain live through creation. There is no uncontained fallback.
+    if unsafe { CreateProcessW(application.as_ptr(), line.as_mut_ptr(), null(), null(), 1,
+        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+        env.as_mut_ptr().cast(), cwd.as_ptr(), &startup.StartupInfo, &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful CreateProcessW returned owned process/thread handles.
+    let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
+    let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread) };
+    drop(attributes);
+    drop(thread);
+    // Closing the stdin writer produces EOF; close all parent copies of
+    // child pipe ends so output EOF reflects the child/job lifetime.
+    drop((stdin, stdin_parent, stdout_child, stderr_child));
+    Ok(WindowsChild { job, process, stdout: OutputPipe::new(stdout), stderr: OutputPipe::new(stderr) })
+}
+
+pub(crate) fn spawn(command: &str, cwd: &Path) -> Result<WindowsChild, &'static str> {
+    spawn_inner(command, cwd).map_err(|_| "Cannot start independent Windows command")
+}
+
+async fn collect(child: &mut WindowsChild) -> Result<i32, &'static str> {
+    let mut code = None;
+    loop {
+        child.stdout.drain()?;
+        child.stderr.drain()?;
+        if code.is_none() {
+            if let Some(exit) = child.exit_code()? {
+                code = Some(exit);
+                // Preserve the leader's real code, then terminate remaining
+                // job members before draining their final buffered output.
+                child.terminate_remaining()?;
+            }
+        }
+        if let Some(exit) = code {
+            if child.stdout.eof && child.stderr.eof { return Ok(exit); }
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+pub(crate) async fn supervise(mut child: WindowsChild, deadline: Duration,
+    mut tx: oneshot::Sender<Result<LocalOutput, &'static str>>)
+{
+    let result = tokio::select! {
+        biased;
+        _ = tx.closed() => Err("Local command cancelled"),
+        work = tokio::time::timeout(deadline, collect(&mut child)) => match work {
+            Ok(result) => result,
+            Err(_) => Err("Local command timed out"),
+        }
+    };
+    let cleanup = async {
+        child.terminate_remaining()?;
+        // Keep the caller's semaphore permit in its supervisor until the
+        // job has no live processes. No new job is started on this permit.
+        while child.job.active_processes().map_err(|_| "Local job accounting failed")? != 0 {
+            tokio::time::sleep(POLL).await;
+        }
+        Ok::<(), &'static str>(())
+    }.await;
+    // Closing the last job handle also kills members on error/runtime drop.
+    let output = match (cleanup, result) {
+        (Err(message), _) | (_, Err(message)) => Err(message),
+        (Ok(()), Ok(code)) => Ok(LocalOutput { exit_code: Some(code),
+            stdout: std::mem::take(&mut child.stdout.bytes), stderr: std::mem::take(&mut child.stderr.bytes) }),
+    };
+    drop(child);
+    let _ = tx.send(output);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ai_approval::{ApprovalContext, ApprovalPolicy, ApprovalSlot, ApprovedCommand, CommandProposal},
+        ai_local_exec::LocalExecutor};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    fn context() -> ApprovalContext {
+        ApprovalContext::new("admin".into(), "win-test".into(), Uuid::new_v4(),
+            "fixture-terminal".into(), Uuid::new_v4()).unwrap()
+    }
+    fn grant(ctx: &ApprovalContext, command: &str) -> ApprovedCommand {
+        let proposal = CommandProposal::parse(&json!({"tool":"terminal_exec","command":command}).to_string()).unwrap();
+        let mut slot = ApprovalSlot::default();
+        let now = std::time::Instant::now();
+        let id = slot.propose(ApprovalPolicy::Ask, ctx.clone(), proposal, now).unwrap().approval_id;
+        slot.decide(id, ctx, true, ApprovalPolicy::Ask, now).unwrap().unwrap()
+    }
+    async fn run(command: &str, deadline: Duration) -> Result<LocalOutput, &'static str> {
+        let child = spawn(command, &std::env::temp_dir())?;
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(supervise(child, deadline, tx));
+        rx.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn approved_shell_reports_exit_and_separate_output() {
+        let ctx = context();
+        let executor = LocalExecutor::default();
+        let result = executor.execute(grant(&ctx, "echo hello&echo error>&2&exit /b 7"),
+            &ctx, ApprovalPolicy::Ask, &std::env::temp_dir(), || true).await.unwrap();
+        assert_eq!(result.exit_code, Some(7));
+        assert_eq!(result.stdout, b"hello\r\n");
+        assert_eq!(result.stderr, b"error\r\n");
+    }
+
+    #[tokio::test]
+    async fn cleared_environment_eof_and_explicit_cwd() {
+        let dir = std::env::temp_dir().join(format!("winkterm-win-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let ctx = context();
+        let executor = LocalExecutor::default();
+        let command = "if defined WINKTERM_WEB_ACCESS_KEY exit /b 9&if defined SSH_AUTH_SOCK exit /b 9&set /p line=&if not errorlevel 1 exit /b 9&echo fixture>marker&exit /b 0";
+        let result = executor.execute(grant(&ctx, command), &ctx, ApprovalPolicy::Ask, &dir, || true).await.unwrap();
+        assert_eq!(result.exit_code, Some(0));
+        assert_eq!(std::fs::read(dir.join("marker")).unwrap(), b"fixture\r\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn denied_and_mismatched_grants_never_execute() {
+        let ctx = context();
+        let other = context();
+        let executor = LocalExecutor::default();
+        let cwd = std::env::temp_dir();
+        assert!(matches!(executor.execute(grant(&ctx,"exit /b 1"),&other,ApprovalPolicy::Ask,&cwd,|| true).await,
+            Err("Tool authorization no longer valid")));
+        assert!(matches!(executor.execute(grant(&ctx,"exit /b 1"),&ctx,ApprovalPolicy::ReadOnly,&cwd,|| true).await,
+            Err("Tool authorization no longer valid")));
+        assert!(matches!(executor.execute(grant(&ctx,"exit /b 1"),&ctx,ApprovalPolicy::Ask,&cwd,|| false).await,
+            Err("Local execution authorization changed")));
+    }
+
+    #[tokio::test]
+    async fn timeout_and_bounded_output() {
+        assert!(matches!(run("ping -n 6 127.0.0.1 >nul",Duration::from_millis(100)).await,
+            Err("Local command timed out")));
+        assert!(matches!(run("for /L %i in (1,1,3000) do @echo 01234567890123456789",Duration::from_secs(10)).await,
+            Err("Local command output limit exceeded")));
+        assert!(matches!(run("for /L %i in (1,1,3000) do @echo 01234567890123456789>&2",Duration::from_secs(10)).await,
+            Err("Local command output limit exceeded")));
+    }
+}

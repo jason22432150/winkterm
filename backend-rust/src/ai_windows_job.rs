@@ -18,7 +18,7 @@ use windows_sys::Win32::{
         Threading::{
             InitializeProcThreadAttributeList, UpdateProcThreadAttribute,
             DeleteProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-            PROC_THREAD_ATTRIBUTE_JOB_LIST,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
         },
     },
 };
@@ -70,7 +70,11 @@ impl Job {
     }
 
     pub fn creation_attributes(&self) -> io::Result<JobAttributes<'_>> {
-        JobAttributes::new(self)
+        JobAttributes::new(self, None)
+    }
+
+    pub(crate) fn stdio_attributes<'a>(&'a self, handles: [&'a OwnedHandle; 3]) -> io::Result<JobAttributes<'a>> {
+        JobAttributes::new(self, Some(handles))
     }
 }
 
@@ -82,13 +86,16 @@ pub struct JobAttributes<'a> {
     storage: Vec<usize>,
     _job_handles: Box<[HANDLE; 1]>,
     _job: &'a Job,
+    stdio: Option<Box<[HANDLE; 3]>>,
+    _stdio_owners: Option<[&'a OwnedHandle; 3]>,
 }
 
 impl<'a> JobAttributes<'a> {
-    fn new(job: &'a Job) -> io::Result<Self> {
+    fn new(job: &'a Job, handles: Option<[&'a OwnedHandle; 3]>) -> io::Result<Self> {
+        let count = if handles.is_some() { 2 } else { 1 };
         let mut bytes = 0usize;
         // SAFETY: the documented first sizing call has no output buffer.
-        let first = unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut bytes) };
+        let first = unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut bytes) };
         let error = io::Error::last_os_error();
         if first != 0 || error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32)
             || bytes == 0 || bytes > 64 * 1024 {
@@ -97,16 +104,28 @@ impl<'a> JobAttributes<'a> {
         // Word-aligned storage for the opaque Windows structure.
         let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
         // SAFETY: allocated writable aligned buffer of at least bytes.
-        if unsafe { InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), 1, 0, &mut bytes) } == 0 {
+        if unsafe { InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), count, 0, &mut bytes) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        let mut attributes = Self { storage, _job_handles: Box::new([job.raw()]), _job: job };
+        let stdio = handles.map(|h| Box::new(h.map(|h| h.as_raw_handle())));
+        let mut attributes = Self { storage, _job_handles: Box::new([job.raw()]), _job: job,
+            stdio, _stdio_owners: handles };
         // SAFETY: the handle array is heap allocated and outlives the list;
         // the job is borrowed. On error Drop deletes the initialized list.
         if unsafe { UpdateProcThreadAttribute(attributes.raw(), 0,
             PROC_THREAD_ATTRIBUTE_JOB_LIST as usize, attributes._job_handles.as_mut_ptr().cast(),
             size_of::<HANDLE>(), null_mut(), null_mut()) } == 0 {
             return Err(io::Error::last_os_error());
+        }
+        let list = attributes.raw();
+        if let Some(handles) = attributes.stdio.as_mut() {
+            // SAFETY: the borrowed owners and stable handle array outlive the
+            // attribute list. All three handles are inheritable child stdio.
+            if unsafe { UpdateProcThreadAttribute(list, 0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, handles.as_mut_ptr().cast(),
+                size_of::<[HANDLE; 3]>(), null_mut(), null_mut()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
         Ok(attributes)
     }

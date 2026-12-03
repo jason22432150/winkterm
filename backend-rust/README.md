@@ -2214,3 +2214,19 @@ a substitute for native Apple Silicon validation. Infrastructure
 retries are separate from test failures; no automatic retry service is
 introduced. The workflow continues cancelling superseded runs using
 its existing concurrency group.
+
+M2.3c.3a and the Darwin fix passed CI 47013702478 (macOS Intel).
+M2.3c.3b adds a standalone Windows local executor using the approved
+command in an independent cmd.exe /D /S /V:OFF /C shell. The OS-selected
+system directory and minimal Unicode environment replace inherited
+service variables. Only three standard IO handles are admitted at
+process creation; stdin closes immediately. Output is bounded raw
+bytes, separate stdout/stderr, with actual numeric exit code.
+The supervisor terminates remaining job members on completion,
+timeout, output limit or caller cancellation. It retains its permit
+until job accounting reports no active processes, except accounting
+or termination errors where closing the job is a best-effort fallback.
+Only ordinary absolute drive cwd is supported (not UNC). This is not
+a sandbox, and unrelated inherited-handle behavior in other launchers
+is not claimed to be isolated. WebSocket execution is still disabled.
+Native Windows CI pending; Apple Silicon milestone acceptance pending.
