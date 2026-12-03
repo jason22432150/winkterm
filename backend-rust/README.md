@@ -2308,3 +2308,10 @@ SSH and local execution have separate two-command global limits
 and one active execution per chat socket. SSH errors may close the
 terminal and yield cancellation or generic failure. CI pending;
 full SSH WebSocket E2E and frontend integration remain outstanding.
+
+The Linux CI now includes real SSH WebSocket lifecycle E2E using the
+existing isolated loopback OpenSSH fixture and mock AI provider.
+Checks cover opt-in, ownership, replay/denial, exact-once remote
+side effect, isolated outputs and resumed PTY, cancellation,
+disconnect, route invalidation and credential revocation.
+Remote process termination is not asserted. CI pending.

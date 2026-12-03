@@ -1025,3 +1025,12 @@ SSH actor fixture.
 - [x] Disclose the remote default directory, PTY pause and possible SSH connection closure in the approval notice. Stop/disconnect drops the receiver; remote termination is not guaranteed.
 - [x] Add protocol and strict opt-in unit tests. Existing local and native actor integration regressions retained.
 - [ ] CI pending; M2.3d.4 real SSH WebSocket E2E remains next. SSH actor errors may close the original handle before result delivery; the socket may report generic failure, invalidation or cancellation rather than disclosing output from a dead target. Route changes restored between observations remain a limitation.
+
+CI 47039298569 passed all six jobs for opt-in SSH WebSocket dispatch.
+
+## M2.3d.4 — Real SSH WebSocket E2E
+
+- [x] Add isolated loopback OpenSSH and mock provider end-to-end fixture for disabled/enabled server settings, operator-owned target, foreign operator/admin rejection, cross-socket approval rejection, exact-once side effect, denial/replay, missing scope, route invalidation, separate output and nonzero exit.
+- [x] Verify the original PTY resumes without independent output. Exercise stop, disconnect, route change and owner revocation after observing actual remote start; verify actor closure where applicable, not remote process termination. Check exact mock-provider prompts.
+- [x] Add to existing Linux workflow after SSH fixture setup. No production runtime changes or new workflow.
+- [ ] CI pending. Full remote cancellation cannot guarantee process termination; marker cleanup is best effort within the disposable runner. Native macOS/Windows standalone coverage remains in existing jobs. Next: M2.3e explicit result analysis, then frontend integration.

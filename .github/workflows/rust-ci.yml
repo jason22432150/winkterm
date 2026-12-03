@@ -112,6 +112,12 @@ jobs:
           WINKTERM_SSH_E2E: "1"
           WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
         run: timeout 90s cargo test --locked --lib ai_ssh_actor_tests::verified_actor_exec_preserves_pty_or_closes_on_error -- --exact --nocapture
+      - name: Real approved SSH WebSocket lifecycle
+        working-directory: backend-rust
+        env:
+          WINKTERM_SSH_E2E: "1"
+          WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
+        run: timeout 120s python3 tests/ai_ssh_live.py target/debug/winkterm-rust
       - name: SFTP terminal intent SIGKILL recovery
         working-directory: backend-rust
         env:
