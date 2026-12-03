@@ -107,7 +107,15 @@ def main():
         # Never create auth.json, use synthetic tokens, or sign in to an account.
         diagnostic = root / "diagnostic"
         codex_home = diagnostic / "codex"
-        require(not any(codex_home.iterdir()), "Unexpected pre-existing Codex home contents")
+        # Real Codex --version may initialize its home. The root was newly
+        # created by WinkTerm, so those entries are not pre-existing account
+        # data. Do not delete them or assume the entire home remains empty.
+        # Reject any auth file (including a dangling symlink) and any existing
+        # config; the exclusive config creation below also rejects collisions.
+        require(not os.path.lexists(codex_home / "auth.json"),
+                "Unexpected auth file before login diagnostic")
+        require(not os.path.lexists(codex_home / "config.toml"),
+                "Unexpected existing Codex configuration")
         require(not any((diagnostic / "work").iterdir()), "Unexpected work directory contents")
         with (codex_home / "config.toml").open("x", encoding="utf-8") as config:
             config.write('cli_auth_credentials_store = "file"\ncheck_for_update_on_startup = false\n')
@@ -124,7 +132,7 @@ def main():
         # Codex exit 1 means either absent credentials or an error. The
         # adapter must preserve that ambiguity; this is not proof of logout.
         require(json.loads(result.stdout) == expected, "Unexpected empty-root login result")
-        require(not (codex_home / "auth.json").exists(), "Unexpected auth file created")
+        require(not os.path.lexists(codex_home / "auth.json"), "Unexpected auth file created")
         print(json.dumps({"target": target, "empty_root_login_probe": True, **expected}, sort_keys=True))
 
 if __name__ == "__main__":
