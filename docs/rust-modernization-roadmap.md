@@ -1034,3 +1034,13 @@ CI 47039298569 passed all six jobs for opt-in SSH WebSocket dispatch.
 - [x] Verify the original PTY resumes without independent output. Exercise stop, disconnect, route change and owner revocation after observing actual remote start; verify actor closure where applicable, not remote process termination. Check exact mock-provider prompts.
 - [x] Add to existing Linux workflow after SSH fixture setup. No production runtime changes or new workflow.
 - [ ] CI pending. Full remote cancellation cannot guarantee process termination; marker cleanup is best effort within the disposable runner. Native macOS/Windows standalone coverage remains in existing jobs. Next: M2.3e explicit result analysis, then frontend integration.
+
+CI 47049310206 passed all six jobs after releasing closed SSH fixture
+registry slots via the original owner capability. Owner quota remains three.
+
+## M2.3e.1 — Explicit result analysis input boundary
+
+- [x] Add a bounded in-memory, one-result slot with a 120-second lifetime and one-shot consumption. Retain only completed raw stdout/stderr and exit status; clear and zeroize retained bytes on expiry, replacement or consumption.
+- [x] Require explicit consent and exact approval UUID, nonempty question (2 KiB), explicit nonempty byte ranges (8 KiB per selected stream), valid UTF-8 and final 32 KiB prompt budget. Reject rather than silently truncate; no command, terminal identifiers or history are shared.
+- [x] Encode selected data separately from the question as JSON with an untrusted-data instruction. Unit-test isolation, replay, consent, range bounds, UTF-8, escaped-size limit and strict input schema.
+- [ ] CI pending. No socket retention, provider call or execution is enabled by this module. Next: socket-owned slot bound to original target/lease/route, explicit analysis request and text-only response, then live E2E. JSON separation is not a prompt injection guarantee; users must review selected content for secrets.

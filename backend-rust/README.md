@@ -2315,3 +2315,10 @@ Checks cover opt-in, ownership, replay/denial, exact-once remote
 side effect, isolated outputs and resumed PTY, cancellation,
 disconnect, route invalidation and credential revocation.
 Remote process termination is not asserted. CI pending.
+
+M2.3e.1 adds the standalone result-analysis boundary: one completed result,
+120-second in-memory lifetime, explicit consent and byte-range selection,
+UTF-8 only, 8 KiB per selected stream and 32 KiB final prompt cap. Selected
+data is JSON-quoted, not instructions; there is no automatic sharing or
+history persistence. Socket/provider integration and CI verification are
+pending. Output may contain sensitive data; selection is not redaction.
