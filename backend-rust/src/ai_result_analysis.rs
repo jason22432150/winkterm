@@ -1,5 +1,5 @@
 //! Explicit, one-shot selection of completed command output for analysis.
-//! The future socket owns this slot. No model invocation, storage or tool
+//! The authenticated socket owns this slot. No model invocation, storage or tool
 //! dispatch is implemented here. Never construct a slot from client output.
 use std::time::{Duration, Instant};
 use serde::Deserialize;
@@ -17,14 +17,14 @@ Only the selected byte ranges are included; missing output is not evidence of an
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ByteRange {
+pub struct ByteRange {
     pub start: usize,
     pub end: usize,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct AnalysisSelection {
+pub struct AnalysisSelection {
     pub approval_id: String,
     pub question: String,
     pub stdout: Option<ByteRange>,
@@ -107,8 +107,11 @@ impl ResultSlot {
 
     pub(crate) fn clear(&mut self) { self.completed = None; }
 
-    pub(crate) fn expire(&mut self, now: Instant) {
-        if self.completed.as_ref().is_some_and(|r| now >= r.deadline) { self.clear(); }
+    pub(crate) fn expire(&mut self, now: Instant) -> bool {
+        if self.completed.as_ref().is_some_and(|r| now >= r.deadline) {
+            self.clear();
+            true
+        } else { false }
     }
 
     /// Consume on successful preparation; a replay cannot share it again.

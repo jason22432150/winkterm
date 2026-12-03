@@ -1,7 +1,6 @@
-//! Transport-independent, text-only AI Chat protocol for the Rust migration.
-//! No provider requests, tool execution, persistence or HTTP routes yet.
+//! Transport-independent AI Chat protocol for the Rust migration.
 use serde::{Deserialize, Serialize};
-use crate::ai_approval::ExecutionScope;
+use crate::{ai_approval::ExecutionScope, ai_result_analysis::AnalysisSelection};
 
 const MAX_FRAME: usize = 64 * 1024;
 const MAX_PROMPT: usize = 32 * 1024;
@@ -15,6 +14,7 @@ pub enum ChatRequest {
         #[serde(default)] target: Option<crate::ai_target::TargetSpec>,
         #[serde(default)] scope: ExecutionScope },
     ToolDecision { approval_id: String, approved: bool, #[serde(default)] scope: ExecutionScope },
+    AnalyzeResult { selection: AnalysisSelection },
     Stop,
     DeleteConv { conv_id: String },
     SwitchMode { mode: String },
@@ -35,6 +35,10 @@ pub enum ChatEvent {
     ToolApprovalResult { approval_id: String, status: &'static str },
     ToolExecutionOutput { approval_id: String, stream: &'static str, encoding: &'static str, data: String },
     ToolExecutionResult { approval_id: String, status: &'static str, exit_code: Option<i32>,
+        #[serde(skip_serializing_if = "Option::is_none")] message: Option<&'static str> },
+    ToolAnalysisStart { approval_id: String, provider: String, model: String },
+    ToolAnalysisResult { approval_id: String, status: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")] content: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")] message: Option<&'static str> },
     Token { content: String },
     Thinking { content: String },
@@ -86,6 +90,7 @@ pub fn parse_request(frame: &str) -> Result<ChatRequest, &'static str> {
     }
     match &request {
         ChatRequest::PreviewTool { target: Some(target), .. } => target.validate()?,
+        ChatRequest::AnalyzeResult { selection } => { selection.validate()?; }
         ChatRequest::ToolDecision { approval_id, .. } => {
             let id = uuid::Uuid::parse_str(approval_id).map_err(|_| "Invalid approval ID")?;
             if id.is_nil() || id.to_string() != *approval_id { return Err("Invalid approval ID"); }
@@ -161,6 +166,19 @@ impl ChatStream {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn analysis_request_requires_explicit_selected_ranges() {
+        let mut request = json!({"type":"analyze_result","selection":{
+            "approval_id":uuid::Uuid::new_v4().to_string(),"question":"why?",
+            "stdout":null,"stderr":{"start":0,"end":3},"consent":true}});
+        assert!(matches!(parse_request(&request.to_string()), Ok(ChatRequest::AnalyzeResult { .. })));
+        request["selection"]["consent"] = json!(false);
+        assert!(parse_request(&request.to_string()).is_err());
+        request["selection"]["consent"] = json!(true);
+        request["selection"]["provider"] = json!("different");
+        assert!(parse_request(&request.to_string()).is_err());
+    }
 
     #[test]
     fn frontend_wire_contract() {

@@ -3,6 +3,7 @@ use crate::{
     ai_chat::{parse_request, ChatEvent, ChatRequest, ChatStream},
     ai_approval::{ApprovalContext, ApprovalPolicy, ApprovalSlot, ExecutionScope},
     ai_target::BoundTarget,
+    ai_result_analysis::ResultSlot,
     ai_local_policy::LocalExecutionPolicy,
     ai_local_exec::{LocalExecutor, LocalOutput},
     ai_ssh_exec::{SshExecutor, SshOutput},
@@ -195,6 +196,14 @@ struct RunningExecution {
     result: ExecutionReceiver,
 }
 
+struct AnalysisGeneration {
+    approval: PendingApproval,
+    worker: JoinHandle<Result<String, &'static str>>,
+}
+impl Drop for AnalysisGeneration {
+    fn drop(&mut self) { self.worker.abort(); }
+}
+
 struct PreviewGeneration {
     mode: String,
     conv_id: String,
@@ -320,6 +329,45 @@ async fn running_valid(runtime: &Arc<ChatRuntime>, store: &Arc<Store>, lease: &A
             .is_ok_and(|(_, stamp)| stamp == approval.stamp)
 }
 
+fn analysis_result(id: String, status: &'static str, message: Option<&'static str>) -> ChatEvent {
+    ChatEvent::ToolAnalysisResult { approval_id: id, status, content: None, message }
+}
+
+const MAX_ANALYSIS_ANSWER: usize = 8192;
+async fn analyze_text(client: &crate::ai_provider::ModelClient, model: &str,
+    message: crate::ai_history::ModelMessage) -> Result<String, &'static str>
+{
+    let mut answer = String::new();
+    let mut done = false;
+    let mut seen = 0usize;
+    let messages = [message];
+    tokio::time::timeout(Duration::from_secs(60),
+        client.stream_messages_async(model, &messages, |event| {
+            let result = match event {
+                ModelEvent::Text(text) => {
+                    if text.len() > MAX_ANALYSIS_ANSWER.saturating_sub(seen) {
+                        Err("Analysis output limit exceeded")
+                    } else {
+                        seen += text.len();
+                        answer.push_str(&text);
+                        Ok(())
+                    }
+                }
+                ModelEvent::Thinking(text) => {
+                    if text.len() > MAX_ANALYSIS_ANSWER.saturating_sub(seen) {
+                        Err("Analysis output limit exceeded")
+                    } else { seen += text.len(); Ok(()) }
+                }
+                ModelEvent::Finish { truncated: true } => Err("Analysis output limit reached"),
+                ModelEvent::Done => { done = true; Ok(()) }
+                _ => Ok(()),
+            };
+            std::future::ready(result)
+        })
+    ).await.map_err(|_| "Analysis timed out")??;
+    if done && !answer.trim().is_empty() { Ok(answer) } else { Err("Incomplete analysis response") }
+}
+
 fn execution_result(id: String, status: &'static str, message: Option<&'static str>) -> ChatEvent {
     ChatEvent::ToolExecutionResult { approval_id: id, status, exit_code: None, message }
 }
@@ -348,6 +396,9 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
     let mut approvals = ApprovalSlot::default();
     let mut pending: Option<PendingApproval> = None;
     let mut running: Option<RunningExecution> = None;
+    let mut completed = ResultSlot::default();
+    let mut completed_approval: Option<PendingApproval> = None;
+    let mut analysis: Option<AnalysisGeneration> = None;
     let mut heartbeat = Heartbeat::new(Instant::now());
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -363,6 +414,22 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                         running.take();
                         if !send_event(&mut sink, execution_result(id, "cancellation_requested",
                             Some("Execution authorization changed"))).await { break; }
+                    }
+                }
+                if completed.expire(Instant::now()) {
+                    completed_approval.take();
+                }
+                if let Some(approval) = completed_approval.as_ref() {
+                    if !running_valid(&runtime, &store, &lease, &sessions, &remote, approval).await {
+                        completed.clear();
+                        completed_approval.take();
+                    }
+                }
+                if let Some(job) = analysis.as_ref() {
+                    if !running_valid(&runtime, &store, &lease, &sessions, &remote, &job.approval).await {
+                        let id = job.approval.id.to_string();
+                        analysis.take();
+                        if !send_event(&mut sink, analysis_result(id, "invalidated", None)).await { break; }
                     }
                 }
                 if approvals.expire(Instant::now()) {
@@ -383,6 +450,21 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                 Some(Ok(Message::Text(frame))) => {
                     if lease.check_async().await.is_err() { break; }
                     let request = parse_request(frame.as_str());
+                    if let Some(job) = analysis.take() {
+                        let id = job.approval.id.to_string();
+                        drop(job);
+                        if !send_event(&mut sink, analysis_result(id, "cancelled", None)).await { break; }
+                        if !matches!(request, Ok(ChatRequest::Stop)) {
+                            if !send_event(&mut sink, ChatEvent::Error {
+                                message: "Analysis was active; retry request"
+                            }).await { break; }
+                        }
+                        continue;
+                    }
+                    if !matches!(&request, Ok(ChatRequest::AnalyzeResult { .. })) {
+                        completed.clear();
+                        completed_approval.take();
+                    }
                     if let Some(job) = running.take() {
                         let id = job.approval.id.to_string();
                         drop(job);
@@ -547,6 +629,83 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                 };
                                 Some(ChatEvent::ToolApprovalResult { approval_id, status })
                             }
+                        }
+                        Ok(ChatRequest::AnalyzeResult { selection }) => {
+                            if completed.expire(Instant::now()) { completed_approval.take(); }
+                            let id = selection.approval_id.clone();
+                            let Some(approval) = completed_approval.as_ref().filter(|a| a.id.to_string() == id) else {
+                                if !send_event(&mut sink, ChatEvent::Error { message: "Completed result unavailable" }).await { break; }
+                                continue;
+                            };
+                            if !running_valid(&runtime, &store, &lease, &sessions, &remote, approval).await {
+                                completed.clear();
+                                completed_approval.take();
+                                if !send_event(&mut sink, analysis_result(id, "invalidated", None)).await { break; }
+                                continue;
+                            }
+                            let Ok(permit) = runtime.slots.clone().try_acquire_owned() else {
+                                if !send_event(&mut sink, ChatEvent::Error { message: "Model generation capacity reached" }).await { break; }
+                                continue;
+                            };
+                            let (selected, stamp) = match selected_preview(&runtime, &store, &approval.stamp.route.mode).await {
+                                Ok(value) if value.1 == approval.stamp => value,
+                                _ => {
+                                    completed.clear();
+                                    completed_approval.take();
+                                    if !send_event(&mut sink, analysis_result(id, "invalidated", None)).await { break; }
+                                    continue;
+                                }
+                            };
+                            let profile = selected.clone();
+                            let db = store.clone();
+                            let auth = lease.clone();
+                            let client = match history_job(&store, move || {
+                                auth.check()?;
+                                profile.client_for(&db, &auth)
+                            }).await {
+                                Ok(client) => client,
+                                Err(_) => {
+                                    if !send_event(&mut sink, ChatEvent::Error { message: "AI credential unavailable" }).await { break; }
+                                    continue;
+                                }
+                            };
+                            if !running_valid(&runtime, &store, &lease, &sessions, &remote, approval).await {
+                                completed.clear();
+                                completed_approval.take();
+                                if !send_event(&mut sink, analysis_result(id, "invalidated", None)).await { break; }
+                                continue;
+                            }
+                            let message = match completed.take_prompt(&selection, Instant::now()) {
+                                Ok(message) => message,
+                                Err(message) => {
+                                    if !send_event(&mut sink, ChatEvent::Error { message }).await { break; }
+                                    continue;
+                                }
+                            };
+                            let approval = completed_approval.take().unwrap();
+                            let start = ChatEvent::ToolAnalysisStart { approval_id: id,
+                                provider: selected.kind.name().to_owned(), model: selected.model.clone() };
+                            // Send the start before dispatch; if the socket is gone,
+                            // do not send selected output to a provider.
+                            if !send_event(&mut sink, start).await { break; }
+                            let runtime_check = runtime.clone();
+                            let db = store.clone();
+                            let auth = lease.clone();
+                            let local = sessions.clone();
+                            let ssh = remote.clone();
+                            let target = approval.target.clone();
+                            let worker = tokio::spawn(async move {
+                                let _permit = permit;
+                                if !target.valid(&auth, &local, &ssh).await ||
+                                    !selected_preview(&runtime_check, &db, &stamp.route.mode).await
+                                        .is_ok_and(|(_, current)| current == stamp) {
+                                    return Err("Analysis authorization changed");
+                                }
+                                // Text-only adapter, never a tool proposal or history.
+                                analyze_text(&client, &selected.model, message).await
+                            });
+                            analysis = Some(AnalysisGeneration { approval, worker });
+                            None
                         }
                         Ok(ChatRequest::PreviewTool { mode, conv_id, content, target, scope }) => {
                             if active.is_some() || preview.is_some() {
@@ -763,7 +922,7 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                         // Raw bytes: do not assume UTF-8 or inject terminal
                         // control sequences. Each frame is below 64 KiB.
                         // Results go only to this authenticated socket.
-                        for (stream, bytes) in [("stdout", output.stdout), ("stderr", output.stderr)] {
+                        for (stream, bytes) in [("stdout", &output.stdout), ("stderr", &output.stderr)] {
                             if !running_valid(&runtime, &store, &lease, &sessions, &remote, &job.approval).await {
                                 if !send_event(&mut sink, execution_result(id.clone(), "invalidated", None)).await { return; }
                                 // Do not emit another terminal event or resume
@@ -778,6 +937,10 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                             if !send_event(&mut sink, ChatEvent::ToolExecutionResult {
                                 approval_id: id, status: "completed", exit_code: output.exit_code, message: None
                             }).await { break; }
+                            if completed.record(job.approval.id, output.exit_code,
+                                output.stdout, output.stderr, Instant::now()).is_ok() {
+                                completed_approval = Some(job.approval);
+                            }
                         } else {
                             if !send_event(&mut sink, execution_result(id, "invalidated", None)).await { break; }
                         }
@@ -790,6 +953,27 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                             Some("Execution supervisor unavailable"))).await { break; }
                     }
                 }
+            }
+            result = async {
+                match analysis.as_mut() {
+                    Some(job) => (&mut job.worker).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(job) = analysis.take() else { break; };
+                let id = job.approval.id.to_string();
+                if lease.check_async().await.is_err() { break; }
+                let event = if !running_valid(&runtime, &store, &lease, &sessions, &remote, &job.approval).await {
+                    analysis_result(id, "invalidated", None)
+                } else {
+                    match result {
+                        Ok(Ok(content)) => ChatEvent::ToolAnalysisResult { approval_id: id,
+                            status: "completed", content: Some(content), message: None },
+                        Ok(Err(message)) => analysis_result(id, "failed", Some(message)),
+                        Err(_) => analysis_result(id, "failed", Some("Analysis worker unavailable")),
+                    }
+                };
+                if !send_event(&mut sink, event).await { break; }
             }
             next = async {
                 match active.as_mut() {

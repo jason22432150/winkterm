@@ -1044,3 +1044,14 @@ registry slots via the original owner capability. Owner quota remains three.
 - [x] Require explicit consent and exact approval UUID, nonempty question (2 KiB), explicit nonempty byte ranges (8 KiB per selected stream), valid UTF-8 and final 32 KiB prompt budget. Reject rather than silently truncate; no command, terminal identifiers or history are shared.
 - [x] Encode selected data separately from the question as JSON with an untrusted-data instruction. Unit-test isolation, replay, consent, range bounds, UTF-8, escaped-size limit and strict input schema.
 - [ ] CI pending. No socket retention, provider call or execution is enabled by this module. Next: socket-owned slot bound to original target/lease/route, explicit analysis request and text-only response, then live E2E. JSON separation is not a prompt injection guarantee; users must review selected content for secrets.
+
+CI 47070465169 passed all six jobs after the analysis fixture assertion
+was corrected to distinguish fixed instructions from selected output.
+
+## M2.3e.2 — Explicit result analysis over WebSocket
+
+- [x] Retain one successfully delivered completed execution result on its originating authenticated socket for at most 120 seconds; clear on unrelated requests, observed target/route changes or disconnect.
+- [x] Add analyze_result with strict selection object (approval_id, question, byte ranges and explicit consent); bind to the original target, route and managed registry revision. Revalidate before provider dispatch and response delivery.
+- [x] Use only the text streaming adapter, no tools, no history, no automatic forwarding. Collect at most 8 KiB total model text/reasoning, return text only after validated completion within 60 seconds, cancel on stop/disconnect/new request/observed authorization change.
+- [x] Share selected UTF-8 bytes once. Reject replay, unavailable result, invalid selection and changed route. A request already sent cannot be recalled from the provider; provider retention is outside WinkTerm control. JSON quoting is not a prompt injection guarantee.
+- [ ] CI pending. M2.3e.3 real loopback provider E2E for exact payload, no automatic sharing, cancellation and isolation remains next; frontend not integrated yet.

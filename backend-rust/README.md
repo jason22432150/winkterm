@@ -2322,3 +2322,16 @@ UTF-8 only, 8 KiB per selected stream and 32 KiB final prompt cap. Selected
 data is JSON-quoted, not instructions; there is no automatic sharing or
 history persistence. Socket/provider integration and CI verification are
 pending. Output may contain sensitive data; selection is not redaction.
+
+M2.3e.2 exposes explicit analyze_result on the original chat socket.
+The selection object contains approval_id, question, optional stdout
+and stderr byte ranges {start,end}, and consent=true. Only a previously
+delivered completed result can be shared, once, within 120 seconds.
+The original route and live target must still match. Other requests
+discard retained results. Analysis uses the text-only provider adapter,
+no tools/history; tool_analysis_start identifies provider/model and
+tool_analysis_result returns completed text or a bounded failure,
+cancellation or invalidation. The answer and reasoning share an 8 KiB
+budget and a 60-second deadline. Results are not automatically forwarded.
+Provider receipt/retention cannot be undone by local cancellation;
+selected text may contain secrets. CI pending; full E2E/UI follow.
