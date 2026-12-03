@@ -198,19 +198,40 @@ def exercise_routing(binary, directory, port, env, admin, profile, replace, prov
         ]
     print("PASS: managed default and explicit route, no fallback, raw/sealed recovery and rotation", flush=True)
 
-    # Changing only endpoint metadata must invalidate previously consented review.
-    with backend(binary, rotated, port):
-        review_route = {"mode":"reviewer","provider":"openai","model":"fixture","approval":"read_only"}
-        api_request(port, "/api/ai/routes/reviewer", admin, review_route, method="PUT")
-        old = api_request(port, "/api/ai/models", admin)["reviewer_revision"]
-        changed = {**primary, "base_url":secondary["base_url"],
-                   "api_key_vault_id":"33333333-3333-4333-8333-333333333333"}
-        assert replace(6, [changed, secondary]) == {"success":True,"revision":7}
-        new = api_request(port, "/api/ai/models", admin)["reviewer_revision"]
-        assert old != new
-        stale = {"provider":"openai","model":"fixture","revision":old,"question":"Review this",
-                 "material":"fixture review material","consent":True}
-        expect_http_error(502, lambda: api_request(port, "/api/ai/reviewer", admin, stale))
+    # Keep the new endpoint functional, with its own valid credential, so a
+    # stale request cannot pass merely because the replacement provider fails.
+    replacement_key = secrets.token_hex(32)
+    replacement_provider = Provider(replacement_key)
+    replacement_thread = threading.Thread(target=replacement_provider.serve_forever, daemon=True)
+    replacement_thread.start()
+    try:
+        with backend(binary, rotated, port):
+            review_route = {"mode":"reviewer","provider":"openai","model":"fixture","approval":"read_only"}
+            api_request(port, "/api/ai/routes/reviewer", admin, review_route, method="PUT")
+            old = api_request(port, "/api/ai/models", admin)["reviewer_revision"]
+            changed = {**primary, "base_url":f"http://127.0.0.1:{replacement_provider.server_port}/v1",
+                       "api_key_vault_id":"33333333-3333-4333-8333-333333333333"}
+            assert replace(6, [changed, secondary]) == {"success":True,"revision":7}
+            assert api_request(port, KEYS + "/" + changed["api_key_vault_id"], admin,
+                               {"api_key":replacement_key}, method="PUT") == {"success":True}
+            new = api_request(port, "/api/ai/models", admin)["reviewer_revision"]
+            assert old != new
+            stale = {"provider":"openai","model":"fixture","revision":old,"question":"Review this",
+                     "material":"fixture review material","consent":True}
+            expect_http_error(502, lambda: api_request(port, "/api/ai/reviewer", admin, stale))
+            with replacement_provider.mutex:
+                assert replacement_provider.requests == []
+            assert api_request(port, "/api/ai/reviewer", admin, dict(stale, revision=new)) == {"content":"Review complete"}
+            with replacement_provider.mutex:
+                assert replacement_provider.requests == ["review-fixture"]
+        with backend(binary, rotated, port):
+            expect_http_error(502, lambda: api_request(port, "/api/ai/reviewer", admin, dict(stale, revision=new)))
+            with replacement_provider.mutex:
+                assert replacement_provider.requests == ["review-fixture"]
+    finally:
+        replacement_provider.shutdown()
+        replacement_provider.server_close()
+        replacement_thread.join(timeout=2)
     with provider.mutex:
         assert "review-fixture" not in provider.requests
     with alternate.mutex:

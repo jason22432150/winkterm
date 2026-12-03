@@ -301,7 +301,7 @@ try {
   assert.deepEqual(await history(admin),[]);
   step("Reviewer cancellation and stale response isolation");
   await toolPage.$eval(".rust-reviewer-question",el=>el.focus());
-  await toolPage.keyboard.press("Control+A");
+  await toolPage.$eval(".rust-reviewer-question",el=>el.select());
   await toolPage.keyboard.type("Review slow");
   await clickReachable(toolPage,".rust-reviewer-consent");
   const slowReview = toolPage.waitForRequest(r=>r.url()===api+"/api/ai/reviewer" && r.method()==="POST");
@@ -312,7 +312,7 @@ try {
   assert.equal(await toolPage.$(".rust-reviewer-answer"),null);
   assert.equal(await toolPage.$eval(".rust-reviewer-consent",el=>el.checked),false);
   await toolPage.focus(".rust-reviewer-question");
-  await toolPage.keyboard.press("Control+A");
+  await toolPage.$eval(".rust-reviewer-question",el=>el.select());
   await toolPage.keyboard.type("Review this");
   await clickReachable(toolPage,".rust-reviewer-consent");
   await clickReachable(toolPage,".rust-reviewer-submit");
