@@ -13,6 +13,7 @@ import RustSSHPanel from "@/components/RustSSHPanel";
 import TitleBar from "@/components/TitleBar";
 import SplitContainer from "@/components/SplitContainer";
 import "./Layout.css";
+import type { ToolTargetOption } from "@/components/AIPanel/RustToolPanel";
 
 interface LayoutProps {
   aiPanel: ReactNode;
@@ -190,13 +191,26 @@ export default function SplitLayout({ aiPanel }: LayoutProps) {
     setActiveActivity("terminal");
   }, []);
 
+  // Only terminal identifiers and titles cross into the AI panel, not tab credentials.
+  const toolTargets = useMemo<ToolTargetOption[]>(() => {
+    const options = new Map<string, ToolTargetOption>();
+    for (const tab of panes.flatMap(p => p.tabs)) {
+      if (tab.type !== "local" && (tab.type !== "ssh" || !tab.sshConnectionId)) continue;
+      const target = tab.type === "local" ? {type: "local" as const, session_id: tab.id} :
+        {type: "ssh" as const, session_id: tab.id, connection_id: tab.sshConnectionId!};
+      const key = JSON.stringify(target);
+      options.set(key, { key, title: tab.title, target });
+    }
+    return [...options.values()];
+  }, [panes]);
+
   const renderAIPanel = useCallback((onClose?: () => void) => {
     if (!isValidElement(aiPanel)) return aiPanel;
     return cloneElement(
-      aiPanel as ReactElement<{ onClose?: () => void }>,
-      onClose ? { onClose } : undefined,
+      aiPanel as ReactElement<{ onClose?: () => void; toolTargets?: ToolTargetOption[] }>,
+      { onClose, toolTargets },
     );
-  }, [aiPanel]);
+  }, [aiPanel, toolTargets]);
 
   // Backend session events → sync tab bar (agent-created visible terminals auto-add tab)
   const handleSessionCreated = useCallback((s: SessionInfo) => {

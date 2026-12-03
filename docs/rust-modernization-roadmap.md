@@ -1083,3 +1083,11 @@ analysis WebSocket E2E against the strict loopback provider.
 - [x] Reset grants/output on socket close, reconnect, authentication/origin failure, conversation change, or ordinary chat; explicit cancellation closes the chat socket and requires reconnect, without claiming remote SSH termination.
 - [x] Add socket-session unit regressions for synchronous transitions, stale IDs, failed sends, cancellation/reset, and analysis consent.
 - [ ] CI and browser UI acceptance pending. Next: M2.3f.3 controls in the existing AI panel; no production Python changes.
+
+
+## M2.3f.3 — Rust AI tool panel
+- [x] Add explicit Ask/Craft proposal controls to the existing Rust chat panel; default is targetless preview, never auto-select a terminal.
+- [x] Offer existing local/SSH tabs (no VNC); show immutable command, execution scope, cwd/SSH warning, availability and approval deadline.
+- [x] Render raw outputs as inert text; explicit UTF-8 byte ranges, preview of outgoing data and consent reset on every edit; no automatic output sharing or persistence.
+- [x] Keep Python controls and ordinary Rust chat unchanged; disable conflicting chat controls while a tool is busy. New panel strings support Traditional Chinese, English and French.
+- [ ] CI and real browser tool-flow acceptance pending; next add browser fixture coverage for preview, denial, local execution and selected output analysis, then SSH UI acceptance.

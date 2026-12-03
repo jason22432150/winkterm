@@ -7,6 +7,7 @@ import { useI18n } from "@/lib/i18n";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import "./AIPanel.css";
+import RustToolPanel, { type ToolTargetOption } from "./RustToolPanel";
 
 interface ModelInfo {
   id: string;
@@ -384,9 +385,10 @@ function ConvTabs({
   );
 }
 
-export default function AIPanel({ onClose }: { onClose?: () => void }) {
+export default function AIPanel({ onClose, toolTargets = [] }: { onClose?: () => void; toolTargets?: ToolTargetOption[] }) {
   const { t } = useI18n();
-  const { engine, conversations, activeConvId, messages, isStreaming, isConnected, error, mode, model, inputTokens, outputTokens, maxContext, messageQueue, pendingApproval, sendMessage, stopGeneration, sendToolDecision, interruptAndSend, removeFromQueue, newConversation, switchConversation, deleteConversation, updateConvTitle, switchMode, switchModel, reconnect } = useChatWs();
+  const chat = useChatWs();
+  const { rustToolBusy, engine, conversations, activeConvId, messages, isStreaming, isConnected, error, mode, model, inputTokens, outputTokens, maxContext, messageQueue, pendingApproval, sendMessage, stopGeneration, sendToolDecision, interruptAndSend, removeFromQueue, newConversation, switchConversation, deleteConversation, updateConvTitle, switchMode, switchModel, reconnect } = chat;
   const [input, setInput] = useState("");
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [modeDropdownOpen, setModeDropdownOpen] = useState(false);
@@ -457,7 +459,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (isComposingRef.current || !isConnected || (engine === "rust" && isStreaming)) return;
+    if (isComposingRef.current || !isConnected || (engine === "rust" && (isStreaming || rustToolBusy))) return;
     const text = input.trim();
     if (!text) return;
 
@@ -482,7 +484,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
     const conv = conversations.find((c) => c.id === convId);
     if (!conv || conv.messages.length === 0) return;
     if (engine === "rust") {
-      if (isStreaming || !isConnected) return;
+      if (isStreaming || rustToolBusy || !isConnected) return;
       const title = window.prompt("Conversation title", conv.title);
       if (title !== null) updateConvTitle(convId, title);
       return;
@@ -497,7 +499,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
         if (res.data.title) updateConvTitle(convId, res.data.title);
       })
       .catch(() => {});
-  }, [engine, isStreaming, isConnected, conversations, updateConvTitle]);
+  }, [engine, isStreaming, rustToolBusy, isConnected, conversations, updateConvTitle]);
 
   const handleModeSelect = (m: ChatMode) => {
     switchMode(m);
@@ -530,6 +532,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
                 type="button"
                 className="ai-header-icon-btn"
                 onClick={newConversation}
+                disabled={engine === "rust" && (rustToolBusy || isStreaming || !isConnected)}
                 aria-label={t("ai.newConversation")}
                 title={t("ai.newConversation")}
               >
@@ -559,7 +562,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
         onDelete={deleteConversation}
         onRegenerateTitle={handleRegenerateTitle}
         rustMode={engine === "rust"}
-        busy={engine === "rust" && (isStreaming || !isConnected)}
+        busy={engine === "rust" && (isStreaming || rustToolBusy || !isConnected)}
       />
 
       <div className="ai-messages">
@@ -582,6 +585,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
           </div>
         )}
         <div ref={messagesEndRef} />
+        {engine === "rust" && <RustToolPanel key={activeConvId} chat={chat} targets={toolTargets} />}
       </div>
 
       {messageQueue.length > 0 && (
@@ -687,7 +691,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
               }
             }}
             placeholder={isConnected ? t("ai.placeholder") : t("ai.waitingConnection")}
-            disabled={!isConnected}
+            disabled={!isConnected || (engine === "rust" && rustToolBusy)}
             rows={1}
           />
         </form>
@@ -772,7 +776,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
             <button
               type="button"
               className="ai-send-btn"
-              disabled={!isConnected || !input.trim() || isStreaming}
+              disabled={!isConnected || !input.trim() || isStreaming || (engine === "rust" && rustToolBusy)}
               onClick={handleSubmit}
             >
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" width="14" height="14">

@@ -2363,3 +2363,15 @@ block ordinary chat and conversation mutations. Cancellation closes the chat
 socket to invalidate outstanding grants; reconnect is explicit and no remote
 SSH process termination is guaranteed. UI controls and browser acceptance
 remain pending in M2.3f.3.
+
+
+### M2.3f.3 — Rust AI tool panel
+The AI sidebar includes a separate command tool panel. Choose Ask/Craft and
+request a preview; the default is targetless and cannot execute. A selected
+local/SSH tab can request independent execution, subject to backend policy
+and an explicit approval. The approval card displays the immutable command,
+target, working directory or SSH notice and deadline. Completed results
+show stdout/stderr and exit code. Select explicit UTF-8 byte ranges (end
+exclusive), review the JSON payload and consent before asking the same AI
+provider to analyze it. Tool results are ephemeral and never added to chat
+history. Browser acceptance is pending; SSH execution remains opt-in.
