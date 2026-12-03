@@ -19,6 +19,7 @@ type Inventory = { enabled: boolean; models: Model[]; routes: Route[] };
 type Key = { id: string; provider: string; model: string; status: "missing" | "stored" | "conflict" | "orphaned" };
 type Identity = { authenticated: boolean; role: string; rbac_enabled: boolean };
 const modelValue = (m: { provider: string; model: string }) => JSON.stringify([m.provider, m.model]);
+const policyFor = (mode: string) => mode === "reviewer" ? "read_only" : ["ask", "craft"].includes(mode) ? "ask" : null;
 
 export default function RustAISettings() {
   const { locale } = useI18n();
@@ -158,13 +159,16 @@ export default function RustAISettings() {
     const model = inventory?.models.find(m => modelValue(m) === value);
     if (!model) return;
     void mutate(() => axios.put(path, { mode: route.mode, provider: model.provider, model: model.model,
-      approval: route.mode === "ask" || route.mode === "craft" ? "deny" : route.configured?.approval || "deny" }));
+      approval: policyFor(route.mode) ? "deny" : route.configured?.approval || "deny" }));
   }
 
   function changeToolApproval(route: Route, approval: string) {
-    if (busy || !admin || running.current || !route.configured ||
-        !["ask", "craft"].includes(route.mode) || !["deny", "ask"].includes(approval)) return;
-    if (approval === "ask" && !window.confirm(tr(
+    const enabledPolicy = policyFor(route.mode);
+    if (busy || !admin || running.current || !route.configured || !enabledPolicy ||
+        !["deny", enabledPolicy].includes(approval)) return;
+    if (approval === enabledPolicy && !window.confirm(route.mode === "reviewer" ? tr(
+      "Enable read-only review with this model? Only explicitly submitted material and questions may be sent to the configured provider. Each review still requires sharing consent. No command execution is allowed.",
+      "啟用此模型的唯讀審查？僅可將明確提交的內容及問題送至指定 Provider，每次審查仍須同意分享，不允許執行指令。") : tr(
       "Enable AI command proposals for this model? Each execution still requires explicit approval and backend permission. Prompts are sent to the configured provider.",
       "允許此模型產生 AI 指令提案？每次執行仍須明確核准及後端權限，提示詞會傳送至已設定的 Provider。"))) return;
     const { provider, model } = route.configured;
@@ -207,27 +211,29 @@ export default function RustAISettings() {
         {inventory.routes.map(route => {
           const selected = route.configured ? modelValue(route.configured) : "";
           const unavailable = !!selected && !inventory.models.some(m => modelValue(m) === selected);
+          const enabledPolicy = policyFor(route.mode);
           return <div className="rust-ai-row" key={route.mode} data-mode={route.mode}>
             <label htmlFor={"rust-route-" + route.mode}>{route.mode} — {statusLabel(route.status)}</label>
             <span>{route.effective && route.effective.provider + " / " + route.effective.model}
-              {!route.implemented && " · " + tr("Not implemented yet", "功能尚未實作")}</span>
+              {!route.implemented && " · " + (route.mode === "reviewer" ? tr("Review panel pending", "審查操作介面尚未完成") : tr("Not implemented yet", "功能尚未實作"))}</span>
             <select id={"rust-route-" + route.mode} className="settings-select" value={selected}
               disabled={busy || !admin || !inventory.enabled} onChange={e => changeRoute(route, e.target.value)}>
               <option value="">{route.mode === "chat" ? tr("Default model", "預設模型") : tr("Not configured", "未設定")}</option>
               {unavailable && <option value={selected} disabled>{route.configured?.provider} / {route.configured?.model} ({statusLabel("unavailable")})</option>}
               {inventory.models.map(m => <option key={modelValue(m)} value={modelValue(m)}>{m.provider} / {m.model}</option>)}
             </select>
-            {(route.mode === "ask" || route.mode === "craft") && route.configured && <>
-              <label htmlFor={"rust-approval-" + route.mode}>{tr("Command proposal policy", "指令提案政策")}</label>
+            {enabledPolicy && route.configured && <>
+              <label htmlFor={"rust-approval-" + route.mode}>{route.mode === "reviewer" ? tr("Reviewer policy", "審查政策") : tr("Command proposal policy", "指令提案政策")}</label>
               <select id={"rust-approval-" + route.mode} className="settings-select"
                 value={route.configured.approval} disabled={busy || !admin || !inventory.enabled || unavailable}
                 onChange={e => changeToolApproval(route, e.target.value)}>
                 <option value="deny">{tr("Disabled", "停用")}</option>
-                <option value="ask">{tr("Require explicit approval", "要求明確核准")}</option>
-                {!["deny", "ask"].includes(route.configured.approval) &&
+                <option value={enabledPolicy}>{route.mode === "reviewer" ? tr("Read-only review", "唯讀審查") : tr("Require explicit approval", "要求明確核准")}</option>
+                {!["deny", enabledPolicy].includes(route.configured.approval) &&
                   <option value={route.configured.approval} disabled>{tr("Unsupported policy (blocked)", "不支援的政策（已阻擋）")}</option>}
               </select>
-              <span>{tr("Selecting or changing a model disables proposals until explicitly enabled. Execution also requires backend permission.",
+              <span>{route.mode === "reviewer" ? tr("Selecting or changing a model disables review until explicitly enabled. Review cannot execute commands and requires per-request sharing consent.",
+                "選擇或變更模型後會停用審查，須手動啟用。審查無法執行指令，每次請求仍須同意分享。") : tr("Selecting or changing a model disables proposals until explicitly enabled. Execution also requires backend permission.",
                 "選擇或變更模型後會停用提案，須手動啟用。執行另須後端權限。")}</span>
             </>}
           </div>;

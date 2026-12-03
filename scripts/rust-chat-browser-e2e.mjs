@@ -256,6 +256,25 @@ try {
     assert.equal((await apiCall(admin,"/api/ai/routes")).routes.find(r=>r.mode===mode).approval,"ask");
     assert.ok(await toolPage.$eval('[data-mode="'+mode+'"]',el=>!el.textContent.includes("Not implemented yet")));
   }
+  step("Configure read-only Reviewer policy from the real settings UI");
+  const reviewerModel = "#rust-route-reviewer";
+  const reviewerPolicy = "#rust-approval-reviewer";
+  const reviewerRoute = async () => (await apiCall(admin,"/api/ai/routes")).routes.find(r=>r.mode==="reviewer");
+  const waitReviewerPolicy = async value => toolPage.waitForFunction((selector,expected)=>
+    document.querySelector(selector)?.value===expected &&
+    document.querySelector(".rust-ai-settings")?.getAttribute("aria-busy")==="false",{},reviewerPolicy,value);
+  await toolPage.select(reviewerModel,JSON.stringify(["openai","fixture"]));
+  await waitReviewerPolicy("deny");
+  assert.equal((await reviewerRoute()).approval,"deny");
+  assert.deepEqual(await toolPage.$eval(reviewerPolicy+" option",options=>options.map(o=>o.value)),["deny","read_only"]);
+  const rejectReview = new Promise(resolve=>toolPage.once("dialog",async d=>{await d.dismiss();resolve();}));
+  await Promise.all([rejectReview,toolPage.select(reviewerPolicy,"read_only")]);
+  await waitReviewerPolicy("deny");
+  assert.equal((await reviewerRoute()).approval,"deny");
+  const acceptReview = new Promise(resolve=>toolPage.once("dialog",async d=>{await d.accept();resolve();}));
+  await Promise.all([acceptReview,toolPage.select(reviewerPolicy,"read_only")]);
+  await waitReviewerPolicy("read_only");
+  assert.equal((await reviewerRoute()).approval,"read_only");
   // Leave Craft unconfigured so the later route-management regression is unchanged.
   await toolPage.select("#rust-route-craft","");
   await toolPage.waitForFunction(()=>document.querySelector("#rust-route-craft")?.value==="" &&
@@ -508,6 +527,16 @@ try {
   assert.equal(profiles[1].model, "fixture-secondary");
   assert.match(profiles[1].api_key_vault_id, /^[0-9a-f-]{36}$/);
   const originalSecondaryId = profiles[1].api_key_vault_id;
+  step("Changing Reviewer model resets the policy to deny");
+  await profilePage.select(reviewerModel,JSON.stringify(["openai","fixture-secondary"]));
+  await waitReviewerPolicy("deny");
+  assert.equal((await reviewerRoute()).model,"fixture-secondary");
+  assert.equal((await reviewerRoute()).approval,"deny");
+  await profilePage.select(reviewerModel,JSON.stringify(["openai","fixture"]));
+  await waitReviewerPolicy("deny");
+  const reenableReview = new Promise(resolve=>profilePage.once("dialog",async d=>{await d.accept();resolve();}));
+  await Promise.all([reenableReview,profilePage.select(reviewerPolicy,"read_only")]);
+  await waitReviewerPolicy("read_only");
   await profilePage.click('[data-profile-row="1"] .rust-managed-default');
   profiles = await saveProfiles();
   assert.equal(profiles[0].default, false);
@@ -529,6 +558,9 @@ try {
   await profilePage.waitForSelector(".rust-managed-row");
   assert.equal(await profilePage.$$eval(".rust-managed-row", rows => rows.length), 1);
   assert.equal(await profilePage.$eval("#managed-model-0", el => el.value), "fixture");
+  await waitReviewerPolicy("read_only");
+  assert.equal((await reviewerRoute()).model,"fixture");
+  assert.equal((await reviewerRoute()).approval,"read_only");
   await other.context.close();
   const denied = await openPage(viewer, "viewer");
   await denied.page.waitForSelector(".ai-error", { visible: true });
@@ -537,6 +569,8 @@ try {
   await denied.page.click(".activity-bar-bottom .activity-item");
   await denied.page.waitForSelector(".rust-ai-settings #rust-route-chat");
   assert.equal(await denied.page.$eval("#rust-route-chat", el => el.disabled), true);
+  assert.equal(await denied.page.$eval("#rust-route-reviewer", el => el.disabled), true);
+  assert.equal(await denied.page.$eval("#rust-approval-reviewer", el => el.disabled), true);
   assert.equal(await denied.page.$(".rust-key-edit"), null);
   assert.equal(await denied.page.$(".rust-model-probe"), null);
   assert.equal(await denied.page.$(".rust-managed-editor"), null);

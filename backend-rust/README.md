@@ -2423,3 +2423,12 @@ material to 8192 bytes, with an additional encoded prompt limit. The
 response is bounded completed text; errors are sanitized and responses
 are no-store. The backend does not store review history or execute tools.
 Frontend integration and CI verification remain pending.
+
+
+### M2.4a.2 — Configure Reviewer in Rust AI settings
+Backend CI 47098265044 passed. In Rust AI settings, choose an explicit
+Reviewer model, then select Read-only review and confirm. Selecting or
+changing the model resets the policy to Disabled. This only permits the
+read-only task; it does not authorize execution or replace per-request
+sharing consent. Non-administrators cannot change the route or policy.
+The standalone Reviewer panel is still pending. No change to Python defaults.

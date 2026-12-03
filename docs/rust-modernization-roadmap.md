@@ -1127,4 +1127,12 @@ analysis WebSocket E2E against the strict loopback provider.
 - [x] Separate authenticated POST /api/ai/reviewer, explicit read_only route, expected provider/model and consent, bounded user-supplied question/material only. No terminal or history access; reuse bounded text-only analysis and shared model capacity.
 - [x] Recheck authorization and observed route/registry revision before, during and after generation; no implicit Chat fallback. Return only completed text, no reasoning or tool dispatch. No persistence.
 - [x] Add strict input unit tests and two-provider live fixture covering consent, viewer denial, missing/disabled route, model mismatch, exact payload and unchanged history.
-- [ ] CI verification and frontend settings/Reviewer panel pending; inventory implementation flag remains false until browser integration. Route changes between observations, or requests already delivered to a provider, cannot be recalled.
+- [x] CI 47098265044 passed all six jobs on 471b101, including the two-provider live fixture.
+- [ ] Reviewer panel pending; inventory implementation flag remains false until browser integration. Route changes between observations, or requests already delivered to a provider, cannot be recalled.
+
+
+### M2.4a.2 — Reviewer model and policy settings
+- [x] Reuse the existing administrator-only model routing controls. Select an explicit Reviewer model, then confirm read_only; deny remains the default and every model change resets it. Never offer ask or automatic execution for Reviewer.
+- [x] Show that the review panel is still pending rather than claiming full browser support. Preserve backend consent and route checks.
+- [x] Browser regressions for declined/accepted confirmation, changing models resets to deny, persisted settings on reload, and viewer read-only access.
+- [ ] CI verification pending. Next: explicit one-shot Reviewer panel, destination-bound consent, cancellation/stale response handling and browser end-to-end acceptance.
