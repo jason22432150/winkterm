@@ -176,14 +176,32 @@ fn spawn_inner(command: &str, cwd: &Path) -> io::Result<WindowsChild> {
     let shell = system.join("cmd.exe");
     let application = wide(&shell)?;
     let cwd = wide(cwd)?;
-    let mut env = environment(&system, &root, &shell);
+    let env = environment(&system, &root, &shell);
     // /D disables AutoRun, /V:OFF disables delayed expansion, /S strips
     // our outer quotes. The approved command itself is shell syntax.
-    let mut line: Vec<u16> = format!("\"cmd.exe\" /D /S /V:OFF /C \"{command}\"")
+    let line: Vec<u16> = format!("\"cmd.exe\" /D /S /V:OFF /C \"{command}\"")
         .encode_utf16().chain(Some(0)).collect();
+    spawn_native(application, cwd, env, line, None)
+}
 
+fn spawn_native(application: Vec<u16>, cwd: Vec<u16>, mut env: Vec<u16>,
+    mut line: Vec<u16>, input: Option<&[u8]>) -> io::Result<WindowsChild> {
     let job = Job::new()?;
     let (stdin, stdin_parent) = pipe(true)?;
+    if let Some(input) = input {
+        // Only a tiny fixed offline fixture prompt is supported here. Never
+        // synchronously feed arbitrary user input to an anonymous pipe.
+        if input.len() > 128 { return Err(io::Error::other("Fixture input too large")); }
+        use windows_sys::Win32::Storage::FileSystem::WriteFile;
+        let mut written = 0;
+        // SAFETY: empty pipe, bounded input, live handle and writable count.
+        if unsafe { WriteFile(stdin_parent.as_raw_handle(), input.as_ptr(),
+            input.len() as u32, &mut written, null_mut()) } == 0 ||
+            written as usize != input.len() {
+            return Err(io::Error::other("Fixture stdin write failed"));
+        }
+    }
+    drop(stdin_parent);
     let (stdout, stdout_child) = pipe(false)?;
     let (stderr, stderr_child) = pipe(false)?;
     // The explicit handle list admits only these three inheritable handles.
@@ -212,8 +230,42 @@ fn spawn_inner(command: &str, cwd: &Path) -> io::Result<WindowsChild> {
     drop(thread);
     // Closing the stdin writer produces EOF; close all parent copies of
     // child pipe ends so output EOF reflects the child/job lifetime.
-    drop((stdin, stdin_parent, stdout_child, stderr_child));
+    drop((stdin, stdout_child, stderr_child));
     Ok(WindowsChild { job, process, stdout: OutputPipe::new(stdout), stderr: OutputPipe::new(stderr) })
+}
+
+// Test-only native process path. No shell, arbitrary browser arguments or
+// inherited environment. The fixture binary is built from repository source.
+#[cfg(test)]
+pub(crate) fn spawn_codex_fixture(binary: &Path, root: &Path, mode: &str) -> io::Result<WindowsChild> {
+    if !binary.is_absolute() || !binary.is_file() ||
+        !binary.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("exe")) ||
+        !root.is_absolute() || !matches!(mode, "ok" | "error" | "tool" | "overflow" | "timeout" | "cancel") {
+        return Err(io::Error::other("Invalid native fixture"));
+    }
+    let system = system_directory(false)?;
+    let windows = system_directory(true)?;
+    let home = root.join("home");
+    let codex = root.join("codex");
+    let work = root.join("work");
+    let temp = root.join("tmp");
+    for path in [&home,&codex,&work,&temp] { std::fs::create_dir(path)?; }
+    // Fixed, sorted environment; fixture uses no real account or credential.
+    let mut env = Vec::new();
+    for (key, value) in [("CODEX_HOME",&codex), ("HOME",&home), ("PATH",&system),
+        ("SystemRoot",&windows), ("TEMP",&temp), ("TMP",&temp), ("USERPROFILE",&home),
+        ("WINDIR",&windows)] {
+        let value = wide(value)?;
+        env.extend(key.encode_utf16());
+        env.push(b'=' as u16);
+        env.extend(value);
+    }
+    env.push(0);
+    // argv[0] is a fixed label; lpApplicationName selects the exact native
+    // executable. Remaining args are fixed tokens, not interpolated paths.
+    let line = format!("codex-fixture --ask-for-approval never exec --json --sandbox read-only --skip-git-repo-check - {mode}")
+        .encode_utf16().chain(Some(0)).collect();
+    spawn_native(wide(binary)?,wide(&work)?,env,line,Some(b"Reply with the word OK only."))
 }
 
 pub(crate) fn spawn(command: &str, cwd: &Path) -> Result<WindowsChild, &'static str> {

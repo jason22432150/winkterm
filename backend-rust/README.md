@@ -2487,3 +2487,14 @@ are needed for this fixture. Windows currently runs only the parser
 and diagnostic unit tests; native agent process integration is pending.
 The fixture is test-only; it is not a filesystem sandbox or a public
 API. Real account/CLI interoperability remains a separate gate.
+
+
+### M2.4b.2b — Windows native offline process fixture
+CI 47111974513 passed. Windows tests now reuse the native CreateProcessW
+and creation-time Job Object path, with fixed arguments and a tiny fixed
+stdin prompt, a checked-in Rust fixture executable, explicit environment,
+and isolated test directories. No cmd.exe wrapper is used for the Codex
+fixture. The Windows CI step builds the fixture with rustc; no account
+or network inference is used. This is test-only and directories inherit
+host ACLs. It is not a credential store or filesystem sandbox. Real
+Codex execution and Windows arbitrary stdin support are not enabled.

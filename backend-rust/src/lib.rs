@@ -73,3 +73,6 @@ pub mod ai_codex;
 // Not reachable from production routes until real CLI isolation is validated.
 #[cfg(all(test, unix))]
 mod ai_codex_process;
+
+#[cfg(all(test, windows))]
+mod ai_codex_windows;

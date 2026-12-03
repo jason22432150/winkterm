@@ -1173,4 +1173,12 @@ analysis WebSocket E2E against the strict loopback provider.
 - [x] Reuse the existing group supervisor with optional bounded stdin; preserve existing terminal execution's null stdin, 32 KiB per-pipe cap, cancellation and cleanup. No new dependency.
 - [x] Test-only Unix invocation with fixed official exec JSON/read-only/noninteractive arguments and fixed stdin, private empty root, distinct HOME/CODEX_HOME/work/tmp, minimal environment. No credentials or actual CLI agent launched. Refuse public/nonempty root.
 - [x] Synthetic process fixtures cover arguments, environment, input, text output, nonzero exit, tool event rejection, overflow, timeout and cancellation; add explicit macOS 15 and Windows parser CI steps.
-- [ ] CI verification pending. Windows native Job Object adapter for explicit executable and stdin is not implemented; real CLI version/flags and account inference remain unverified. Environment/cwd are not a filesystem sandbox, parser checks occur after output capture, and this fixture is not reachable in release builds or via HTTP. Real execution requires a dedicated OS account/environment and verified policy.
+- [x] CI 47111974513 passed all six jobs on 9e58e8e.
+- [ ] Real CLI version/flags and account inference remain unverified. Environment/cwd are not a filesystem sandbox, parser checks occur after output capture, and this fixture is not reachable in release builds or via HTTP. Real execution requires a dedicated OS account/environment and verified policy.
+
+
+### M2.4b.2b — Offline Windows native process boundary
+- [x] Extract native CreateProcessW helper from the existing Job Object launcher, retaining creation-time job membership and explicit inherited handle list. Preserve shell behavior and EOF for existing commands.
+- [x] Test-only native executable selection, fixed argv and environment, separate fixture directories, tiny fixed stdin (no arbitrary synchronous pipe input). Compile checked-in synthetic Rust executable in Windows CI; no actual Codex binary or account.
+- [x] Test native argv, stdin/EOF, environment, JSONL, nonzero exit, tool rejection, output cap, timeout and descendant cancellation.
+- [ ] CI pending. The synthetic executable is a fixture, not proof of real Codex compatibility. Windows fixture directories inherit host ACLs; not a validated private credential store. Production execution, arbitrary stdin, live account and sandbox isolation remain pending.

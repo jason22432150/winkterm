@@ -516,8 +516,15 @@ jobs:
         run: cargo test --locked --manifest-path backend-rust/Cargo.toml --lib ai_local_policy
       - name: Test independent Windows local command executor
         run: cargo test --locked --manifest-path backend-rust/Cargo.toml --lib ai_windows_exec
-      - name: Test Codex JSONL and diagnostic parser
-        run: cargo test --locked --manifest-path backend-rust/Cargo.toml --lib ai_codex
+      - name: Test native offline Codex process and JSONL fixtures
+        shell: pwsh
+        working-directory: backend-rust
+        run: |
+          New-Item -ItemType Directory -Force target | Out-Null
+          rustc --edition=2021 tests/fixtures/codex_windows_fixture.rs -o target/codex-windows-fixture.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --lib ai_codex
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke test native Windows PTY
         shell: pwsh
         working-directory: backend-rust
