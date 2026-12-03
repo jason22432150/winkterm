@@ -1235,3 +1235,10 @@ CI 47135451486 passed all six runtime jobs and CI 47135451632 passed all three n
 - [x] Document dedicated disposable OS/VM account, pinned trusted CLI, isolated root, explicit file-mode auth configuration, interactive official browser sign-in, sanitized before/after status and local account-mode confirmation. No secrets in CI, no model calls, no automatic login, no sharing auth files. See docs/codex-operator-login.md.
 - [x] Extend independent real CLI CI with pinned official macOS ARM64 0.173.0 archive (SHA-256 and exact size), macos-15 runner and native architecture assertion. Retain Intel and other platforms; full runtime CI policy unchanged.
 - [ ] CI pending for new ARM64 job and refreshed x86_64 jobs. Operator positive login evidence unavailable; cannot mark Gate B complete. Gate C requires actual isolated OS canary evidence; Gate D live inference prohibited until C and explicit approval. Continue independent VNC parity if login/isolation environment unavailable.
+
+ARM64 Codex compatibility job was cancelled in both attempts of 47144668213, with no job steps or retrievable log. The three x86_64 jobs passed; six runtime jobs passed in 47144668406. Root cause unknown. Keep macOS 15 policy and ARM64 gate pending; do not repeatedly rerun without additional evidence. Positive account/inference gates remain blocked independently of VNC.
+
+### M3.1a.1 — VNC ticket scope foundation
+- [x] Add dedicated identity-bound VNC issue/consume methods in shared Ticket registry; bind session, SSH connection ID and exact RFB port. Initial port policy 5900–5999; no general TCP forwarding. Legacy/generic methods cannot mint or redeem VNC capabilities.
+- [x] Reuse 30s expiry, one-use removal, shared global/per-owner capacities and owner/generation purge. Tests for target/scope substitution, invalid ports, replay, revocation, expiry and shared capacity.
+- [ ] CI pending. No HTTP issuer, socket route, tunnel or frontend yet. Current authorization, SSH connection ownership/target changes, host pin and credential revalidation are mandatory at the later route and transport boundaries; a ticket alone is insufficient. See docs/vnc-rust-acceptance.md.

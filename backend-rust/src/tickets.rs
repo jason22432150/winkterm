@@ -38,6 +38,7 @@ struct Ticket {
     session_id: String,
     terminal_type: String,
     connection_id: Option<String>,
+    vnc_port: Option<u16>,
     owner_id: Option<String>,
     credential_digest: Option<[u8; 32]>,
 }
@@ -54,7 +55,7 @@ pub struct Tickets {
 
 impl Tickets {
     pub fn issue(&self, session_id: &str, terminal_type: &str, connection_id: Option<&str>) -> Result<String> {
-        self.issue_inner(session_id, terminal_type, connection_id, None)
+        self.issue_inner(session_id, terminal_type, connection_id, None, None)
     }
 
     pub fn issue_for(
@@ -64,21 +65,39 @@ impl Tickets {
         if owner_id.is_empty() || owner_id.len() > 64 {
             bail!("Invalid ticket owner");
         }
-        self.issue_inner(session_id, terminal_type, connection_id,
+        self.issue_inner(session_id, terminal_type, connection_id, None,
+            Some((owner_id, credential_digest)))
+    }
+
+    /// Internal capability foundation; no HTTP issuer or VNC transport yet.
+    /// Callers must authorize the current owner, SSH connection and target
+    /// port before issuance, and revalidate all of them before use.
+    pub fn issue_vnc_for(
+        &self, session_id: &str, connection_id: &str, port: u16,
+        owner_id: &str, credential_digest: [u8; 32],
+    ) -> Result<String> {
+        if owner_id.is_empty() || owner_id.len() > 64 {
+            bail!("Invalid ticket owner");
+        }
+        self.issue_inner(session_id, "vnc", Some(connection_id), Some(port),
             Some((owner_id, credential_digest)))
     }
 
     fn issue_inner(
         &self, session_id: &str, terminal_type: &str, connection_id: Option<&str>,
-        owner: Option<(&str, [u8; 32])>,
+        vnc_port: Option<u16>, owner: Option<(&str, [u8; 32])>,
     ) -> Result<String> {
         if !crate::terminal::valid_session_id(session_id) {
             bail!("Invalid terminal session id");
         }
         match terminal_type {
-            "local" if connection_id.is_none() => {}
-            "chat" if session_id == "chat" && connection_id.is_none() && owner.is_some() => {}
-            "ssh" if connection_id.is_some_and(crate::terminal::valid_session_id) => {}
+            "local" if connection_id.is_none() && vnc_port.is_none() => {}
+            "chat" if session_id == "chat" && connection_id.is_none() && owner.is_some() && vnc_port.is_none() => {}
+            "ssh" if connection_id.is_some_and(crate::terminal::valid_session_id) && vnc_port.is_none() => {}
+            // Initial personal-use policy: conventional RFB display ports.
+            // Do not turn this capability into a general TCP forwarding API.
+            "vnc" if connection_id.is_some_and(crate::terminal::valid_session_id)
+                && owner.is_some() && vnc_port.is_some_and(|p| (5900..=5999).contains(&p)) => {}
             _ => bail!("Invalid terminal ticket scope"),
         }
         let mut pending = self.pending.lock().map_err(|_| TicketIssueFailure::Unavailable)?;
@@ -111,6 +130,7 @@ impl Tickets {
             session_id: session_id.to_owned(),
             terminal_type: terminal_type.to_owned(),
             connection_id: connection_id.map(str::to_owned),
+            vnc_port,
             owner_id: owner.as_ref().map(|(id, _)| (*id).to_owned()),
             credential_digest: owner.map(|(_, hash)| hash),
         });
@@ -146,7 +166,7 @@ impl Tickets {
     }
 
     pub fn consume(&self, token: &str, session_id: &str, terminal_type: &str, connection_id: Option<&str>) -> bool {
-        self.take(token, session_id, terminal_type, connection_id)
+        self.take(token, session_id, terminal_type, connection_id, None)
             .is_some_and(|t| t.owner_id.is_none())
     }
 
@@ -156,7 +176,20 @@ impl Tickets {
     pub fn consume_for(
         &self, token: &str, session_id: &str, terminal_type: &str, connection_id: Option<&str>,
     ) -> Option<TicketClaim> {
-        let ticket = self.take(token, session_id, terminal_type, connection_id)?;
+        let ticket = self.take(token, session_id, terminal_type, connection_id, None)?;
+        Some(TicketClaim {
+            owner_id: ticket.owner_id?,
+            credential_digest: ticket.credential_digest?,
+        })
+    }
+
+    /// Only the VNC-specific consumer may redeem a port-bound capability.
+    /// A mismatch consumes the ticket just like other WebSocket scopes.
+    /// The claim is not proof of current authorization.
+    pub fn consume_vnc_for(
+        &self, token: &str, session_id: &str, connection_id: &str, port: u16,
+    ) -> Option<TicketClaim> {
+        let ticket = self.take(token, session_id, "vnc", Some(connection_id), Some(port))?;
         Some(TicketClaim {
             owner_id: ticket.owner_id?,
             credential_digest: ticket.credential_digest?,
@@ -164,7 +197,7 @@ impl Tickets {
     }
 
     fn take(&self, token: &str, session_id: &str, terminal_type: &str,
-            connection_id: Option<&str>) -> Option<Ticket> {
+            connection_id: Option<&str>, vnc_port: Option<u16>) -> Option<Ticket> {
         // Production tickets are UUID v4 strings. Do not retain or hash
         // arbitrary long user-controlled query values in the registry.
         if token.len() != 36 { return None; }
@@ -175,7 +208,8 @@ impl Tickets {
         if ticket.expires > now
             && ticket.session_id == session_id
             && ticket.terminal_type == terminal_type
-            && ticket.connection_id.as_deref() == connection_id {
+            && ticket.connection_id.as_deref() == connection_id
+            && ticket.vnc_port == vnc_port {
             Some(ticket)
         } else {
             None
@@ -403,5 +437,79 @@ mod chat_ticket_tests {
         let token = tickets.issue_for("chat", "chat", None, "alice", [1;32]).unwrap();
         assert_eq!(tickets.consume_for(&token, "chat", "chat", None).unwrap().owner_id, "alice");
         assert!(tickets.consume_for(&token, "chat", "chat", None).is_none());
+    }
+}
+
+#[cfg(test)]
+mod vnc_ticket_tests {
+    use super::*;
+
+    #[test]
+    fn vnc_claim_is_single_use_and_bound_to_exact_target() {
+        let tickets = Tickets::default();
+        let issue = || tickets.issue_vnc_for("vnc-1", "conn-1", 5901, "alice", [7; 32]).unwrap();
+        let token = issue();
+        let claim = tickets.consume_vnc_for(&token, "vnc-1", "conn-1", 5901).unwrap();
+        assert_eq!(claim.owner_id, "alice");
+        assert_eq!(claim.credential_digest, [7; 32]);
+        assert!(tickets.consume_vnc_for(&token, "vnc-1", "conn-1", 5901).is_none());
+        for (session, connection, port) in [
+            ("vnc-2", "conn-1", 5901), ("vnc-1", "conn-2", 5901),
+            ("vnc-1", "conn-1", 5902),
+        ] {
+            let token = issue();
+            assert!(tickets.consume_vnc_for(&token, session, connection, port).is_none());
+            assert!(tickets.consume_vnc_for(&token, "vnc-1", "conn-1", 5901).is_none());
+        }
+    }
+
+    #[test]
+    fn vnc_scope_cannot_be_issued_or_redeemed_by_generic_helpers() {
+        let tickets = Tickets::default();
+        assert!(tickets.issue("vnc-1", "vnc", Some("conn-1")).is_err());
+        assert!(tickets.issue_for("vnc-1", "vnc", Some("conn-1"), "alice", [7; 32]).is_err());
+        for scope in ["vnc", "ssh", "local", "chat"] {
+            let token = tickets.issue_vnc_for("vnc-1", "conn-1", 5901, "alice", [7; 32]).unwrap();
+            assert!(tickets.consume_for(&token, "vnc-1", scope, Some("conn-1")).is_none());
+            assert!(tickets.consume_vnc_for(&token, "vnc-1", "conn-1", 5901).is_none());
+        }
+        let token = tickets.issue_for("vnc-1", "ssh", Some("conn-1"), "alice", [7; 32]).unwrap();
+        assert!(tickets.consume_vnc_for(&token, "vnc-1", "conn-1", 5901).is_none());
+    }
+
+    #[test]
+    fn vnc_rejects_invalid_scope_and_port() {
+        let tickets = Tickets::default();
+        for port in [0, 22, 5899, 6000, 65535] {
+            assert!(tickets.issue_vnc_for("vnc-1", "conn-1", port, "alice", [7; 32]).is_err());
+        }
+        for (session, connection, owner) in [("../bad", "conn-1", "alice"),
+            ("vnc-1", "../bad", "alice"), ("vnc-1", "conn-1", "")] {
+            assert!(tickets.issue_vnc_for(session, connection, 5901, owner, [7; 32]).is_err());
+        }
+        for port in [5900, 5999] {
+            assert!(tickets.issue_vnc_for("vnc-1", "conn-1", port, "alice", [7; 32]).is_ok());
+        }
+    }
+
+    #[test]
+    fn vnc_shares_capacity_expiry_and_credential_revocation() {
+        let tickets = Tickets::default();
+        let old = tickets.issue_vnc_for("vnc-1", "conn-1", 5901, "alice", [7; 32]).unwrap();
+        let new = tickets.issue_vnc_for("vnc-1", "conn-1", 5901, "alice", [8; 32]).unwrap();
+        let bob = tickets.issue_vnc_for("vnc-1", "conn-1", 5901, "bob", [7; 32]).unwrap();
+        assert_eq!(tickets.purge_generation("alice", &[7; 32]).unwrap(), 1);
+        assert!(tickets.consume_vnc_for(&old, "vnc-1", "conn-1", 5901).is_none());
+        for _ in 1..MAX_PENDING_PER_OWNER {
+            tickets.issue_for("ssh-1", "ssh", Some("conn-1"), "alice", [8; 32]).unwrap();
+        }
+        assert!(matches!(tickets.issue_vnc_for("vnc-1", "conn-1", 5901, "alice", [9; 32])
+            .unwrap_err().downcast_ref::<TicketIssueFailure>(), Some(TicketIssueFailure::Capacity { .. })));
+        assert_eq!(tickets.purge_owner("alice").unwrap(), MAX_PENDING_PER_OWNER);
+        assert!(tickets.consume_vnc_for(&new, "vnc-1", "conn-1", 5901).is_none());
+        assert_eq!(tickets.consume_vnc_for(&bob, "vnc-1", "conn-1", 5901).unwrap().owner_id, "bob");
+        let expired = tickets.issue_vnc_for("vnc-1", "conn-1", 5901, "alice", [8; 32]).unwrap();
+        tickets.pending.lock().unwrap().get_mut(&expired).unwrap().expires = Instant::now();
+        assert!(tickets.consume_vnc_for(&expired, "vnc-1", "conn-1", 5901).is_none());
     }
 }
