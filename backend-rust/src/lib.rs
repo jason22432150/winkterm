@@ -65,3 +65,5 @@ pub mod ai_ssh_exec;
 mod ai_ssh_actor_tests;
 
 pub mod ai_result_analysis;
+
+pub mod ai_reviewer;

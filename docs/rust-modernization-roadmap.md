@@ -1115,9 +1115,16 @@ analysis WebSocket E2E against the strict loopback provider.
 - [x] Correct model inventory implementation flags for Ask/Craft without claiming Terminal or Reviewer support.
 - [x] Add administrator-only explicit Ask/Craft approval-policy controls; model changes reset the policy to deny. Existing backend authorization, command approval and execution opt-in remain unchanged.
 - [x] Replace browser fixture's direct Ask route setup with the real settings workflow, verify confirmation dismissal, opt-in, and persisted policy.
-- [ ] CI verification pending.
+- [x] Full CI 47091098738 passed on 77885ad, including real settings opt-in and Ask/Craft browser acceptance.
 
-## M2.4 — Remaining AI parity (next)
+## M2.4 — Remaining AI parity
 - Reviewer: explicit read-only text task with separately configured route; never automatically forward command output or invoke execution tools. Preserve the existing same-provider analysis unless the user explicitly chooses another route.
 - Codex: separately evaluate supported authentication and transport, without copying private endpoint impersonation or token handling from the Python implementation. Do not claim Codex account support before real interoperability checks.
 - Then continue VNC and practical frontend/delivery parity. Native desktop validation remains a separate acceptance gate.
+
+
+### M2.4a.1 — Read-only Reviewer backend
+- [x] Separate authenticated POST /api/ai/reviewer, explicit read_only route, expected provider/model and consent, bounded user-supplied question/material only. No terminal or history access; reuse bounded text-only analysis and shared model capacity.
+- [x] Recheck authorization and observed route/registry revision before, during and after generation; no implicit Chat fallback. Return only completed text, no reasoning or tool dispatch. No persistence.
+- [x] Add strict input unit tests and two-provider live fixture covering consent, viewer denial, missing/disabled route, model mismatch, exact payload and unchanged history.
+- [ ] CI verification and frontend settings/Reviewer panel pending; inventory implementation flag remains false until browser integration. Route changes between observations, or requests already delivered to a provider, cannot be recalled.

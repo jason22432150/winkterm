@@ -132,6 +132,7 @@ pub fn router_with_chat(state: AppState, chat: Option<Arc<crate::ai_ws::ChatRunt
         .route("/api/ai/models", get(model_inventory))
         .route("/api/ai/profiles", get(get_managed_profiles).put(put_managed_profiles).layer(DefaultBodyLimit::max(65536)))
         .route("/api/ai/models/probe", post(probe_ai_model).layer(DefaultBodyLimit::max(2048)))
+        .route("/api/ai/reviewer", post(review_text).layer(DefaultBodyLimit::max(65536)))
         .route("/api/ai/keys", get(list_ai_keys))
         .route("/api/ai/keys/{id}", put(save_ai_key).delete(delete_ai_key).layer(DefaultBodyLimit::max(8192)))
         .route("/api/chat/conversations", get(list_chat_conversations))
@@ -1620,6 +1621,26 @@ async fn probe_ai_model(State(state): State<AppState>,
     chat_response(match result {
         Ok(()) => Json(json!({"success":true})).into_response(),
         Err(_) => (StatusCode::BAD_GATEWAY, Json(json!({"detail":"Model probe failed"}))).into_response(),
+    })
+}
+
+async fn review_text(State(state): State<AppState>,
+    Extension(chat): Extension<Option<Arc<crate::ai_ws::ChatRuntime>>>, headers: HeaderMap,
+    Json(body): Json<crate::ai_reviewer::ReviewRequest>) -> Response {
+    let caller = match require_role(&headers, &state, Role::Operator).await {
+        Ok(caller) => caller, Err(response) => return chat_response(response),
+    };
+    let Some(digest) = token_digest_from_header(&headers) else { return chat_response(unauthorized()); };
+    let lease = ApiLease::new(state.config.clone(), state.store.clone(), &caller, digest, Role::Operator);
+    if body.prompt().is_err() {
+        return chat_response((StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid review input or consent"}))).into_response());
+    }
+    let Some(runtime) = chat else { return chat_response(StatusCode::SERVICE_UNAVAILABLE.into_response()); };
+    let result = runtime.review(state.store.clone(), lease.clone(), body).await;
+    if lease.check_async().await.is_err() { return chat_response(unauthorized()); }
+    chat_response(match result {
+        Ok(content) => Json(json!({"content":content})).into_response(),
+        Err(_) => (StatusCode::BAD_GATEWAY, Json(json!({"detail":"Review unavailable; check route, policy and model"}))).into_response(),
     })
 }
 

@@ -88,6 +88,43 @@ impl ChatRuntime {
         if text_seen && done { Ok(()) } else { Err("Incomplete model response") }
     }
 
+    pub(crate) async fn review(self: &Arc<Self>, store: Arc<Store>, lease: ApiLease,
+        request: crate::ai_reviewer::ReviewRequest) -> Result<String, &'static str>
+    {
+        let prompt = request.prompt()?;
+        let _permit = self.slots.clone().try_acquire_owned().map_err(|_| "Model capacity reached")?;
+        lease.check_async().await.map_err(|_| "Authorization changed")?;
+        let (selected, stamp) = selected_task(self, &store, "reviewer", "read_only").await?;
+        if selected.kind.name() != request.provider || selected.model != request.model {
+            return Err("Reviewer route changed");
+        }
+        let db = store.clone();
+        let auth = lease.clone();
+        let profile = selected.clone();
+        let client = history_job(&store, move || { auth.check()?; profile.client_for(&db, &auth) }).await?;
+        let valid = || async {
+            lease.check_async().await.is_ok() &&
+                selected_task(self, &store, "reviewer", "read_only").await
+                    .is_ok_and(|(_, current)| current == stamp)
+        };
+        if !valid().await { return Err("Reviewer authorization or route changed"); }
+        let generation = analyze_text(&client, &selected.model, prompt);
+        tokio::pin!(generation);
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        let answer = loop {
+            tokio::select! {
+                result = &mut generation => break result?,
+                _ = tick.tick() => {
+                    if !valid().await { return Err("Reviewer authorization or route changed"); }
+                }
+            }
+        };
+        if !valid().await { return Err("Reviewer authorization or route changed"); }
+        Ok(answer)
+    }
+
     pub fn new(base: &str, key: Option<&str>, model: &str) -> Result<Self, &'static str> {
         Self::with_provider(ProviderKind::OpenAiCompatible, base, key, model)
     }
@@ -263,6 +300,12 @@ async fn selected_chat(runtime: &Arc<ChatRuntime>, store: &Arc<Store>) -> Result
 async fn selected_preview(runtime: &Arc<ChatRuntime>, store: &Arc<Store>, mode: &str)
     -> Result<(Arc<ConfiguredModel>, RouteStamp), &'static str>
 {
+    selected_task(runtime, store, mode, "ask").await
+}
+
+async fn selected_task(runtime: &Arc<ChatRuntime>, store: &Arc<Store>, mode: &str, policy: &'static str)
+    -> Result<(Arc<ConfiguredModel>, RouteStamp), &'static str>
+{
     let db = store.clone();
     let runtime = runtime.clone();
     let mode = mode.to_owned();
@@ -275,10 +318,10 @@ async fn selected_preview(runtime: &Arc<ChatRuntime>, store: &Arc<Store>, mode: 
             (ModelProfiles::managed(&specs).map_err(anyhow::Error::msg)?, Some(revision))
         };
         Ok(match (profiles, route) {
-            (Some(profiles), Some(route)) if route.approval == "ask" => {
+            (Some(profiles), Some(route)) if route.approval == policy => {
                 profiles.select(&mode, Some(&route)).map(|selected| (selected, RouteStamp { route, registry_revision }))
             }
-            (_, Some(_)) => Err("Tool preview requires ask policy"),
+            (_, Some(_)) => Err(if policy == "ask" { "Tool preview requires ask policy" } else { "Reviewer requires read_only policy" }),
             _ => Err("AI task requires an explicit model route"),
         })
     }).await?

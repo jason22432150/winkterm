@@ -113,6 +113,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
             assert body["model"] == self.server.model
             messages = body["messages"]
             prompt = messages[-1]["content"]
+            if prompt.startswith("Review the provided material"):
+                prefix, _, payload = prompt.partition("\n")
+                assert "untrusted data" in prefix
+                assert json.loads(payload) == {"question":"Review this","material":"fixture review material"}
+                assert body["stream"] is True and len(messages) == 1
+                assert set(body) == {"model","messages","stream"}
+                with self.server.mutex:
+                    self.server.requests.append("review-fixture")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.choice({"reasoning_content":"private reasoning"})
+                self.choice({"content":"Review complete"})
+                self.choice({}, "stop")
+                self.wfile.write(b"data: [DONE]\r\n\r\n")
+                self.wfile.flush()
+                return
             # Browser-only fixed synthetic tool proposal; no user text is executed.
             if os.environ.get("E2E_BROWSER_TOOLS") == "1":
                 if body["stream"] is False:
@@ -402,6 +420,22 @@ def verify_profiles(binary, env, port, admin, operator, viewer, provider, provid
                     assert api_request(port, keys_path, admin)["keys"] == [
                         {"id":vault_id,"provider":"openai","model":"fixture-alt","status":"stored"}
                     ]
+                    review_path = "/api/ai/reviewer"
+                    review_input = {"provider":"openai","model":"fixture-alt","question":"Review this",
+                                    "material":"fixture review material","consent":True}
+                    expect_http_error(401, lambda: api_request(port, review_path, None, review_input))
+                    expect_http_error(403, lambda: api_request(port, review_path, viewer, review_input))
+                    expect_http_error(502, lambda: api_request(port, review_path, operator, review_input))
+                    review_route = {"mode":"reviewer","provider":"openai","model":"fixture-alt","approval":"deny"}
+                    api_request(port, "/api/ai/routes/reviewer", admin, review_route, method="PUT")
+                    expect_http_error(502, lambda: api_request(port, review_path, operator, review_input))
+                    review_route["approval"] = "read_only"
+                    api_request(port, "/api/ai/routes/reviewer", admin, review_route, method="PUT")
+                    expect_http_error(400, lambda: api_request(port, review_path, operator, dict(review_input, consent=False)))
+                    expect_http_error(502, lambda: api_request(port, review_path, operator, dict(review_input, model="fixture")))
+                    before_review = api_request(port, "/api/chat/conversations", operator)
+                    assert api_request(port, review_path, operator, review_input) == {"content":"Review complete"}
+                    assert api_request(port, "/api/chat/conversations", operator) == before_review
                     send(sock, type="chat", conv_id="alt", content="profile-alt")
                     assert event(sock) == {"type":"start","conv_id":"alt"}
                     assert event(sock) == {"type":"thinking","content":"思考"}
@@ -427,7 +461,7 @@ def verify_profiles(binary, env, port, admin, operator, viewer, provider, provid
                     assert provider.requests[-2:] == ["profile-default", "profile-again"]
                     assert "must-not-send" not in provider.requests
                 with alternate.mutex:
-                    assert alternate.requests == ["profile-alt"]
+                    assert alternate.requests == ["review-fixture", "profile-alt"]
                 print("PASS: explicit multi-model routing, separate endpoint/key, live route change and no implicit fallback", flush=True)
             finally:
                 if server.poll() is None:

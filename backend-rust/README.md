@@ -2410,3 +2410,16 @@ command proposal policy. Selecting or changing a model resets that policy
 to Disabled. The setting authorizes proposals, not automatic execution.
 Browser configuration acceptance for this final settings change is pending.
 Reviewer and Codex account integration remain unimplemented.
+
+
+### M2.4a.1 — Reviewer backend preview
+POST /api/ai/reviewer accepts provider, model, question, material and
+consent=true. It requires an authenticated operator or administrator,
+an explicit reviewer model route with read_only policy, and a matching
+expected provider/model. Only the submitted question and material are
+sent to the selected provider; no terminal output or chat history is
+automatically included. The question is limited to 2048 UTF-8 bytes and
+material to 8192 bytes, with an additional encoded prompt limit. The
+response is bounded completed text; errors are sanitized and responses
+are no-store. The backend does not store review history or execute tools.
+Frontend integration and CI verification remain pending.
