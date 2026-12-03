@@ -930,3 +930,11 @@ CI 46931316939 passed five jobs, including Linux, after the Send fix; macOS fail
 - [x] Add a lifetime-bound, aligned STARTUPINFOEX attribute list for creation-time JOB_LIST association; no fallback to an uncontained running child. Windows 10/Server 2016 or newer required.
 - [x] Add Windows-only fixture tests for creation-time membership, terminating a suspended fixture, closing the job handle and preserving the actual exit code on normal execution. Run in the existing Windows CI job.
 - [ ] CI pending. General command launching, controlled environment/cwd, inherited pipe handle allowlist, output collection, cancellation supervision and WebSocket execution are not connected. The Windows module is a lifecycle building block, not a sandbox.
+
+## CI policy — macOS 15 daily Intel, opt-in native ARM64
+
+- Use `macos-15-intel` for routine PR CI to reduce exposure to ARM64 runner allocation delays. The existing macOS job ID/check name and every Keychain, vault CLI, local executor and PTY test remain unchanged.
+- For milestone or release validation, apply the PR label `macos-arm64` to select native `macos-15`; remove it to return to Intel. Label changes trigger the same workflow. Create the label in the repository UI if it does not yet exist. Do not merge solely to enable manual dispatch.
+- When the workflow is present on the default branch, the manual Run workflow input `macos_runner` also selects Intel or ARM64. A successful Intel job does not establish ARM64 compatibility.
+- Keep the existing concurrency cancellation policy. Retry only infrastructure failures (up to three attempts) at the job/run level; do not mask genuine tests or retry deterministic compile errors. No automatic retry worker is added, and the current development connector cannot directly cancel or dispatch runs.
+- CI 47009520840: all five non-macOS jobs succeeded; macOS remained queued. Unix/Darwin cleanup and Windows lifecycle still require the final cross-platform CI result.

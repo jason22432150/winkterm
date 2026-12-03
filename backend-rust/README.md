@@ -2201,3 +2201,16 @@ are integrated. See Microsoft documentation:
 https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects
 and https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute .
 CI pending.
+
+### macOS CI runner policy
+
+Routine PR validation uses `macos-15-intel`. For milestone/release
+validation, add the PR label `macos-arm64` to select `macos-15` (ARM64),
+and remove the label afterwards. Both labels reuse the same job and
+native tests. Once the workflow exists on the default branch, manual
+dispatch also offers the `macos_runner` choice. A runner architecture
+and macOS 15 version check precedes the tests. Intel CI success is not
+a substitute for native Apple Silicon validation. Infrastructure
+retries are separate from test failures; no automatic retry service is
+introduced. The workflow continues cancelling superseded runs using
+its existing concurrency group.
