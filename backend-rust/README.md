@@ -2385,5 +2385,19 @@ The local browser acceptance passed CI 47084561749. The SSH browser fixture
 uses the existing loopback OpenSSH server with a pinned host key and an
 operator-owned terminal; it covers explicit denial, queued execution,
 exact output, consent-gated partial analysis, and ephemeral history.
-SSH browser CI acceptance remains pending; production SSH execution is
-still disabled unless explicitly configured.
+The real SSH browser path passed the Linux job in CI 47086185356;
+production SSH execution is still disabled unless explicitly configured.
+
+### M2.3f.5 — Personal-use setup and cancellation
+Configure an AI profile and explicitly choose an Ask/Craft model route with
+ask approval in the Rust AI settings. By default the tool panel only previews
+commands. Local execution requires administrator access and an explicitly
+configured absolute WINKTERM_AI_LOCAL_EXEC_CWD on the backend; this directory
+is not a sandbox. Independent SSH execution requires WINKTERM_AI_SSH_EXEC=1
+and an existing owned SSH terminal with a verified host key. Read the command
+and target before approving. For output analysis, highlight only non-sensitive
+text, review the exact outgoing JSON and explicitly consent. Cancel disconnects
+the chat socket; use Reconnect to obtain a new ticket and choose a target again.
+Cancellation does not guarantee remote process termination. A request already
+sent to the model provider cannot be recalled. No production default changes.
+

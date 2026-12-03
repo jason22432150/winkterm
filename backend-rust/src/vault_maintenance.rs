@@ -16,6 +16,16 @@ use crate::{vault::{CredentialInfo, VaultKey}, vault_key_source::VaultKeySource}
 /// updated WinkTerm binaries; older processes do not honor this protocol.
 pub struct DatabaseLock { _file: File }
 
+impl Drop for DatabaseLock {
+    fn drop(&mut self) {
+        // On Unix a concurrently spawned child may briefly inherit the open
+        // file description before exec closes its descriptors. Explicitly
+        // release the lock rather than relying solely on the last close.
+        // The file still closes if unlock fails; never unlink the sidecar.
+        let _ = self._file.unlock();
+    }
+}
+
 impl DatabaseLock {
     pub fn verify_storage(path: &Path) -> Result<()> {
         #[cfg(windows)]
@@ -818,8 +828,16 @@ mod vault_maintenance_tests {
         let lock = DatabaseLock::acquire(&path).unwrap();
         assert!(DatabaseLock::acquire(&path).is_err());
         assert!(DatabaseLock::acquire(&path.parent().unwrap().join(".").join("vault.sqlite3")).is_err());
+        // A duplicate open-file description must not delay intentional
+        // release. This models a temporarily inherited descriptor on Unix.
+        #[cfg(unix)]
+        let inherited = lock._file.try_clone().unwrap();
         drop(lock);
-        assert!(DatabaseLock::acquire(&path).is_ok());
+        let reacquired = DatabaseLock::acquire(&path).expect("Released database lock must be immediately available");
+        #[cfg(unix)]
+        drop(inherited);
+        assert!(DatabaseLock::acquire(&path).is_err());
+        drop(reacquired);
         assert!(existing_database(&path.with_extension("missing")).is_err());
     }
 

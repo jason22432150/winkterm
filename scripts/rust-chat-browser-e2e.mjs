@@ -403,6 +403,28 @@ try {
     ![localStorage,sessionStorage].some(store=>Object.values(store).some(value=>
       value.includes(secret) || value.includes("private-stdout") || value.includes("private-stderr"))),sshPassword),
     "SSH fixture password or output persisted in browser storage");
+  step("Cancel pending SSH approval and reconnect without reusing grants");
+  await requestRemote();
+  const decisionCount = remote.frameTypes.sent.filter(t=>t==="tool_decision").length;
+  const socketCount = remote.chatSockets.length;
+  await clickReachable(remotePage,".rust-tool-cancel");
+  await remotePage.waitForSelector(".ai-error .ai-error-retry",{visible:true});
+  assert.equal(await remotePage.$(".rust-tool-state"),null);
+  assert.equal(await remotePage.$eval(".ai-input",el=>el.disabled),true);
+  await clickReachable(remotePage,".ai-error-retry");
+  await ready(remotePage);
+  await remotePage.waitForFunction(()=>document.querySelector(".rust-tool-target")?.value==="");
+  assert.equal(await remotePage.$(".rust-tool-approve"),null);
+  assert.equal(remote.frameTypes.sent.filter(t=>t==="tool_decision").length,decisionCount);
+  assert.deepEqual(remote.approvalStatuses,["execution_queued"]);
+  assert.ok(remote.chatSockets.length>socketCount,"Expected a new authenticated chat socket");
+  await remotePage.type(".rust-tool-prompt","browser-fixture-command");
+  await clickReachable(remotePage,".rust-tool-preview");
+  await remotePage.waitForSelector('.rust-tool-state[data-phase="finished"] .rust-tool-command');
+  assert.equal(await remotePage.$(".rust-tool-approve"),null);
+  await clickReachable(remotePage,".rust-tool-clear");
+  assert.deepEqual(await history(operator),previousHistory);
+  assertSocket(remote);
   await remote.context.close();
   diagnosticRecord = other;
   step("Rust AI settings route and vault operations");

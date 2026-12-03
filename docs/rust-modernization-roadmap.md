@@ -1100,4 +1100,11 @@ analysis WebSocket E2E against the strict loopback provider.
 - [x] Reuse the existing disposable OpenSSH service, pin its independently supplied host fingerprint, and create an actual SSH tab via the browser as an operator.
 - [x] Cover explicit denial without queued execution, independent SSH warning, approval with queued status, exact stdout/stderr and nonzero exit code, one-shot selected analysis with consent, and unchanged persistent history/storage.
 - [x] Enable SSH execution only in this isolated browser CI step. No runtime default or Python deployment changes.
-- [ ] CI verification pending. Native desktop/manual acceptance and real provider interoperability are not covered by this fixture.
+- [x] SSH browser E2E passed Linux job in CI 47086185356 (b6b3981). The unrelated macOS vault lock test failed on immediate reacquisition; full CI not green.
+- [ ] Native desktop/manual acceptance and real provider interoperability are not covered by this fixture.
+
+
+## M2.3f.5 — Lifecycle and release-readiness checks
+- [x] Explicitly unlock the database sidecar on drop, preserving fail-closed acquisition and the existing sidecar. Add a Unix duplicated-descriptor regression for immediate reacquisition; macOS CI must verify the suspected inherited-descriptor race.
+- [x] Expose reconnect on unexpected Rust chat close; clear the prior target and prompt on disconnect. Browser regression cancels an SSH approval, verifies no execution grant crosses sockets, reconnects with a new ticket, and generates a targetless preview.
+- [ ] Full CI and remaining manual desktop/provider validation pending.

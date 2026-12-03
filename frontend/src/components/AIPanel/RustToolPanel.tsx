@@ -121,6 +121,11 @@ export default function RustToolPanel({ chat, targets }: { chat: Chat; targets: 
   const targetPresent = !state?.target || targets.some(t=>t.key===JSON.stringify(state.target));
   const targetName = state?.target && targets.find(t=>t.key===JSON.stringify(state.target))?.title;
   const locked = !chat.isConnected || chat.isStreaming || busy;
+  // A socket change invalidates the prior target choice, even if its tab
+  // remains visible. Require an explicit selection after reconnecting.
+  useEffect(()=>{
+    if (!chat.isConnected) { setTargetKey(""); setPrompt(""); }
+  },[chat.isConnected]);
   const start = () => {
     if(locked || !prompt.trim() || (targetKey && !chosen)) return;
     const target = chosen?.target ?? null;

@@ -251,7 +251,7 @@ export function useChatWs() {
       ws.onclose = () => {
         if (wsRef.current !== ws) return;
         if (engine === "rust") {
-          closeRustSocket(null);
+          closeRustSocket("Chat disconnected; reconnect to continue");
           return;
         }
         if (!live()) return;
