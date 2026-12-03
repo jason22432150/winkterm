@@ -1242,3 +1242,10 @@ ARM64 Codex compatibility job was cancelled in both attempts of 47144668213, wit
 - [x] Add dedicated identity-bound VNC issue/consume methods in shared Ticket registry; bind session, SSH connection ID and exact RFB port. Initial port policy 5900–5999; no general TCP forwarding. Legacy/generic methods cannot mint or redeem VNC capabilities.
 - [x] Reuse 30s expiry, one-use removal, shared global/per-owner capacities and owner/generation purge. Tests for target/scope substitution, invalid ports, replay, revocation, expiry and shared capacity.
 - [ ] CI pending. No HTTP issuer, socket route, tunnel or frontend yet. Current authorization, SSH connection ownership/target changes, host pin and credential revalidation are mandatory at the later route and transport boundaries; a ticket alone is insufficient. See docs/vnc-rust-acceptance.md.
+
+CI 47154520521 passed all six runtime jobs on a05cbdf. Codex compatibility 47154520560 passed three x86_64 jobs; ARM64 cancelled again. No ARM64 success claimed.
+
+### M3.1a.2 — Saved credential VNC HTTP ticket issuance
+- [x] Dedicated POST /api/auth/vnc-ticket, bounded JSON and unknown-field rejection, current operator/admin authentication lease, RBAC and encrypted vault required. Select caller-owned saved SSH credential UUID (not terminal attachment capability), exact VNC port 5900–5999, no inline secret or host override. Admin cannot borrow another owner's record. Metadata only, no decrypt or network dial at issuance.
+- [x] Share existing ticket rate budget, recheck lease and credential existence after mint, discard stale result, no-store response. Test real router with owner/nonowner, viewer, invalid token, port, unknown field, successful claim and deleted credential.
+- [ ] CI pending. Future upgrade must authenticate/decrypt the saved record and independently revalidate account, credential existence/target and host trust before network activity; no live VNC route or frontend activation yet. Saved-only initial scope deliberately excludes inline credentials and legacy non-RBAC mode.

@@ -150,7 +150,7 @@ impl UserClass {
         if *method != Method::POST { return None; }
         match path {
             "/api/ssh/host-key/probe" | "/api/ssh/host-key/trust" | "/api/ssh/sessions" => Some(Self::Ssh),
-            "/api/auth/ws-ticket" => Some(Self::Ticket),
+            "/api/auth/ws-ticket" | "/api/auth/vnc-ticket" => Some(Self::Ticket),
             _ if path.starts_with("/api/ssh/sftp/") => Some(Self::Sftp),
             _ => None,
         }

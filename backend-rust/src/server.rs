@@ -122,6 +122,7 @@ pub fn router_with_chat(state: AppState, chat: Option<Arc<crate::ai_ws::ChatRunt
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/ws-ticket", post(issue_ws_ticket))
+        .route("/api/auth/vnc-ticket", post(issue_vnc_ticket).layer(DefaultBodyLimit::max(2048)))
         .route("/api/auth/setup", post(auth_setup_disabled))
         .route("/api/admin/accounts", get(list_api_accounts))
         .route("/api/admin/accounts/{id}/rotate", post(rotate_api_account))
@@ -267,6 +268,81 @@ async fn issue_ws_ticket(
     }
 }
 
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VncTicketRequest {
+    session_id: String,
+    credential_id: String,
+    port: u16,
+}
+
+/// Only the owner's saved credential may be selected. No inline secrets,
+/// host/username overrides, PTY capability reuse, or network I/O here.
+/// This endpoint is a capability foundation; there is no VNC socket yet.
+async fn issue_vnc_ticket(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<VncTicketRequest>,
+) -> Response {
+    let (caller, lease) = match require_transfer_lease(&headers, &state).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if state.config.rbac_accounts.is_none() || !state.store.vault_enabled() {
+        return forbidden("VNC requires an encrypted SSH vault and RBAC");
+    }
+    if !crate::terminal::valid_session_id(&body.session_id)
+        || uuid::Uuid::parse_str(&body.credential_id).is_err()
+        || !(5900..=5999).contains(&body.port)
+    {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid VNC ticket scope"}))).into_response();
+    }
+    let Some(digest) = token_digest_from_header(&headers) else { return unauthorized(); };
+    let store = state.store.clone();
+    let tickets = state.tickets.clone();
+    storage_job(store.clone(), move || {
+        if lease.check().is_err() { return unauthorized(); }
+        // Metadata is only an admission check. The future upgrade must
+        // load and authenticate the exact encrypted record before dialing.
+        let owned = || -> anyhow::Result<bool> {
+            Ok(store.list_ssh_credentials(&caller.id)?.iter().any(|info|
+                info.id == body.credential_id && info.owner_id == caller.id && info.validate().is_ok()))
+        };
+        match owned() {
+            Ok(true) => {}
+            Ok(false) => return StatusCode::NOT_FOUND.into_response(),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+        let ticket = match tickets.issue_vnc_for(
+            &body.session_id, &body.credential_id, body.port, &caller.id, digest,
+        ) {
+            Ok(token) => token,
+            Err(error) => return match error.downcast_ref::<crate::tickets::TicketIssueFailure>() {
+                Some(crate::tickets::TicketIssueFailure::Capacity { retry_after }) =>
+                    crate::rate_limit::rate_limited(*retry_after),
+                _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            },
+        };
+        // Recheck after insertion; upgrade must independently revalidate
+        // to cover a subsequent account rotation or credential deletion.
+        let response = if lease.check().is_err() {
+            unauthorized()
+        } else {
+            match owned() {
+                Ok(true) => {
+                    let mut response = Json(json!({"ticket":ticket,"expires_in_seconds":30})).into_response();
+                    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    return response;
+                }
+                Ok(false) => StatusCode::NOT_FOUND.into_response(),
+                Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            }
+        };
+        let _ = tickets.discard(&ticket);
+        response
+    }).await.unwrap_or_else(|response| response)
+}
 
 /// A distinct, bounded budget for storage operations. Once admitted, await
 /// the actual result, not a deadline which might falsely imply rollback.
@@ -2225,5 +2301,71 @@ mod storage_job_tests {
         drop(other_slots);
         assert_eq!(store.storage_slots.available_permits(), 8);
         assert!(store.list_api_token_overrides().unwrap().iter().any(|r| r.user_id == "alice" && r.revoked));
+    }
+}
+
+#[cfg(test)]
+mod vnc_ticket_http_tests {
+    use super::*;
+    use axum::{body::{Body, to_bytes}, http::Request};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn vnc_ticket_requires_owner_operator_and_exact_saved_scope() {
+        let alice = "a".repeat(40);
+        let bob = "b".repeat(40);
+        let viewer = "v".repeat(40);
+        let config = Arc::new(Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            access_key: String::new(), allowed_origins: vec![],
+            database_path: std::path::PathBuf::new(),
+            rbac_accounts: Some(crate::config::parse_rbac_accounts(&json!([
+                {"id":"alice","role":"operator","token":alice},
+                {"id":"bob","role":"admin","token":bob},
+                {"id":"viewer","role":"viewer","token":viewer}
+            ]).to_string()).unwrap()),
+        });
+        let store = Arc::new(Store::in_memory().unwrap());
+        store.enable_vault(crate::vault::VaultKey::from_bytes([9; 32])).unwrap();
+        let info = CredentialInfo {
+            id: uuid::Uuid::new_v4().to_string(), owner_id: "alice".into(),
+            label: "VNC fixture".into(), host: "example.org".into(), port: 22,
+            username: "remote".into(), auth_type: "password".into(),
+        };
+        store.save_ssh_credential(&info, &SshCredential::Password(Zeroizing::new("fixture-secret".into()))).unwrap();
+        let tickets = Arc::new(Tickets::default());
+        let app = router(AppState {
+            config, store: store.clone(), tickets: tickets.clone(),
+            sessions: Arc::new(Sessions::default()), ssh_sessions: Arc::new(RemoteSessions::default()),
+            upload_sessions: Arc::new(UploadRegistry::default()),
+        });
+        let body = json!({"session_id":"vnc-1","credential_id":info.id,"port":5901});
+        let req = |key: &str, value: &Value| Request::post("/api/auth/vnc-ticket")
+            .header("content-type","application/json").header("x-access-key",key)
+            .body(Body::from(value.to_string())).unwrap();
+        for (key, expected) in [("invalid", StatusCode::UNAUTHORIZED),
+            (viewer.as_str(), StatusCode::FORBIDDEN), (bob.as_str(), StatusCode::NOT_FOUND)] {
+            assert_eq!(app.clone().oneshot(req(key,&body)).await.unwrap().status(), expected);
+        }
+        let mut invalid = body.clone();
+        invalid["port"] = json!(22);
+        assert_eq!(app.clone().oneshot(req(&alice,&invalid)).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        invalid = body.clone();
+        invalid["host"] = json!("other.example.org");
+        assert_eq!(app.clone().oneshot(req(&alice,&invalid)).await.unwrap().status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let response = app.clone().oneshot(req(&alice,&body)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let result: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(result["expires_in_seconds"], 30);
+        assert_eq!(result.as_object().unwrap().len(), 2);
+        let token = result["ticket"].as_str().unwrap();
+        let claim = tickets.consume_vnc_for(token, "vnc-1", &info.id, 5901).unwrap();
+        assert_eq!(claim.owner_id, "alice");
+        let digest: [u8;32] = Sha256::digest(alice.as_bytes()).into();
+        assert_eq!(claim.credential_digest, digest);
+        assert!(tickets.consume_vnc_for(token, "vnc-1", &info.id, 5901).is_none());
+        assert!(store.delete_ssh_credential("alice", &info.id).unwrap());
+        assert_eq!(app.oneshot(req(&alice,&body)).await.unwrap().status(), StatusCode::NOT_FOUND);
     }
 }
