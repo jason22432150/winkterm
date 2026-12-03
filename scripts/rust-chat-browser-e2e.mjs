@@ -111,6 +111,9 @@ async function ready(page) {
 // Unlike DOM .click(), this verifies an ordinary user can reach the control.
 async function clickReachable(page, selector) {
   await page.waitForSelector(selector, { visible: true });
+  // Long tool results live inside the scrolling sidebar. Bring the control
+  // into view before checking the real pointer target, without bypassing overlays.
+  await page.$eval(selector, el => el.scrollIntoView({block:"center", inline:"nearest", behavior:"instant"}));
   await page.waitForFunction(sel => {
     const button = document.querySelector(sel);
     if (!button || button.disabled) return false;
