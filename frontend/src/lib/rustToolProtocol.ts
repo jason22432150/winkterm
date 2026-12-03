@@ -201,3 +201,40 @@ export function applyRustToolEvent(state: RustToolState, value: unknown, now: nu
       throw new Error("Unsupported Rust tool event");
   }
 }
+
+
+// A single socket owns this ephemeral state. Update synchronously before sending
+// so batched React renders cannot replay a decision or analysis request.
+export class RustToolSession {
+  private value: RustToolState | null = null;
+  constructor(private readonly publish: (state: RustToolState | null) => void) {}
+  get current(): RustToolState | null { return this.value; }
+  get busy(): boolean { return rustToolBusy(this.value); }
+  private update(value: RustToolState | null) {
+    this.value = value;
+    this.publish(value);
+  }
+  reset() { if (this.value !== null) this.update(null); }
+  private submit(next: {state: RustToolState; request: Wire}, send: (request: Wire) => void) {
+    this.update(next.state);
+    try { send(next.request); }
+    catch (error) { this.reset(); throw error; }
+  }
+  start(mode: ToolMode, convId: string, content: string, target: ToolTarget | null,
+    scope: ExecutionScope, send: (request: Wire) => void) {
+    check(!this.busy, "Rust tool operation already active");
+    this.submit(beginRustTool(mode, convId, content, target, scope), send);
+  }
+  decide(id: string, approved: boolean, now: number, send: (request: Wire) => void) {
+    check(this.value && this.value.approvalId === id, "Stale tool approval");
+    this.submit(rustToolDecision(this.value, approved, now), send);
+  }
+  analyze(id: string, selection: AnalysisSelection, now: number, send: (request: Wire) => void) {
+    check(this.value && this.value.approvalId === id, "Stale tool result");
+    this.submit(rustAnalysisRequest(this.value, selection, now), send);
+  }
+  receive(event: unknown, now: number) {
+    check(this.value, "Unexpected Rust tool event");
+    this.update(applyRustToolEvent(this.value, event, now));
+  }
+}

@@ -1075,3 +1075,11 @@ analysis WebSocket E2E against the strict loopback provider.
 - [x] Construct approval and analysis requests from the original state, never substitute a target or command; analysis sends only selected UTF-8 byte ranges and explicit consent, not raw output. Validate canonical base64, UTF-8 boundaries and prompt size.
 - [x] Extend the existing Node transport test file with positive and negative protocol transitions. No changes to Python or existing React hook/UI in this foundation commit.
 - [ ] CI pending. M2.3f.2 will wire the state machine into the authenticated Rust socket hook with synchronous ref transitions and lifecycle resets, then M2.3f.3 will expose the controls and output selection in the existing AI panel. Server authorization and deadlines remain authoritative; client checks are defensive, not a security boundary.
+
+
+## M2.3f.2 — Rust React chat socket integration
+- [x] Wire ephemeral tool requests and responses through the existing authenticated Rust chat hook; keep Python tool approval events and ordinary chat history separate.
+- [x] Synchronous socket-local transitions reject repeated/stale decisions and analysis; block overlapping chat and history operations while a tool is active.
+- [x] Reset grants/output on socket close, reconnect, authentication/origin failure, conversation change, or ordinary chat; explicit cancellation closes the chat socket and requires reconnect, without claiming remote SSH termination.
+- [x] Add socket-session unit regressions for synchronous transitions, stale IDs, failed sends, cancellation/reset, and analysis consent.
+- [ ] CI and browser UI acceptance pending. Next: M2.3f.3 controls in the existing AI panel; no production Python changes.

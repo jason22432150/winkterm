@@ -150,3 +150,54 @@ test("analysis validates byte ranges, UTF-8, consent and one-shot route binding"
   assert.equal(rustToolBusy(done),false);
   assert.throws(() => rustAnalysisRequest(done,selection,now));
 });
+
+
+import { RustToolSession } from "../src/lib/rustToolProtocol.ts";
+
+test("Rust socket tool session publishes synchronously and rejects duplicate actions", () => {
+  const published = [], requests = [];
+  const session = new RustToolSession(value => published.push(value));
+  const send = request => requests.push(request);
+  session.start("ask","conv-1","inspect disk",local,"independent_local",send);
+  assert.equal(session.current.phase,"previewing");
+  assert.throws(() => session.start("ask","conv-1","second",local,"independent_local",send));
+  const {notice} = approval();
+  session.receive({type:"tool_preview_start",mode:"ask",conv_id:"conv-1",provider:"openai",model:"fixture"},now);
+  session.receive(notice,now);
+  assert.throws(() => session.decide("old",true,now,send));
+  session.decide(aid,true,now,request => {
+    assert.equal(session.current.phase,"deciding");
+    assert.throws(() => session.decide(aid,true,now,send));
+    send(request);
+  });
+  session.receive({type:"tool_approval_result",approval_id:aid,status:"execution_started"},now);
+  for (const [stream,data] of [["stdout","5Lit5paH"],["stderr",""]]) {
+    session.receive({type:"tool_execution_output",approval_id:aid,stream,encoding:"base64",data},now);
+  }
+  session.receive({type:"tool_execution_result",approval_id:aid,status:"completed",exit_code:0},now);
+  const selection = {question:"Explain",stdout:{start:0,end:6},stderr:null,consent:true};
+  assert.throws(() => session.analyze("old",selection,now,send));
+  assert.throws(() => session.analyze(aid,{...selection,consent:false},now,send));
+  session.analyze(aid,selection,now,request => {
+    assert.equal(session.current.phase,"analysis_pending");
+    assert.throws(() => session.analyze(aid,selection,now,send));
+    send(request);
+  });
+  assert.equal(requests.length,3);
+  session.reset();
+  assert.equal(published.at(-1),null);
+  assert.equal(session.busy,false);
+  assert.throws(() => session.receive({type:"tool_analysis_result",approval_id:aid,status:"completed",content:"late"},now));
+});
+
+test("Rust socket tool session discards grants on send failure or reset", () => {
+  const session = new RustToolSession(() => {});
+  assert.throws(() => session.start("ask","conv-1","inspect",local,"independent_local",() => { throw Error("offline"); }));
+  assert.equal(session.current,null);
+  session.start("ask","conv-1","inspect",local,"independent_local",() => {});
+  session.receive({type:"tool_preview_start",mode:"ask",conv_id:"conv-1",provider:"openai",model:"fixture"},now);
+  session.receive(approval().notice,now);
+  session.reset();
+  assert.throws(() => session.decide(aid,true,now,() => assert.fail("stale send")));
+  assert.equal(session.current,null);
+});

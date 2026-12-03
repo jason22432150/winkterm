@@ -2351,3 +2351,15 @@ base64 output, result lifetime and consent-based UTF-8 byte selection.
 State is ephemeral; no history or localStorage integration. This is
 the frontend protocol foundation only: existing React hook and UI
 remain unchanged until the next milestone. CI pending.
+
+
+### M2.3f.2 — Frontend socket integration
+The shared React hook exposes separate Rust preview, decision, selected-output
+analysis, clear and cancel operations on the authenticated chat socket. Tool
+state is ephemeral and not part of conversation history. The socket-local
+controller commits state before sending a request to prevent duplicate
+decisions or output sharing during React batching. Active tool operations
+block ordinary chat and conversation mutations. Cancellation closes the chat
+socket to invalidate outstanding grants; reconnect is explicit and no remote
+SSH process termination is guaranteed. UI controls and browser acceptance
+remain pending in M2.3f.3.

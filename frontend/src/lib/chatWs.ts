@@ -5,6 +5,8 @@ import { getApiBaseUrl, getWsBaseUrl } from "./config";
 import { chatApiOrigin, chatEngine, newChatId, rustChatUrl, type ChatEngine } from "./chatTransport";
 import { getAccessKey } from "./auth";
 import axios from "./axios";
+import { RustToolSession, isRustToolEvent, type RustToolState, type ToolMode,
+  type ToolTarget, type ExecutionScope, type AnalysisSelection } from "./rustToolProtocol";
 
 // Get chat WebSocket URL (replace path segment in terminal WS URL).
 // Computed lazily at connect time, not module load, so desktop runtime
@@ -136,6 +138,9 @@ export function useChatWs() {
     pendingApproval: null,
   });
 
+  const [rustTool, setRustTool] = useState<RustToolState | null>(null);
+  const rustSession = useRef(new RustToolSession(setRustTool));
+  const rustSocketCheck = useRef<(() => void) | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const engineRef = useRef<ChatEngine>("unknown");
   const connectAttempt = useRef(0);
@@ -151,10 +156,28 @@ export function useChatWs() {
   const activeConvIdRef = useRef<string>(initialConv.id);
   const streamingConvIdRef = useRef<string>("");
 
+  // Closing the chat socket invalidates its grants and requests cancellation.
+  // It never implies a remote SSH process has definitely stopped.
+  const closeRustSocket = useCallback((error: string | null) => {
+    ++connectAttempt.current;
+    connecting.current = false;
+    rustSocketCheck.current = null;
+    const ws = wsRef.current;
+    wsRef.current = null;
+    rustSession.current.reset();
+    isStreamingRef.current = false;
+    messageQueueRef.current = [];
+    setState(s => ({...s, isConnected: false, isStreaming: false, pendingApproval: null,
+      messageQueue: [], error}));
+    ws?.close();
+  }, []);
+
   // Verify backend identity before choosing legacy or ticket transport.
   const connect = useCallback(async () => {
     if (connecting.current || historyMutation.current || wsRef.current?.readyState === WebSocket.OPEN ||
         wsRef.current?.readyState === WebSocket.CONNECTING) return;
+    rustSession.current.reset();
+    rustSocketCheck.current = null;
     connecting.current = true;
     const attempt = ++connectAttempt.current;
     const accessKey = getAccessKey();
@@ -211,12 +234,26 @@ export function useChatWs() {
       if (!current()) return;
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
+      if (engine === "rust") rustSocketCheck.current = verifyOrigin;
       const live = () => current() && wsRef.current === ws;
       ws.onopen = () => {
-        if (!live()) { ws.close(); return; }
+        if (!live()) {
+          if (engine === "rust" && wsRef.current === ws) closeRustSocket("Chat identity changed");
+          else ws.close();
+          return;
+        }
+        if (engine === "rust") {
+          try { verifyOrigin(); }
+          catch { closeRustSocket("Chat backend changed"); return; }
+        }
         setState((s) => ({ ...s, isConnected: true, error: null }));
       };
       ws.onclose = () => {
+        if (wsRef.current !== ws) return;
+        if (engine === "rust") {
+          closeRustSocket(null);
+          return;
+        }
         if (!live()) return;
         wsRef.current = null;
         isStreamingRef.current = false;
@@ -225,11 +262,40 @@ export function useChatWs() {
           messageQueue: [], pendingApproval: null }));
       };
       ws.onerror = () => {
+        if (engine === "rust" && wsRef.current === ws) {
+          closeRustSocket("Chat connection failed");
+          return;
+        }
         if (!live()) return;
         const lang = localStorage.getItem("winkterm-language");
         setState((s) => ({ ...s, error: lang === "zh" ? "连接失败" : lang === "fr" ? "Échec de la connexion" : "Connection failed" }));
       };
       ws.onmessage = (event) => {
+        if (wsRef.current !== ws) return;
+        if (engine === "rust") {
+          try {
+            verifyOrigin();
+            const data = JSON.parse(event.data);
+            if (isRustToolEvent(data)) {
+              if (isStreamingRef.current || historyMutation.current ||
+                  rustSession.current.current?.convId !== activeConvIdRef.current) {
+                throw new Error("Unexpected tool response");
+              }
+              rustSession.current.receive(data, Date.now());
+              return;
+            }
+            if (rustSession.current.busy) {
+              if (data.type === "error" || data.type === "stopped") {
+                // Do not let a generic error leave a reusable grant behind.
+                closeRustSocket("Rust tool operation ended; reconnect to continue");
+                return;
+              }
+              throw new Error("Unexpected chat response during tool operation");
+            }
+            handleMessage(data);
+          } catch { closeRustSocket("Invalid Rust chat response or backend changed"); }
+          return;
+        }
         if (!live()) return;
         try { handleMessage(JSON.parse(event.data)); }
         catch { setState((s) => ({ ...s, error: "Invalid chat response" })); }
@@ -525,7 +591,12 @@ export function useChatWs() {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
 
     if (engineRef.current === "rust") {
-      if (isStreamingRef.current || historyMutation.current) return;
+      if (isStreamingRef.current || historyMutation.current || rustSession.current.busy) return;
+      try {
+        if (!rustSocketCheck.current) throw new Error("Missing socket identity");
+        rustSocketCheck.current();
+      } catch { closeRustSocket("Chat backend changed"); return; }
+      rustSession.current.reset();
       if (!content.trim() || new TextEncoder().encode(content).length > 32768) {
         setState((s) => ({ ...s, error: "Message exceeds the 32 KiB chat limit" }));
         return;
@@ -559,7 +630,7 @@ export function useChatWs() {
       isStreamingRef.current = false;
       setState((s) => ({ ...s, isStreaming: false, error: "Chat send failed" }));
     }
-  }, []);
+  }, [closeRustSocket]);
 
   // Send message: queue if streaming, otherwise send directly
   const sendMessage = useCallback((content: string) => {
@@ -569,6 +640,7 @@ export function useChatWs() {
       return;
     }
 
+    if (engineRef.current === "rust" && rustSession.current.busy) return;
     if (isStreamingRef.current) {
       if (engineRef.current === "rust") return;
       const next = [...messageQueueRef.current, content];
@@ -610,12 +682,21 @@ export function useChatWs() {
 
   // Create a new conversation
   const newConversation = useCallback(() => {
-    if (engineRef.current === "unknown" || (engineRef.current === "rust" && (isStreamingRef.current || historyMutation.current || connecting.current))) return;
+    if (engineRef.current === "unknown" || (engineRef.current === "rust" && (isStreamingRef.current || historyMutation.current || connecting.current || rustSession.current.busy))) return;
+    if (engineRef.current === "rust") {
+      if (state.conversations.length >= 16) {
+        setState(s => ({...s, error: "Conversation limit reached; delete a conversation first"}));
+        return;
+      }
+      rustSession.current.reset();
+    }
     messageQueueRef.current = [];
     isStreamingRef.current = false;
     const conv = makeConversation(engineRef.current === "rust" ? newChatId() : undefined);
+    if (engineRef.current === "rust") activeConvIdRef.current = conv.id;
     setState((s) => {
       if (engineRef.current === "rust" && s.conversations.length >= 16) {
+        activeConvIdRef.current = s.activeConvId;
         return { ...s, error: "Conversation limit reached; delete a conversation first" };
       }
       activeConvIdRef.current = conv.id;
@@ -631,11 +712,16 @@ export function useChatWs() {
       error: null,
     });
     });
-  }, []);
+  }, [state.conversations.length]);
 
   // Switch active conversation
   const switchConversation = useCallback((id: string) => {
-    if (engineRef.current === "rust" && (isStreamingRef.current || historyMutation.current || connecting.current)) return;
+    if (engineRef.current === "rust") {
+      if (isStreamingRef.current || historyMutation.current || connecting.current || rustSession.current.busy ||
+          !state.conversations.some(c => c.id === id)) return;
+      if (activeConvIdRef.current !== id) rustSession.current.reset();
+      activeConvIdRef.current = id;
+    }
     messageQueueRef.current = [];
     setState((s) => {
       const conv = s.conversations.find((c) => c.id === id);
@@ -651,13 +737,14 @@ export function useChatWs() {
         error: null,
       };
     });
-  }, []);
+  }, [state.conversations]);
 
   // Delete conversation
   const deleteConversation = useCallback(async (id: string) => {
     if (engineRef.current === "unknown") return;
     if (engineRef.current === "rust") {
-      if (isStreamingRef.current || historyMutation.current || connecting.current) return;
+      if (isStreamingRef.current || historyMutation.current || connecting.current || rustSession.current.busy) return;
+      rustSession.current.reset();
       historyMutation.current = true;
       const attempt = connectAttempt.current;
       const key = getAccessKey();
@@ -730,7 +817,8 @@ export function useChatWs() {
   const updateConvTitle = useCallback(async (id: string, title: string) => {
     if (engineRef.current === "unknown") return;
     if (engineRef.current === "rust") {
-      if (historyMutation.current || isStreamingRef.current || connecting.current) return;
+      if (historyMutation.current || isStreamingRef.current || connecting.current || rustSession.current.busy) return;
+      rustSession.current.reset();
       if (new TextEncoder().encode(title).length > 256) {
         setState((s) => ({ ...s, error: "Invalid conversation title" }));
         return;
@@ -767,12 +855,62 @@ export function useChatWs() {
       .catch(() => {});
   }, []);
 
+  // Rust tool requests use the same authenticated socket but never chat history.
+  const runRustTool = useCallback((action: (session: RustToolSession,
+    send: (request: Record<string, unknown>) => void) => void) => {
+    const ws = wsRef.current;
+    if (engineRef.current !== "rust" || !ws || ws.readyState !== WebSocket.OPEN ||
+        isStreamingRef.current || historyMutation.current || connecting.current) return false;
+    try {
+      if (!rustSocketCheck.current) throw new Error("Missing socket identity");
+      rustSocketCheck.current();
+    } catch { closeRustSocket("Chat backend changed"); return false; }
+    try {
+      action(rustSession.current, request => {
+        try { ws.send(JSON.stringify(request)); }
+        catch { closeRustSocket("Rust tool send failed"); throw new Error("Rust tool send failed"); }
+      });
+      setState(s => ({...s, error: null}));
+      return true;
+    } catch (error) {
+      setState(s => ({...s, error: error instanceof Error ? error.message : "Invalid Rust tool request"}));
+      return false;
+    }
+  }, [closeRustSocket]);
+
+  const previewRustTool = useCallback((mode: ToolMode, content: string,
+    target: ToolTarget | null, scope: ExecutionScope) => runRustTool((session, send) =>
+    session.start(mode, activeConvIdRef.current, content, target, scope, send)), [runRustTool]);
+  const decideRustTool = useCallback((id: string, approved: boolean) => runRustTool((session, send) => {
+    if (session.current?.convId !== activeConvIdRef.current) throw new Error("Tool conversation changed");
+    session.decide(id, approved, Date.now(), send);
+  }), [runRustTool]);
+  const analyzeRustTool = useCallback((id: string, selection: AnalysisSelection) => runRustTool((session, send) => {
+    if (session.current?.convId !== activeConvIdRef.current) throw new Error("Tool conversation changed");
+    session.analyze(id, selection, Date.now(), send);
+  }), [runRustTool]);
+  const clearRustTool = useCallback(() => {
+    if (!rustSession.current.busy) rustSession.current.reset();
+  }, []);
+  const cancelRustTool = useCallback(() => {
+    if (rustSession.current.busy) {
+      // Disconnect instead of allowing a late cancellation frame to affect a new
+      // request. The user can reconnect explicitly; grants cannot cross sockets.
+      closeRustSocket("Cancellation requested; reconnect to continue");
+    } else rustSession.current.reset();
+  }, [closeRustSocket]);
+
   // Stop generation
   const stopGeneration = useCallback(() => {
+    if (engineRef.current === "rust" && rustSession.current.busy) {
+      cancelRustTool();
+      return;
+    }
+    if (engineRef.current === "rust") rustSession.current.reset();
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: "stop" }));
     }
-  }, []);
+  }, [cancelRustTool]);
 
   // ask mode: approve or deny the pending tool call
   const sendToolDecision = useCallback((approvalId: string, approved: boolean) => {
@@ -794,6 +932,8 @@ export function useChatWs() {
     return () => {
       ++connectAttempt.current;
       connecting.current = false;
+      rustSession.current.reset();
+      rustSocketCheck.current = null;
       const ws = wsRef.current;
       wsRef.current = null;
       ws?.close();
@@ -850,6 +990,13 @@ export function useChatWs() {
 
   return {
     ...state,
+    rustTool,
+    rustToolBusy: !!rustTool && !["completed", "finished"].includes(rustTool.phase),
+    previewRustTool,
+    decideRustTool,
+    analyzeRustTool,
+    clearRustTool,
+    cancelRustTool,
     sendMessage,
     stopGeneration,
     sendToolDecision,
