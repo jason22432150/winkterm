@@ -2375,3 +2375,8 @@ show stdout/stderr and exit code. Select explicit UTF-8 byte ranges (end
 exclusive), review the JSON payload and consent before asking the same AI
 provider to analyze it. Tool results are ephemeral and never added to chat
 history. Browser acceptance is pending; SSH execution remains opt-in.
+
+Output analysis also supports highlighting text in the read-only stdout/stderr
+view and applying that selection. Escaped control characters and Unicode
+boundaries are mapped to original byte offsets; partial characters/escapes
+are rejected. Selection changes require renewed consent.

@@ -1,20 +1,15 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { useChatWs } from "@/lib/chatWs";
 import { useI18n } from "@/lib/i18n";
-import { selectedOutput, type AnalysisSelection, type ByteRange, type ToolMode,
+import { selectedOutput, displayToolText as visibleText, displayedOutputRange, type AnalysisSelection, type ByteRange, type ToolMode,
   type ToolTarget, type RustToolState } from "@/lib/rustToolProtocol";
 
 export type ToolTargetOption = { key: string; title: string; target: ToolTarget };
 type Chat = ReturnType<typeof useChatWs>;
 type Tr = (en: string, zh: string, fr: string) => string;
 
-// Show output as text, never as markup, terminal escape sequences or shell input.
-function visibleText(value: string) {
-  return value.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
-    c => "\\u" + c.charCodeAt(0).toString(16).padStart(4,"0"));
-}
 function decode(bytes: Uint8Array) {
   try { return visibleText(new TextDecoder("utf-8", {fatal:true, ignoreBOM:true}).decode(bytes)); }
   catch { return null; }
@@ -33,6 +28,9 @@ function OutputAnalysis({ state, chat, tr, seconds }: {
   const [errEnd, setErrEnd] = useState("");
   const [question, setQuestion] = useState("");
   const [consent, setConsent] = useState(false);
+  const [selectionError, setSelectionError] = useState("");
+  const stdoutRef = useRef<HTMLTextAreaElement>(null);
+  const stderrRef = useRef<HTMLTextAreaElement>(null);
   let selection: AnalysisSelection | null = null;
   let previewOut: string | null = null, previewErr: string | null = null;
   let invalid = false;
@@ -46,28 +44,45 @@ function OutputAnalysis({ state, chat, tr, seconds }: {
     start: string, end: string, setStart: (s:string)=>void, setEnd: (s:string)=>void) => {
     const count = bytes?.length ?? 0;
     const decoded = bytes ? decode(bytes) : null;
+    const outputRef = name === "stdout" ? stdoutRef : stderrRef;
     return <div className="rust-tool-stream">
       <strong>{name} ({count} bytes)</strong>
-      <pre dir="ltr">{decoded === null ? tr("Non-UTF-8 output","非 UTF-8 輸出","Sortie non UTF-8") : decoded || tr("(empty)","（空白）","(vide)")}</pre>
+      {decoded !== null && count > 0 ?
+        <textarea ref={outputRef} className="rust-tool-output" aria-label={name+" output"}
+          value={decoded} readOnly spellCheck={false} dir="ltr" wrap="soft" /> :
+        <pre dir="ltr">{decoded === null ? tr("Non-UTF-8 output","非 UTF-8 輸出","Sortie non UTF-8") : tr("(empty)","（空白）","(vide)")}</pre>}
+      <button className="rust-tool-select-highlight" data-stream={name} type="button"
+        disabled={!count || decoded===null || !seconds}
+        onClick={()=>{
+          setConsent(false);
+          try {
+            if (!bytes || !outputRef.current) throw new Error("No output");
+            const chosen = displayedOutputRange(bytes,outputRef.current.selectionStart,outputRef.current.selectionEnd);
+            setStart(String(chosen.start));setEnd(String(chosen.end));setSelectionError("");
+          } catch {
+            setStart("");setEnd("");setSelectionError(name);
+          }
+        }}>{tr("Use highlighted text","使用反白選取","Utiliser le texte sélectionné")}</button>
       <div className="rust-tool-range">
         <label>{tr("Start byte","起始位元組","Octet initial")}<input aria-label={name+" start"} inputMode="numeric" value={start} disabled={!count}
-          onChange={e=>{setStart(e.target.value);setConsent(false);}} /></label>
+          onChange={e=>{setStart(e.target.value);setConsent(false);setSelectionError("");}} /></label>
         <label>{tr("End (exclusive)","結束位置（不含）","Fin exclue")}<input aria-label={name+" end"} inputMode="numeric" value={end} disabled={!count}
-          onChange={e=>{setEnd(e.target.value);setConsent(false);}} /></label>
+          onChange={e=>{setEnd(e.target.value);setConsent(false);setSelectionError("");}} /></label>
       </div>
       <button type="button" disabled={!count || count>8192 || decoded===null}
-        onClick={()=>{setStart("0");setEnd(String(count));setConsent(false);}}>{tr("Select entire stream","選取全部","Tout sélectionner")}</button>
-      <button type="button" onClick={()=>{setStart("");setEnd("");setConsent(false);}}>{tr("Clear selection","清除選取","Effacer")}</button>
+        onClick={()=>{setStart("0");setEnd(String(count));setConsent(false);setSelectionError("");}}>{tr("Select entire stream","選取全部","Tout sélectionner")}</button>
+      <button type="button" onClick={()=>{setStart("");setEnd("");setConsent(false);setSelectionError("");}}>{tr("Clear selection","清除選取","Effacer")}</button>
     </div>;
   };
   const validQuestion = question.trim().length > 0 && new TextEncoder().encode(question).length <= 2048;
   return <div className="rust-tool-analysis">
     <strong>{tr("Analyze selected output","分析選取的輸出","Analyser la sélection")} · {seconds}s</strong>
-    <p>{tr("Choose exact byte ranges (up to 8192 bytes each). Nothing is selected by default.",
-      "選擇精確位元組範圍（每個最多 8192 bytes），預設不分享任何輸出。",
-      "Choisissez les plages exactes (8192 octets maximum chacune). Aucune sélection par défaut.")}</p>
+    <p>{tr("Highlight text and apply the selection, or enter exact byte ranges (up to 8192 bytes each). Nothing is selected by default.",
+      "反白文字後套用選取，或輸入精確位元組範圍（每個最多 8192 bytes）；預設不分享任何輸出。",
+      "Surlignez le texte et appliquez la sélection, ou saisissez les plages exactes (8192 octets maximum chacune). Aucune sélection par défaut.")}</p>
     {stream("stdout",state.stdout,outStart,outEnd,setOutStart,setOutEnd)}
     {stream("stderr",state.stderr,errStart,errEnd,setErrStart,setErrEnd)}
+    {selectionError && <p role="alert">{selectionError}: {tr("Highlight complete characters, then apply the selection.","請反白完整字元，再套用選取。","Sélectionnez des caractères complets, puis appliquez.")}</p>}
     {invalid && <p role="alert">{tr("Invalid range or incomplete UTF-8 character","範圍無效或切到不完整 UTF-8 字元","Plage ou caractère UTF-8 invalide")}</p>}
     <label>{tr("Question","分析問題","Question")}<textarea className="rust-tool-question" value={question}
       onChange={e=>{setQuestion(e.target.value);setConsent(false);}} maxLength={2048} /></label>
@@ -75,12 +90,12 @@ function OutputAnalysis({ state, chat, tr, seconds }: {
       <strong>{tr("Data to share with AI","即將分享給 AI 的資料","Données à transmettre")}: {state.provider} / {state.model}</strong>
       <pre dir="ltr">{visibleText(JSON.stringify({question,exit_code:state.exitCode,stdout:previewOut,stderr:previewErr},null,2))}</pre>
     </div>}
-    <label className="rust-tool-consent"><input type="checkbox" checked={consent} disabled={!selection || invalid || !validQuestion || !seconds}
+    <label className="rust-tool-consent"><input type="checkbox" checked={consent} disabled={!selection || invalid || !!selectionError || !validQuestion || !seconds}
       onChange={e=>setConsent(e.target.checked)} />{tr("I consent to send only these selected bytes, the question and exit code to the AI provider.",
       "我同意將上述選取內容、問題及結束代碼傳送給 AI 服務商。",
       "J’accepte de transmettre uniquement cette sélection, la question et le code de sortie au fournisseur IA.")}</label>
-    <button className="rust-tool-analyze" type="button" disabled={!selection || invalid || !validQuestion || !consent || !seconds}
-      onClick={()=>{if(selection && state.approvalId && consent && seconds) chat.analyzeRustTool(state.approvalId,selection);}}>
+    <button className="rust-tool-analyze" type="button" disabled={!selection || invalid || !!selectionError || !validQuestion || !consent || !seconds}
+      onClick={()=>{if(selection && !selectionError && !invalid && validQuestion && state.approvalId && consent && seconds) chat.analyzeRustTool(state.approvalId,selection);}}>
       {tr("Analyze","開始分析","Analyser")}</button>
   </div>;
 }

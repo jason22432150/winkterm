@@ -1377,3 +1377,8 @@
 .rust-tool-stream, .rust-tool-analysis, .rust-tool-share-preview { margin-top: 10px; border-top: 1px solid var(--border-default); padding-top: 8px; }
 .rust-tool-panel .rust-tool-consent { line-height: 1.5; }
 .rust-tool-panel .rust-tool-approve, .rust-tool-panel .rust-tool-analyze { border-color: var(--accent-light); }
+
+.rust-tool-panel textarea.rust-tool-output {
+  display: block; width: 100%; min-height: 76px; max-height: 220px;
+  font-family: var(--font-mono, monospace); white-space: pre-wrap; unicode-bidi: isolate;
+}

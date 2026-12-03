@@ -241,3 +241,30 @@ export class RustToolSession {
     this.update(applyRustToolEvent(this.value, event, now));
   }
 }
+
+
+// Keep control characters inert and preserve an exact mapping from displayed
+// UTF-16 boundaries to the original UTF-8 byte positions. CR is escaped so
+// textarea newline normalization cannot alter the selection offsets.
+export function displayToolText(value: string): string {
+  return value.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
+    c => "\\u" + c.charCodeAt(0).toString(16).padStart(4,"0"));
+}
+export function displayedOutputRange(bytes: Uint8Array, start: number, end: number): ByteRange {
+  check(Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && end > start,
+    "Select nonempty output");
+  const original = new TextDecoder("utf-8", {fatal:true, ignoreBOM:true}).decode(bytes);
+  const encoder = new TextEncoder();
+  let displayed = 0, offset = 0;
+  let a: number | undefined = start === 0 ? 0 : undefined;
+  let b: number | undefined;
+  for (const character of original) {
+    displayed += displayToolText(character).length;
+    offset += encoder.encode(character).length;
+    if (displayed === start) a = offset;
+    if (displayed === end) { b = offset; break; }
+  }
+  check(a !== undefined && b !== undefined && b > a && b-a <= 8192,
+    "Select complete characters, at most 8192 bytes per stream");
+  return {start:a,end:b};
+}

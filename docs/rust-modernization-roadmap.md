@@ -1092,3 +1092,5 @@ analysis WebSocket E2E against the strict loopback provider.
 - [x] Keep Python controls and ordinary Rust chat unchanged; disable conflicting chat controls while a tool is busy. New panel strings support Traditional Chinese, English and French.
 - [x] Add real browser fixture for targetless preview, denial, opt-in local execution, exact partial stderr sharing, consent reset, and no durable history; use a fixed loopback provider and a disposable CI working directory.
 - [ ] CI results and browser SSH execution acceptance pending.
+
+- Fixed browser fixture option enumeration (single-element query was used as an array). Added explicit highlighted-output selection with original UTF-8 byte boundaries and regressions for Unicode, control escapes, invalid bytes and length limits; CI pending.

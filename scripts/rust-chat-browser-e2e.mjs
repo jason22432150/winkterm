@@ -245,8 +245,9 @@ try {
   let selected;
   while (!selected && Date.now() < deadline) {
     const sessions = (await apiCall(admin,"/api/sessions")).sessions;
-    const options = await toolPage.$eval(".rust-tool-target option", opts =>
-      opts.filter(o=>o.value).map(o=>JSON.parse(o.value)));
+    const options = await toolPage.evaluate(() =>
+      Array.from(document.querySelectorAll(".rust-tool-target option"))
+        .filter(o=>o.value).map(o=>JSON.parse(o.value)));
     selected = options.find(t=>t.type==="local" && sessions.some(s=>s.id===t.session_id));
     if (!selected) await new Promise(r=>setTimeout(r,200));
   }
@@ -268,8 +269,11 @@ try {
   await toolPage.waitForSelector('.rust-tool-state[data-phase="completed"] .rust-tool-analysis');
   assert.match(await toolPage.$eval(".rust-tool-state",el=>el.textContent),/Exit Code: 7/);
   assert.equal(await toolPage.$eval(".rust-tool-analyze",el=>el.disabled),true);
-  await toolPage.type('[aria-label="stderr start"]',"0");
-  await toolPage.type('[aria-label="stderr end"]',"3");
+  await toolPage.focus('[aria-label="stderr output"]');
+  await toolPage.evaluate(() => document.querySelector('[aria-label="stderr output"]').setSelectionRange(0,3));
+  await toolPage.click('.rust-tool-select-highlight[data-stream="stderr"]');
+  assert.equal(await toolPage.$eval('[aria-label="stderr start"]',el=>el.value),"0");
+  assert.equal(await toolPage.$eval('[aria-label="stderr end"]',el=>el.value),"3");
   await toolPage.type(".rust-tool-question","What failed?");
   assert.equal(await toolPage.$eval(".rust-tool-analyze",el=>el.disabled),true);
   const sharing = JSON.parse(await toolPage.$eval(".rust-tool-share-preview pre",el=>el.textContent));

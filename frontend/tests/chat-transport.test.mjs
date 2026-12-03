@@ -201,3 +201,18 @@ test("Rust socket tool session discards grants on send failure or reset", () => 
   assert.throws(() => session.decide(aid,true,now,() => assert.fail("stale send")));
   assert.equal(session.current,null);
 });
+
+
+test("displayed output highlight maps exact UTF-8 boundaries", async () => {
+  const {displayToolText, displayedOutputRange, selectedOutput} = await import("../src/lib/rustToolProtocol.ts");
+  const bytes = new TextEncoder().encode("A中😀\r\n\u001bZ");
+  assert.equal(displayToolText("A中😀\r\n\u001bZ"), "A中😀\\u000d\n\\u001bZ");
+  const range = displayedOutputRange(bytes, 1, 4);
+  assert.deepEqual(range,{start:1,end:8});
+  assert.equal(selectedOutput(bytes,range),"中😀");
+  assert.deepEqual(displayedOutputRange(bytes,4,10),{start:8,end:9});
+  assert.throws(()=>displayedOutputRange(bytes,2,3)); // split surrogate
+  assert.throws(()=>displayedOutputRange(bytes,4,5)); // split escaped CR
+  assert.throws(()=>displayedOutputRange(Uint8Array.of(255),0,1));
+  assert.throws(()=>displayedOutputRange(new TextEncoder().encode("a".repeat(8193)),0,8193));
+});
