@@ -98,12 +98,18 @@ printf 'private diagnostic' >&2
 
 #[tokio::test]
 async fn rejects_nonzero_exit_tool_event_overflow_and_timeout() {
-    for script in [
-        format!("{EVENTS}\nexit 7"),
-        "cat >/dev/null; printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"fixture\"}' '{\"type\":\"turn.started\"}' '{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\"}}'".to_owned(),
+    // Consume the complete stdin prompt before intentionally exiting.
+    // Otherwise a fast fixture can close the pipe before the supervisor
+    // writes, testing a broken pipe instead of the intended exit status.
+    for (script, expected_exit) in [
+        (format!("test \"$(cat)\" = 'Reply with the word OK only.'\n{EVENTS}\nexit 7"), 7),
+        ("cat >/dev/null; printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"fixture\"}' '{\"type\":\"turn.started\"}' '{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\"}}'".to_owned(), 0),
     ] {
         let fixture = Fixture::new(&script);
-        let output = start(fixture.command(),Duration::from_secs(5)).unwrap().0.await.unwrap().unwrap();
+        let (rx, worker) = start(fixture.command(),Duration::from_secs(5)).unwrap();
+        let output = rx.await.unwrap().unwrap();
+        worker.await.unwrap();
+        assert_eq!(output.exit_code, Some(expected_exit));
         assert!(answer(output).is_err());
     }
     let fixture = Fixture::new("cat >/dev/null; head -c 32769 /dev/zero");
