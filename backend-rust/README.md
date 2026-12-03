@@ -2380,3 +2380,10 @@ Output analysis also supports highlighting text in the read-only stdout/stderr
 view and applying that selection. Escaped control characters and Unicode
 boundaries are mapped to original byte offsets; partial characters/escapes
 are rejected. Selection changes require renewed consent.
+
+The local browser acceptance passed CI 47084561749. The SSH browser fixture
+uses the existing loopback OpenSSH server with a pinned host key and an
+operator-owned terminal; it covers explicit denial, queued execution,
+exact output, consent-gated partial analysis, and ephemeral history.
+SSH browser CI acceptance remains pending; production SSH execution is
+still disabled unless explicitly configured.

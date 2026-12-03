@@ -200,11 +200,13 @@ jobs:
           kill -0 "$rust_pid" "$web_pid"
           export CHROME_PATH="$(command -v google-chrome || command -v chromium)"
           node scripts/rust-vault-browser-e2e.mjs
-      - name: Browser AI chat E2E (real Rust and mock model)
-        timeout-minutes: 6
+      - name: Browser AI chat E2E (real Rust, OpenSSH and mock model)
+        timeout-minutes: 8
         env:
           WINKTERM_BIND: "127.0.0.1:8001"
           WINKTERM_ALLOWED_ORIGINS: "http://127.0.0.1:3000"
+          WINKTERM_AI_SSH_EXEC: "1"
+          WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
         run: |
           set -euo pipefail
           umask 077

@@ -8,7 +8,9 @@ const timeout = 30000;
 const operator = process.env.E2E_OPERATOR_TOKEN;
 const admin = process.env.E2E_ADMIN_TOKEN;
 const viewer = process.env.E2E_VIEWER_TOKEN;
-for (const value of [operator, admin, viewer, process.env.CHROME_PATH]) {
+const sshPassword = process.env.WINKTERM_SSH_E2E_PASSWORD;
+const sshFingerprint = process.env.WINKTERM_SSH_E2E_FINGERPRINT;
+for (const value of [operator, admin, viewer, process.env.CHROME_PATH, sshPassword, sshFingerprint]) {
   assert.ok(value, "Missing disposable chat browser fixture configuration");
 }
 let stage = "initialization";
@@ -51,6 +53,7 @@ async function openPage(token, userId) {
   const forbiddenRequests = [];
   const chatRequestIds = new Set();
   const frameTypes = { sent: [], received: [] };
+  const approvalStatuses = [];
   const historyStatuses = [];
   session.on("Network.webSocketCreated", ({url, requestId}) => {
     const parsed = new URL(url);
@@ -74,6 +77,8 @@ async function openPage(token, userId) {
         const frame = JSON.parse(response.payloadData);
         const known = ["chat","stop","delete_conv","start","token","thinking","usage","end","stopped","error","mode_changed","model_changed","preview_tool","tool_decision","analyze_result","tool_preview_start","tool_preview","tool_approval","tool_approval_result","tool_execution_output","tool_execution_result","tool_analysis_start","tool_analysis_result"];
         if (target.length < 80) target.push(known.includes(frame.type) ? frame.type : "other");
+        if (eventName === "Network.webSocketFrameReceived" && frame.type === "tool_approval_result" &&
+          ["execution_started","execution_queued"].includes(frame.status)) approvalStatuses.push(frame.status);
       } catch { if (target.length < 80) target.push("invalid"); }
     });
   }
@@ -91,7 +96,7 @@ async function openPage(token, userId) {
   assert.equal(identity.authenticated, true);
   assert.equal(identity.user_id, userId);
   await page.waitForSelector(".ai-panel", { visible: true });
-  const record = { context, page, chatSockets, forbiddenRequests, frameTypes, historyStatuses };
+  const record = { context, page, chatSockets, forbiddenRequests, frameTypes, historyStatuses, approvalStatuses };
   diagnosticRecord = record;
   return record;
 }
@@ -291,6 +296,112 @@ try {
   assert.deepEqual(await history(admin),[]);
   assert.equal(other.frameTypes.sent.filter(t=>t==="analyze_result").length,1);
   await toolPage.click(".rust-tool-clear");
+  step("SSH operator creates real terminal with pinned host");
+  const host = {host:"127.0.0.1",port:23222};
+  const trust = await apiCall(admin,"/api/ssh/host-key/trust","POST",{
+    ...host,expected_fingerprint_sha256:sshFingerprint,
+  });
+  assert.equal(trust.trust,"trusted");
+  const remote = await openPage(operator,"operator");
+  const remotePage = remote.page;
+  await ready(remotePage);
+  const previousHistory = await history(operator);
+  await remotePage.click('.activity-item[title="SSH / File Transfer"]');
+  const sshPanel = 'section[aria-label="Rust SSH 測試面板"]';
+  await remotePage.waitForSelector(sshPanel,{visible:true});
+  async function sshField(label,value) {
+    const handle = await remotePage.waitForFunction((selector,name)=>
+      Array.from(document.querySelectorAll(selector+" label"))
+        .find(el=>el.textContent.trim()===name)?.querySelector("input:not([disabled])"),{},sshPanel,label);
+    const field = handle.asElement();
+    assert.ok(field,"Missing SSH fixture field");
+    await field.click();
+    await remotePage.keyboard.down("Control");
+    try { await remotePage.keyboard.press("a"); }
+    finally { await remotePage.keyboard.up("Control"); }
+    await remotePage.keyboard.press("Backspace");
+    await field.type(value);
+    // Never print the fixture password on an assertion failure.
+    assert.ok(await field.evaluate((el,expected)=>el.value===expected,value),"SSH field mismatch");
+    await handle.dispose();
+  }
+  async function sshButton(label) {
+    const handle = await remotePage.waitForFunction((selector,name)=>
+      Array.from(document.querySelectorAll(selector+" button"))
+        .find(el=>el.textContent.trim()===name && !el.disabled),{},sshPanel,label);
+    await handle.asElement().click();
+    await handle.dispose();
+  }
+  await sshField("SSH 主機","127.0.0.1");
+  await sshField("Port","23222");
+  await sshButton("檢查 SSH 主機指紋");
+  await remotePage.waitForFunction(sel=>document.querySelector(sel)?.textContent.includes("已信任此 SSH 主機"),{},sshPanel);
+  await sshField("使用者名稱","winktermtest");
+  await sshField("SSH 密碼",sshPassword);
+  const sessionResponse = remotePage.waitForResponse(r=>
+    r.url()===api+"/api/ssh/sessions" && r.request().method()==="POST");
+  await sshButton("建立 Rust SSH 終端機");
+  const created = await sessionResponse;
+  assert.equal(created.status(),201);
+  const remoteSession = await created.json();
+  assert.ok(remoteSession.session_id && remoteSession.connection_id,"Missing SSH fixture session");
+  await remotePage.waitForSelector(".ai-panel",{visible:true});
+  await ready(remotePage);
+  await remotePage.click(".rust-tool-toggle");
+  const targetKey = JSON.stringify({type:"ssh",session_id:remoteSession.session_id,
+    connection_id:remoteSession.connection_id});
+  await remotePage.waitForFunction(key=>Array.from(document.querySelectorAll(".rust-tool-target option"))
+    .some(o=>o.value===key),{},targetKey);
+  const requestRemote = async () => {
+    await remotePage.select(".rust-tool-target",targetKey);
+    await remotePage.type(".rust-tool-prompt","browser-fixture-command");
+    await clickReachable(remotePage,".rust-tool-preview");
+    await remotePage.waitForSelector('.rust-tool-state[data-phase="approval"]');
+    assert.ok(await remotePage.$eval(".rust-tool-state",el=>
+      el.textContent.includes("Independent SSH channel") &&
+      el.textContent.includes("Remote process termination is not guaranteed.")),
+      "Missing independent SSH execution notice");
+    assert.equal(await remotePage.$eval(".ai-input",el=>el.disabled),true);
+    assert.match(await remotePage.$eval(".rust-tool-approve",el=>el.textContent),/Approve and execute/);
+  };
+  step("SSH denial cannot queue execution");
+  await requestRemote();
+  await clickReachable(remotePage,".rust-tool-deny");
+  await remotePage.waitForSelector('.rust-tool-state[data-phase="finished"]');
+  assert.deepEqual(remote.approvalStatuses,[]);
+  assert.equal(await remotePage.$(".rust-tool-analysis"),null);
+  await clickReachable(remotePage,".rust-tool-clear");
+
+  step("SSH explicit approval, isolated output and selected analysis");
+  await requestRemote();
+  await clickReachable(remotePage,".rust-tool-approve");
+  await remotePage.waitForSelector('.rust-tool-state[data-phase="completed"] .rust-tool-analysis');
+  assert.deepEqual(remote.approvalStatuses,["execution_queued"]);
+  assert.match(await remotePage.$eval(".rust-tool-state",el=>el.textContent),/Exit Code: 7/);
+  assert.equal(await remotePage.$eval('[aria-label="stdout output"]',el=>el.value),"private-stdout");
+  assert.equal(await remotePage.$eval('[aria-label="stderr output"]',el=>el.value),"bad private-stderr");
+  assert.equal(remote.frameTypes.sent.filter(t=>t==="analyze_result").length,0);
+  await remotePage.focus('[aria-label="stderr output"]');
+  await remotePage.evaluate(()=>document.querySelector('[aria-label="stderr output"]').setSelectionRange(0,3));
+  await clickReachable(remotePage,'.rust-tool-select-highlight[data-stream="stderr"]');
+  await remotePage.type(".rust-tool-question","What failed?");
+  assert.deepEqual(JSON.parse(await remotePage.$eval(".rust-tool-share-preview pre",el=>el.textContent)),
+    {question:"What failed?",exit_code:7,stdout:null,stderr:"bad"});
+  assert.equal(await remotePage.$eval(".rust-tool-analyze",el=>el.disabled),true);
+  await remotePage.click(".rust-tool-consent input");
+  await clickReachable(remotePage,".rust-tool-analyze");
+  await remotePage.waitForSelector(".rust-tool-answer");
+  assert.equal(await remotePage.$eval(".rust-tool-answer",el=>el.textContent),"Selected output analyzed");
+  assert.equal(remote.frameTypes.sent.filter(t=>t==="analyze_result").length,1);
+  assert.deepEqual(await history(operator),previousHistory);
+  assertSocket(remote);
+  await clickReachable(remotePage,".rust-tool-clear");
+  assert.ok(await remotePage.evaluate(secret=>
+    ![localStorage,sessionStorage].some(store=>Object.values(store).some(value=>
+      value.includes(secret) || value.includes("private-stdout") || value.includes("private-stderr"))),sshPassword),
+    "SSH fixture password or output persisted in browser storage");
+  await remote.context.close();
+  diagnosticRecord = other;
   step("Rust AI settings route and vault operations");
   const keyId = "11111111-1111-4111-8111-111111111111";
   const keyRow = '[data-key-id="' + keyId + '"]';

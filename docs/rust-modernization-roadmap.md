@@ -1091,6 +1091,13 @@ analysis WebSocket E2E against the strict loopback provider.
 - [x] Render raw outputs as inert text; explicit UTF-8 byte ranges, preview of outgoing data and consent reset on every edit; no automatic output sharing or persistence.
 - [x] Keep Python controls and ordinary Rust chat unchanged; disable conflicting chat controls while a tool is busy. New panel strings support Traditional Chinese, English and French.
 - [x] Add real browser fixture for targetless preview, denial, opt-in local execution, exact partial stderr sharing, consent reset, and no durable history; use a fixed loopback provider and a disposable CI working directory.
-- [ ] CI results and browser SSH execution acceptance pending.
+- [x] Local browser execution and highlighted-output acceptance: all six jobs passed in CI 47084561749 (3ad028d).
 
-- Fixed browser fixture option enumeration (single-element query was used as an array). Added explicit highlighted-output selection with original UTF-8 byte boundaries and regressions for Unicode, control escapes, invalid bytes and length limits; CI pending.
+- Fixed browser fixture option enumeration (single-element query was used as an array). Added explicit highlighted-output selection with original UTF-8 byte boundaries and regressions for Unicode, control escapes, invalid bytes and length limits; CI 47084561749 passed.
+
+
+## M2.3f.4 — Browser SSH command acceptance
+- [x] Reuse the existing disposable OpenSSH service, pin its independently supplied host fingerprint, and create an actual SSH tab via the browser as an operator.
+- [x] Cover explicit denial without queued execution, independent SSH warning, approval with queued status, exact stdout/stderr and nonzero exit code, one-shot selected analysis with consent, and unchanged persistent history/storage.
+- [x] Enable SSH execution only in this isolated browser CI step. No runtime default or Python deployment changes.
+- [ ] CI verification pending. Native desktop/manual acceptance and real provider interoperability are not covered by this fixture.
