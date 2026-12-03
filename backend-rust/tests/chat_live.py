@@ -110,9 +110,44 @@ class Handler(http.server.BaseHTTPRequestHandler):
             length = int(self.headers["Content-Length"])
             assert 0 < length <= 65536
             body = json.loads(self.rfile.read(length))
-            assert body["model"] == self.server.model and body["stream"] is True
+            assert body["model"] == self.server.model
             messages = body["messages"]
             prompt = messages[-1]["content"]
+            # Browser-only fixed synthetic tool proposal; no user text is executed.
+            if os.environ.get("E2E_BROWSER_TOOLS") == "1":
+                if body["stream"] is False:
+                    assert prompt == "browser-fixture-command"
+                    assert messages == [{"role": "user", "content": prompt}]
+                    assert body["tools"][0]["function"]["name"] == "terminal_exec"
+                    command = "printf 'private-stdout'; printf 'bad private-stderr' >&2; exit 7"
+                    response = {"choices":[{"index":0,"finish_reason":"tool_calls","message":{
+                        "role":"assistant","content":None,"tool_calls":[{
+                            "id":"browser-fixture","type":"function","function":{
+                                "name":"terminal_exec","arguments":json.dumps({"command":command})}}]}}]}
+                    data = json.dumps(response).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                if "\n" in prompt and "What failed?" in prompt:
+                    # Only the exact selected data may be sent to the fixture.
+                    prefix, _, payload = prompt.partition("\n")
+                    assert "untrusted data" in prefix
+                    assert json.loads(payload) == {"question":"What failed?","exit_code":7,"stdout":None,"stderr":"bad"}
+                    assert set(body) == {"model","messages","stream"}
+                    assert body["stream"] is True and len(messages) == 1
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.choice({"content":"Selected output analyzed"})
+                    self.choice({}, "stop")
+                    self.wfile.write(b"data: [DONE]\r\n\r\n")
+                    self.wfile.flush()
+                    return
+            assert body["stream"] is True
             expected = [{"role": "user", "content": prompt}]
             if prompt in ("followup", "reconnect"):
                 initial = "normal" if prompt == "followup" else "after-delete"

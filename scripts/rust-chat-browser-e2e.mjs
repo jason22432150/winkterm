@@ -72,7 +72,7 @@ async function openPage(token, userId) {
       if (!chatRequestIds.has(requestId) || response.opcode !== 1) return;
       try {
         const frame = JSON.parse(response.payloadData);
-        const known = ["chat","stop","delete_conv","start","token","thinking","usage","end","stopped","error","mode_changed","model_changed"];
+        const known = ["chat","stop","delete_conv","start","token","thinking","usage","end","stopped","error","mode_changed","model_changed","preview_tool","tool_decision","analyze_result","tool_preview_start","tool_preview","tool_approval","tool_approval_result","tool_execution_output","tool_execution_result","tool_analysis_start","tool_analysis_result"];
         if (target.length < 80) target.push(known.includes(frame.type) ? frame.type : "other");
       } catch { if (target.length < 80) target.push("invalid"); }
     });
@@ -224,6 +224,69 @@ try {
   assert.equal(await other.page.$(".ai-message"), null);
   assert.deepEqual(await history(admin), []);
   assertSocket(other);
+  step("Rust command preview, explicit denial, local execution and selected output analysis");
+  await apiCall(admin, "/api/ai/routes/ask", "PUT", {
+    mode:"ask", provider:"openai", model:"fixture", approval:"ask",
+  });
+  const toolPage = other.page;
+  await toolPage.click(".rust-tool-toggle");
+  const requestTool = async () => {
+    await toolPage.waitForSelector(".rust-tool-prompt", {visible:true});
+    await toolPage.type(".rust-tool-prompt","browser-fixture-command");
+    await toolPage.click(".rust-tool-preview");
+  };
+  await requestTool();
+  await toolPage.waitForSelector('.rust-tool-state[data-phase="finished"] .rust-tool-command');
+  assert.equal(await toolPage.$(".rust-tool-approve"), null);
+  assert.equal(other.frameTypes.sent.filter(t=>t==="tool_decision").length,0);
+  await toolPage.click(".rust-tool-clear");
+  // Wait for the existing browser local terminal to be live, not just its tab.
+  const deadline = Date.now() + 15000;
+  let selected;
+  while (!selected && Date.now() < deadline) {
+    const sessions = (await apiCall(admin,"/api/sessions")).sessions;
+    const options = await toolPage.$eval(".rust-tool-target option", opts =>
+      opts.filter(o=>o.value).map(o=>JSON.parse(o.value)));
+    selected = options.find(t=>t.type==="local" && sessions.some(s=>s.id===t.session_id));
+    if (!selected) await new Promise(r=>setTimeout(r,200));
+  }
+  assert.ok(selected,"No live local terminal in browser fixture");
+  const selectLocal = () => toolPage.select(".rust-tool-target",JSON.stringify(selected));
+  await selectLocal();
+  await requestTool();
+  await toolPage.waitForSelector('.rust-tool-state[data-phase="approval"]');
+  assert.equal(await toolPage.$eval(".ai-input",el=>el.disabled),true);
+  await toolPage.click(".rust-tool-deny");
+  await toolPage.waitForSelector('.rust-tool-state[data-phase="finished"]');
+  assert.equal(await toolPage.$(".rust-tool-analysis"),null);
+  await toolPage.click(".rust-tool-clear");
+  await selectLocal();
+  await requestTool();
+  await toolPage.waitForSelector('.rust-tool-state[data-phase="approval"]');
+  assert.match(await toolPage.$eval(".rust-tool-approve",el=>el.textContent),/Approve and execute/);
+  await toolPage.click(".rust-tool-approve");
+  await toolPage.waitForSelector('.rust-tool-state[data-phase="completed"] .rust-tool-analysis');
+  assert.match(await toolPage.$eval(".rust-tool-state",el=>el.textContent),/Exit Code: 7/);
+  assert.equal(await toolPage.$eval(".rust-tool-analyze",el=>el.disabled),true);
+  await toolPage.type('[aria-label="stderr start"]',"0");
+  await toolPage.type('[aria-label="stderr end"]',"3");
+  await toolPage.type(".rust-tool-question","What failed?");
+  assert.equal(await toolPage.$eval(".rust-tool-analyze",el=>el.disabled),true);
+  const sharing = JSON.parse(await toolPage.$eval(".rust-tool-share-preview pre",el=>el.textContent));
+  assert.deepEqual(sharing,{question:"What failed?",exit_code:7,stdout:null,stderr:"bad"});
+  await toolPage.click(".rust-tool-consent input");
+  await toolPage.focus(".rust-tool-question");
+  await toolPage.keyboard.press("End");
+  await toolPage.keyboard.press("Space");
+  assert.equal(await toolPage.$eval(".rust-tool-consent input",el=>el.checked),false);
+  await toolPage.keyboard.press("Backspace");
+  await toolPage.click(".rust-tool-consent input");
+  await toolPage.click(".rust-tool-analyze");
+  await toolPage.waitForSelector(".rust-tool-answer");
+  assert.equal(await toolPage.$eval(".rust-tool-answer",el=>el.textContent),"Selected output analyzed");
+  assert.deepEqual(await history(admin),[]);
+  assert.equal(other.frameTypes.sent.filter(t=>t==="analyze_result").length,1);
+  await toolPage.click(".rust-tool-clear");
   step("Rust AI settings route and vault operations");
   const keyId = "11111111-1111-4111-8111-111111111111";
   const keyRow = '[data-key-id="' + keyId + '"]';

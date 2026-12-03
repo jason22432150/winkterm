@@ -220,6 +220,8 @@ jobs:
           }
           trap cleanup EXIT
           export WINKTERM_DB_PATH="$fixture/chat.sqlite3"
+          export WINKTERM_AI_LOCAL_EXEC_CWD="$fixture"
+          export E2E_BROWSER_TOOLS=1
           export E2E_ADMIN_TOKEN="$(openssl rand -hex 32)"
           export E2E_OPERATOR_TOKEN="$(openssl rand -hex 32)"
           export E2E_VIEWER_TOKEN="$(openssl rand -hex 32)"

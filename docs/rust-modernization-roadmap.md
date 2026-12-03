@@ -1090,4 +1090,5 @@ analysis WebSocket E2E against the strict loopback provider.
 - [x] Offer existing local/SSH tabs (no VNC); show immutable command, execution scope, cwd/SSH warning, availability and approval deadline.
 - [x] Render raw outputs as inert text; explicit UTF-8 byte ranges, preview of outgoing data and consent reset on every edit; no automatic output sharing or persistence.
 - [x] Keep Python controls and ordinary Rust chat unchanged; disable conflicting chat controls while a tool is busy. New panel strings support Traditional Chinese, English and French.
-- [ ] CI and real browser tool-flow acceptance pending; next add browser fixture coverage for preview, denial, local execution and selected output analysis, then SSH UI acceptance.
+- [x] Add real browser fixture for targetless preview, denial, opt-in local execution, exact partial stderr sharing, consent reset, and no durable history; use a fixed loopback provider and a disposable CI working directory.
+- [ ] CI results and browser SSH execution acceptance pending.
