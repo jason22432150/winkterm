@@ -2250,3 +2250,19 @@ This setting prepares the next milestone; execution_available
 remains false and the WebSocket cannot execute any command yet.
 A fixed starting directory is not containment: commands can access
 other directories under the service account's permissions.
+
+M2.3c.4b.2 activates independent local execution only when
+WINKTERM_AI_LOCAL_EXEC_CWD is configured and the administrator's
+targeted independent_local approval is echoed exactly. The
+execution_available notice reflects that configuration. The initial
+tool_approval_result status execution_started means process creation
+succeeded, not successful command completion. Output arrives in
+separate tool_execution_output events (stream stdout/stderr,
+encoding base64, data), followed by tool_execution_result with
+status completed/failed/invalidated/cancellation_requested and
+nullable exit_code. Cancellation is a request, not proof of cleanup.
+The result is not stored or sent to a model. One active command per
+socket, two globally per runtime; stop or a new text request cancels
+the active command, and a non-stop request must be retried.
+Run only with a trusted dedicated service account and directory;
+this is not a sandbox. Full E2E and UI integration remain pending.

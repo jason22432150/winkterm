@@ -1,10 +1,11 @@
-//! Opt-in server-configured text Chat and explicit non-executing tool previews.
-//! No user-selected endpoints, terminal data, approval or execution in preview.
+//! Opt-in text Chat, tool previews and explicitly approved independent local execution.
 use crate::{
     ai_chat::{parse_request, ChatEvent, ChatRequest, ChatStream},
     ai_approval::{ApprovalContext, ApprovalPolicy, ApprovalSlot, ExecutionScope},
     ai_target::BoundTarget,
     ai_local_policy::LocalExecutionPolicy,
+    ai_local_exec::{LocalExecutor, LocalOutput},
+    config::Role,
     ai_provider::ProviderKind,
     ai_profiles::{ConfiguredModel, ModelProfiles},
     storage::Store,
@@ -15,13 +16,15 @@ use crate::{
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{Sink, StreamExt};
 use std::{sync::Arc, time::{Duration, Instant}};
-use tokio::{sync::{mpsc, Semaphore}, task::JoinHandle};
+use tokio::{sync::{mpsc, oneshot, Semaphore}, task::JoinHandle};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 pub struct ChatRuntime {
     // None represents explicitly enabled database-managed mode.
     profiles: Option<ModelProfiles>,
     slots: Arc<Semaphore>,
     local_execution: Option<LocalExecutionPolicy>,
+    local_executor: LocalExecutor,
 }
 
 impl ChatRuntime {
@@ -87,7 +90,7 @@ impl ChatRuntime {
 
     pub fn with_provider(kind: ProviderKind, base: &str, key: Option<&str>, model: &str) -> Result<Self, &'static str> {
         Ok(Self { profiles: Some(ModelProfiles::single(kind, base, key, model)?),
-            slots: Arc::new(Semaphore::new(4)), local_execution: None })
+            slots: Arc::new(Semaphore::new(4)), local_execution: None, local_executor: LocalExecutor::default() })
     }
 
     pub fn from_env() -> anyhow::Result<Option<Arc<Self>>> {
@@ -103,7 +106,7 @@ impl ChatRuntime {
                     || !matches!(env::var("WINKTERM_AI_PROFILES_JSON"), Err(env::VarError::NotPresent)) {
                     anyhow::bail!("Managed AI profiles cannot be mixed with startup model configuration");
                 }
-                return Ok(Some(Arc::new(Self { profiles: None, slots: Arc::new(Semaphore::new(4)), local_execution })));
+                return Ok(Some(Arc::new(Self { profiles: None, slots: Arc::new(Semaphore::new(4)), local_execution, local_executor: LocalExecutor::default() })));
             }
             Err(env::VarError::NotPresent) => {}
             _ => anyhow::bail!("Set WINKTERM_AI_MANAGED=1 or leave it unset"),
@@ -116,7 +119,7 @@ impl ChatRuntime {
                 let profiles = ModelProfiles::parse(&encoded, |name| {
                     env::var(name).map(zeroize::Zeroizing::new).map_err(|_| "Missing AI profile key")
                 }).map_err(anyhow::Error::msg)?;
-                return Ok(Some(Arc::new(Self { profiles: Some(profiles), slots: Arc::new(Semaphore::new(4)), local_execution })));
+                return Ok(Some(Arc::new(Self { profiles: Some(profiles), slots: Arc::new(Semaphore::new(4)), local_execution, local_executor: LocalExecutor::default() })));
             }
             Err(env::VarError::NotPresent) => {}
             Err(_) => anyhow::bail!("Invalid AI profile configuration"),
@@ -161,6 +164,11 @@ struct PendingApproval {
     stamp: RouteStamp,
     execution_cwd: Option<String>,
 }
+struct RunningLocal {
+    approval: PendingApproval,
+    result: oneshot::Receiver<Result<LocalOutput, &'static str>>,
+}
+
 struct PreviewGeneration {
     mode: String,
     conv_id: String,
@@ -241,6 +249,51 @@ async fn selected_preview(runtime: &Arc<ChatRuntime>, store: &Arc<Store>, mode: 
     }).await?
 }
 
+// Recheck the exact route and managed registry revision, not just the
+// provider name. No provider call is made here. A route changed and restored
+// between observations is not detectable with the existing route schema.
+fn execution_route_matches(runtime: &ChatRuntime, store: &Store, stamp: &RouteStamp) -> bool {
+    if stamp.route.approval != "ask" ||
+        !store.get_route(&stamp.route.mode).is_ok_and(|route| route.as_ref() == Some(&stamp.route)) {
+        return false;
+    }
+    match stamp.registry_revision {
+        Some(revision) => runtime.profiles.is_none() &&
+            store.managed_profiles().is_ok_and(|(current, _)| current == revision),
+        None => runtime.profiles.is_some(),
+    }
+}
+
+fn execution_cwd_matches(runtime: &ChatRuntime, approval: &PendingApproval) -> bool {
+    approval.execution_cwd.as_ref().is_some_and(|cwd|
+        runtime.local_execution.as_ref().is_some_and(|p|
+            p.display_cwd().is_ok_and(|current| &current == cwd)))
+}
+
+fn dispatch_valid(runtime: &ChatRuntime, store: &Store, lease: &ApiLease,
+    sessions: &crate::terminal::Sessions, approval: &PendingApproval) -> bool
+{
+    approval.context.scope() == ExecutionScope::IndependentLocal &&
+        execution_cwd_matches(runtime, approval) &&
+        execution_route_matches(runtime, store, &approval.stamp) &&
+        lease.check_role(Role::Admin).is_ok() &&
+        approval.target.local_handle_valid(sessions)
+}
+
+async fn running_valid(runtime: &Arc<ChatRuntime>, store: &Arc<Store>, lease: &ApiLease,
+    sessions: &crate::terminal::Sessions, remote: &crate::ssh_terminal::RemoteSessions,
+    approval: &PendingApproval) -> bool
+{
+    execution_cwd_matches(runtime, approval) &&
+        approval.target.valid(lease, sessions, remote).await &&
+        selected_preview(runtime, store, &approval.stamp.route.mode).await
+            .is_ok_and(|(_, stamp)| stamp == approval.stamp)
+}
+
+fn execution_result(id: String, status: &'static str, message: Option<&'static str>) -> ChatEvent {
+    ChatEvent::ToolExecutionResult { approval_id: id, status, exit_code: None, message }
+}
+
 pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiLease, store: Arc<Store>,
     sessions: Arc<crate::terminal::Sessions>, remote: Arc<crate::ssh_terminal::RemoteSessions>) {
     let lease = Arc::new(lease);
@@ -264,6 +317,7 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
     let mut preview: Option<PreviewGeneration> = None;
     let mut approvals = ApprovalSlot::default();
     let mut pending: Option<PendingApproval> = None;
+    let mut running: Option<RunningLocal> = None;
     let mut heartbeat = Heartbeat::new(Instant::now());
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -271,6 +325,16 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
         tokio::select! {
             _ = tick.tick() => {
                 if lease.check_async().await.is_err() { break; }
+                if let Some(job) = running.as_ref() {
+                    if !running_valid(&runtime, &store, &lease, &sessions, &remote, &job.approval).await {
+                        let id = job.approval.id.to_string();
+                        // Dropping the receiver requests cancellation. Do not
+                        // claim that the process has already been terminated.
+                        running.take();
+                        if !send_event(&mut sink, execution_result(id, "cancellation_requested",
+                            Some("Local execution authorization changed"))).await { break; }
+                    }
+                }
                 if approvals.expire(Instant::now()) {
                     if let Some(old) = pending.take() {
                         if !send_event(&mut sink, ChatEvent::ToolApprovalResult { approval_id: old.id.to_string(), status: "expired" }).await { break; }
@@ -289,6 +353,20 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                 Some(Ok(Message::Text(frame))) => {
                     if lease.check_async().await.is_err() { break; }
                     let request = parse_request(frame.as_str());
+                    if let Some(job) = running.take() {
+                        let id = job.approval.id.to_string();
+                        drop(job);
+                        if !send_event(&mut sink, execution_result(id, "cancellation_requested",
+                            None)).await { break; }
+                        // Only Stop is accepted while running. Other requests
+                        // cannot race a cancelling command or replay a grant.
+                        if !matches!(request, Ok(ChatRequest::Stop)) {
+                            if !send_event(&mut sink, ChatEvent::Error {
+                                message: "Local execution was active; retry request"
+                            }).await { break; }
+                        }
+                        continue;
+                    }
                     // Any new request other than a decision invalidates the
                     // previously displayed approval, including invalid input.
                     if !matches!(&request, Ok(ChatRequest::ToolDecision { .. })) {
@@ -361,9 +439,39 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                     let now = Instant::now();
                                     match approvals.decide(id, &current.context, approved, ApprovalPolicy::Ask, now) {
                                         Ok(Some(command)) => {
-                                            // This milestone deliberately discards the grant.
-                                            // A future executor must recheck policy, lease and handle at dispatch.
-                                            if command.into_parts(&current.context, ApprovalPolicy::Ask, Instant::now()).is_ok() {
+                                            if scope == ExecutionScope::IndependentLocal &&
+                                                current.execution_cwd.is_some() {
+                                                let Some(policy) = runtime.local_execution.as_ref() else {
+                                                    if !send_event(&mut sink, ChatEvent::ToolApprovalResult {
+                                                        approval_id, status: "invalidated" }).await { break; }
+                                                    continue;
+                                                };
+                                                let cwd = match policy.validated_cwd() {
+                                                    Ok(cwd) => cwd,
+                                                    Err(_) => {
+                                                        if !send_event(&mut sink, ChatEvent::ToolApprovalResult {
+                                                            approval_id, status: "invalidated" }).await { break; }
+                                                        continue;
+                                                    }
+                                                };
+                                                // Start on this socket's stack, not a detached queued task.
+                                                match runtime.local_executor.start(command, &current.context,
+                                                    ApprovalPolicy::Ask, cwd, ||
+                                                        dispatch_valid(&runtime, &store, &lease, &sessions, &current)) {
+                                                    Ok(result) => {
+                                                        running = Some(RunningLocal { approval: current, result });
+                                                        "execution_started"
+                                                    }
+                                                    Err(message) => {
+                                                        if !send_event(&mut sink, ChatEvent::ToolApprovalResult {
+                                                            approval_id: approval_id.clone(), status: "execution_rejected"
+                                                        }).await { break; }
+                                                        if !send_event(&mut sink, execution_result(approval_id,
+                                                            "failed", Some(message))).await { break; }
+                                                        continue;
+                                                    }
+                                                }
+                                            } else if command.into_parts(&current.context, ApprovalPolicy::Ask, Instant::now()).is_ok() {
                                                 "approved_not_executed"
                                             } else { "invalidated" }
                                         }
@@ -523,7 +631,7 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                     }
                                 };
                                 // Only a targeted local administrator can see the
-                                // configured directory. This is still an inert notice.
+                                // configured directory. Unset policy stays preview-only.
                                 let execution_cwd = if generation.scope == ExecutionScope::IndependentLocal {
                                     match runtime.local_execution.as_ref().map(LocalExecutionPolicy::display_cwd).transpose() {
                                         Ok(cwd) => cwd,
@@ -541,7 +649,7 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                             terminal_id: notice.terminal_id.to_owned(), target: target.spec.clone(),
                                             tool: notice.tool, command: notice.command.to_owned(),
                                             expires_in_seconds: notice.expires_in_seconds,
-                                            scope: notice.scope, execution_available: false,
+                                            scope: notice.scope, execution_available: execution_cwd.is_some(),
                                             execution_cwd: execution_cwd.clone() };
                                         pending = Some(PendingApproval { id, context, target, stamp: generation.stamp.clone(), execution_cwd });
                                         event
@@ -558,6 +666,52 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                     Err(_) => ChatEvent::Error { message: "Model generation failed" },
                 };
                 if !send_event(&mut sink, event).await { break; }
+            }
+            result = async {
+                match running.as_mut() {
+                    Some(job) => (&mut job.result).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(job) = running.take() else { break; };
+                let id = job.approval.id.to_string();
+                if lease.check_async().await.is_err() { break; }
+                if !running_valid(&runtime, &store, &lease, &sessions, &remote, &job.approval).await {
+                    if !send_event(&mut sink, execution_result(id, "invalidated", None)).await { break; }
+                    continue;
+                }
+                match result {
+                    Ok(Ok(output)) => {
+                        // Raw bytes: do not assume UTF-8 or inject terminal
+                        // control sequences. Each frame is below 64 KiB.
+                        // Results go only to this authenticated socket.
+                        for (stream, bytes) in [("stdout", output.stdout), ("stderr", output.stderr)] {
+                            if !running_valid(&runtime, &store, &lease, &sessions, &remote, &job.approval).await {
+                                if !send_event(&mut sink, execution_result(id.clone(), "invalidated", None)).await { return; }
+                                // Do not emit another terminal event or resume
+                                // sending results after a failed authorization check.
+                                return;
+                            }
+                            if !send_event(&mut sink, ChatEvent::ToolExecutionOutput {
+                                approval_id: id.clone(), stream, encoding: "base64", data: STANDARD.encode(bytes)
+                            }).await { return; }
+                        }
+                        if running_valid(&runtime, &store, &lease, &sessions, &remote, &job.approval).await {
+                            if !send_event(&mut sink, ChatEvent::ToolExecutionResult {
+                                approval_id: id, status: "completed", exit_code: output.exit_code, message: None
+                            }).await { break; }
+                        } else {
+                            if !send_event(&mut sink, execution_result(id, "invalidated", None)).await { break; }
+                        }
+                    }
+                    Ok(Err(message)) => {
+                        if !send_event(&mut sink, execution_result(id, "failed", Some(message))).await { break; }
+                    }
+                    Err(_) => {
+                        if !send_event(&mut sink, execution_result(id, "failed",
+                            Some("Local execution supervisor unavailable"))).await { break; }
+                    }
+                }
             }
             next = async {
                 match active.as_mut() {

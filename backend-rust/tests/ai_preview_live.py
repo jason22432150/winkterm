@@ -227,6 +227,59 @@ def exercise(binary, directory, port, craft, ask):
     print("PASS: preview routing, cancellation, local binding, denial, replay and replaced target rejection", flush=True)
 
 
+def exercise_enabled(binary, directory, port, ask):
+    import base64
+    admin = secrets.token_hex(32)
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("WINKTERM_")}
+    cwd = directory / "execution"
+    cwd.mkdir()
+    env.update({
+        "WINKTERM_BIND": f"127.0.0.1:{port}",
+        "WINKTERM_DB_PATH": str(directory / "enabled.sqlite3"),
+        "WINKTERM_RBAC_USERS_JSON": json.dumps([{"id":"admin","role":"admin","token":admin}]),
+        "WINKTERM_AI_PROFILES_JSON": json.dumps([{
+            "provider":"openai","model":"ask-fixture","default":True,
+            "base_url":f"http://127.0.0.1:{ask.server_port}/v1"}]),
+        "WINKTERM_AI_LOCAL_EXEC_CWD": str(cwd),
+    })
+    target = {"type":"local","session_id":"enabled-fixture"}
+    with backend(binary, env, port):
+        assert api_request(port, "/api/ai/routes/ask", admin,
+                           {"mode":"ask","provider":"openai","model":"ask-fixture","approval":"ask"},
+                           method="PUT")["saved"]
+        status, terminal = upgrade(port, issue(port, admin, target["session_id"]), target["session_id"])
+        assert status == 101
+        status, sock = connect(port, chat_ticket(port, admin))
+        assert status == 101
+        with contextlib.closing(terminal), contextlib.closing(sock):
+            hello(sock)
+            send(sock, type="preview_tool", mode="ask", conv_id="enabled-pwd",
+                 content="enabled-pwd", target=target, scope="independent_local")
+            assert event(sock)["type"] == "tool_preview_start"
+            notice = event(sock)
+            assert notice["type"] == "tool_approval" and notice["command"] == "pwd"
+            assert notice["execution_available"] is True and notice["execution_cwd"] == str(cwd)
+            approval_id = notice["approval_id"]
+            send(sock, type="tool_decision", approval_id=approval_id, approved=True, scope="independent_local")
+            assert event(sock) == {"type":"tool_approval_result","approval_id":approval_id,"status":"execution_started"}
+            for stream in ["stdout", "stderr"]:
+                output = event(sock)
+                assert output["type"] == "tool_execution_output" and output["approval_id"] == approval_id
+                assert output["stream"] == stream and output["encoding"] == "base64"
+                decoded = base64.b64decode(output["data"], validate=True)
+                expected = (str(cwd.resolve()) + "\n").encode() if stream == "stdout" else b""
+                assert decoded == expected, (stream, decoded)
+            assert event(sock) == {"type":"tool_execution_result","approval_id":approval_id,
+                                  "status":"completed","exit_code":0}
+            send(sock, type="tool_decision", approval_id=approval_id, approved=True, scope="independent_local")
+            assert event(sock)["type"] == "error"
+            assert api_request(port, "/api/sessions/" + target["session_id"], admin, method="DELETE")["ok"]
+    with ask.mutex:
+        assert ask.requests[-1:] == ["enabled-pwd"]
+        assert ask.requests.count("enabled-pwd") == 1
+    print("PASS: explicitly enabled local dispatch and socket-only output", flush=True)
+
+
 def main():
     verify_frame_encoder()
     binary = os.path.abspath(sys.argv[1])
@@ -240,6 +293,7 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix="winkterm-tool-preview-") as directory:
             exercise(binary, Path(directory), port, craft, ask)
+            exercise_enabled(binary, Path(directory), port, ask)
     finally:
         for provider in (craft, ask):
             provider.slow_release.set()

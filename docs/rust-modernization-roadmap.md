@@ -971,3 +971,13 @@ CI 47020732102 passed all six jobs for M2.3c.4a.
 - [x] Recheck canonical resolution before displaying or consuming the approval. Advertise the administrator-selected directory only for a targeted local independent scope. Notices still report execution_available=false; no WebSocket execution.
 - [x] Add native policy tests and preserve the default-off real preview contract. Directory resolution is not sandboxing; same-path inode replacement and the final OS process-creation race are not eliminated.
 - [ ] CI pending. Next: shared executor, live role/target/route checks, cancellable WebSocket dispatch and bounded result frames; then end-to-end tests with explicit enabled/disabled configurations.
+
+CI 47022633639 passed all six jobs for the server-selected cwd.
+
+## M2.3c.4b.2 — Opt-in local WebSocket dispatch
+
+- [x] One shared LocalExecutor per AI runtime, synchronous start on the authorized socket stack, with exact role, existing local handle, route/managed revision and configured cwd rechecks immediately before spawning. No detached start queue.
+- [x] Enable only a matching independent_local approval when WINKTERM_AI_LOCAL_EXEC_CWD is configured; old requests remain inert. Drop the result receiver on stop, disconnect, new text request, or observed authorization/target/route changes. Poll while running; cancellation_requested is not a termination acknowledgment.
+- [x] Return separate bounded base64 stdout/stderr and terminal result status/exit code only to the originating authorized socket, no history persistence or automatic provider transmission.
+- [x] Add Linux live smoke for explicitly enabled pwd, exact cwd, output and replay; retain all default-off tests.
+- [ ] CI pending. Full side-effect, denial, route/target invalidation, cancellation, capacity, output-limit and disconnect E2E remains next. Preflight checks are not an atomic transaction with OS spawn; transient route changes between checks and directory same-path replacement remain limitations. Not a sandbox.

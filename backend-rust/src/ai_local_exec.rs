@@ -38,6 +38,16 @@ impl LocalExecutor {
         &self, grant: ApprovedCommand, current: &ApprovalContext,
         policy: ApprovalPolicy, cwd: &Path, preflight: impl FnOnce() -> bool,
     ) -> Result<LocalOutput, &'static str> {
+        self.start(grant, current, policy, cwd, preflight)?
+            .await.map_err(|_| "Local execution supervisor unavailable")?
+    }
+
+    /// Start synchronously on the caller's stack after the last preflight.
+    /// Dropping the receiver requests cancellation of the supervisor.
+    pub(crate) fn start(
+        &self, grant: ApprovedCommand, current: &ApprovalContext,
+        policy: ApprovalPolicy, cwd: &Path, preflight: impl FnOnce() -> bool,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<LocalOutput, &'static str>>, &'static str> {
         #[cfg(not(any(unix, windows)))]
         {
             let _ = (&self.slots, grant, current, policy, cwd, preflight);
@@ -66,7 +76,7 @@ impl LocalExecutor {
                 #[cfg(windows)]
                 crate::ai_windows_exec::supervise(child, EXECUTION_TIMEOUT, tx).await;
             });
-            rx.await.map_err(|_| "Local execution supervisor unavailable")?
+            Ok(rx)
         }
     }
 }

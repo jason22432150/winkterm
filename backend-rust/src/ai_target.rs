@@ -52,6 +52,17 @@ impl BoundTarget {
         Ok(Self { spec, instance: Uuid::new_v4(), handle })
     }
 
+    /// Immediate local-only handle identity check; caller separately checks
+    /// the live administrator lease. No await between this and dispatch.
+    pub(crate) fn local_handle_valid(&self, sessions: &Sessions) -> bool {
+        match (&self.spec, &self.handle) {
+            (TargetSpec::Local { session_id }, Handle::Local(original)) =>
+                original.upgrade().zip(sessions.get_existing(session_id))
+                    .is_some_and(|(a,b)| Arc::ptr_eq(&a,&b) && a.is_alive()),
+            _ => false,
+        }
+    }
+
     pub(crate) async fn valid(&self, lease: &ApiLease, sessions: &Sessions, remote: &RemoteSessions) -> bool {
         match (&self.spec, &self.handle) {
             (TargetSpec::Local { session_id }, Handle::Local(original)) => {
