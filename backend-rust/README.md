@@ -2401,3 +2401,12 @@ the chat socket; use Reconnect to obtain a new ticket and choose a target again.
 Cancellation does not guarantee remote process termination. A request already
 sent to the model provider cannot be recalled. No production default changes.
 
+
+
+CI 47089351770 passed all six jobs, including explicit lock release and SSH
+approval cancellation/reconnect. In Rust AI settings, choose the Ask or
+Craft model first, then explicitly select Require explicit approval in the
+command proposal policy. Selecting or changing a model resets that policy
+to Disabled. The setting authorizes proposals, not automatic execution.
+Browser configuration acceptance for this final settings change is pending.
+Reviewer and Codex account integration remain unimplemented.

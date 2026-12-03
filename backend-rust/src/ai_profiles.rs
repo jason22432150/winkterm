@@ -53,7 +53,7 @@ pub(crate) fn inventory(profiles: Option<&ModelProfiles>, routes: &[ModelRoute])
                 Err(_) => ("unavailable", None),
             },
         };
-        RouteSummary { mode, implemented: mode == "chat", configured: configured.cloned(), effective, status }
+        RouteSummary { mode, implemented: matches!(mode, "chat" | "craft" | "ask"), configured: configured.cloned(), effective, status }
     }).collect();
     ModelInventory { enabled: profiles.is_some(), models, routes }
 }
@@ -258,6 +258,9 @@ mod tests {
         assert_eq!(value["routes"][0]["status"], "unavailable");
         assert!(value["routes"][0]["effective"].is_null());
         assert_eq!(value["routes"][1]["status"], "unconfigured");
+        assert_eq!(value["routes"][1]["implemented"], true);
+        assert_eq!(value["routes"][2]["implemented"], true);
+        assert_eq!(value["routes"][3]["implemented"], false);
         assert_eq!(value["routes"][4]["status"], "configured");
         assert_eq!(value["routes"][4]["implemented"], false);
         let encoded = value.to_string();

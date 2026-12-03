@@ -1107,4 +1107,17 @@ analysis WebSocket E2E against the strict loopback provider.
 ## M2.3f.5 — Lifecycle and release-readiness checks
 - [x] Explicitly unlock the database sidecar on drop, preserving fail-closed acquisition and the existing sidecar. Add a Unix duplicated-descriptor regression for immediate reacquisition; macOS CI must verify the suspected inherited-descriptor race.
 - [x] Expose reconnect on unexpected Rust chat close; clear the prior target and prompt on disconnect. Browser regression cancels an SSH approval, verifies no execution grant crosses sockets, reconnects with a new ticket, and generates a targetless preview.
-- [ ] Full CI and remaining manual desktop/provider validation pending.
+- [x] Full CI 47089351770 passed on cfd2fc4, including macOS 15 lock regression and SSH approval cancellation/reconnect.
+- [ ] Manual desktop/provider validation remains pending.
+
+
+## M2.3f.6 — Personal-use configuration closeout
+- [x] Correct model inventory implementation flags for Ask/Craft without claiming Terminal or Reviewer support.
+- [x] Add administrator-only explicit Ask/Craft approval-policy controls; model changes reset the policy to deny. Existing backend authorization, command approval and execution opt-in remain unchanged.
+- [x] Replace browser fixture's direct Ask route setup with the real settings workflow, verify confirmation dismissal, opt-in, and persisted policy.
+- [ ] CI verification pending.
+
+## M2.4 — Remaining AI parity (next)
+- Reviewer: explicit read-only text task with separately configured route; never automatically forward command output or invoke execution tools. Preserve the existing same-provider analysis unless the user explicitly chooses another route.
+- Codex: separately evaluate supported authentication and transport, without copying private endpoint impersonation or token handling from the Python implementation. Do not claim Codex account support before real interoperability checks.
+- Then continue VNC and practical frontend/delivery parity. Native desktop validation remains a separate acceptance gate.

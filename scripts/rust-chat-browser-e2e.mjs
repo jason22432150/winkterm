@@ -232,11 +232,37 @@ try {
   assert.equal(await other.page.$(".ai-message"), null);
   assert.deepEqual(await history(admin), []);
   assertSocket(other);
-  step("Rust command preview, explicit denial, local execution and selected output analysis");
-  await apiCall(admin, "/api/ai/routes/ask", "PUT", {
-    mode:"ask", provider:"openai", model:"fixture", approval:"ask",
-  });
+  step("Configure Ask and Craft approval from the real settings UI");
   const toolPage = other.page;
+  await clickReachable(toolPage,".activity-bar-bottom .activity-item");
+  await toolPage.waitForSelector(".rust-ai-settings #rust-route-ask",{visible:true});
+  await toolPage.waitForFunction(()=>document.querySelector(".rust-ai-settings")?.getAttribute("aria-busy")==="false");
+  for (const mode of ["ask","craft"]) {
+    const modelSelector = "#rust-route-" + mode;
+    const approvalSelector = "#rust-approval-" + mode;
+    await toolPage.select(modelSelector,JSON.stringify(["openai","fixture"]));
+    await toolPage.waitForFunction(sel=>document.querySelector(sel)?.value==="deny" &&
+      document.querySelector(".rust-ai-settings")?.getAttribute("aria-busy")==="false",{},approvalSelector);
+    assert.equal((await apiCall(admin,"/api/ai/routes")).routes.find(r=>r.mode===mode).approval,"deny");
+    const rejected = new Promise(resolve=>toolPage.once("dialog",async d=>{await d.dismiss();resolve();}));
+    await Promise.all([rejected,toolPage.select(approvalSelector,"ask")]);
+    assert.equal((await apiCall(admin,"/api/ai/routes")).routes.find(r=>r.mode===mode).approval,"deny");
+    // Restore the controlled value after dismissing the confirmation.
+    await toolPage.waitForFunction(sel=>document.querySelector(sel)?.value==="deny",{},approvalSelector);
+    const accepted = new Promise(resolve=>toolPage.once("dialog",async d=>{await d.accept();resolve();}));
+    await Promise.all([accepted,toolPage.select(approvalSelector,"ask")]);
+    await toolPage.waitForFunction(sel=>document.querySelector(sel)?.value==="ask" &&
+      document.querySelector(".rust-ai-settings")?.getAttribute("aria-busy")==="false",{},approvalSelector);
+    assert.equal((await apiCall(admin,"/api/ai/routes")).routes.find(r=>r.mode===mode).approval,"ask");
+    assert.ok(await toolPage.$eval('[data-mode="'+mode+'"]',el=>!el.textContent.includes("Not implemented yet")));
+  }
+  // Leave Craft unconfigured so the later route-management regression is unchanged.
+  await toolPage.select("#rust-route-craft","");
+  await toolPage.waitForFunction(()=>document.querySelector("#rust-route-craft")?.value==="" &&
+    document.querySelector(".rust-ai-settings")?.getAttribute("aria-busy")==="false");
+  await clickReachable(toolPage,".activity-bar-bottom .activity-item");
+  await ready(toolPage);
+  step("Rust command preview, explicit denial, local execution and selected output analysis");
   await toolPage.click(".rust-tool-toggle");
   const requestTool = async () => {
     await toolPage.waitForSelector(".rust-tool-prompt", {visible:true});

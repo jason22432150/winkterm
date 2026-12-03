@@ -361,7 +361,8 @@ def verify_profiles(binary, env, port, admin, operator, viewer, provider, provid
                     return next(r for r in api_request(port, "/api/ai/models", operator)["routes"] if r["mode"] == "chat")
                 assert chat_route()["status"] == "default"
                 assert chat_route()["effective"] == {"provider":"openai","model":"fixture"}
-                assert all(not r["implemented"] and r["status"] == "unconfigured"
+                assert {r["mode"] for r in inventory["routes"] if r["implemented"]} == {"chat", "craft", "ask"}
+                assert all(r["status"] == "unconfigured"
                            for r in inventory["routes"] if r["mode"] != "chat")
                 encoded = json.dumps(inventory)
                 assert all(secret not in encoded for secret in (provider_key, alt_key, "127.0.0.1", "WINKTERM_AI_KEY_"))

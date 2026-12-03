@@ -158,7 +158,19 @@ export default function RustAISettings() {
     const model = inventory?.models.find(m => modelValue(m) === value);
     if (!model) return;
     void mutate(() => axios.put(path, { mode: route.mode, provider: model.provider, model: model.model,
-      approval: route.configured?.approval || "deny" }));
+      approval: route.mode === "ask" || route.mode === "craft" ? "deny" : route.configured?.approval || "deny" }));
+  }
+
+  function changeToolApproval(route: Route, approval: string) {
+    if (busy || !admin || running.current || !route.configured ||
+        !["ask", "craft"].includes(route.mode) || !["deny", "ask"].includes(approval)) return;
+    if (approval === "ask" && !window.confirm(tr(
+      "Enable AI command proposals for this model? Each execution still requires explicit approval and backend permission. Prompts are sent to the configured provider.",
+      "允許此模型產生 AI 指令提案？每次執行仍須明確核准及後端權限，提示詞會傳送至已設定的 Provider。"))) return;
+    const { provider, model } = route.configured;
+    void mutate(() => axios.put("/api/ai/routes/" + encodeURIComponent(route.mode), {
+      mode: route.mode, provider, model, approval,
+    }));
   }
 
   function saveKey(item: Key) {
@@ -205,6 +217,19 @@ export default function RustAISettings() {
               {unavailable && <option value={selected} disabled>{route.configured?.provider} / {route.configured?.model} ({statusLabel("unavailable")})</option>}
               {inventory.models.map(m => <option key={modelValue(m)} value={modelValue(m)}>{m.provider} / {m.model}</option>)}
             </select>
+            {(route.mode === "ask" || route.mode === "craft") && route.configured && <>
+              <label htmlFor={"rust-approval-" + route.mode}>{tr("Command proposal policy", "指令提案政策")}</label>
+              <select id={"rust-approval-" + route.mode} className="settings-select"
+                value={route.configured.approval} disabled={busy || !admin || !inventory.enabled || unavailable}
+                onChange={e => changeToolApproval(route, e.target.value)}>
+                <option value="deny">{tr("Disabled", "停用")}</option>
+                <option value="ask">{tr("Require explicit approval", "要求明確核准")}</option>
+                {!["deny", "ask"].includes(route.configured.approval) &&
+                  <option value={route.configured.approval} disabled>{tr("Unsupported policy (blocked)", "不支援的政策（已阻擋）")}</option>}
+              </select>
+              <span>{tr("Selecting or changing a model disables proposals until explicitly enabled. Execution also requires backend permission.",
+                "選擇或變更模型後會停用提案，須手動啟用。執行另須後端權限。")}</span>
+            </>}
           </div>;
         })}
         <h3>{tr("Encrypted API keys", "加密 API Key")}</h3>
