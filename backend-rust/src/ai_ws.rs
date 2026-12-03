@@ -2,7 +2,7 @@
 //! No user-selected endpoints, terminal data, approval or execution in preview.
 use crate::{
     ai_chat::{parse_request, ChatEvent, ChatRequest, ChatStream},
-    ai_approval::{ApprovalContext, ApprovalPolicy, ApprovalSlot},
+    ai_approval::{ApprovalContext, ApprovalPolicy, ApprovalSlot, ExecutionScope},
     ai_target::BoundTarget,
     ai_provider::ProviderKind,
     ai_profiles::{ConfiguredModel, ModelProfiles},
@@ -156,6 +156,7 @@ struct PreviewGeneration {
     mode: String,
     conv_id: String,
     target: Option<BoundTarget>,
+    scope: ExecutionScope,
     stamp: RouteStamp,
     worker: JoinHandle<Result<crate::ai_tool::ToolReply, &'static str>>,
 }
@@ -326,7 +327,7 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                             }
                             Some(ChatEvent::ModeChanged { mode: "chat" })
                         },
-                        Ok(ChatRequest::ToolDecision { approval_id, approved }) => {
+                        Ok(ChatRequest::ToolDecision { approval_id, approved, scope }) => {
                             let id = match uuid::Uuid::parse_str(&approval_id) {
                                 Ok(id) => id,
                                 Err(_) => break,
@@ -335,7 +336,8 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                 Some(ChatEvent::Error { message: "No matching tool approval" })
                             } else {
                                 let current = pending.take().unwrap();
-                                let status = if !current.target.valid(&lease, &sessions, &remote).await ||
+                                let status = if scope != current.context.scope() ||
+                                    !current.target.valid(&lease, &sessions, &remote).await ||
                                     !selected_preview(&runtime, &store, &current.stamp.route.mode).await
                                         .is_ok_and(|(_, stamp)| stamp == current.stamp)
                                 {
@@ -358,7 +360,7 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                 Some(ChatEvent::ToolApprovalResult { approval_id, status })
                             }
                         }
-                        Ok(ChatRequest::PreviewTool { mode, conv_id, content, target }) => {
+                        Ok(ChatRequest::PreviewTool { mode, conv_id, content, target, scope }) => {
                             if active.is_some() || preview.is_some() {
                                 active.take();
                                 preview.take();
@@ -405,7 +407,7 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                     let messages = [crate::ai_history::ModelMessage::user(content)];
                                     client.propose_terminal_tool(&selected.model, &messages).await
                                 });
-                                preview = Some(PreviewGeneration { mode, conv_id, target, stamp, worker });
+                                preview = Some(PreviewGeneration { mode, conv_id, target, scope, stamp, worker });
                                 Some(start)
                             } else { Some(ChatEvent::Error { message: "Model generation capacity reached" }) }
                         }
@@ -500,7 +502,7 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                 let context = match ApprovalContext::new(lease.owner_id().to_owned(),
                                     generation.conv_id.clone(), uuid::Uuid::new_v4(),
                                     target.spec.session_id().to_owned(), target.instance) {
-                                    Ok(context) => context,
+                                    Ok(context) => context.with_scope(generation.scope),
                                     Err(message) => {
                                         if !send_event(&mut sink, ChatEvent::Error { message }).await { break; }
                                         continue;
@@ -513,7 +515,8 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                             mode: generation.mode.clone(), conv_id: generation.conv_id.clone(),
                                             terminal_id: notice.terminal_id.to_owned(), target: target.spec.clone(),
                                             tool: notice.tool, command: notice.command.to_owned(),
-                                            expires_in_seconds: notice.expires_in_seconds };
+                                            expires_in_seconds: notice.expires_in_seconds,
+                                            scope: notice.scope, execution_available: false };
                                         pending = Some(PendingApproval { id, context, target, stamp: generation.stamp.clone() });
                                         event
                                     }

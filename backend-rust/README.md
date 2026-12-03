@@ -2230,3 +2230,12 @@ Only ordinary absolute drive cwd is supported (not UNC). This is not
 a sandbox, and unrelated inherited-handle behavior in other launchers
 is not claimed to be isolated. WebSocket execution is still disabled.
 Native Windows CI pending; Apple Silicon milestone acceptance pending.
+
+CI 47018270748 passed all six jobs (macOS 15 Intel). The approval
+protocol now defaults to preview_only and optionally accepts
+scope=independent_local for existing local targets. Decisions must
+echo the same scope; legacy decisions cannot elevate to execution.
+LocalExecutor rejects preview-only grants. Approval notices expose
+execution_available=false, and all socket approvals remain inert.
+This is a protocol foundation only, not a newly enabled command
+execution API. CI pending.

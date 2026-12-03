@@ -163,17 +163,25 @@ def exercise(binary, directory, port, craft, ask):
             status, terminal = upgrade(port, issue(port, admin, target["session_id"]), target["session_id"])
             assert status == 101
 
-            def bound(prompt):
-                send(admin_sock, type="preview_tool", mode="ask", conv_id=prompt, content=prompt, target=target)
+            def bound(prompt, scope=None):
+                request = dict(type="preview_tool", mode="ask", conv_id=prompt, content=prompt, target=target)
+                if scope is not None:
+                    request["scope"] = scope
+                send(admin_sock, **request)
                 assert event(admin_sock)["type"] == "tool_preview_start"
                 notice = event(admin_sock)
                 assert notice["type"] == "tool_approval"
                 assert notice["command"] == "pwd" and notice["target"] == target
                 assert notice["terminal_id"] == target["session_id"] and notice["expires_in_seconds"] == 60
+                assert notice["scope"] == (scope or "preview_only")
+                assert notice["execution_available"] is False
                 return notice["approval_id"]
 
-            def decide(approval_id, approved, expected):
-                send(admin_sock, type="tool_decision", approval_id=approval_id, approved=approved)
+            def decide(approval_id, approved, expected, scope=None):
+                request = dict(type="tool_decision", approval_id=approval_id, approved=approved)
+                if scope is not None:
+                    request["scope"] = scope
+                send(admin_sock, **request)
                 assert event(admin_sock) == {"type":"tool_approval_result","approval_id":approval_id,"status":expected}
 
             with contextlib.closing(terminal):
@@ -182,6 +190,19 @@ def exercise(binary, directory, port, craft, ask):
                 send(admin_sock, type="tool_decision", approval_id=first, approved=True)
                 assert event(admin_sock)["type"] == "error"
                 decide(bound("bound-deny"), False, "denied")
+                # Old clients cannot approve a new execution scope, nor
+                # upgrade an existing preview-only approval.
+                decide(bound("scope-missing", "independent_local"), True, "invalidated")
+                decide(bound("scope-upgrade"), True, "invalidated", "independent_local")
+                decide(bound("scope-exact", "independent_local"), True,
+                       "approved_not_executed", "independent_local")
+                for invalid in [None, {"type": "ssh", "session_id": "a", "connection_id": "b"}]:
+                    request = dict(type="preview_tool", mode="ask", conv_id="invalid-scope",
+                                   content="must-not-send", scope="independent_local")
+                    if invalid is not None:
+                        request["target"] = invalid
+                    send(admin_sock, **request)
+                    assert event(admin_sock)["type"] == "error"
                 changed = bound("bound-route")
                 route("ask", "ask-fixture", "deny")
                 decide(changed, True, "invalidated")
@@ -200,6 +221,7 @@ def exercise(binary, directory, port, craft, ask):
         assert craft.requests == ["plain-preview", "after-stop"]
     with ask.mutex:
         assert ask.requests == ["ask-preview", "slow-preview", "bound-approve", "bound-deny",
+                                "scope-missing", "scope-upgrade", "scope-exact",
                                 "bound-route", "bound-cancel", "bound-replace"]
     print("PASS: preview routing, cancellation, local binding, denial, replay and replaced target rejection", flush=True)
 

@@ -1,6 +1,7 @@
 //! Transport-independent, text-only AI Chat protocol for the Rust migration.
 //! No provider requests, tool execution, persistence or HTTP routes yet.
 use serde::{Deserialize, Serialize};
+use crate::ai_approval::ExecutionScope;
 
 const MAX_FRAME: usize = 64 * 1024;
 const MAX_PROMPT: usize = 32 * 1024;
@@ -11,8 +12,9 @@ const MAX_OUTPUT: usize = 1024 * 1024;
 pub enum ChatRequest {
     Chat { conv_id: String, content: String },
     PreviewTool { mode: String, conv_id: String, content: String,
-        #[serde(default)] target: Option<crate::ai_target::TargetSpec> },
-    ToolDecision { approval_id: String, approved: bool },
+        #[serde(default)] target: Option<crate::ai_target::TargetSpec>,
+        #[serde(default)] scope: ExecutionScope },
+    ToolDecision { approval_id: String, approved: bool, #[serde(default)] scope: ExecutionScope },
     Stop,
     DeleteConv { conv_id: String },
     SwitchMode { mode: String },
@@ -26,7 +28,8 @@ pub enum ChatEvent {
     ToolPreview { mode: String, conv_id: String, command: String },
     ToolPreviewText { mode: String, conv_id: String, content: String },
     ToolApproval { approval_id: String, mode: String, conv_id: String, terminal_id: String,
-        target: crate::ai_target::TargetSpec, tool: &'static str, command: String, expires_in_seconds: u64 },
+        target: crate::ai_target::TargetSpec, tool: &'static str, command: String, expires_in_seconds: u64,
+        scope: ExecutionScope, execution_available: bool },
     ToolApprovalResult { approval_id: String, status: &'static str },
     Token { content: String },
     Thinking { content: String },
@@ -65,8 +68,12 @@ pub fn parse_request(frame: &str) -> Result<ChatRequest, &'static str> {
         }
         _ => {}
     }
-    if let ChatRequest::PreviewTool { mode, .. } = &request {
+    if let ChatRequest::PreviewTool { mode, target, scope, .. } = &request {
         if !matches!(mode.as_str(), "craft" | "ask") { return Err("Invalid tool preview mode"); }
+        if *scope == ExecutionScope::IndependentLocal &&
+            !matches!(target, Some(crate::ai_target::TargetSpec::Local { .. })) {
+            return Err("Independent local scope requires an existing local target");
+        }
     }
     match &request {
         ChatRequest::PreviewTool { target: Some(target), .. } => target.validate()?,
@@ -170,6 +177,28 @@ mod tests {
             r#"{"type":"preview_tool","mode":"craft","conv_id":"1","content":"pwd?","approved":true}"#,
             r#"{"type":"preview_tool","mode":"ask","conv_id":"1","content":"pwd?","provider":"other"}"#,
         ] { assert!(parse_request(frame).is_err()); }
+    }
+
+    #[test]
+    fn execution_scope_is_explicit_and_local_only() {
+        assert!(matches!(parse_request(r#"{"type":"preview_tool","mode":"ask","conv_id":"1","content":"pwd?"}"#),
+            Ok(ChatRequest::PreviewTool { scope: ExecutionScope::PreviewOnly, .. })));
+        assert!(matches!(parse_request(r#"{"type":"preview_tool","mode":"craft","conv_id":"1","content":"pwd?","target":{"type":"local","session_id":"a"},"scope":"independent_local"}"#),
+            Ok(ChatRequest::PreviewTool { scope: ExecutionScope::IndependentLocal, .. })));
+        for frame in [
+            r#"{"type":"preview_tool","mode":"ask","conv_id":"1","content":"pwd?","scope":"independent_local"}"#,
+            r#"{"type":"preview_tool","mode":"ask","conv_id":"1","content":"pwd?","target":{"type":"ssh","session_id":"a","connection_id":"b"},"scope":"independent_local"}"#,
+            r#"{"type":"preview_tool","mode":"ask","conv_id":"1","content":"pwd?","scope":"interactive_pty"}"#,
+            r#"{"type":"preview_tool","mode":"ask","conv_id":"1","content":"pwd?","cwd":"/"}"#,
+        ] { assert!(parse_request(frame).is_err(), "{frame}"); }
+        let id = uuid::Uuid::new_v4().to_string();
+        for (scope, expected) in [(None, ExecutionScope::PreviewOnly),
+            (Some("independent_local"), ExecutionScope::IndependentLocal)] {
+            let mut frame = json!({"type":"tool_decision","approval_id":id,"approved":true});
+            if let Some(scope) = scope { frame["scope"] = json!(scope); }
+            assert!(matches!(parse_request(&frame.to_string()),
+                Ok(ChatRequest::ToolDecision { scope, .. }) if scope == expected));
+        }
     }
 
     #[test]

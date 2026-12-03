@@ -951,3 +951,14 @@ Native ARM64 milestone validation remains outstanding.
 - [ ] CI pending. General command dispatch remains disconnected from the WebSocket. Windows output is raw bytes, not guaranteed UTF-8; UNC cwd is intentionally unsupported. Job accounting errors use kill-on-close fallback, not proof of cleanup; no sandbox.
 
 CI 47015626379: Linux, Secret Service, Docker and frontend passed. Windows cwd fixture and Darwin stderr output-limit test failed. Separate Windows shell assertions and add bounded Darwin group-cleanup retry before reaping; preserve output caps and fail-closed cleanup. Pending CI.
+
+CI 47018270748 passed all six jobs after the Windows fixture and
+Darwin cleanup stabilization. Apple Silicon acceptance remains pending.
+
+## M2.3c.4a — Explicit execution scope in the approval protocol
+
+- [x] Default legacy requests and decisions to preview_only; add explicit independent_local scope only for an existing local target. The provider cannot select scope, target, or cwd.
+- [x] Bind scope into ApprovalContext equality, echo scope in the approval notice, invalidate a decision with a missing/mismatched scope. Advertise execution_available=false and continue returning approved_not_executed; no WebSocket command dispatch.
+- [x] Require independent_local scope in LocalExecutor on Unix/Windows so an old preview-only grant cannot be reused as an execution grant.
+- [x] Add protocol, approval, native executor and real WebSocket regressions (legacy behavior, scope downgrade/upgrade, exact scope, invalid targets).
+- [ ] CI pending. Next: explicit server enablement and server-selected cwd, live dispatch checks, independent-shell confirmation and supervised socket execution/result protocol.

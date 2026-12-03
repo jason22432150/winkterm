@@ -10,6 +10,15 @@ const MAX_PROPOSAL_BYTES: usize = 8192;
 const MAX_COMMAND_BYTES: usize = 4096;
 const APPROVAL_TTL: Duration = Duration::from_secs(60);
 
+/// The client selects the scope; a provider cannot grant or change it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionScope {
+    #[default]
+    PreviewOnly,
+    IndependentLocal,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalPolicy { Deny, ReadOnly, Ask }
 
@@ -60,6 +69,7 @@ pub struct ApprovalContext {
     generation: Uuid,
     terminal_id: String,
     terminal_instance: Uuid,
+    scope: ExecutionScope,
 }
 
 impl ApprovalContext {
@@ -72,8 +82,14 @@ impl ApprovalContext {
             !crate::terminal::valid_session_id(&terminal_id) ||
             generation.is_nil() || terminal_instance.is_nil()
         { return Err("Invalid tool approval context"); }
-        Ok(Self { owner, conversation, generation, terminal_id, terminal_instance })
+        Ok(Self { owner, conversation, generation, terminal_id, terminal_instance, scope: ExecutionScope::PreviewOnly })
     }
+
+    pub fn with_scope(mut self, scope: ExecutionScope) -> Self {
+        self.scope = scope;
+        self
+    }
+    pub fn scope(&self) -> ExecutionScope { self.scope }
 
     pub fn terminal_id(&self) -> &str { &self.terminal_id }
     pub fn terminal_instance(&self) -> Uuid { self.terminal_instance }
@@ -88,6 +104,7 @@ pub struct ApprovalNotice<'a> {
     pub tool: &'static str,
     pub command: &'a str,
     pub expires_in_seconds: u64,
+    pub scope: ExecutionScope,
 }
 
 fn serialize_uuid<S: serde::Serializer>(id: &Uuid, serializer: S) -> Result<S::Ok, S::Error> {
@@ -142,6 +159,7 @@ impl ApprovalSlot {
             tool: "terminal_exec",
             command: pending.proposal.command(),
             expires_in_seconds: APPROVAL_TTL.as_secs(),
+            scope: pending.context.scope(),
         })
     }
 
@@ -213,7 +231,8 @@ mod tests {
             "conversation_id": "conv-1",
             "tool": "terminal_exec",
             "command": "printf hello",
-            "expires_in_seconds": 60
+            "expires_in_seconds": 60,
+            "scope": "preview_only"
         }));
     }
 
@@ -248,6 +267,8 @@ mod tests {
         assert!(slot.decide(id, &wrong, true, ApprovalPolicy::Ask, now).is_err());
         wrong = ctx.clone();
         wrong.conversation = "other".into();
+        assert!(slot.decide(id, &wrong, true, ApprovalPolicy::Ask, now).is_err());
+        wrong = ctx.clone().with_scope(ExecutionScope::IndependentLocal);
         assert!(slot.decide(id, &wrong, true, ApprovalPolicy::Ask, now).is_err());
         wrong = ctx.clone();
         wrong.terminal_instance = Uuid::new_v4();

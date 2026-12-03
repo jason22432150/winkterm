@@ -2,7 +2,7 @@
 //! Not a sandbox: commands run with the service account's OS permissions.
 //! Do not expose this to a socket until descendant containment, cancellation
 //! accounting and live authorization/target checks are integrated.
-use crate::ai_approval::{ApprovalContext, ApprovalPolicy, ApprovedCommand};
+use crate::ai_approval::{ApprovalContext, ApprovalPolicy, ApprovedCommand, ExecutionScope};
 use std::path::Path;
 use tokio::sync::Semaphore;
 use std::sync::Arc;
@@ -48,7 +48,10 @@ impl LocalExecutor {
             if !cwd.is_absolute() { return Err("Invalid local execution directory"); }
             let permit = self.slots.clone().try_acquire_owned().map_err(|_| "Local execution capacity reached")?;
             if !preflight() { return Err("Local execution authorization changed"); }
-            let (_, proposal) = grant.into_parts(current, policy, std::time::Instant::now())?;
+            let (context, proposal) = grant.into_parts(current, policy, std::time::Instant::now())?;
+            if context.scope() != ExecutionScope::IndependentLocal {
+                return Err("Independent local execution scope required");
+            }
             // Spawn synchronously after the grant/preflight checks. No queued
             // detached worker may start a command after the caller disappears.
             #[cfg(unix)]
@@ -250,7 +253,7 @@ mod tests {
 
     fn context() -> ApprovalContext {
         ApprovalContext::new("admin".into(), "local-test".into(), Uuid::new_v4(),
-            "fixture-terminal".into(), Uuid::new_v4()).unwrap()
+            "fixture-terminal".into(), Uuid::new_v4()).unwrap().with_scope(ExecutionScope::IndependentLocal)
     }
     fn grant(context: &ApprovalContext, command: &str) -> ApprovedCommand {
         let proposal = CommandProposal::parse(&json!({"tool":"terminal_exec","command":command}).to_string()).unwrap();
@@ -289,6 +292,9 @@ mod tests {
         let other = context();
         let executor = LocalExecutor::default();
         let cwd = std::env::temp_dir();
+        let preview = ctx.clone().with_scope(ExecutionScope::PreviewOnly);
+        assert!(matches!(executor.execute(grant(&preview,"printf nope"),&preview,ApprovalPolicy::Ask,&cwd,|| true).await,
+            Err("Independent local execution scope required")));
         assert!(matches!(executor.execute(grant(&ctx,"printf nope"),&other,ApprovalPolicy::Ask,&cwd,|| true).await,
             Err("Tool authorization no longer valid")));
         assert!(matches!(executor.execute(grant(&ctx,"printf nope"),&ctx,ApprovalPolicy::ReadOnly,&cwd,|| true).await,

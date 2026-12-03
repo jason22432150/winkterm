@@ -273,14 +273,14 @@ pub(crate) async fn supervise(mut child: WindowsChild, deadline: Duration,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ai_approval::{ApprovalContext, ApprovalPolicy, ApprovalSlot, ApprovedCommand, CommandProposal},
+    use crate::{ai_approval::{ApprovalContext, ApprovalPolicy, ApprovalSlot, ApprovedCommand, CommandProposal, ExecutionScope},
         ai_local_exec::LocalExecutor};
     use serde_json::json;
     use uuid::Uuid;
 
     fn context() -> ApprovalContext {
         ApprovalContext::new("admin".into(), "win-test".into(), Uuid::new_v4(),
-            "fixture-terminal".into(), Uuid::new_v4()).unwrap()
+            "fixture-terminal".into(), Uuid::new_v4()).unwrap().with_scope(ExecutionScope::IndependentLocal)
     }
     fn grant(ctx: &ApprovalContext, command: &str) -> ApprovedCommand {
         let proposal = CommandProposal::parse(&json!({"tool":"terminal_exec","command":command}).to_string()).unwrap();
@@ -339,6 +339,9 @@ mod tests {
         let other = context();
         let executor = LocalExecutor::default();
         let cwd = std::env::temp_dir();
+        let preview = ctx.clone().with_scope(ExecutionScope::PreviewOnly);
+        assert!(matches!(executor.execute(grant(&preview,"exit /b 1"),&preview,ApprovalPolicy::Ask,&cwd,|| true).await,
+            Err("Independent local execution scope required")));
         assert!(matches!(executor.execute(grant(&ctx,"exit /b 1"),&other,ApprovalPolicy::Ask,&cwd,|| true).await,
             Err("Tool authorization no longer valid")));
         assert!(matches!(executor.execute(grant(&ctx,"exit /b 1"),&ctx,ApprovalPolicy::ReadOnly,&cwd,|| true).await,
