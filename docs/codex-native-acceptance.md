@@ -40,8 +40,9 @@ Only after Gate C passes and the operator explicitly initiates a test with known
 
 | Gate | Linux | macOS 15 Intel | Apple Silicon native | Windows |
 | --- | --- | --- | --- | --- |
-| Offline process fixture | CI evidence pending final baseline result | CI evidence pending final baseline result | Not verified | CI evidence pending final baseline result |
-| Real CLI version/login status | Not run | Not run | Not run | Not run |
+| Offline process fixture | Passed (47114904268) | Passed (47114904268) | Not verified | Passed (47114904268) |
+| Real CLI version / unauthenticated status | Passed (47135451632) | Passed (47135451632) | Pending native CI | Passed (47135451632) |
+| Positive account login status | Not run | Not run | Not run | Not run |
 | OS-level isolation | Not verified | Not verified | Not verified | Not verified |
 | ChatGPT account inference | Not run | Not run | Not run | Not run |
 | API key inference | Not run | Not run | Not run | Not run |
@@ -59,11 +60,11 @@ After Gate A, implement credential-free native preflight hardening and tests (fi
 - https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server
 - https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations
 
-## M2.4b.5a — Real version-only CI (pending)
+## M2.4b.5a — Real version-only CI (passed on x86_64)
 
 The separate Codex native CLI compatibility workflow pins official stable release rust-v0.173.0 and verifies archive sizes and SHA-256 before copying the expected regular executable. It exercises the real WinkTerm version-only diagnostic on Linux x86_64, macOS 15 Intel and Windows x86_64. No login or inference is performed. The workflow is path-filtered and is not a substitute for the six-job runtime CI. Apple Silicon and actual account-mode tests remain separate operator gates. Upstream release: https://github.com/openai/codex/releases/tag/rust-v0.173.0
 
-## M2.4b.5b.1 — Empty-root status compatibility (pending)
+## M2.4b.5b.1 — Empty-root status compatibility (passed on x86_64)
 
 Version-only compatibility passed all three native jobs in CI 47126489633 (592cc80); full runtime CI 47126489377 passed on the same commit. The expanded test uses the same downloaded official binary and new diagnostic root, writes only a disposable config.toml selecting file credential storage and disabling update checks, then invokes WinkTerm --login-root. Expect credentials_checked=true, credentials_present=null, inference_verified=false; never treat null as proof of logout. In upstream rust-v0.173.0, run_login_status exits 1 for both missing credentials and errors, as documented by its implementation: https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/cli/src/login.rs . No sign-in, auth file creation, real credentials or paid inference. This does not satisfy positive login or OS isolation gates.
 
@@ -72,3 +73,5 @@ For subsequent operator acceptance, use a dedicated unprivileged account/VM, a v
 M2.4b.5b.1 correction: CI 47130701463 failed before login status on every platform because the real version probe left entries in its newly created CODEX_HOME. The root is still fresh, but its contents are not necessarily empty. The corrected test checks that auth.json and config.toml are absent (including dangling symlinks), retains exclusive config creation and the empty working-directory requirement, and verifies no auth file after the status probe. No upstream-generated files are removed and the exact JSON assertion remains. The nature of the generated entries was not established by the original logs. CI revalidation pending.
 
 Real version and unauthenticated status compatibility passed all three platforms in CI 47133058845 on f9b4c9a. Full runtime CI 47133058829 was not green: the Unix negative-path synthetic fixture failed with Local command input failed. The nonzero-exit script did not consume stdin; the corrected fixture reads and verifies the prompt before exit and asserts expected exit status. Production error handling is unchanged. Full CI revalidation pending.
+
+Full revalidation passed on 38e12b5: all six runtime jobs in 47135451486 and all three real upstream CLI jobs in 47135451632. Gate A evidence and x86_64 credential-free status compatibility are satisfied. Positive account validation and Gates C/D remain NO-GO. See [operator login runbook](codex-operator-login.md). Add the pinned official aarch64-apple-darwin archive to the independent real CLI CI on macos-15; its new result is pending. The existing full runtime CI still defaults to macos-15-intel, and ARM64 version/status success alone will not establish full ARM64 runtime or inference acceptance.

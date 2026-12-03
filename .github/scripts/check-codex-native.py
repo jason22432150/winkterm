@@ -29,6 +29,12 @@ ASSETS = {
         125124562,
         "Darwin",
     ),
+    "aarch64-apple-darwin": (
+        "codex-aarch64-apple-darwin.tar.gz",
+        "b86f5558ea21fbbbbd17bab6144484ef22988cc9cefb3e58e2d438b463ad949e",
+        115316842,
+        "Darwin",
+    ),
     "x86_64-pc-windows-msvc": (
         "codex-x86_64-pc-windows-msvc.exe.tar.gz",
         "cab5be1737a9a030b0455953ba36a1fd779fed9869d726a32f2a9d3247d65540",
@@ -76,7 +82,8 @@ def extract_binary(archive, binary, asset):
 def main():
     target = os.environ["CODEX_COMPAT_TARGET"]
     asset, digest, size, system = ASSETS[target]
-    require(platform.system() == system and platform.machine().lower() in ("amd64", "x86_64"),
+    machines = ("arm64", "aarch64") if target.startswith("aarch64-") else ("amd64", "x86_64")
+    require(platform.system() == system and platform.machine().lower() in machines,
             "Unexpected runner OS or architecture")
     suffix = ".exe" if os.name == "nt" else ""
     winkterm = (Path(__file__).resolve().parents[2] / "backend-rust" / "target"
