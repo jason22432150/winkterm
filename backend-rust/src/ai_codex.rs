@@ -81,11 +81,85 @@ pub(crate) fn executable(path: &Path) -> anyhow::Result<std::path::PathBuf> {
     Ok(path)
 }
 
+/// Offline version-only diagnostic. An explicitly selected, previously
+/// nonexistent root is created privately; it is never reused or recursively
+/// removed. The operator must trust the executable and parent directory.
+/// HOME isolation is not OS-level filesystem or keychain isolation.
+#[cfg(unix)]
+fn prepare_offline_root(root: &Path) -> anyhow::Result<std::path::PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    anyhow::ensure!(root.is_absolute() && root.file_name().is_some(),
+        "Offline Codex root must be an absolute new directory");
+    let parent = root.parent().ok_or_else(|| anyhow::anyhow!("Offline Codex parent unavailable"))?
+        .canonicalize().map_err(|_| anyhow::anyhow!("Offline Codex parent unavailable"))?;
+    let root = parent.join(root.file_name().unwrap());
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder.create(&root).map_err(|_| anyhow::anyhow!("Cannot create new offline Codex root"))?;
+    let metadata = std::fs::symlink_metadata(&root)
+        .map_err(|_| anyhow::anyhow!("Offline Codex root unavailable"))?;
+    // SAFETY: geteuid has no preconditions.
+    anyhow::ensure!(metadata.is_dir() && metadata.uid() == unsafe { libc::geteuid() } &&
+        metadata.mode() & 0o777 == 0o700, "Offline Codex root is not private");
+    for name in ["home", "codex", "work", "tmp"] {
+        builder.create(root.join(name))
+            .map_err(|_| anyhow::anyhow!("Cannot prepare offline Codex directory"))?;
+    }
+    Ok(root)
+}
+
+#[cfg(unix)]
+async fn offline_version(binary: &Path, root: &Path, deadline: Duration) -> anyhow::Result<String> {
+    use crate::ai_local_exec::{spawn_group, supervise_group};
+    let mut cmd = tokio::process::Command::new(binary);
+    cmd.arg("--version").current_dir(root.join("work"))
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", root.join("home"))
+        .env("CODEX_HOME", root.join("codex"))
+        .env("TMPDIR", root.join("tmp"))
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = spawn_group(cmd).map_err(|_| anyhow::anyhow!("Cannot start offline Codex diagnostic"))?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // Await cleanup before returning. The supervisor's pipe limit is 32 KiB;
+    // the diagnostic additionally rejects either stream above 8 KiB.
+    let worker = tokio::spawn(supervise_group(child, deadline, tx, None));
+    let result = rx.await.map_err(|_| anyhow::anyhow!("Offline Codex supervisor unavailable"))?;
+    worker.await.map_err(|_| anyhow::anyhow!("Offline Codex supervisor failed"))?;
+    let output = result.map_err(|_| anyhow::anyhow!("Offline Codex probe or cleanup failed"))?;
+    anyhow::ensure!(output.exit_code == Some(0), "Offline Codex version check failed");
+    anyhow::ensure!(output.stdout.len() <= MAX_PROBE_OUTPUT && output.stderr.len() <= MAX_PROBE_OUTPUT,
+        "Codex diagnostic output limit exceeded");
+    version(&output.stdout)
+}
+
+#[cfg(unix)]
+async fn run_offline_check(binary: &Path, root: &Path) -> anyhow::Result<()> {
+    let root = prepare_offline_root(root)?;
+    let cli_version = offline_version(binary, &root, PROBE_TIMEOUT).await?;
+    println!("{}", serde_json::json!({
+        "cli_version": cli_version,
+        "credentials_checked": false,
+        "inference_verified": false
+    }));
+    Ok(())
+}
+
 /// Explicit local operator command. No listener/database access, login,
 /// logout, token extraction or inference. Raw child output is never printed.
 pub async fn run_check(args: &[OsString]) -> anyhow::Result<()> {
+    if args.len() == 4 && args[0] == "--binary" && args[2] == "--offline-root" {
+        let binary = executable(Path::new(&args[1]))?;
+        #[cfg(unix)]
+        return run_offline_check(&binary, Path::new(&args[3])).await;
+        #[cfg(not(unix))]
+        {
+            let _ = binary;
+            anyhow::bail!("Offline Codex diagnostic is not yet supported on this platform");
+        }
+    }
     anyhow::ensure!(args.len() == 2 && args[0] == "--binary",
-        "Usage: winkterm-rust codex-check --binary <absolute native Codex executable>");
+        "Usage: winkterm-rust codex-check --binary <absolute native Codex executable> [--offline-root <new absolute directory>]");
     let binary = executable(Path::new(&args[1]))?;
     let (ok, output) = probe(&binary, &["--version"]).await?;
     anyhow::ensure!(ok, "Codex version check failed");
@@ -221,6 +295,37 @@ mod tests {
         assert!(parser.line(DONE).is_err());
         assert!(parser.finish(true).is_err());
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn offline_version_fixed_args_environment_and_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = std::env::temp_dir().join(format!("winkterm-offline-{}", uuid::Uuid::new_v4()));
+        let root = prepare_offline_root(&parent).unwrap();
+        assert!(prepare_offline_root(&parent).is_err());
+        assert!(prepare_offline_root(Path::new("relative")).is_err());
+        let script = root.join("fixture");
+        std::fs::write(&script, r#"#!/bin/sh
+[ "$#" = 1 ] && [ "$1" = "--version" ] || exit 7
+[ "$PATH" = "/usr/bin:/bin:/usr/sbin:/sbin" ] || exit 8
+[ "$HOME" = "$(dirname "$PWD")/home" ] || exit 9
+[ "$CODEX_HOME" = "$(dirname "$PWD")/codex" ] || exit 10
+[ "$TMPDIR" = "$(dirname "$PWD")/tmp" ] || exit 11
+[ -z "${OPENAI_API_KEY+x}${WINKTERM_WEB_ACCESS_KEY+x}${SSH_AUTH_SOCK+x}" ] || exit 12
+if read -r line; then exit 13; fi
+printf 'codex-cli 0.123.4\n'
+"#).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(offline_version(&script, &root, Duration::from_secs(5)).await.unwrap(), "0.123.4");
+
+        std::fs::write(&script, "#!/bin/sh\nprintf 'codex-cli 0.123.4\\n'; exit 7\n").unwrap();
+        assert!(offline_version(&script, &root, Duration::from_secs(5)).await.is_err());
+        std::fs::write(&script, "#!/bin/sh\nhead -c 9000 /dev/zero >&2; printf 'codex-cli 0.123.4\\n'\n").unwrap();
+        assert!(offline_version(&script, &root, Duration::from_secs(5)).await.is_err());
+        std::fs::write(&script, "#!/bin/sh\nsleep 10\n").unwrap();
+        assert!(offline_version(&script, &root, Duration::from_millis(200)).await.is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[tokio::test]
     async fn diagnostic_capture_limit() {
         assert_eq!(capture(&b"fixture"[..]).await.unwrap(),b"fixture");
