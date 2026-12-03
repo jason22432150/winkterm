@@ -60,3 +60,6 @@ mod ai_windows_exec;
 mod ai_local_policy;
 
 pub mod ai_ssh_exec;
+
+#[cfg(test)]
+mod ai_ssh_actor_tests;

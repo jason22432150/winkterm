@@ -2,13 +2,36 @@
 //! transport. No PTY, no credentials retained, no automatic retry/reconnect.
 //! Cancellation abandons the transport; the remote OS may continue the
 //! command. Do not interpret channel close as remote process termination.
-use crate::ai_approval::CommandProposal;
+use crate::{ai_approval::{CommandProposal, ApprovalContext, ApprovedCommand},
+    ssh_terminal::RemoteTerminal, terminal::InputCheck};
+use std::sync::Arc;
+use tokio::sync::{Semaphore, oneshot};
 use ssh2::{Channel, ErrorCode, Session};
 use std::{io::{ErrorKind, Read}, thread, time::{Duration, Instant}};
 
 const MAX_PIPE_BYTES: usize = 32 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(12);
+
+/// Shared admission boundary; permits travel with the queued actor work
+/// and cannot be released merely by dropping the requesting socket.
+pub(crate) struct SshExecutor {
+    slots: Arc<Semaphore>,
+}
+
+impl Default for SshExecutor {
+    fn default() -> Self { Self { slots: Arc::new(Semaphore::new(2)) } }
+}
+
+impl SshExecutor {
+    pub(crate) fn start(&self, terminal: &RemoteTerminal, grant: ApprovedCommand,
+        context: ApprovalContext, check: InputCheck)
+        -> Result<oneshot::Receiver<Result<SshOutput, &'static str>>, &'static str>
+    {
+        let permit = self.slots.clone().try_acquire_owned().map_err(|_| "SSH execution capacity reached")?;
+        terminal.queue_exec(grant, context, check, permit)
+    }
+}
 
 #[derive(Debug)]
 pub struct SshOutput {

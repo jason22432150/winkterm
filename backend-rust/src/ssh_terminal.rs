@@ -7,6 +7,8 @@ use crate::{
     storage::Store,
     terminal::{valid_session_id, InputCheck},
     session_lifecycle::DetachedClock,
+    ai_approval::{ApprovedCommand, ApprovalContext, ApprovalPolicy, ExecutionScope},
+    ai_ssh_exec::SshOutput,
 };
 use anyhow::{anyhow, bail, Result};
 use std::{
@@ -20,7 +22,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot, Semaphore, OwnedSemaphorePermit};
 use zeroize::Zeroizing;
 
 const MAX_SSH_SESSIONS: usize = 8;
@@ -36,6 +38,32 @@ enum Command {
     Input(Vec<u8>),
     Resize { cols: u16, rows: u16 },
     Stop,
+    Exec(QueuedExec),
+}
+
+type ExecResult = Result<SshOutput, &'static str>;
+struct QueuedExec {
+    grant: ApprovedCommand,
+    context: ApprovalContext,
+    result: oneshot::Sender<ExecResult>,
+    global: OwnedSemaphorePermit,
+    actor: OwnedSemaphorePermit,
+    queued_until: Instant,
+}
+
+struct ExecCompletion {
+    result: oneshot::Sender<ExecResult>,
+    global: OwnedSemaphorePermit,
+    actor: OwnedSemaphorePermit,
+}
+impl ExecCompletion {
+    fn finish(self, outcome: ExecResult) {
+        // On success the channel has closed. On failure the caller must
+        // first abandon the transport. Release capacity before notification.
+        let Self { result, global, actor } = self;
+        drop((global, actor));
+        let _ = result.send(outcome);
+    }
 }
 
 // Preserve the original attachment authorization through queueing and
@@ -79,6 +107,7 @@ pub struct RemoteTerminal {
     replay: Arc<Mutex<VecDeque<u8>>>,
     alive: Arc<AtomicBool>,
     detached: DetachedClock,
+    exec_slot: Arc<Semaphore>,
 }
 
 impl RemoteTerminal {
@@ -139,6 +168,7 @@ impl RemoteTerminal {
             replay: replay.clone(),
             alive: alive.clone(),
             detached: DetachedClock::default(),
+            exec_slot: Arc::new(Semaphore::new(1)),
         });
         thread::Builder::new().name("winkterm-ssh-actor".into()).spawn(move || {
             run_actor(ssh, channel, receiver, output, replay, alive);
@@ -187,6 +217,25 @@ impl RemoteTerminal {
         // When the bounded queue is full, the actor still observes alive=false.
     }
 
+    /// Internal one-shot admission. The caller must bind check to the
+    /// original owner, target instance, route and live lease. The actor
+    /// consumes the exact grant immediately before sending exec.
+    pub(crate) fn queue_exec(&self, grant: ApprovedCommand, context: ApprovalContext,
+        check: InputCheck, global: OwnedSemaphorePermit)
+        -> Result<oneshot::Receiver<ExecResult>, &'static str>
+    {
+        if context.scope() != ExecutionScope::IndependentSsh {
+            return Err("Independent SSH execution scope required");
+        }
+        if !self.is_alive() || !check() { return Err("SSH execution authorization changed"); }
+        let actor = self.exec_slot.clone().try_acquire_owned().map_err(|_| "SSH actor execution busy")?;
+        let (result, receiver) = oneshot::channel();
+        let request = QueuedExec { grant, context, result, global, actor,
+            queued_until: Instant::now() + Duration::from_secs(2) };
+        self.send(Command::Exec(request), Some(check)).map_err(|_| "SSH execution queue unavailable")?;
+        Ok(receiver)
+    }
+
     fn send(&self, command: Command, check: Option<InputCheck>) -> Result<()> {
         if !self.is_alive() {
             bail!("SSH session is closed");
@@ -231,7 +280,7 @@ fn emit(
 }
 
 fn run_actor(
-    _session: VerifiedSshSession,
+    session: VerifiedSshSession,
     mut channel: ssh2::Channel,
     rx: Receiver<QueuedCommand>,
     output: broadcast::Sender<Vec<u8>>,
@@ -240,6 +289,7 @@ fn run_actor(
 ) {
     let mut pending: Option<PendingCommand> = None;
     let mut scratch = [0u8; 4096];
+    let mut failed_exec: Option<(ExecCompletion, &'static str)> = None;
     while alive.load(Ordering::Acquire) {
         // Only one in-flight command, preserving FIFO and the exact
         // write buffer across libssh2 EAGAIN. Always service remote reads.
@@ -249,6 +299,40 @@ fn run_actor(
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => break,
             }
+        }
+
+        // Exclusive operation: pause PTY IO until the exec channel closes.
+        // Never resume the PTY after an ambiguous partial SSH operation.
+        if pending.as_ref().is_some_and(|item| matches!(&item.queued.command, Command::Exec(_))) {
+            let item = pending.take().expect("matched exec");
+            let QueuedCommand { command: Command::Exec(request), check } = item.queued else {
+                unreachable!("matched exec");
+            };
+            let QueuedExec { grant, context, result, global, actor, queued_until } = request;
+            let completion = ExecCompletion { result, global, actor };
+            let allowed = || alive.load(Ordering::Acquire) &&
+                !completion.result.is_closed() && check.as_ref().is_some_and(|check| check()) &&
+                alive.load(Ordering::Acquire);
+            if Instant::now() >= queued_until || !allowed() {
+                completion.finish(Err("SSH execution cancelled before dispatch"));
+                continue;
+            }
+            let proposal = match grant.into_parts(&context, ApprovalPolicy::Ask, Instant::now()) {
+                Ok((_, proposal)) => proposal,
+                Err(message) => {
+                    completion.finish(Err(message));
+                    continue;
+                }
+            };
+            let outcome = session.execute_actor_channel(&proposal, allowed);
+            match outcome {
+                Ok(output) => completion.finish(Ok(output)),
+                Err(message) => {
+                    failed_exec = Some((completion, message));
+                    break;
+                }
+            }
+            continue;
         }
 
         if let Some(item) = &mut pending {
@@ -262,6 +346,7 @@ fn run_actor(
                     item.attempted = true;
                     match &item.queued.command {
                         Command::Stop => break,
+                        Command::Exec(_) => unreachable!("handled by exclusive exec path"),
                         Command::Resize { cols, rows } => {
                             match channel.request_pty_size((*cols).into(), (*rows).into(), None, None) {
                                 Ok(()) => true,
@@ -308,7 +393,14 @@ fn run_actor(
     }
     alive.store(false, Ordering::Release);
     emit(&output, &replay, b"\r\n[SSH session closed]\r\n");
-    // Drop the session/channel without waiting indefinitely for remote close.
+    // Abandon the transport before returning any executing error.
+    // Drop queued requests without executing them.
+    drop(channel);
+    drop(session);
+    drop(rx);
+    if let Some((completion, message)) = failed_exec {
+        completion.finish(Err(message));
+    }
 }
 
 enum Slot {
@@ -613,6 +705,7 @@ mod tests {
             replay: Arc::new(Mutex::new(VecDeque::new())),
             alive: alive.clone(),
             detached: DetachedClock::default(),
+            exec_slot: Arc::new(Semaphore::new(1)),
         });
         assert!(sessions.finish("ssh-reused", old).is_err());
         assert!(!alive.load(Ordering::Acquire));
@@ -637,6 +730,7 @@ mod tests {
             replay: Arc::new(Mutex::new(VecDeque::new())),
             alive: Arc::new(AtomicBool::new(true)),
             detached: DetachedClock::default(),
+            exec_slot: Arc::new(Semaphore::new(1)),
         };
         assert!(terminal.write(&vec![0; MAX_INPUT_BYTES + 1]).is_err());
         for _ in 0..INPUT_QUEUE {
@@ -771,6 +865,7 @@ mod account_resource_tests {
             replay: Arc::new(Mutex::new(VecDeque::new())),
             alive: alive.clone(),
             detached: DetachedClock::default(),
+            exec_slot: Arc::new(Semaphore::new(1)),
         });
         sessions.finish("alice-pty", terminal).unwrap();
         assert_eq!(sessions.close_all_owned("alice").unwrap(), 1);
@@ -793,6 +888,7 @@ mod lifecycle_tests {
             replay: Arc::new(Mutex::new(VecDeque::new())),
             alive: Arc::new(AtomicBool::new(true)),
             detached: DetachedClock::default(),
+            exec_slot: Arc::new(Semaphore::new(1)),
         })
     }
 
@@ -843,6 +939,7 @@ mod generation_tests {
             connection_id: "conn-old".into(), controls, output,
             replay: Arc::new(Mutex::new(VecDeque::new())),
             alive: alive.clone(), detached: DetachedClock::default(),
+            exec_slot: Arc::new(Semaphore::new(1)),
         });
         registry.finish("old-ready", ready).unwrap();
         assert_eq!(registry.close_generation("alice", &[1;32]).unwrap(), 2);

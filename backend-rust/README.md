@@ -2282,3 +2282,15 @@ It is not exposed through WebSocket or the interactive SSH actor.
 Transport closure on error/cancellation is not a remote kill guarantee;
 libssh2 may return zero when the server does not supply exit status.
 The existing loopback OpenSSH test covers this primitive. CI pending.
+
+M2.3d.2 adds internal exclusive SSH actor execution on the existing
+verified transport. No new credentials or PTY command injection.
+The interactive terminal pauses while exec runs, up to the existing
+30-second executor deadline; it resumes after a successful channel
+close. Once exec has entered the SSH operation, any error/cancellation
+closes the whole SSH actor rather than reusing a potentially ambiguous
+libssh2 session. Remote process termination is not guaranteed.
+One pending/active exec per actor, two per shared executor; requests
+must enter within two seconds and consume the exact unexpired grant.
+The new scope is internal only, and no WebSocket dispatch is enabled.
+Loopback actor E2E is pending CI.

@@ -1002,3 +1002,14 @@ standalone tests passed; ARM64 and physical acceptance remain pending.
 - [x] Consume the standalone transport on every result; do not automatically retry or reconnect a failed request. Recheck the supplied cancellation/authorization predicate at each operation.
 - [x] Add unit and loopback OpenSSH fixture tests for pinned host trust, authentication, stdin EOF, nonzero exit, separate streams, output bounds and cancellation. Reuse existing ssh_live CI.
 - [ ] CI pending. This primitive is not wired to the AI socket or existing interactive SSH actor. Next design the exclusive actor operation and failure/close policy, then add explicit independent_ssh scope with owner and live route checks. SSH channel/transport closure does not guarantee remote process termination. libssh2 may report zero if the server omits an exit status.
+
+CI 47030691313 passed all six jobs, including the standalone SSH
+exec loopback tests.
+
+## M2.3d.2 — Exclusive SSH actor dispatch foundation
+
+- [x] Route the internal one-shot SSH grant through the existing actor and verified, authenticated transport without retaining credentials or sending commands into the PTY.
+- [x] Internal IndependentSsh scope (not yet serialized or accepted on the wire); one operation per actor, two permits per shared SshExecutor, two-second maximum queue admission window, original grant expiration and live predicate rechecked before exec and during every operation.
+- [x] Pause interactive PTY IO while the actor exclusively services the independent exec; resume only after successful channel close. On error after entering exec, abandon the SSH transport before returning the error and releasing the executing permit. No fallback/reconnect.
+- [x] Add native loopback actor tests for isolated stdout/stderr, nonzero status, resumed PTY, rejected grants, capacity, live cancellation and output limit; use existing Linux CI.
+- [ ] CI pending. Actor executor is not connected to the AI socket. In the next phase expose explicit independent_ssh scope and opt-in setting, bind the owner/target/route/live lease, and disclose the PTY pause and possible session closure in the approval UI. Cancellation does not guarantee remote process termination.

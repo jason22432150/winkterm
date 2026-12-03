@@ -244,6 +244,14 @@ impl VerifiedSshSession {
     pub fn execute_independent_checked(self, proposal: &crate::ai_approval::CommandProposal,
         check: impl Fn() -> bool) -> Result<crate::ai_ssh_exec::SshOutput, &'static str>
     {
+        self.execute_actor_channel(proposal, check)
+    }
+
+    /// Exclusive actor operation: no concurrent PTY requests. The actor
+    /// must abandon the entire transport on any error after starting.
+    pub(crate) fn execute_actor_channel(&self, proposal: &crate::ai_approval::CommandProposal,
+        check: impl Fn() -> bool) -> Result<crate::ai_ssh_exec::SshOutput, &'static str>
+    {
         crate::ai_ssh_exec::execute(&self.session, proposal, check)
     }
 
