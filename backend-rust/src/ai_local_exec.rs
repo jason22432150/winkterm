@@ -95,7 +95,7 @@ async fn capture(mut pipe: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8>,
 }
 
 #[cfg(unix)]
-struct GroupChild {
+pub(crate) struct GroupChild {
     child: tokio::process::Child,
     pgid: libc::pid_t,
     armed: bool,
@@ -152,9 +152,13 @@ fn spawn_unix(command: &str, cwd: &Path) -> Result<GroupChild, &'static str> {
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    command_builder.process_group(0);
+        .stderr(Stdio::piped());
+    spawn_group(command_builder)
+}
+
+#[cfg(unix)]
+pub(crate) fn spawn_group(mut command_builder: tokio::process::Command) -> Result<GroupChild, &'static str> {
+    command_builder.kill_on_drop(true).process_group(0);
     let child = command_builder.spawn().map_err(|_| "Cannot start independent local command")?;
     let pgid = child.id().and_then(|id| libc::pid_t::try_from(id).ok())
         .filter(|id| *id > 1).ok_or("Invalid local process group")?;
@@ -216,13 +220,30 @@ async fn cleanup_group(group: &GroupChild) -> Result<(), &'static str> {
 }
 
 #[cfg(unix)]
-async fn supervise_unix(mut group: GroupChild, deadline: std::time::Duration,
-    mut tx: tokio::sync::oneshot::Sender<Result<LocalOutput, &'static str>>)
+async fn supervise_unix(group: GroupChild, deadline: std::time::Duration,
+    tx: tokio::sync::oneshot::Sender<Result<LocalOutput, &'static str>>)
 {
+    supervise_group(group, deadline, tx, None).await;
+}
+
+#[cfg(unix)]
+pub(crate) async fn supervise_group(mut group: GroupChild, deadline: std::time::Duration,
+    mut tx: tokio::sync::oneshot::Sender<Result<LocalOutput, &'static str>>, input: Option<Vec<u8>>)
+{
+    let stdin = group.child.stdin.take();
     let result = match (group.child.stdout.take(), group.child.stderr.take()) {
         (Some(stdout), Some(stderr)) => {
             let work = async {
-                let (_, stdout, stderr) = tokio::try_join!(wait_unreaped(group.pgid), capture(stdout), capture(stderr))?;
+                let write_input = async {
+                    use tokio::io::AsyncWriteExt;
+                    if let Some(input) = input {
+                        let mut pipe = stdin.ok_or("Local command input unavailable")?;
+                        pipe.write_all(&input).await.map_err(|_| "Local command input failed")?;
+                        pipe.shutdown().await.map_err(|_| "Local command input failed")?;
+                    }
+                    Ok::<_, &'static str>(())
+                };
+                let (_, stdout, stderr, _) = tokio::try_join!(wait_unreaped(group.pgid), capture(stdout), capture(stderr), write_input)?;
                 Ok::<_, &'static str>((stdout, stderr))
             };
             tokio::select! {

@@ -2476,3 +2476,14 @@ child on failure/timeout. A bounded JSONL text-subset parser is included
 for future work; not a sandbox and not wired into any model route.
 Real CLI testing and execution isolation are pending. Do not enable
 Codex for remote Chat/Reviewer users until the execution boundary is verified.
+
+
+### M2.4b.2a — Offline Codex process boundary
+CI 47109903065 passed. Unix tests now exercise fixed JSON CLI arguments,
+stdin, minimal environment, a fresh private test root and the existing
+group supervisor with synthetic processes. Output is capped at 32 KiB
+per pipe. No actual Codex binary, credentials, or network inference
+are needed for this fixture. Windows currently runs only the parser
+and diagnostic unit tests; native agent process integration is pending.
+The fixture is test-only; it is not a filesystem sandbox or a public
+API. Real account/CLI interoperability remains a separate gate.

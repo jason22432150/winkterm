@@ -71,7 +71,7 @@ fn version(output: &[u8]) -> anyhow::Result<String> {
     Ok(v.to_owned())
 }
 
-fn executable(path: &Path) -> anyhow::Result<std::path::PathBuf> {
+pub(crate) fn executable(path: &Path) -> anyhow::Result<std::path::PathBuf> {
     anyhow::ensure!(path.is_absolute(), "Codex executable must be an absolute path");
     let path = path.canonicalize().map_err(|_| anyhow::anyhow!("Codex executable unavailable"))?;
     anyhow::ensure!(path.is_file(), "Codex executable unavailable");

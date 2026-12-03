@@ -1165,4 +1165,12 @@ analysis WebSocket E2E against the strict loopback provider.
 - [x] A Codex agent can read files even in read-only sandbox. Do not treat it as a text-only Provider or expose it to remote users under the existing Chat/Reviewer routes. CLI subprocess and app-server are separate integration options.
 - [x] Initial native offline codex-check subcommand (operator-selected absolute executable, fixed --version/login status arguments, bounded output/time, no raw stdout/stderr). No automatic install or login, no database or listener.
 - [x] Add bounded single-turn JSONL text subset parser and regression tests; reject tool events, unknown/error/incomplete events and nonzero process exit. Parser rejection is not an execution sandbox. Not wired to inference yet.
-- [ ] CI verification; local real CLI interoperability, sandbox/credential isolation and cross-platform subprocess lifecycle required before any agent execution. Never expose an arbitrary local path or inherited service secrets to a browser request.
+- [x] CI 47109903065 passed all six jobs on 5001cae.
+- [ ] Local real CLI interoperability, sandbox/credential isolation and cross-platform subprocess lifecycle required before any agent execution. Never expose an arbitrary local path or inherited service secrets to a browser request.
+
+
+### M2.4b.2a — Offline Unix subprocess boundary
+- [x] Reuse the existing group supervisor with optional bounded stdin; preserve existing terminal execution's null stdin, 32 KiB per-pipe cap, cancellation and cleanup. No new dependency.
+- [x] Test-only Unix invocation with fixed official exec JSON/read-only/noninteractive arguments and fixed stdin, private empty root, distinct HOME/CODEX_HOME/work/tmp, minimal environment. No credentials or actual CLI agent launched. Refuse public/nonempty root.
+- [x] Synthetic process fixtures cover arguments, environment, input, text output, nonzero exit, tool event rejection, overflow, timeout and cancellation; add explicit macOS 15 and Windows parser CI steps.
+- [ ] CI verification pending. Windows native Job Object adapter for explicit executable and stdin is not implemented; real CLI version/flags and account inference remain unverified. Environment/cwd are not a filesystem sandbox, parser checks occur after output capture, and this fixture is not reachable in release builds or via HTTP. Real execution requires a dedicated OS account/environment and verified policy.
