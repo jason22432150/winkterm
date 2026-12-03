@@ -1135,11 +1135,17 @@ analysis WebSocket E2E against the strict loopback provider.
 - [x] Reuse the existing administrator-only model routing controls. Select an explicit Reviewer model, then confirm read_only; deny remains the default and every model change resets it. Never offer ask or automatic execution for Reviewer.
 - [x] Show that the review panel is still pending rather than claiming full browser support. Preserve backend consent and route checks.
 - [x] Browser regressions for declined/accepted confirmation, changing models resets to deny, persisted settings on reload, and viewer read-only access.
-- [ ] CI 47099469554 passed five jobs; browser failed at option enumeration (single DOM element). Corrected test to querySelectorAll, without skipping assertions.
+- [x] CI 47099469554 failed at option enumeration; corrected without skipping assertions. All six jobs passed in CI 47101163372 (3120a4c).
 
 
 ### M2.4a.3 — Standalone Reviewer panel
 - [x] Rust-only collapsed reviewer panel, explicit question/material, canonical model display, UTF-8 byte limits and JSON preview; no automatic terminal or conversation access.
 - [x] Consent resets on edits, refresh and submission; compare provider/model before sharing, bind requests to captured backend origin and access key, reject redirects, discard stale results on cancel/unmount/identity change. Cancel is local only; provider requests already sent cannot be recalled.
 - [x] Add pure request validation tests and real browser success/consent reset smoke test.
-- [ ] CI verification pending. M2.4a.4 must cover route changes, cancellation and role/isolation end-to-end. Same provider/model endpoint edits before dispatch are not detected by the current expected pair; strengthen registry binding before final acceptance. Keep inventory flag false until full browser acceptance.
+- [x] All six jobs passed in CI 47101163372, including Reviewer panel and settings smoke tests.
+
+
+### M2.4a.4 — Reviewer acceptance and configuration revision
+- [x] Bind review consent to canonical provider/model plus backend runtime epoch and managed registry revision; recheck server-side before inference. No endpoint or credential disclosure in inventory. Startup restart invalidates old consent; every managed registry edit invalidates it conservatively.
+- [x] Add same-name endpoint change and runtime restart regressions, stale revision denial, frontend consent reset, local cancellation/stale result, route disabled and operator/viewer isolation. Mark Reviewer implemented; Terminal remains unsupported.
+- [ ] CI verification pending. Existing limits: route changed and restored between observations is not detected; credential rotation with unchanged model registry is not a destination change. A provider request already delivered cannot be recalled. Real provider and desktop smoke tests remain pending.

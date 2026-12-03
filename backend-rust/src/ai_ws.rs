@@ -22,6 +22,8 @@ use tokio::{sync::{mpsc, oneshot, Semaphore}, task::JoinHandle};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 pub struct ChatRuntime {
+    // Startup configuration is immutable; a new runtime invalidates old consent.
+    reviewer_epoch: uuid::Uuid,
     // None represents explicitly enabled database-managed mode.
     profiles: Option<ModelProfiles>,
     slots: Arc<Semaphore>,
@@ -56,8 +58,19 @@ impl ChatRuntime {
     pub(crate) fn inventory(&self, store: &Store, routes: &[crate::storage::ModelRoute])
         -> anyhow::Result<crate::ai_profiles::ModelInventory>
     {
-        let profiles = self.profiles_for(store)?;
-        Ok(crate::ai_profiles::inventory(profiles.as_ref(), routes))
+        let (profiles, revision) = if let Some(profiles) = &self.profiles {
+            (Some(profiles.clone()), None)
+        } else {
+            let (revision, specs) = store.managed_profiles()?;
+            (ModelProfiles::managed(&specs).map_err(anyhow::Error::msg)?, Some(revision))
+        };
+        let mut inventory = crate::ai_profiles::inventory(profiles.as_ref(), routes);
+        inventory.reviewer_revision = profiles.as_ref().map(|_| self.reviewer_revision(revision));
+        Ok(inventory)
+    }
+
+    fn reviewer_revision(&self, revision: Option<i64>) -> String {
+        format!("{}:{}", self.reviewer_epoch, revision.unwrap_or(-1))
     }
 
     pub(crate) async fn probe(self: &Arc<Self>, store: Arc<Store>, lease: ApiLease, provider: &str, model: &str) -> Result<(), &'static str> {
@@ -95,7 +108,8 @@ impl ChatRuntime {
         let _permit = self.slots.clone().try_acquire_owned().map_err(|_| "Model capacity reached")?;
         lease.check_async().await.map_err(|_| "Authorization changed")?;
         let (selected, stamp) = selected_task(self, &store, "reviewer", "read_only").await?;
-        if selected.kind.name() != request.provider || selected.model != request.model {
+        if selected.kind.name() != request.provider || selected.model != request.model ||
+            self.reviewer_revision(stamp.registry_revision) != request.revision {
             return Err("Reviewer route changed");
         }
         let db = store.clone();
@@ -130,7 +144,7 @@ impl ChatRuntime {
     }
 
     pub fn with_provider(kind: ProviderKind, base: &str, key: Option<&str>, model: &str) -> Result<Self, &'static str> {
-        Ok(Self { profiles: Some(ModelProfiles::single(kind, base, key, model)?),
+        Ok(Self { reviewer_epoch: uuid::Uuid::new_v4(), profiles: Some(ModelProfiles::single(kind, base, key, model)?),
             slots: Arc::new(Semaphore::new(4)), local_execution: None, local_executor: LocalExecutor::default(), ssh_execution: false, ssh_executor: SshExecutor::default() })
     }
 
@@ -148,7 +162,7 @@ impl ChatRuntime {
                     || !matches!(env::var("WINKTERM_AI_PROFILES_JSON"), Err(env::VarError::NotPresent)) {
                     anyhow::bail!("Managed AI profiles cannot be mixed with startup model configuration");
                 }
-                return Ok(Some(Arc::new(Self { profiles: None, slots: Arc::new(Semaphore::new(4)), local_execution, local_executor: LocalExecutor::default(), ssh_execution, ssh_executor: SshExecutor::default() })));
+                return Ok(Some(Arc::new(Self { reviewer_epoch: uuid::Uuid::new_v4(), profiles: None, slots: Arc::new(Semaphore::new(4)), local_execution, local_executor: LocalExecutor::default(), ssh_execution, ssh_executor: SshExecutor::default() })));
             }
             Err(env::VarError::NotPresent) => {}
             _ => anyhow::bail!("Set WINKTERM_AI_MANAGED=1 or leave it unset"),
@@ -161,7 +175,7 @@ impl ChatRuntime {
                 let profiles = ModelProfiles::parse(&encoded, |name| {
                     env::var(name).map(zeroize::Zeroizing::new).map_err(|_| "Missing AI profile key")
                 }).map_err(anyhow::Error::msg)?;
-                return Ok(Some(Arc::new(Self { profiles: Some(profiles), slots: Arc::new(Semaphore::new(4)), local_execution, local_executor: LocalExecutor::default(), ssh_execution, ssh_executor: SshExecutor::default() })));
+                return Ok(Some(Arc::new(Self { reviewer_epoch: uuid::Uuid::new_v4(), profiles: Some(profiles), slots: Arc::new(Semaphore::new(4)), local_execution, local_executor: LocalExecutor::default(), ssh_execution, ssh_executor: SshExecutor::default() })));
             }
             Err(env::VarError::NotPresent) => {}
             Err(_) => anyhow::bail!("Invalid AI profile configuration"),

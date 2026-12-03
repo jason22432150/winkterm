@@ -32,6 +32,7 @@ pub(crate) struct RouteSummary {
 
 #[derive(Serialize)]
 pub(crate) struct ModelInventory {
+    pub(crate) reviewer_revision: Option<String>,
     enabled: bool,
     models: Vec<ModelSummary>,
     routes: Vec<RouteSummary>,
@@ -53,9 +54,9 @@ pub(crate) fn inventory(profiles: Option<&ModelProfiles>, routes: &[ModelRoute])
                 Err(_) => ("unavailable", None),
             },
         };
-        RouteSummary { mode, implemented: matches!(mode, "chat" | "craft" | "ask"), configured: configured.cloned(), effective, status }
+        RouteSummary { mode, implemented: matches!(mode, "chat" | "craft" | "ask" | "reviewer"), configured: configured.cloned(), effective, status }
     }).collect();
-    ModelInventory { enabled: profiles.is_some(), models, routes }
+    ModelInventory { reviewer_revision: None, enabled: profiles.is_some(), models, routes }
 }
 const MAX_CONFIG_BYTES: usize = 32 * 1024;
 
@@ -262,7 +263,7 @@ mod tests {
         assert_eq!(value["routes"][2]["implemented"], true);
         assert_eq!(value["routes"][3]["implemented"], false);
         assert_eq!(value["routes"][4]["status"], "configured");
-        assert_eq!(value["routes"][4]["implemented"], false);
+        assert_eq!(value["routes"][4]["implemented"], true);
         let encoded = value.to_string();
         for secret in ["fixture-only","example.test","127.0.0.1","WINKTERM_AI_KEY_REMOTE","base_url","api_key"] {
             assert!(!encoded.contains(secret));

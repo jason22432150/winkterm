@@ -73,6 +73,7 @@ export default function RustReviewerPanel() {
     setConsent(false); setDestination(null); setAnswer(""); setBusy(true); setStatus("loading");
     const controller = new AbortController();
     operation.current = controller;
+    const deadline = window.setTimeout(()=>controller.abort(),10000);
     try {
       const scope = currentScope();
       scopeRef.current = scope;
@@ -88,6 +89,7 @@ export default function RustReviewerPanel() {
     } catch {
       if (operation.current === controller) setStatus("unavailable");
     } finally {
+      window.clearTimeout(deadline);
       if (operation.current === controller) {operation.current=null; setBusy(false);}
     }
   }
@@ -105,7 +107,7 @@ export default function RustReviewerPanel() {
       const next = reviewerDestination(await request(scope,"/api/ai/models",controller.signal));
       if (operation.current !== controller) return;
       if (!sameReviewer(destination,next)) {
-        setDestination(next); setStatus("unavailable"); return;
+        setDestination(null); setStatus("unavailable"); return;
       }
       const response = await request(scope,"/api/ai/reviewer",controller.signal,payload) as {content?:unknown};
       if (operation.current !== controller) return;

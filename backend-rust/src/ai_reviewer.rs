@@ -9,6 +9,7 @@ const INSTRUCTION: &str = "Review the provided material and answer the user's qu
 pub(crate) struct ReviewRequest {
     pub provider: String,
     pub model: String,
+    pub revision: String,
     pub question: String,
     pub material: String,
     pub consent: bool,
@@ -17,6 +18,11 @@ pub(crate) struct ReviewRequest {
 impl ReviewRequest {
     pub(crate) fn prompt(&self) -> Result<ModelMessage, &'static str> {
         if !self.consent { return Err("Explicit review sharing consent required"); }
+        let Some((epoch, revision)) = self.revision.split_once(':') else { return Err("Invalid reviewer revision"); };
+        if !uuid::Uuid::parse_str(epoch).is_ok_and(|id| !id.is_nil() && id.to_string() == epoch) ||
+            !revision.parse::<i64>().is_ok_and(|n| n >= -1 && n.to_string() == revision) {
+            return Err("Invalid reviewer revision");
+        }
         if !matches!(self.provider.as_str(), "openai" | "ollama" | "anthropic") ||
             self.model.is_empty() || self.model.len() > 160 || self.model.trim() != self.model ||
             self.model.chars().any(char::is_control) {
@@ -41,6 +47,7 @@ mod tests {
     use super::*;
     fn request() -> ReviewRequest {
         ReviewRequest { provider:"openai".into(), model:"fixture".into(),
+            revision:"11111111-1111-4111-8111-111111111111:1".into(),
             question:"What failed?".into(), material:"error: 中文".into(), consent:true }
     }
     #[test]
@@ -62,7 +69,7 @@ mod tests {
     }
     #[test]
     fn rejects_implicit_context_and_missing_consent() {
-        let mut value = serde_json::json!({"provider":"openai","model":"fixture","question":"why","material":"error","consent":true});
+        let mut value = serde_json::json!({"provider":"openai","model":"fixture","revision":"11111111-1111-4111-8111-111111111111:1","question":"why","material":"error","consent":true});
         assert!(serde_json::from_value::<ReviewRequest>(value.clone()).is_ok());
         value["target"] = serde_json::json!("local");
         assert!(serde_json::from_value::<ReviewRequest>(value.clone()).is_err());

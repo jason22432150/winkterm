@@ -2440,6 +2440,14 @@ material, enter a question, inspect the displayed model and JSON, then
 consent and start review. The panel does not access terminal output or
 chat history. Input and results are ephemeral. Cancel aborts the local
 request and discards the response; it cannot recall data already sent.
-A configured provider/model is rechecked before sending, but edits to
-the endpoint under the same provider/model are not yet bound to consent.
-Full browser acceptance and that registry binding remain pending.
+The initial panel and settings smoke tests passed CI 47101163372.
+
+### M2.4a.4 — Configuration-bound review
+GET /api/ai/models now returns reviewer_revision (a runtime epoch and
+registry version, not a secret). POST /api/ai/reviewer additionally requires
+that exact revision. Reopening or refreshing the panel loads it; registry
+edits, including same-name endpoint edits, and backend restart invalidate
+old consent. The browser also checks it before sending material. Changes
+between observations that restore the same route are not detectable with
+the current route schema. Cancellation discards local results, not data
+already received by the provider. Full CI verification pending.

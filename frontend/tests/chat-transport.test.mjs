@@ -220,13 +220,16 @@ test("displayed output highlight maps exact UTF-8 boundaries", async () => {
 import { reviewerDestination, sameReviewer, reviewPayload } from "../src/lib/rustReviewer.ts";
 test("reviewer requires explicit read-only destination and bounded consented input", () => {
   const route = {mode:"reviewer",status:"configured",configured:{provider:"openai",model:"fixture",approval:"read_only"},effective:{provider:"openai",model:"fixture"}};
-  const inventory = {enabled:true,routes:[route]};
+  const revision = "11111111-1111-4111-8111-111111111111:1";
+  const inventory = {enabled:true,routes:[route],reviewer_revision:revision};
   const destination = reviewerDestination(inventory);
-  assert.deepEqual(destination,{provider:"openai",model:"fixture"});
+  assert.deepEqual(destination,{provider:"openai",model:"fixture",revision});
+  assert.equal(reviewerDestination({...inventory,reviewer_revision:null}),null);
+  assert.equal(sameReviewer(destination,reviewerDestination({...inventory,reviewer_revision:revision.replace(":1",":2")})),false);
   assert.equal(reviewerDestination({...inventory,routes:[{...route,configured:{...route.configured,approval:"deny"}}]}),null);
   assert.equal(reviewerDestination({...inventory,routes:[route,route]}),null);
-  assert.equal(sameReviewer(destination,{provider:"openai",model:"other"}),false);
-  assert.deepEqual(reviewPayload(destination,"Review this","fixture review material",true),{provider:"openai",model:"fixture",question:"Review this",material:"fixture review material",consent:true});
+  assert.equal(sameReviewer(destination,{provider:"openai",model:"other",revision}),false);
+  assert.deepEqual(reviewPayload(destination,"Review this","fixture review material",true),{provider:"openai",model:"fixture",revision,question:"Review this",material:"fixture review material",consent:true});
   assert.equal(reviewPayload(destination,"why","data",false),null);
   assert.equal(reviewPayload(destination,"why","中".repeat(2731),true),null);
   assert.equal(reviewPayload(destination,"why","\0".repeat(8192),true),null);

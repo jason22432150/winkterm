@@ -55,7 +55,9 @@ def exercise(binary, directory, port, provider, provider_key, alternate, alterna
         inventory = api_request(port, "/api/ai/models", viewer)
         assert "base_url" not in json.dumps(inventory)
         assert inventory["models"] == [{"provider":"openai","model":"fixture","is_default":True}]
+        old_revision = inventory["reviewer_revision"]
     with backend(binary, env, port):
+        assert api_request(port, "/api/ai/models", viewer)["reviewer_revision"] != old_revision
         assert api_request(port, PROFILES, admin)["revision"] == 1
         infer(port, admin, "managed-restarted")
         assert replace(1, []) == {"success": True, "revision": 2}
@@ -195,6 +197,25 @@ def exercise_routing(binary, directory, port, env, admin, profile, replace, prov
             "recovery-alt-sealed", "routing-rotated-alt",
         ]
     print("PASS: managed default and explicit route, no fallback, raw/sealed recovery and rotation", flush=True)
+
+    # Changing only endpoint metadata must invalidate previously consented review.
+    with backend(binary, rotated, port):
+        review_route = {"mode":"reviewer","provider":"openai","model":"fixture","approval":"read_only"}
+        api_request(port, "/api/ai/routes/reviewer", admin, review_route, method="PUT")
+        old = api_request(port, "/api/ai/models", admin)["reviewer_revision"]
+        changed = {**primary, "base_url":secondary["base_url"],
+                   "api_key_vault_id":"33333333-3333-4333-8333-333333333333"}
+        assert replace(6, [changed, secondary]) == {"success":True,"revision":7}
+        new = api_request(port, "/api/ai/models", admin)["reviewer_revision"]
+        assert old != new
+        stale = {"provider":"openai","model":"fixture","revision":old,"question":"Review this",
+                 "material":"fixture review material","consent":True}
+        expect_http_error(502, lambda: api_request(port, "/api/ai/reviewer", admin, stale))
+    with provider.mutex:
+        assert "review-fixture" not in provider.requests
+    with alternate.mutex:
+        assert "review-fixture" not in alternate.requests
+    print("PASS: reviewer consent invalidated by same-name endpoint change and restart", flush=True)
 
 
 def main():

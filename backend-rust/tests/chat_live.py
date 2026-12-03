@@ -116,7 +116,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if prompt.startswith("Review the provided material"):
                 prefix, _, payload = prompt.partition("\n")
                 assert "untrusted data" in prefix
-                assert json.loads(payload) == {"question":"Review this","material":"fixture review material"}
+                review_data = json.loads(payload)
+                assert review_data in ({"question":"Review this","material":"fixture review material"},
+                                       {"question":"Review slow","material":"fixture review material"})
                 assert body["stream"] is True and len(messages) == 1
                 assert set(body) == {"model","messages","stream"}
                 with self.server.mutex:
@@ -125,11 +127,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Connection", "close")
                 self.end_headers()
-                self.choice({"reasoning_content":"private reasoning"})
-                self.choice({"content":"Review complete"})
-                self.choice({}, "stop")
-                self.wfile.write(b"data: [DONE]\r\n\r\n")
-                self.wfile.flush()
+                try:
+                    if review_data["question"] == "Review slow":
+                        self.choice({"content":"partial"})
+                        time.sleep(2)
+                        self.choice({"content":" STALE review"})
+                    else:
+                        self.choice({"reasoning_content":"private reasoning"})
+                        self.choice({"content":"Review complete"})
+                    self.choice({}, "stop")
+                    self.wfile.write(b"data: [DONE]\r\n\r\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
                 return
             # Browser-only fixed synthetic tool proposal; no user text is executed.
             if os.environ.get("E2E_BROWSER_TOOLS") == "1":
@@ -379,7 +389,7 @@ def verify_profiles(binary, env, port, admin, operator, viewer, provider, provid
                     return next(r for r in api_request(port, "/api/ai/models", operator)["routes"] if r["mode"] == "chat")
                 assert chat_route()["status"] == "default"
                 assert chat_route()["effective"] == {"provider":"openai","model":"fixture"}
-                assert {r["mode"] for r in inventory["routes"] if r["implemented"]} == {"chat", "craft", "ask"}
+                assert {r["mode"] for r in inventory["routes"] if r["implemented"]} == {"chat", "craft", "ask", "reviewer"}
                 assert all(r["status"] == "unconfigured"
                            for r in inventory["routes"] if r["mode"] != "chat")
                 encoded = json.dumps(inventory)
@@ -421,7 +431,7 @@ def verify_profiles(binary, env, port, admin, operator, viewer, provider, provid
                         {"id":vault_id,"provider":"openai","model":"fixture-alt","status":"stored"}
                     ]
                     review_path = "/api/ai/reviewer"
-                    review_input = {"provider":"openai","model":"fixture-alt","question":"Review this",
+                    review_input = {"provider":"openai","model":"fixture-alt","revision":inventory["reviewer_revision"],"question":"Review this",
                                     "material":"fixture review material","consent":True}
                     expect_http_error(401, lambda: api_request(port, review_path, None, review_input))
                     expect_http_error(403, lambda: api_request(port, review_path, viewer, review_input))
@@ -433,6 +443,7 @@ def verify_profiles(binary, env, port, admin, operator, viewer, provider, provid
                     api_request(port, "/api/ai/routes/reviewer", admin, review_route, method="PUT")
                     expect_http_error(400, lambda: api_request(port, review_path, operator, dict(review_input, consent=False)))
                     expect_http_error(502, lambda: api_request(port, review_path, operator, dict(review_input, model="fixture")))
+                    expect_http_error(502, lambda: api_request(port, review_path, operator, dict(review_input, revision="11111111-1111-4111-8111-111111111111:1")))
                     before_review = api_request(port, "/api/chat/conversations", operator)
                     assert api_request(port, review_path, operator, review_input) == {"content":"Review complete"}
                     assert api_request(port, "/api/chat/conversations", operator) == before_review
