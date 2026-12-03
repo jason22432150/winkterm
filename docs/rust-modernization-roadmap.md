@@ -1156,4 +1156,13 @@ analysis WebSocket E2E against the strict loopback provider.
 - CI 47103100264: macOS cancellation fixture wrote its marker. All five other jobs passed. The cause may be a fork/signal race or fixture scheduling; do not claim the root cause is proven.
 - Strengthen Darwin cleanup to repeat group signaling and verify the unreaped leader alone twice before reaping. A bounded verification failure returns an error; process groups are not a sandbox. Keep the existing macOS 15 policy.
 - Gate marker writes on an explicit release after cancellation cleanup, and exercise both early-fork and established-child readiness. No skipped tests or relaxed assertion.
-- Full CI pending; Codex implementation remains a separate stage.
+- [x] All six jobs passed on 37c2743 in CI 47108024537, including macOS 15 cancellation. This does not prove the original race mechanism.
+
+
+### M2.4b.1 — Codex official integration boundary
+- [x] Consult official CLI noninteractive, command reference and authentication documentation (2026-12-03): https://developers.openai.com/codex/noninteractive ; https://developers.openai.com/codex/cli/reference ; https://developers.openai.com/codex/auth .
+- [x] Use CLI-managed local authentication; no private ChatGPT endpoint, client impersonation, auth.json extraction or token copying. CLI login status is a credential presence check only, not proof of entitlement/inference.
+- [x] A Codex agent can read files even in read-only sandbox. Do not treat it as a text-only Provider or expose it to remote users under the existing Chat/Reviewer routes. CLI subprocess and app-server are separate integration options.
+- [x] Initial native offline codex-check subcommand (operator-selected absolute executable, fixed --version/login status arguments, bounded output/time, no raw stdout/stderr). No automatic install or login, no database or listener.
+- [x] Add bounded single-turn JSONL text subset parser and regression tests; reject tool events, unknown/error/incomplete events and nonzero process exit. Parser rejection is not an execution sandbox. Not wired to inference yet.
+- [ ] CI verification; local real CLI interoperability, sandbox/credential isolation and cross-platform subprocess lifecycle required before any agent execution. Never expose an arbitrary local path or inherited service secrets to a browser request.

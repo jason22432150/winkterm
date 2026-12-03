@@ -2459,3 +2459,20 @@ Verification is bounded; failure is reported rather than claimed as
 successful cleanup. The regression gates the marker until after cleanup.
 This is not a guarantee against descendants escaping the process group.
 Reviewer acceptance passed Linux in CI 47103100264; full CI pending.
+
+
+### M2.4b.1 — Codex CLI diagnostic (experimental)
+All six jobs passed on 37c2743 (CI 47108024537). Codex integration uses
+official local CLI authentication rather than private endpoint emulation.
+An operator can run the local binary with:
+`winkterm-rust codex-check --binary <absolute native Codex executable>`.
+This runs only --version and login status under the invoking OS user's
+environment, and returns version, credentials_present and inference_verified
+(false). It does not log in, install, read auth.json, open a web listener,
+or invoke a model. Trust the selected executable; no remote path selection.
+A failed login status is not proof of a particular reason. Windows requires
+a native .exe, not a .cmd wrapper. The diagnostic kills only the direct
+child on failure/timeout. A bounded JSONL text-subset parser is included
+for future work; not a sandbox and not wired into any model route.
+Real CLI testing and execution isolation are pending. Do not enable
+Codex for remote Chat/Reviewer users until the execution boundary is verified.

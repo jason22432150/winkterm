@@ -21,6 +21,9 @@ async fn main() -> Result<()> {
 
     // Offline maintenance never creates a listener or requires API tokens.
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "codex-check") {
+        return winkterm_rust::ai_codex::run_check(&args[1..]).await;
+    }
     if !args.is_empty() {
         return winkterm_rust::vault_maintenance::run_cli(&args);
     }
