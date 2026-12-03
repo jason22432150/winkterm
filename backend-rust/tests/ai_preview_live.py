@@ -1,5 +1,5 @@
 """Real Rust WebSocket preview routing with two disposable loopback providers.
-A disposable local PTY tests target binding; no proposed command is executed.
+Disposable local PTYs test target binding; enabled execution uses fixed temporary fixtures.
 """
 import contextlib
 import http.server
@@ -11,10 +11,31 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 
 from ai_vault_live import backend
-from ws_live import issue, upgrade, verify_frame_encoder
+from ws_live import issue, upgrade, verify_frame_encoder, recv_frame, send_control
 from chat_live import api_request, chat_ticket, connect, event, hello, send, expect_http_error
+
+
+# Fixed fixture proposals only; never interpolate model/user input into shell commands.
+COMMANDS = {
+    "exec-once": "printf x >> once; printf out; printf err >&2; exit 7",
+    "exec-deny": "printf forbidden > denied",
+    "exec-legacy": "printf forbidden > legacy",
+    "exec-route-before": "printf forbidden > route-before",
+    "exec-target-before": "printf forbidden > target-before",
+    "exec-cross-socket": "printf forbidden > cross-socket",
+    "exec-limit": "head -c 32769 /dev/zero",
+    "exec-stop": "printf ready > stop-ready; sleep 6; printf late > stop-late",
+    "exec-disconnect": "printf ready > disconnect-ready; sleep 6; printf late > disconnect-late",
+    "exec-route-live": "printf ready > route-ready; sleep 6; printf late > route-late",
+    "exec-target-live": "printf ready > target-ready; sleep 6; printf late > target-late",
+    "exec-revoke": "printf ready > revoke-ready; sleep 6; printf late > revoke-late",
+    "exec-capacity-a": "printf ready > capacity-a-ready; sleep 6; printf late > capacity-a-late",
+    "exec-capacity-b": "printf ready > capacity-b-ready; sleep 6; printf late > capacity-b-late",
+    "exec-capacity-c": "printf forbidden > capacity-c",
+}
 
 
 class Provider(http.server.ThreadingHTTPServer):
@@ -62,7 +83,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             choice = {"index": 0, "finish_reason": "tool_calls", "message": {
                 "role": "assistant", "content": None, "tool_calls": [{
                     "id": "call_fixture", "type": "function",
-                    "function": {"name": "terminal_exec", "arguments": json.dumps({"command": "pwd"})}
+                    "function": {"name": "terminal_exec", "arguments": json.dumps({"command": COMMANDS.get(prompt, "pwd")})}
                 }]
             }}
         data = json.dumps({"choices": [choice]}).encode()
@@ -280,6 +301,210 @@ def exercise_enabled(binary, directory, port, ask):
     print("PASS: explicitly enabled local dispatch and socket-only output", flush=True)
 
 
+def exercise_lifecycle(binary, directory, port, ask):
+    import base64
+    admin, second, operator = [secrets.token_hex(32) for _ in range(3)]
+    cwd = directory / "lifecycle"
+    cwd.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("WINKTERM_")}
+    env.update({
+        "WINKTERM_BIND": f"127.0.0.1:{port}",
+        "WINKTERM_DB_PATH": str(directory / "lifecycle.sqlite3"),
+        "WINKTERM_RBAC_USERS_JSON": json.dumps([
+            {"id":"admin","role":"admin","token":admin},
+            {"id":"second","role":"admin","token":second},
+            {"id":"operator","role":"operator","token":operator}]),
+        "WINKTERM_AI_PROFILES_JSON": json.dumps([{
+            "provider":"openai","model":"ask-fixture","default":True,
+            "base_url":f"http://127.0.0.1:{ask.server_port}/v1"}]),
+        "WINKTERM_AI_LOCAL_EXEC_CWD": str(cwd),
+    })
+    target = {"type":"local","session_id":"lifecycle-fixture"}
+    expected_prompts = []
+    forbidden = ["denied", "legacy", "route-before", "target-before", "capacity-c"]
+    late = []
+    def route(policy):
+        assert api_request(port, "/api/ai/routes/ask", admin,
+                           {"mode":"ask","provider":"openai","model":"ask-fixture","approval":policy},
+                           method="PUT")["saved"]
+    def open_chat(token):
+        status, sock = connect(port, chat_ticket(port, token))
+        assert status == 101
+        hello(sock, model="ask-fixture")
+        return sock
+    def open_terminal():
+        status, sock = upgrade(port, issue(port, admin, target["session_id"]), target["session_id"])
+        assert status == 101
+        return sock
+    def close_target():
+        assert api_request(port, "/api/sessions/" + target["session_id"], admin, method="DELETE")["ok"]
+    def propose(sock, prompt, scope="independent_local"):
+        send(sock, type="preview_tool", mode="ask", conv_id=prompt, content=prompt,
+             target=target, scope=scope)
+        assert event(sock)["type"] == "tool_preview_start"
+        notice = event(sock)
+        assert notice["type"] == "tool_approval" and notice["command"] == COMMANDS[prompt], notice
+        assert notice["scope"] == scope and notice["target"] == target
+        assert notice["execution_available"] == (scope == "independent_local")
+        if scope == "independent_local":
+            assert notice["execution_cwd"] == str(cwd)
+        else:
+            assert "execution_cwd" not in notice
+        expected_prompts.append(prompt)
+        return notice["approval_id"]
+    def decide(sock, aid, status, approved=True, scope="independent_local"):
+        request = dict(type="tool_decision", approval_id=aid, approved=approved)
+        if scope is not None:
+            request["scope"] = scope
+        send(sock, **request)
+        response = event(sock)
+        assert response == {"type":"tool_approval_result","approval_id":aid,"status":status}, response
+    def complete(sock, aid, stdout, stderr, code):
+        for stream, expected in [("stdout", stdout), ("stderr", stderr)]:
+            output = event(sock)
+            assert output["type"] == "tool_execution_output" and output["approval_id"] == aid, output
+            assert output["stream"] == stream and output["encoding"] == "base64", output
+            assert base64.b64decode(output["data"], validate=True) == expected
+        assert event(sock) == {"type":"tool_execution_result","approval_id":aid,
+                              "status":"completed","exit_code":code}
+    def ready(stem):
+        deadline = time.monotonic() + 4
+        while not (cwd / (stem + "-ready")).exists():
+            assert time.monotonic() < deadline, stem
+            time.sleep(0.02)
+        late.append((stem + "-late", time.monotonic() + 6.3))
+    def cancel_result(sock, aid):
+        response = event(sock)
+        assert response["type"] == "tool_execution_result" and response["approval_id"] == aid, response
+        assert response["status"] == "cancellation_requested" and response["exit_code"] is None, response
+    def ensure_closed(sock):
+        deadline = time.monotonic() + 8
+        try:
+            while True:
+                opcode, payload = recv_frame(sock, deadline)
+                if opcode == 8:
+                    break
+                if opcode == 9:
+                    send_control(sock, 10, payload)
+                else:
+                    raise AssertionError("Revoked socket emitted data")
+        except (EOFError, ConnectionResetError):
+            pass
+
+    with ask.mutex:
+        start_count = len(ask.requests)
+    with backend(binary, env, port), contextlib.ExitStack() as stack:
+        route("ask")
+        terminal = stack.enter_context(contextlib.closing(open_terminal()))
+        sock = stack.enter_context(contextlib.closing(open_chat(admin)))
+        other = stack.enter_context(contextlib.closing(open_chat(second)))
+        with contextlib.closing(open_chat(operator)) as op:
+            send(op, type="preview_tool", mode="ask", conv_id="operator-denied",
+                 content="must-not-send", target=target, scope="independent_local")
+            assert event(op) == {"type":"error","message":"Terminal target unavailable"}
+        aid = propose(sock, "exec-once")
+        assert not (cwd / "once").exists()
+        send(other, type="tool_decision", approval_id=aid, approved=True, scope="independent_local")
+        assert event(other) == {"type":"error","message":"No matching tool approval"}
+        assert not (cwd / "once").exists()
+        decide(sock, aid, "execution_started")
+        complete(sock, aid, b"out", b"err", 7)
+        assert (cwd / "once").read_bytes() == b"x"
+        send(sock, type="tool_decision", approval_id=aid, approved=True, scope="independent_local")
+        assert event(sock)["type"] == "error"
+        assert (cwd / "once").read_bytes() == b"x"
+        decide(sock, propose(sock, "exec-deny"), "denied", approved=False)
+        decide(sock, propose(sock, "exec-legacy", "preview_only"),
+               "approved_not_executed", scope=None)
+        aid = propose(sock, "exec-route-before")
+        route("deny")
+        decide(sock, aid, "invalidated")
+        route("ask")
+        aid = propose(sock, "exec-target-before")
+        close_target()
+        terminal.close()
+        terminal = stack.enter_context(contextlib.closing(open_terminal()))
+        decide(sock, aid, "invalidated")
+        for name in forbidden[:-1]:
+            assert not (cwd / name).exists(), name
+        print("PASS: exact-once side effect, nonzero exit, cross-socket isolation, denial and stale approvals", flush=True)
+
+        aid = propose(sock, "exec-limit")
+        decide(sock, aid, "execution_started")
+        result = event(sock)
+        assert result == {"type":"tool_execution_result","approval_id":aid,"status":"failed",
+                          "exit_code":None,"message":"Local command output limit exceeded"}, result
+
+        aid = propose(sock, "exec-stop")
+        decide(sock, aid, "execution_started")
+        ready("stop")
+        send(sock, type="stop")
+        cancel_result(sock, aid)
+
+        with contextlib.closing(open_chat(admin)) as disconnected:
+            aid = propose(disconnected, "exec-disconnect")
+            decide(disconnected, aid, "execution_started")
+            ready("disconnect")
+            disconnected.shutdown(socket.SHUT_RDWR)
+        # Wait for cancelled fixture windows before starting another pair.
+        time.sleep(max(0, max(deadline for _, deadline in late) - time.monotonic()))
+        for name, _ in late:
+            assert not (cwd / name).exists(), name
+
+        aid = propose(sock, "exec-route-live")
+        decide(sock, aid, "execution_started")
+        ready("route")
+        route("deny")
+        cancel_result(sock, aid)
+        route("ask")
+
+        aid = propose(sock, "exec-target-live")
+        decide(sock, aid, "execution_started")
+        ready("target")
+        close_target()
+        terminal.close()
+        cancel_result(sock, aid)
+        terminal = stack.enter_context(contextlib.closing(open_terminal()))
+        time.sleep(max(0, max(deadline for _, deadline in late) - time.monotonic()))
+        for name, _ in late:
+            assert not (cwd / name).exists(), name
+
+        aid = propose(sock, "exec-capacity-a")
+        decide(sock, aid, "execution_started")
+        ready("capacity-a")
+        second_id = propose(other, "exec-capacity-b")
+        decide(other, second_id, "execution_started")
+        ready("capacity-b")
+        with contextlib.closing(open_chat(admin)) as third:
+            third_id = propose(third, "exec-capacity-c")
+            decide(third, third_id, "execution_rejected")
+            assert event(third) == {"type":"tool_execution_result","approval_id":third_id,
+                "status":"failed","exit_code":None,"message":"Local execution capacity reached"}
+        send(sock, type="stop")
+        cancel_result(sock, aid)
+        send(other, type="stop")
+        cancel_result(other, second_id)
+        time.sleep(max(0, max(deadline for _, deadline in late) - time.monotonic()))
+        assert not (cwd / "capacity-c").exists()
+
+        aid = propose(other, "exec-revoke")
+        decide(other, aid, "execution_started")
+        ready("revoke")
+        assert api_request(port, "/api/admin/accounts/second/revoke", admin, method="POST")["revoked"]
+        ensure_closed(other)
+        expect_http_error(401, lambda: chat_ticket(port, second))
+        time.sleep(max(0, max(deadline for _, deadline in late) - time.monotonic()))
+        for name, _ in late:
+            assert not (cwd / name).exists(), name
+        for name in forbidden:
+            assert not (cwd / name).exists(), name
+        close_target()
+        print("PASS: bounded output, stop, disconnect, route/target changes, shared capacity and revoked administrator", flush=True)
+    with ask.mutex:
+        assert ask.requests[start_count:] == expected_prompts, ask.requests[start_count:]
+    print("PASS: command results never automatically returned to provider", flush=True)
+
+
 def main():
     verify_frame_encoder()
     binary = os.path.abspath(sys.argv[1])
@@ -294,6 +519,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix="winkterm-tool-preview-") as directory:
             exercise(binary, Path(directory), port, craft, ask)
             exercise_enabled(binary, Path(directory), port, ask)
+            exercise_lifecycle(binary, Path(directory), port, ask)
     finally:
         for provider in (craft, ask):
             provider.slow_release.set()

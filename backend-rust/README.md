@@ -2266,3 +2266,10 @@ socket, two globally per runtime; stop or a new text request cancels
 the active command, and a non-stop request must be retried.
 Run only with a trusted dedicated service account and directory;
 this is not a sandbox. Full E2E and UI integration remain pending.
+
+The Linux live preview fixture also exercises enabled local execution
+lifecycle, including exact-once side effects, separate outputs, nonzero
+exit, denial/replay, cross-socket isolation, capacity, stop/disconnect,
+route/target changes and administrator revocation. Delayed file
+markers verify cancellation within the fixture observation window;
+the mock provider receives only the expected prompts. CI pending.

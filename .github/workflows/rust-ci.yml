@@ -70,7 +70,7 @@ jobs:
         run: timeout 150s python3 tests/ai_managed_live.py target/debug/winkterm-rust
       - name: Real Craft and Ask tool preview routing
         working-directory: backend-rust
-        run: timeout 90s python3 tests/ai_preview_live.py target/debug/winkterm-rust
+        run: timeout 150s python3 tests/ai_preview_live.py target/debug/winkterm-rust
       - name: Real WebSocket slow-reader backpressure
         working-directory: backend-rust
         run: timeout 60s python3 tests/ws_live.py target/debug/winkterm-rust --backpressure

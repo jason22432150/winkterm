@@ -981,3 +981,13 @@ CI 47022633639 passed all six jobs for the server-selected cwd.
 - [x] Return separate bounded base64 stdout/stderr and terminal result status/exit code only to the originating authorized socket, no history persistence or automatic provider transmission.
 - [x] Add Linux live smoke for explicitly enabled pwd, exact cwd, output and replay; retain all default-off tests.
 - [ ] CI pending. Full side-effect, denial, route/target invalidation, cancellation, capacity, output-limit and disconnect E2E remains next. Preflight checks are not an atomic transaction with OS spawn; transient route changes between checks and directory same-path replacement remain limitations. Not a sandbox.
+
+CI 47025043421 passed all six jobs after correcting the expected
+model in the enabled WebSocket handshake.
+
+## M2.3c.5 — Local execution lifecycle E2E
+
+- [x] Extend the loopback Linux fixture with exact-once file side effects, separate output and nonzero exit status; cross-socket approval isolation, replay, denial, legacy preview, stale route and replaced terminal rejection.
+- [x] Exercise output cap, stop, disconnect, route/target invalidation during execution, global two-command capacity and administrator revocation. Observe fixture readiness and verify delayed files never appear during the bounded observation window.
+- [x] Assert the exact provider prompt list, with no automatic output forwarding.
+- [ ] CI pending. Native Windows/macOS standalone executor coverage remains in their existing jobs; full socket lifecycle E2E here runs on Linux, not physical devices or ARM64. No production runtime changes.
