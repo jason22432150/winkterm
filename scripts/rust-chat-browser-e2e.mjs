@@ -266,7 +266,7 @@ try {
   await toolPage.select(reviewerModel,JSON.stringify(["openai","fixture"]));
   await waitReviewerPolicy("deny");
   assert.equal((await reviewerRoute()).approval,"deny");
-  assert.deepEqual(await toolPage.$eval(reviewerPolicy+" option",options=>options.map(o=>o.value)),["deny","read_only"]);
+  assert.deepEqual(await toolPage.evaluate(selector=>Array.from(document.querySelectorAll(selector+" option"),o=>o.value),reviewerPolicy),["deny","read_only"]);
   const rejectReview = new Promise(resolve=>toolPage.once("dialog",async d=>{await d.dismiss();resolve();}));
   await Promise.all([rejectReview,toolPage.select(reviewerPolicy,"read_only")]);
   await waitReviewerPolicy("deny");
@@ -281,6 +281,25 @@ try {
     document.querySelector(".rust-ai-settings")?.getAttribute("aria-busy")==="false");
   await clickReachable(toolPage,".activity-bar-bottom .activity-item");
   await ready(toolPage);
+  step("Reviewer panel explicit input and consent");
+  await clickReachable(toolPage,".rust-reviewer-toggle");
+  await toolPage.waitForSelector(".rust-reviewer-destination");
+  assert.equal(await toolPage.$eval(".rust-reviewer-destination",el=>el.textContent),"openai / fixture");
+  await toolPage.type(".rust-reviewer-question","Review this");
+  await toolPage.type(".rust-reviewer-material","fixture review material");
+  assert.equal(await toolPage.$eval(".rust-reviewer-submit",el=>el.disabled),true);
+  await clickReachable(toolPage,".rust-reviewer-consent");
+  await toolPage.focus(".rust-reviewer-question");
+  await toolPage.keyboard.press("End");
+  await toolPage.keyboard.press("Space");
+  assert.equal(await toolPage.$eval(".rust-reviewer-consent",el=>el.checked),false);
+  await toolPage.keyboard.press("Backspace");
+  await clickReachable(toolPage,".rust-reviewer-consent");
+  await clickReachable(toolPage,".rust-reviewer-submit");
+  await toolPage.waitForSelector(".rust-reviewer-answer");
+  assert.equal(await toolPage.$eval(".rust-reviewer-answer",el=>el.textContent),"Review complete");
+  assert.deepEqual(await history(admin),[]);
+  await clickReachable(toolPage,".rust-reviewer-toggle");
   step("Rust command preview, explicit denial, local execution and selected output analysis");
   await toolPage.click(".rust-tool-toggle");
   const requestTool = async () => {

@@ -8,6 +8,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import "./AIPanel.css";
 import RustToolPanel, { type ToolTargetOption } from "./RustToolPanel";
+import RustReviewerPanel from "./RustReviewerPanel";
 
 interface ModelInfo {
   id: string;
@@ -586,6 +587,7 @@ export default function AIPanel({ onClose, toolTargets = [] }: { onClose?: () =>
         )}
         <div ref={messagesEndRef} />
         {engine === "rust" && <RustToolPanel key={activeConvId} chat={chat} targets={toolTargets} />}
+        {engine === "rust" && isConnected && <RustReviewerPanel key={"review-"+activeConvId} />}
       </div>
 
       {messageQueue.length > 0 && (

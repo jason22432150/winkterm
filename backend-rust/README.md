@@ -2432,3 +2432,14 @@ changing the model resets the policy to Disabled. This only permits the
 read-only task; it does not authorize execution or replace per-request
 sharing consent. Non-administrators cannot change the route or policy.
 The standalone Reviewer panel is still pending. No change to Python defaults.
+
+
+### M2.4a.3 — Reviewer panel preview
+Open Reviewer (read only) in the Rust AI sidebar. Paste only the intended
+material, enter a question, inspect the displayed model and JSON, then
+consent and start review. The panel does not access terminal output or
+chat history. Input and results are ephemeral. Cancel aborts the local
+request and discards the response; it cannot recall data already sent.
+A configured provider/model is rechecked before sending, but edits to
+the endpoint under the same provider/model are not yet bound to consent.
+Full browser acceptance and that registry binding remain pending.

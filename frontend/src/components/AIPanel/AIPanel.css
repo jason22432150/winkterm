@@ -1382,3 +1382,7 @@
   display: block; width: 100%; min-height: 76px; max-height: 220px;
   font-family: var(--font-mono, monospace); white-space: pre-wrap; unicode-bidi: isolate;
 }
+
+.rust-reviewer-panel .rust-reviewer-destination { display: block; margin: 6px 0; }
+.rust-reviewer-panel .rust-reviewer-material { min-height: 110px; font-family: var(--font-mono, monospace); }
+.rust-reviewer-panel .rust-reviewer-submit { border-color: var(--accent-light); }

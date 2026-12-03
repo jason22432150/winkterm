@@ -1135,4 +1135,11 @@ analysis WebSocket E2E against the strict loopback provider.
 - [x] Reuse the existing administrator-only model routing controls. Select an explicit Reviewer model, then confirm read_only; deny remains the default and every model change resets it. Never offer ask or automatic execution for Reviewer.
 - [x] Show that the review panel is still pending rather than claiming full browser support. Preserve backend consent and route checks.
 - [x] Browser regressions for declined/accepted confirmation, changing models resets to deny, persisted settings on reload, and viewer read-only access.
-- [ ] CI verification pending. Next: explicit one-shot Reviewer panel, destination-bound consent, cancellation/stale response handling and browser end-to-end acceptance.
+- [ ] CI 47099469554 passed five jobs; browser failed at option enumeration (single DOM element). Corrected test to querySelectorAll, without skipping assertions.
+
+
+### M2.4a.3 — Standalone Reviewer panel
+- [x] Rust-only collapsed reviewer panel, explicit question/material, canonical model display, UTF-8 byte limits and JSON preview; no automatic terminal or conversation access.
+- [x] Consent resets on edits, refresh and submission; compare provider/model before sharing, bind requests to captured backend origin and access key, reject redirects, discard stale results on cancel/unmount/identity change. Cancel is local only; provider requests already sent cannot be recalled.
+- [x] Add pure request validation tests and real browser success/consent reset smoke test.
+- [ ] CI verification pending. M2.4a.4 must cover route changes, cancellation and role/isolation end-to-end. Same provider/model endpoint edits before dispatch are not detected by the current expected pair; strengthen registry binding before final acceptance. Keep inventory flag false until full browser acceptance.

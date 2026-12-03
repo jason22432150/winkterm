@@ -216,3 +216,18 @@ test("displayed output highlight maps exact UTF-8 boundaries", async () => {
   assert.throws(()=>displayedOutputRange(Uint8Array.of(255),0,1));
   assert.throws(()=>displayedOutputRange(new TextEncoder().encode("a".repeat(8193)),0,8193));
 });
+
+import { reviewerDestination, sameReviewer, reviewPayload } from "../src/lib/rustReviewer.ts";
+test("reviewer requires explicit read-only destination and bounded consented input", () => {
+  const route = {mode:"reviewer",status:"configured",configured:{provider:"openai",model:"fixture",approval:"read_only"},effective:{provider:"openai",model:"fixture"}};
+  const inventory = {enabled:true,routes:[route]};
+  const destination = reviewerDestination(inventory);
+  assert.deepEqual(destination,{provider:"openai",model:"fixture"});
+  assert.equal(reviewerDestination({...inventory,routes:[{...route,configured:{...route.configured,approval:"deny"}}]}),null);
+  assert.equal(reviewerDestination({...inventory,routes:[route,route]}),null);
+  assert.equal(sameReviewer(destination,{provider:"openai",model:"other"}),false);
+  assert.deepEqual(reviewPayload(destination,"Review this","fixture review material",true),{provider:"openai",model:"fixture",question:"Review this",material:"fixture review material",consent:true});
+  assert.equal(reviewPayload(destination,"why","data",false),null);
+  assert.equal(reviewPayload(destination,"why","中".repeat(2731),true),null);
+  assert.equal(reviewPayload(destination,"why","\0".repeat(8192),true),null);
+});
