@@ -1,10 +1,11 @@
-//! Opt-in text Chat, tool previews and explicitly approved independent local execution.
+//! Opt-in text Chat, tool previews and explicitly approved local/SSH execution.
 use crate::{
     ai_chat::{parse_request, ChatEvent, ChatRequest, ChatStream},
     ai_approval::{ApprovalContext, ApprovalPolicy, ApprovalSlot, ExecutionScope},
     ai_target::BoundTarget,
     ai_local_policy::LocalExecutionPolicy,
     ai_local_exec::{LocalExecutor, LocalOutput},
+    ai_ssh_exec::{SshExecutor, SshOutput},
     config::Role,
     ai_provider::ProviderKind,
     ai_profiles::{ConfiguredModel, ModelProfiles},
@@ -25,6 +26,8 @@ pub struct ChatRuntime {
     slots: Arc<Semaphore>,
     local_execution: Option<LocalExecutionPolicy>,
     local_executor: LocalExecutor,
+    ssh_execution: bool,
+    ssh_executor: SshExecutor,
 }
 
 impl ChatRuntime {
@@ -90,12 +93,13 @@ impl ChatRuntime {
 
     pub fn with_provider(kind: ProviderKind, base: &str, key: Option<&str>, model: &str) -> Result<Self, &'static str> {
         Ok(Self { profiles: Some(ModelProfiles::single(kind, base, key, model)?),
-            slots: Arc::new(Semaphore::new(4)), local_execution: None, local_executor: LocalExecutor::default() })
+            slots: Arc::new(Semaphore::new(4)), local_execution: None, local_executor: LocalExecutor::default(), ssh_execution: false, ssh_executor: SshExecutor::default() })
     }
 
     pub fn from_env() -> anyhow::Result<Option<Arc<Self>>> {
         use std::env;
         let local_execution = LocalExecutionPolicy::from_env()?;
+        let ssh_execution = parse_ssh_execution(env::var_os("WINKTERM_AI_SSH_EXEC"))?;
         let base = env::var("WINKTERM_AI_BASE_URL");
         let model = env::var("WINKTERM_AI_MODEL");
         let key = env::var("WINKTERM_AI_API_KEY");
@@ -106,7 +110,7 @@ impl ChatRuntime {
                     || !matches!(env::var("WINKTERM_AI_PROFILES_JSON"), Err(env::VarError::NotPresent)) {
                     anyhow::bail!("Managed AI profiles cannot be mixed with startup model configuration");
                 }
-                return Ok(Some(Arc::new(Self { profiles: None, slots: Arc::new(Semaphore::new(4)), local_execution, local_executor: LocalExecutor::default() })));
+                return Ok(Some(Arc::new(Self { profiles: None, slots: Arc::new(Semaphore::new(4)), local_execution, local_executor: LocalExecutor::default(), ssh_execution, ssh_executor: SshExecutor::default() })));
             }
             Err(env::VarError::NotPresent) => {}
             _ => anyhow::bail!("Set WINKTERM_AI_MANAGED=1 or leave it unset"),
@@ -119,7 +123,7 @@ impl ChatRuntime {
                 let profiles = ModelProfiles::parse(&encoded, |name| {
                     env::var(name).map(zeroize::Zeroizing::new).map_err(|_| "Missing AI profile key")
                 }).map_err(anyhow::Error::msg)?;
-                return Ok(Some(Arc::new(Self { profiles: Some(profiles), slots: Arc::new(Semaphore::new(4)), local_execution, local_executor: LocalExecutor::default() })));
+                return Ok(Some(Arc::new(Self { profiles: Some(profiles), slots: Arc::new(Semaphore::new(4)), local_execution, local_executor: LocalExecutor::default(), ssh_execution, ssh_executor: SshExecutor::default() })));
             }
             Err(env::VarError::NotPresent) => {}
             Err(_) => anyhow::bail!("Invalid AI profile configuration"),
@@ -128,8 +132,8 @@ impl ChatRuntime {
             && matches!(&model, Err(env::VarError::NotPresent))
             && matches!(&key, Err(env::VarError::NotPresent))
             && matches!(&provider, Err(env::VarError::NotPresent)) {
-            if local_execution.is_some() {
-                anyhow::bail!("Independent local execution directory requires enabled AI configuration");
+            if local_execution.is_some() || ssh_execution {
+                anyhow::bail!("Independent execution requires enabled AI configuration");
             }
             return Ok(None);
         }
@@ -148,7 +152,16 @@ impl ChatRuntime {
         let mut runtime = Self::with_provider(kind, &base, key.as_ref().map(|s| s.as_str()), &model)
             .map_err(anyhow::Error::msg)?;
         runtime.local_execution = local_execution;
+        runtime.ssh_execution = ssh_execution;
         Ok(Some(Arc::new(runtime)))
+    }
+}
+
+fn parse_ssh_execution(value: Option<std::ffi::OsString>) -> anyhow::Result<bool> {
+    match value.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("1") => Ok(true),
+        None if value.is_none() => Ok(false),
+        _ => anyhow::bail!("Set WINKTERM_AI_SSH_EXEC=1 or leave it unset"),
     }
 }
 
@@ -164,9 +177,22 @@ struct PendingApproval {
     stamp: RouteStamp,
     execution_cwd: Option<String>,
 }
-struct RunningLocal {
+enum ExecutionReceiver {
+    Local(oneshot::Receiver<Result<LocalOutput, &'static str>>),
+    Ssh(oneshot::Receiver<Result<SshOutput, &'static str>>),
+}
+impl ExecutionReceiver {
+    async fn receive(&mut self) -> Result<Result<LocalOutput, &'static str>, oneshot::error::RecvError> {
+        match self {
+            Self::Local(receiver) => receiver.await,
+            Self::Ssh(receiver) => receiver.await.map(|result| result.map(|output|
+                LocalOutput { exit_code: output.exit_code, stdout: output.stdout, stderr: output.stderr })),
+        }
+    }
+}
+struct RunningExecution {
     approval: PendingApproval,
-    result: oneshot::Receiver<Result<LocalOutput, &'static str>>,
+    result: ExecutionReceiver,
 }
 
 struct PreviewGeneration {
@@ -284,8 +310,12 @@ async fn running_valid(runtime: &Arc<ChatRuntime>, store: &Arc<Store>, lease: &A
     sessions: &crate::terminal::Sessions, remote: &crate::ssh_terminal::RemoteSessions,
     approval: &PendingApproval) -> bool
 {
-    execution_cwd_matches(runtime, approval) &&
-        approval.target.valid(lease, sessions, remote).await &&
+    let enabled = match approval.context.scope() {
+        ExecutionScope::IndependentLocal => execution_cwd_matches(runtime, approval),
+        ExecutionScope::IndependentSsh => runtime.ssh_execution,
+        ExecutionScope::PreviewOnly => false,
+    };
+    enabled && approval.target.valid(lease, sessions, remote).await &&
         selected_preview(runtime, store, &approval.stamp.route.mode).await
             .is_ok_and(|(_, stamp)| stamp == approval.stamp)
 }
@@ -317,7 +347,7 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
     let mut preview: Option<PreviewGeneration> = None;
     let mut approvals = ApprovalSlot::default();
     let mut pending: Option<PendingApproval> = None;
-    let mut running: Option<RunningLocal> = None;
+    let mut running: Option<RunningExecution> = None;
     let mut heartbeat = Heartbeat::new(Instant::now());
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -332,7 +362,7 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                         // claim that the process has already been terminated.
                         running.take();
                         if !send_event(&mut sink, execution_result(id, "cancellation_requested",
-                            Some("Local execution authorization changed"))).await { break; }
+                            Some("Execution authorization changed"))).await { break; }
                     }
                 }
                 if approvals.expire(Instant::now()) {
@@ -362,7 +392,7 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                         // cannot race a cancelling command or replay a grant.
                         if !matches!(request, Ok(ChatRequest::Stop)) {
                             if !send_event(&mut sink, ChatEvent::Error {
-                                message: "Local execution was active; retry request"
+                                message: "Execution was active; retry request"
                             }).await { break; }
                         }
                         continue;
@@ -459,8 +489,44 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                                     ApprovalPolicy::Ask, cwd, ||
                                                         dispatch_valid(&runtime, &store, &lease, &sessions, &current)) {
                                                     Ok(result) => {
-                                                        running = Some(RunningLocal { approval: current, result });
+                                                        running = Some(RunningExecution { approval: current, result: ExecutionReceiver::Local(result) });
                                                         "execution_started"
+                                                    }
+                                                    Err(message) => {
+                                                        if !send_event(&mut sink, ChatEvent::ToolApprovalResult {
+                                                            approval_id: approval_id.clone(), status: "execution_rejected"
+                                                        }).await { break; }
+                                                        if !send_event(&mut sink, execution_result(approval_id,
+                                                            "failed", Some(message))).await { break; }
+                                                        continue;
+                                                    }
+                                                }
+                                            } else if scope == ExecutionScope::IndependentSsh && runtime.ssh_execution {
+                                                let Some(terminal) = current.target.ssh_handle(&remote, lease.owner_id()) else {
+                                                    if !send_event(&mut sink, ChatEvent::ToolApprovalResult {
+                                                        approval_id, status: "invalidated" }).await { break; }
+                                                    continue;
+                                                };
+                                                // Keep only weak registry/target references in actor work.
+                                                // The predicate checks the exact authenticated owner,
+                                                // route and target again in the owning SSH thread.
+                                                let weak_remote = Arc::downgrade(&remote);
+                                                let runtime_check = runtime.clone();
+                                                let auth = lease.clone();
+                                                let db = store.clone();
+                                                let target = current.target.clone();
+                                                let stamp = current.stamp.clone();
+                                                let check: crate::terminal::InputCheck = Arc::new(move || {
+                                                    runtime_check.ssh_execution &&
+                                                    auth.check().is_ok() &&
+                                                    execution_route_matches(&runtime_check, &db, &stamp) &&
+                                                    weak_remote.upgrade().is_some_and(|remote|
+                                                        target.ssh_handle(&remote, auth.owner_id()).is_some())
+                                                });
+                                                match runtime.ssh_executor.start(&terminal, command, current.context.clone(), check) {
+                                                    Ok(result) => {
+                                                        running = Some(RunningExecution { approval: current, result: ExecutionReceiver::Ssh(result) });
+                                                        "execution_queued"
                                                     }
                                                     Err(message) => {
                                                         if !send_event(&mut sink, ChatEvent::ToolApprovalResult {
@@ -649,8 +715,11 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                             terminal_id: notice.terminal_id.to_owned(), target: target.spec.clone(),
                                             tool: notice.tool, command: notice.command.to_owned(),
                                             expires_in_seconds: notice.expires_in_seconds,
-                                            scope: notice.scope, execution_available: execution_cwd.is_some(),
-                                            execution_cwd: execution_cwd.clone() };
+                                            scope: notice.scope, execution_available: execution_cwd.is_some() ||
+                                                (notice.scope == ExecutionScope::IndependentSsh && runtime.ssh_execution),
+                                            execution_cwd: execution_cwd.clone(),
+                                            execution_notice: (notice.scope == ExecutionScope::IndependentSsh).then_some(
+                                                "Independent SSH channel uses the remote account's default directory. The interactive terminal pauses; cancellation or failure may close the SSH connection. Remote process termination is not guaranteed.") };
                                         pending = Some(PendingApproval { id, context, target, stamp: generation.stamp.clone(), execution_cwd });
                                         event
                                     }
@@ -669,7 +738,7 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
             }
             result = async {
                 match running.as_mut() {
-                    Some(job) => (&mut job.result).await,
+                    Some(job) => job.result.receive().await,
                     None => std::future::pending().await,
                 }
             } => {
@@ -677,7 +746,16 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                 let id = job.approval.id.to_string();
                 if lease.check_async().await.is_err() { break; }
                 if !running_valid(&runtime, &store, &lease, &sessions, &remote, &job.approval).await {
-                    if !send_event(&mut sink, execution_result(id, "invalidated", None)).await { break; }
+                    let event = if job.approval.context.scope() == ExecutionScope::IndependentSsh &&
+                        runtime.ssh_execution &&
+                        selected_preview(&runtime, &store, &job.approval.stamp.route.mode).await
+                            .is_ok_and(|(_, stamp)| stamp == job.approval.stamp) &&
+                        matches!(&result, Ok(Err(_)) | Err(_)) {
+                        execution_result(id, "failed", Some("SSH execution interrupted; connection may be closed"))
+                    } else {
+                        execution_result(id, "invalidated", None)
+                    };
+                    if !send_event(&mut sink, event).await { break; }
                     continue;
                 }
                 match result {
@@ -709,7 +787,7 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                     }
                     Err(_) => {
                         if !send_event(&mut sink, execution_result(id, "failed",
-                            Some("Local execution supervisor unavailable"))).await { break; }
+                            Some("Execution supervisor unavailable"))).await { break; }
                     }
                 }
             }
@@ -787,5 +865,18 @@ mod tests {
         assert!(ChatRuntime::new("http://127.0.0.1:8080/v1", None, " ").is_err());
         assert!(ChatRuntime::new("ftp://127.0.0.1/v1", None, "fixture").is_err());
         assert!(ChatRuntime::new("http://127.0.0.1:8080/v1", None, "fixture").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod ssh_execution_setting_tests {
+    use super::*;
+    #[test]
+    fn ssh_execution_requires_exact_opt_in() {
+        assert!(!parse_ssh_execution(None).unwrap());
+        assert!(parse_ssh_execution(Some("1".into())).unwrap());
+        for value in ["", "0", "true", " 1", "2"] {
+            assert!(parse_ssh_execution(Some(value.into())).is_err());
+        }
     }
 }

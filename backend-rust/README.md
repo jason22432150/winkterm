@@ -2294,3 +2294,17 @@ One pending/active exec per actor, two per shared executor; requests
 must enter within two seconds and consume the exact unexpired grant.
 The new scope is internal only, and no WebSocket dispatch is enabled.
 Loopback actor E2E is pending CI.
+
+M2.3d.3 enables independent SSH execution only with
+WINKTERM_AI_SSH_EXEC=1 and a configured AI runtime. Unset is disabled;
+other values are invalid. Client scope independent_ssh requires an
+existing owned SSH target and an exact echoed one-time approval.
+An administrator cannot use another owner's SSH actor. The approval
+notice describes the remote default directory, PTY pause and
+possible connection closure. execution_queued acknowledges queue
+admission, not remote process start. Results reuse the bounded
+base64 output and result events; there is no model forwarding.
+SSH and local execution have separate two-command global limits
+and one active execution per chat socket. SSH errors may close the
+terminal and yield cancellation or generic failure. CI pending;
+full SSH WebSocket E2E and frontend integration remain outstanding.

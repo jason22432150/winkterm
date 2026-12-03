@@ -30,7 +30,8 @@ pub enum ChatEvent {
     ToolApproval { approval_id: String, mode: String, conv_id: String, terminal_id: String,
         target: crate::ai_target::TargetSpec, tool: &'static str, command: String, expires_in_seconds: u64,
         scope: ExecutionScope, execution_available: bool,
-        #[serde(skip_serializing_if = "Option::is_none")] execution_cwd: Option<String> },
+        #[serde(skip_serializing_if = "Option::is_none")] execution_cwd: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")] execution_notice: Option<&'static str> },
     ToolApprovalResult { approval_id: String, status: &'static str },
     ToolExecutionOutput { approval_id: String, stream: &'static str, encoding: &'static str, data: String },
     ToolExecutionResult { approval_id: String, status: &'static str, exit_code: Option<i32>,
@@ -77,6 +78,10 @@ pub fn parse_request(frame: &str) -> Result<ChatRequest, &'static str> {
         if *scope == ExecutionScope::IndependentLocal &&
             !matches!(target, Some(crate::ai_target::TargetSpec::Local { .. })) {
             return Err("Independent local scope requires an existing local target");
+        }
+        if *scope == ExecutionScope::IndependentSsh &&
+            !matches!(target, Some(crate::ai_target::TargetSpec::Ssh { .. })) {
+            return Err("Independent SSH scope requires an existing SSH target");
         }
     }
     match &request {
@@ -184,12 +189,16 @@ mod tests {
     }
 
     #[test]
-    fn execution_scope_is_explicit_and_local_only() {
+    fn execution_scope_is_explicit_and_matches_target_kind() {
         assert!(matches!(parse_request(r#"{"type":"preview_tool","mode":"ask","conv_id":"1","content":"pwd?"}"#),
             Ok(ChatRequest::PreviewTool { scope: ExecutionScope::PreviewOnly, .. })));
         assert!(matches!(parse_request(r#"{"type":"preview_tool","mode":"craft","conv_id":"1","content":"pwd?","target":{"type":"local","session_id":"a"},"scope":"independent_local"}"#),
             Ok(ChatRequest::PreviewTool { scope: ExecutionScope::IndependentLocal, .. })));
+        assert!(matches!(parse_request(r#"{"type":"preview_tool","mode":"ask","conv_id":"1","content":"pwd?","target":{"type":"ssh","session_id":"a","connection_id":"b"},"scope":"independent_ssh"}"#),
+            Ok(ChatRequest::PreviewTool { scope: ExecutionScope::IndependentSsh, .. })));
         for frame in [
+            r#"{"type":"preview_tool","mode":"ask","conv_id":"1","content":"pwd?","scope":"independent_ssh"}"#,
+            r#"{"type":"preview_tool","mode":"ask","conv_id":"1","content":"pwd?","target":{"type":"local","session_id":"a"},"scope":"independent_ssh"}"#,
             r#"{"type":"preview_tool","mode":"ask","conv_id":"1","content":"pwd?","scope":"independent_local"}"#,
             r#"{"type":"preview_tool","mode":"ask","conv_id":"1","content":"pwd?","target":{"type":"ssh","session_id":"a","connection_id":"b"},"scope":"independent_local"}"#,
             r#"{"type":"preview_tool","mode":"ask","conv_id":"1","content":"pwd?","scope":"interactive_pty"}"#,
@@ -197,7 +206,8 @@ mod tests {
         ] { assert!(parse_request(frame).is_err(), "{frame}"); }
         let id = uuid::Uuid::new_v4().to_string();
         for (scope, expected) in [(None, ExecutionScope::PreviewOnly),
-            (Some("independent_local"), ExecutionScope::IndependentLocal)] {
+            (Some("independent_local"), ExecutionScope::IndependentLocal),
+            (Some("independent_ssh"), ExecutionScope::IndependentSsh)] {
             let mut frame = json!({"type":"tool_decision","approval_id":id,"approved":true});
             if let Some(scope) = scope { frame["scope"] = json!(scope); }
             assert!(matches!(parse_request(&frame.to_string()),

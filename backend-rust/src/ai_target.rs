@@ -23,10 +23,12 @@ impl TargetSpec {
         Ok(())
     }
 }
+#[derive(Clone)]
 enum Handle {
     Local(Weak<Terminal>),
     Ssh(Weak<RemoteTerminal>),
 }
+#[derive(Clone)]
 pub(crate) struct BoundTarget {
     pub(crate) spec: TargetSpec,
     pub(crate) instance: Uuid,
@@ -60,6 +62,16 @@ impl BoundTarget {
                 original.upgrade().zip(sessions.get_existing(session_id))
                     .is_some_and(|(a,b)| Arc::ptr_eq(&a,&b) && a.is_alive()),
             _ => false,
+        }
+    }
+
+    /// Return only the original owned live actor. No administrator bypass.
+    pub(crate) fn ssh_handle(&self, remote: &RemoteSessions, owner: &str) -> Option<Arc<RemoteTerminal>> {
+        match (&self.spec, &self.handle) {
+            (TargetSpec::Ssh { session_id, connection_id }, Handle::Ssh(original)) =>
+                original.upgrade().zip(remote.get_owned(session_id, connection_id, owner, false))
+                    .and_then(|(a,b)| (Arc::ptr_eq(&a,&b) && a.is_alive()).then_some(a)),
+            _ => None,
         }
     }
 

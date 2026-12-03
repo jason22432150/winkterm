@@ -17,8 +17,6 @@ pub enum ExecutionScope {
     #[default]
     PreviewOnly,
     IndependentLocal,
-    // Internal actor milestone only; not accepted from or sent to the wire yet.
-    #[serde(skip)]
     IndependentSsh,
 }
 

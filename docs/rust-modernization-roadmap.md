@@ -1013,3 +1013,15 @@ exec loopback tests.
 - [x] Pause interactive PTY IO while the actor exclusively services the independent exec; resume only after successful channel close. On error after entering exec, abandon the SSH transport before returning the error and releasing the executing permit. No fallback/reconnect.
 - [x] Add native loopback actor tests for isolated stdout/stderr, nonzero status, resumed PTY, rejected grants, capacity, live cancellation and output limit; use existing Linux CI.
 - [ ] CI pending. Actor executor is not connected to the AI socket. In the next phase expose explicit independent_ssh scope and opt-in setting, bind the owner/target/route/live lease, and disclose the PTY pause and possible session closure in the approval UI. Cancellation does not guarantee remote process termination.
+
+CI 47032517172 passed all six jobs, including the real exclusive
+SSH actor fixture.
+
+## M2.3d.3 — Opt-in SSH WebSocket execution
+
+- [x] Expose explicit independent_ssh scope only for an existing owned SSH target; strict WINKTERM_AI_SSH_EXEC=1 opt-in, unset disabled. Legacy preview approvals remain inert.
+- [x] Reuse the original verified actor and shared SSH capacity. Recheck the original lease, route/revision, owner and weak handle before queue admission and in actor retries; no cross-owner administrator bypass.
+- [x] Distinguish execution_queued from local execution_started; output remains bounded base64 streams on the original socket. No automatic provider forwarding or history persistence.
+- [x] Disclose the remote default directory, PTY pause and possible SSH connection closure in the approval notice. Stop/disconnect drops the receiver; remote termination is not guaranteed.
+- [x] Add protocol and strict opt-in unit tests. Existing local and native actor integration regressions retained.
+- [ ] CI pending; M2.3d.4 real SSH WebSocket E2E remains next. SSH actor errors may close the original handle before result delivery; the socket may report generic failure, invalidation or cancellation rather than disclosing output from a dead target. Route changes restored between observations remain a limitation.
