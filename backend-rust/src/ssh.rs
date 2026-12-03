@@ -231,7 +231,20 @@ impl VerifiedSshSession {
         Ok(channel)
     }
 
-    /// Must only be called after opening a shell; allows one dedicated actor
+    /// Dedicated VNC transport only. The remote destination is fixed to
+    /// loopback; never accept an arbitrary host or generic forwarding port.
+    pub(crate) fn open_vnc_channel(&self, port: u16) -> Result<Channel> {
+        if !self.session.authenticated() {
+            bail!("SSH authentication required before opening VNC");
+        }
+        if !(5900..=5999).contains(&port) {
+            bail!("Invalid VNC port");
+        }
+        self.session.channel_direct_tcpip("127.0.0.1", port, Some(("127.0.0.1", 0)))
+            .context("Unable to open VNC SSH tunnel")
+    }
+
+    /// Must only be called after opening a channel; allows one dedicated actor
     /// to multiplex stdin, stdout and resize without blocking other Tokio tasks.
     pub fn set_nonblocking(&self) {
         self.session.set_blocking(false);

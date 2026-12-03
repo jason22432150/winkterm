@@ -76,3 +76,6 @@ mod ai_codex_process;
 
 #[cfg(all(test, windows))]
 mod ai_codex_windows;
+
+// Internal VNC transport foundation; no WebSocket route yet.
+mod vnc_tunnel;
