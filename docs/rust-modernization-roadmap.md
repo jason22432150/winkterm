@@ -1055,3 +1055,13 @@ was corrected to distinguish fixed instructions from selected output.
 - [x] Use only the text streaming adapter, no tools, no history, no automatic forwarding. Collect at most 8 KiB total model text/reasoning, return text only after validated completion within 60 seconds, cancel on stop/disconnect/new request/observed authorization change.
 - [x] Share selected UTF-8 bytes once. Reject replay, unavailable result, invalid selection and changed route. A request already sent cannot be recalled from the provider; provider retention is outside WinkTerm control. JSON quoting is not a prompt injection guarantee.
 - [ ] CI pending. M2.3e.3 real loopback provider E2E for exact payload, no automatic sharing, cancellation and isolation remains next; frontend not integrated yet.
+
+CI 47072193258 passed all six jobs for explicit result analysis
+WebSocket integration.
+
+## M2.3e.3 — Result analysis end-to-end verification
+
+- [x] Add a real Rust WebSocket, local PTY, verified loopback SSH and strict mock OpenAI-compatible provider fixture. Assert the exact selected JSON payload, exit code, question, absent stdout and only requested stderr bytes; reject tool schemas, history, target details and unselected output.
+- [x] Verify no automatic sharing, cross-socket isolation, wrong IDs, invalid ranges, consent, replay and route invalidation; verify text-only completed responses without reasoning, oversize/incomplete/tool-call response rejection, stop and in-flight route changes.
+- [x] Assert exact provider request sequence and empty persistent chat history for both local administrator and remote operator. Reuse existing SSH CI fixture and Linux workflow.
+- [ ] CI pending. No production runtime changes. The provider is a loopback mock, not a real paid/cloud model; full browser UI and native Apple Silicon acceptance remain pending. Next: M2.3f frontend.

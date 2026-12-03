@@ -118,6 +118,12 @@ jobs:
           WINKTERM_SSH_E2E: "1"
           WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
         run: timeout 120s python3 tests/ai_ssh_live.py target/debug/winkterm-rust
+      - name: Real explicit command result analysis WebSocket
+        working-directory: backend-rust
+        env:
+          WINKTERM_SSH_E2E: "1"
+          WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
+        run: timeout 120s python3 tests/ai_analysis_live.py target/debug/winkterm-rust
       - name: SFTP terminal intent SIGKILL recovery
         working-directory: backend-rust
         env:

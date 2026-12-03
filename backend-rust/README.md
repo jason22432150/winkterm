@@ -2335,3 +2335,11 @@ cancellation or invalidation. The answer and reasoning share an 8 KiB
 budget and a 60-second deadline. Results are not automatically forwarded.
 Provider receipt/retention cannot be undone by local cancellation;
 selected text may contain secrets. CI pending; full E2E/UI follow.
+
+M2.3e.3 adds Linux WebSocket analysis E2E with actual local and
+loopback OpenSSH command results, and a strict mock OpenAI-compatible
+provider. The fixture checks the exact selected payload, no automatic
+sharing, consent/ranges/replay/cross-socket isolation, route changes,
+cancellation, bounded text-only responses and no history persistence.
+The mock receives no tool definitions or unselected output. CI pending;
+this is not live cloud inference or browser UI acceptance.
