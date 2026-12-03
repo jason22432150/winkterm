@@ -1201,3 +1201,12 @@ CI 47118051277 passed all six jobs on d789e88 after superseding 47117815883.
 - [x] Create new local-drive directories with protected current-token-user DACL at creation, then read back owner, protection, and exact single inheritable full-access ACE; fail closed if unsupported. Never modify or reuse existing roots. Trusted local parent and executable required; retain root for inspection. Administrators, same-user processes and OS privileges are outside this boundary.
 - [x] Add native synthetic version-only fixture tests covering arguments, environment, EOF, root reuse, nonzero exit, output limits and timeout. No real CLI or credential access.
 - [ ] CI pending. Windows ACL behavior on real target OS and actual Codex compatibility remain unverified. No production agent execution or HTTP integration. Old login-status probe unchanged.
+
+CI 47120286712 passed all six jobs on a7ee739, including native Windows DACL creation/readback and version-only fixture.
+
+### M2.4b.4c — Explicit isolated login status
+- [x] Replace implicit environment-inheriting two-argument probe with explicit --offline-root (new directory) or --login-root (existing private directory). Breaking change limited to experimental local CLI.
+- [x] Verify Unix owner/mode and reject symlink directories; on Windows reuse protected DACL verification without modifying existing ACLs. Require empty work directory before both probes. Trusted parent and executable required.
+- [x] Use fixed version/login-status argv and existing native supervisors, null stdin and cleared environment. Return true for successful status, null for other numeric exit codes, errors for abnormal termination or invalid output; never print raw status text. Zeroize returned capture buffers; not a guarantee for all internal copies.
+- [x] Synthetic tests cover status, unknown/error results, environment, legacy invocation rejection and root revalidation. No real credentials or inference.
+- [ ] CI pending. No auth mode or entitlement inference; no environment-supplied API keys. CLI may still access configuration and OS keychain. Same-user races, Unix ACLs and OS privilege boundaries remain unverified. Actual isolated login and inference require operator validation; no remote execution or Python changes.

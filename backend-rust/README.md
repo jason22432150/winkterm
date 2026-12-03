@@ -2464,15 +2464,11 @@ Reviewer acceptance passed Linux in CI 47103100264; full CI pending.
 ### M2.4b.1 — Codex CLI diagnostic (experimental)
 All six jobs passed on 37c2743 (CI 47108024537). Codex integration uses
 official local CLI authentication rather than private endpoint emulation.
-An operator can run the local binary with:
-`winkterm-rust codex-check --binary <absolute native Codex executable>`.
-This runs only --version and login status under the invoking OS user's
-environment, and returns version, credentials_present and inference_verified
-(false). It does not log in, install, read auth.json, open a web listener,
+The original implicit environment-inheriting diagnostic has been removed.
+See M2.4b.4c below for explicit isolated diagnostic modes. It does not log in, install, read auth.json, open a web listener,
 or invoke a model. Trust the selected executable; no remote path selection.
 A failed login status is not proof of a particular reason. Windows requires
-a native .exe, not a .cmd wrapper. The diagnostic kills only the direct
-child on failure/timeout. A bounded JSONL text-subset parser is included
+a native .exe, not a .cmd wrapper. The original direct-child probe was replaced by native supervisors. A bounded JSONL text-subset parser is included
 for future work; not a sandbox and not wired into any model route.
 Real CLI testing and execution isolation are pending. Do not enable
 Codex for remote Chat/Reviewer users until the execution boundary is verified.
@@ -2498,3 +2494,21 @@ fixture. The Windows CI step builds the fixture with rustc; no account
 or network inference is used. This is test-only and directories inherit
 host ACLs. It is not a credential store or filesystem sandbox. Real
 Codex execution and Windows arbitrary stdin support are not enabled.
+
+### M2.4b.4c — Explicit isolated login status
+Use a trusted dedicated OS account or disposable VM. First create a fresh
+private diagnostic directory using `codex-check --binary <absolute native executable> --offline-root <new absolute directory>`.
+This executes only --version and creates HOME/CODEX_HOME/work/tmp. For an
+existing private root with operator-managed CLI credentials, use
+`codex-check --binary <absolute native executable> --login-root <existing absolute directory>`.
+The command revalidates the root and all four directories, requires an empty
+work directory, then runs fixed --version and login status commands using a
+minimal environment, null stdin and the existing native process supervisor.
+It reports credentials_present=true only for a successful CLI exit; other
+numeric exit codes are unknown (null). It never prints raw login output or
+reads auth.json itself. No environment-supplied API keys or access tokens
+are inherited; the CLI may still access OS credentials or configuration.
+No inference, login/logout, browser API or model registration. The old
+implicit two-argument diagnostic now rejects the request. Directory checks
+are not a sandbox and cannot exclude same-user races, privileged processes,
+Unix ACLs or keychain access. Real account compatibility remains unverified.

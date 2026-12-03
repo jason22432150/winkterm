@@ -238,6 +238,14 @@ fn spawn_native(application: Vec<u16>, cwd: Vec<u16>, mut env: Vec<u16>,
 // user; never modify ACLs on an existing path. Read back owner and DACL
 // before using it. A trusted local parent and binary remain prerequisites.
 pub(crate) fn prepare_codex_root(root: &Path) -> io::Result<PathBuf> {
+    codex_root(root, true)
+}
+
+pub(crate) fn verify_codex_root(root: &Path) -> io::Result<PathBuf> {
+    codex_root(root, false)
+}
+
+fn codex_root(root: &Path, create: bool) -> io::Result<PathBuf> {
     use std::{ffi::c_void, os::windows::fs::MetadataExt};
     use windows_sys::Win32::{
         Foundation::{LocalFree, ERROR_INSUFFICIENT_BUFFER},
@@ -308,7 +316,7 @@ pub(crate) fn prepare_codex_root(root: &Path) -> io::Result<PathBuf> {
     let create_private = |path: &Path| -> io::Result<()> {
         let name = wide(path)?;
         // No fallback to inherited/default ACL or existing directory.
-        if unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } == 0 { return Err(rejected()); }
+        if create && unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } == 0 { return Err(rejected()); }
         let metadata = std::fs::symlink_metadata(path)?;
         if !metadata.is_dir() || metadata.file_attributes() & 0x400 != 0 { return Err(rejected()); }
         let mut owner = null_mut();
@@ -346,7 +354,7 @@ pub(crate) fn prepare_codex_root(root: &Path) -> io::Result<PathBuf> {
     Ok(root)
 }
 
-pub(crate) fn spawn_codex_version(binary: &Path, root: &Path) -> io::Result<WindowsChild> {
+pub(crate) fn spawn_codex_probe(binary: &Path, root: &Path, login_status: bool) -> io::Result<WindowsChild> {
     let system = system_directory(false)?;
     let windows = system_directory(true)?;
     let home = root.join("home");
@@ -361,7 +369,8 @@ pub(crate) fn spawn_codex_version(binary: &Path, root: &Path) -> io::Result<Wind
         env.extend(wide(value)?);
     }
     env.push(0);
-    let line = "codex --version".encode_utf16().chain(Some(0)).collect();
+    let line = (if login_status { "codex login status" } else { "codex --version" })
+        .encode_utf16().chain(Some(0)).collect();
     spawn_native(wide(binary)?, wide(&work)?, env, line, None)
 }
 

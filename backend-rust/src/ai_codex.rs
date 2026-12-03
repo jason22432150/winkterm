@@ -1,9 +1,11 @@
 //! Local-only Codex CLI diagnostics and bounded JSONL protocol foundation.
 //! No HTTP route, agent invocation, auth file parsing or provider registration.
 //! A read-only Codex sandbox is not equivalent to a text-only model.
-use std::{ffi::OsString, path::Path, process::Stdio, time::Duration};
-use tokio::io::{AsyncRead, AsyncReadExt};
-use serde::Serialize;
+use std::{ffi::OsString, path::Path, time::Duration};
+#[cfg(unix)]
+use std::process::Stdio;
+#[cfg(any(unix, windows))]
+use zeroize::Zeroizing;
 use serde_json::Value;
 
 const MAX_PROBE_OUTPUT: usize = 8192;
@@ -12,53 +14,6 @@ const MAX_LINE: usize = 64 * 1024;
 const MAX_STREAM: usize = 1024 * 1024;
 const MAX_ANSWER: usize = 8192;
 const MAX_EVENTS: usize = 4096;
-
-#[derive(Debug, Serialize)]
-struct Diagnostic {
-    cli_version: String,
-    credentials_present: bool,
-    inference_verified: bool,
-}
-
-async fn capture(mut pipe: impl AsyncRead + Unpin) -> anyhow::Result<Vec<u8>> {
-    let mut output = Vec::new();
-    let mut buffer = [0u8; 1024];
-    loop {
-        let n = pipe.read(&mut buffer).await.map_err(|_| anyhow::anyhow!("Codex diagnostic pipe failed"))?;
-        if n == 0 { return Ok(output); }
-        anyhow::ensure!(n <= MAX_PROBE_OUTPUT.saturating_sub(output.len()), "Codex diagnostic output limit exceeded");
-        output.extend_from_slice(&buffer[..n]);
-    }
-}
-
-async fn probe(binary: &Path, args: &[&str]) -> anyhow::Result<(bool, Vec<u8>)> {
-    let mut child = tokio::process::Command::new(binary).args(args)
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .kill_on_drop(true).spawn().map_err(|_| anyhow::anyhow!("Cannot start Codex diagnostic"))?;
-    let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("Codex diagnostic pipe unavailable"))?;
-    let stderr = child.stderr.take().ok_or_else(|| anyhow::anyhow!("Codex diagnostic pipe unavailable"))?;
-    let result = tokio::time::timeout(PROBE_TIMEOUT, async {
-        let (status, out, _err) = tokio::try_join!(
-            async { child.wait().await.map_err(|_| anyhow::anyhow!("Codex diagnostic wait failed")) },
-            capture(stdout), capture(stderr)
-        )?;
-        Ok::<_, anyhow::Error>((status.success(), out))
-    }).await;
-    match result {
-        Ok(Ok(value)) => Ok(value),
-        other => {
-            // Direct-child cleanup only. This diagnostic trusts the local
-            // operator-selected executable; it is never a remote subprocess API.
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            match other {
-                Ok(Err(error)) => Err(error),
-                Err(_) => anyhow::bail!("Codex diagnostic timed out"),
-                Ok(Ok(_)) => unreachable!(),
-            }
-        }
-    }
-}
 
 fn version(output: &[u8]) -> anyhow::Result<String> {
     let text = std::str::from_utf8(output).map_err(|_| anyhow::anyhow!("Unrecognized Codex CLI version"))?;
@@ -109,10 +64,56 @@ fn prepare_offline_root(root: &Path) -> anyhow::Result<std::path::PathBuf> {
 }
 
 #[cfg(unix)]
-async fn offline_version(binary: &Path, root: &Path, deadline: Duration) -> anyhow::Result<String> {
+fn verify_login_root(root: &Path) -> anyhow::Result<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    anyhow::ensure!(root.is_absolute() && root.file_name().is_some(), "Invalid Codex login root");
+    let parent = root.parent().ok_or_else(|| anyhow::anyhow!("Invalid Codex login root"))?
+        .canonicalize().map_err(|_| anyhow::anyhow!("Invalid Codex login root"))?;
+    let root = parent.join(root.file_name().unwrap());
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    for path in [root.clone(), root.join("home"), root.join("codex"), root.join("work"), root.join("tmp")] {
+        let meta = std::fs::symlink_metadata(path).map_err(|_| anyhow::anyhow!("Invalid Codex login directory"))?;
+        anyhow::ensure!(meta.is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700,
+            "Codex login directory is not private");
+    }
+    Ok(root)
+}
+
+#[cfg(any(unix, windows))]
+#[derive(Clone, Copy)]
+enum Probe { Version, LoginStatus }
+
+#[cfg(any(unix, windows))]
+fn checked_output(output: crate::ai_local_exec::LocalOutput, probe: Probe) -> anyhow::Result<serde_json::Value> {
+    // The CLI may include sensitive details in either stream. Do not print
+    // or interpret login-status text; zeroize captured buffers on return.
+    let stdout = Zeroizing::new(output.stdout);
+    let stderr = Zeroizing::new(output.stderr);
+    anyhow::ensure!(stdout.len() <= MAX_PROBE_OUTPUT && stderr.len() <= MAX_PROBE_OUTPUT,
+        "Codex diagnostic output limit exceeded");
+    match probe {
+        Probe::Version => {
+            anyhow::ensure!(output.exit_code == Some(0), "Offline Codex version check failed");
+            Ok(serde_json::Value::String(version(&stdout)?))
+        }
+        Probe::LoginStatus => match output.exit_code {
+            Some(0) => Ok(serde_json::Value::Bool(true)),
+            Some(_) => Ok(serde_json::Value::Null),
+            None => anyhow::bail!("Codex login status did not complete normally"),
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn isolated_probe(binary: &Path, root: &Path, deadline: Duration, probe: Probe) -> anyhow::Result<serde_json::Value> {
     use crate::ai_local_exec::{spawn_group, supervise_group};
     let mut cmd = tokio::process::Command::new(binary);
-    cmd.arg("--version").current_dir(root.join("work"))
+    match probe {
+        Probe::Version => { cmd.arg("--version"); }
+        Probe::LoginStatus => { cmd.args(["login", "status"]); }
+    }
+    cmd.current_dir(root.join("work"))
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("HOME", root.join("home"))
@@ -127,10 +128,7 @@ async fn offline_version(binary: &Path, root: &Path, deadline: Duration) -> anyh
     let result = rx.await.map_err(|_| anyhow::anyhow!("Offline Codex supervisor unavailable"))?;
     worker.await.map_err(|_| anyhow::anyhow!("Offline Codex supervisor failed"))?;
     let output = result.map_err(|_| anyhow::anyhow!("Offline Codex probe or cleanup failed"))?;
-    anyhow::ensure!(output.exit_code == Some(0), "Offline Codex version check failed");
-    anyhow::ensure!(output.stdout.len() <= MAX_PROBE_OUTPUT && output.stderr.len() <= MAX_PROBE_OUTPUT,
-        "Codex diagnostic output limit exceeded");
-    version(&output.stdout)
+    checked_output(output, probe)
 }
 
 #[cfg(windows)]
@@ -140,19 +138,51 @@ fn prepare_offline_root(root: &Path) -> anyhow::Result<std::path::PathBuf> {
 }
 
 #[cfg(windows)]
-async fn offline_version(binary: &Path, root: &Path, deadline: Duration) -> anyhow::Result<String> {
-    use crate::ai_windows_exec::{spawn_codex_version, supervise};
-    let child = spawn_codex_version(binary, root)
+fn verify_login_root(root: &Path) -> anyhow::Result<std::path::PathBuf> {
+    crate::ai_windows_exec::verify_codex_root(root)
+        .map_err(|_| anyhow::anyhow!("Cannot verify private Codex login directory"))
+}
+
+#[cfg(windows)]
+async fn isolated_probe(binary: &Path, root: &Path, deadline: Duration, probe: Probe) -> anyhow::Result<serde_json::Value> {
+    use crate::ai_windows_exec::{spawn_codex_probe, supervise};
+    let child = spawn_codex_probe(binary, root, matches!(probe, Probe::LoginStatus))
         .map_err(|_| anyhow::anyhow!("Cannot start offline Codex diagnostic"))?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     let worker = tokio::spawn(supervise(child, deadline, tx));
     let result = rx.await.map_err(|_| anyhow::anyhow!("Offline Codex supervisor unavailable"))?;
     worker.await.map_err(|_| anyhow::anyhow!("Offline Codex supervisor failed"))?;
     let output = result.map_err(|_| anyhow::anyhow!("Offline Codex probe or cleanup failed"))?;
-    anyhow::ensure!(output.exit_code == Some(0), "Offline Codex version check failed");
-    anyhow::ensure!(output.stdout.len() <= MAX_PROBE_OUTPUT && output.stderr.len() <= MAX_PROBE_OUTPUT,
-        "Codex diagnostic output limit exceeded");
-    version(&output.stdout)
+    checked_output(output, probe)
+}
+
+#[cfg(any(unix, windows))]
+async fn offline_version(binary: &Path, root: &Path, deadline: Duration) -> anyhow::Result<String> {
+    let result = isolated_probe(binary, root, deadline, Probe::Version).await?;
+    result.as_str().map(str::to_owned).ok_or_else(|| anyhow::anyhow!("Invalid Codex version result"))
+}
+
+#[cfg(any(unix, windows))]
+async fn run_login_check(binary: &Path, root: &Path) -> anyhow::Result<()> {
+    let root = verify_login_root(root)?;
+    // No existing project/workspace is accepted. The CLI may read its own
+    // operator-managed configuration and credential store. No OS sandbox.
+    anyhow::ensure!(std::fs::read_dir(root.join("work"))
+        .map_err(|_| anyhow::anyhow!("Codex work directory unavailable"))?.next().is_none(),
+        "Codex work directory must be empty");
+    let cli_version = offline_version(binary, &root, PROBE_TIMEOUT).await?;
+    let root = verify_login_root(&root)?;
+    anyhow::ensure!(std::fs::read_dir(root.join("work"))
+        .map_err(|_| anyhow::anyhow!("Codex work directory unavailable"))?.next().is_none(),
+        "Codex work directory must be empty");
+    let status = isolated_probe(binary, &root, PROBE_TIMEOUT, Probe::LoginStatus).await?;
+    println!("{}", serde_json::json!({
+        "cli_version": cli_version,
+        "credentials_checked": true,
+        "credentials_present": status,
+        "inference_verified": false
+    }));
+    Ok(())
 }
 
 #[cfg(any(unix, windows))]
@@ -170,25 +200,23 @@ async fn run_offline_check(binary: &Path, root: &Path) -> anyhow::Result<()> {
 /// Explicit local operator command. No listener/database access, login,
 /// logout, token extraction or inference. Raw child output is never printed.
 pub async fn run_check(args: &[OsString]) -> anyhow::Result<()> {
-    if args.len() == 4 && args[0] == "--binary" && args[2] == "--offline-root" {
-        let binary = executable(Path::new(&args[1]))?;
-        #[cfg(any(unix, windows))]
-        return run_offline_check(&binary, Path::new(&args[3])).await;
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = binary;
-            anyhow::bail!("Offline Codex diagnostic is not yet supported on this platform");
+    anyhow::ensure!(args.len() == 4 && args[0] == "--binary" &&
+        (args[2] == "--offline-root" || args[2] == "--login-root"),
+        "Usage: winkterm-rust codex-check --binary <absolute native Codex executable> (--offline-root <new absolute directory> | --login-root <existing private absolute directory>)");
+    let binary = executable(Path::new(&args[1]))?;
+    #[cfg(any(unix, windows))]
+    {
+        if args[2] == "--offline-root" {
+            run_offline_check(&binary, Path::new(&args[3])).await
+        } else {
+            run_login_check(&binary, Path::new(&args[3])).await
         }
     }
-    anyhow::ensure!(args.len() == 2 && args[0] == "--binary",
-        "Usage: winkterm-rust codex-check --binary <absolute native Codex executable> [--offline-root <new absolute directory>]");
-    let binary = executable(Path::new(&args[1]))?;
-    let (ok, output) = probe(&binary, &["--version"]).await?;
-    anyhow::ensure!(ok, "Codex version check failed");
-    let cli_version = version(&output)?;
-    let (credentials_present, _) = probe(&binary, &["login", "status"]).await?;
-    println!("{}", serde_json::to_string(&Diagnostic { cli_version, credentials_present, inference_verified: false })?);
-    Ok(())
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = binary;
+        anyhow::bail!("Codex diagnostic is not supported on this platform");
+    }
 }
 
 /// A future adapter must constrain execution before dispatch. Rejecting
@@ -369,9 +397,66 @@ printf 'codex-cli 0.123.4\n'
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn login_status_is_sanitized_and_nonzero_is_unknown() {
+        use crate::ai_local_exec::LocalOutput;
+        for (exit, expected) in [(Some(0), serde_json::json!(true)), (Some(1), serde_json::Value::Null),
+            (Some(7), serde_json::Value::Null)] {
+            let output = LocalOutput {exit_code: exit, stdout: b"private account detail".to_vec(),
+                stderr: b"private diagnostic".to_vec()};
+            assert_eq!(checked_output(output, Probe::LoginStatus).unwrap(), expected);
+        }
+        for output in [LocalOutput {exit_code: None, stdout: vec![], stderr: vec![]},
+            LocalOutput {exit_code: Some(0), stdout: vec![0;MAX_PROBE_OUTPUT+1], stderr: vec![]}] {
+            assert!(checked_output(output, Probe::LoginStatus).is_err());
+        }
+    }
+
     #[tokio::test]
-    async fn diagnostic_capture_limit() {
-        assert_eq!(capture(&b"fixture"[..]).await.unwrap(),b"fixture");
-        assert!(capture(&vec![0u8;MAX_PROBE_OUTPUT+1][..]).await.is_err());
+    async fn implicit_legacy_login_rejected() {
+        assert!(run_check(&["--binary".into(), "/not-used".into()]).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn isolated_login_status_rechecks_private_root() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = prepare_offline_root(&std::env::temp_dir().join(format!("winkterm-login-{}", uuid::Uuid::new_v4()))).unwrap();
+        assert_eq!(verify_login_root(&root).unwrap(), root);
+        let script = root.join("fixture");
+        std::fs::write(&script, r#"#!/bin/sh
+[ "$#" = 2 ] && [ "$1" = login ] && [ "$2" = status ] || exit 7
+[ "$CODEX_HOME" = "$(dirname "$PWD")/codex" ] || exit 8
+[ -z "${OPENAI_API_KEY+x}${CODEX_ACCESS_TOKEN+x}${SSH_AUTH_SOCK+x}" ] || exit 9
+if read -r line; then exit 10; fi
+printf 'private synthetic login diagnostic'
+"#).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(isolated_probe(&script, &root, Duration::from_secs(5), Probe::LoginStatus).await.unwrap(), serde_json::json!(true));
+        std::fs::set_permissions(root.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(verify_login_root(&root).is_err());
+        std::fs::set_permissions(root.join("codex"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir(root.join("work")).unwrap();
+        symlink(root.join("tmp"), root.join("work")).unwrap();
+        assert!(verify_login_root(&root).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn isolated_windows_login_status_rechecks_root() {
+        let binary = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target").join("codex-windows-fixture.exe");
+        let root = prepare_offline_root(&std::env::temp_dir().join(format!("winkterm-login-{}", uuid::Uuid::new_v4()))).unwrap();
+        assert_eq!(verify_login_root(&root).unwrap(), root);
+        assert_eq!(isolated_probe(&binary, &root, Duration::from_secs(10), Probe::LoginStatus).await.unwrap(), serde_json::json!(true));
+        std::fs::remove_dir(root.join("work")).unwrap();
+        assert!(verify_login_root(&root).is_err());
+        // This newly created directory inherits its ACL rather than having
+        // an explicitly protected DACL, and must not be accepted.
+        std::fs::create_dir(root.join("work")).unwrap();
+        assert!(verify_login_root(&root).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

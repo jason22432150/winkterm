@@ -3,8 +3,8 @@ use std::{io::{Read,Write},time::Duration,path::Path};
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if args == ["--version"] {
-        for key in ["WINKTERM_WEB_ACCESS_KEY", "OPENAI_API_KEY", "SSH_AUTH_SOCK", "HTTPS_PROXY"] {
+    if args == ["--version"] || args == ["login", "status"] {
+        for key in ["WINKTERM_WEB_ACCESS_KEY", "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN", "SSH_AUTH_SOCK", "HTTPS_PROXY"] {
             assert!(std::env::var_os(key).is_none());
         }
         let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
@@ -23,7 +23,8 @@ fn main() {
             "timeout" => std::thread::sleep(Duration::from_secs(30)),
             _ => {}
         }
-        println!("codex-cli 0.123.4");
+        if args == ["login", "status"] { println!("private synthetic account detail"); }
+        else { println!("codex-cli 0.123.4"); }
         return;
     }
     if args == ["child"] {
