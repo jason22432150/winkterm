@@ -193,15 +193,25 @@ async fn wait_unreaped(pid: libc::pid_t) -> Result<(), &'static str> {
 async fn cleanup_group(group: &GroupChild) -> Result<(), &'static str> {
     #[cfg(target_os = "macos")]
     {
-        // A pipe may report its limit while the process is transitioning
-        // into a zombie, before waitid and proc_listpids agree. Retry the
-        // signal/verification without reaping the original group leader.
-        // Never accept EPERM by itself or signal a recycled group ID.
-        for _ in 0..10 {
-            if group.signal_group().is_ok() { return Ok(()); }
+        // Darwin group signaling may race a fork or exit. A successful
+        // signal is not proof that every member is gone. Keep the leader
+        // unreaped, repeat the group signal and require two observations
+        // of the exited leader alone before allowing the supervisor to reap.
+        // Bounded verification fails closed; never signal a recycled PGID.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut alone = false;
+        loop {
+            let signalled = group.signal_group().is_ok();
+            let observed = signalled && darwin_only_exited_leader(group.pgid);
+            if observed && alone { return Ok(()); }
+            alone = observed;
+            if tokio::time::Instant::now() >= deadline {
+                return Err("Local process group cleanup could not be verified");
+            }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
+    #[cfg(not(target_os = "macos"))]
     group.signal_group()
 }
 
@@ -364,30 +374,40 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_retains_capacity_until_supervisor_cleanup() {
-        let dir = std::env::temp_dir().join(format!("winkterm-cancel-{}", Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
-        let executor = Arc::new(LocalExecutor::default());
-        let ctx = context();
-        let cwd = dir.clone();
-        let worker = executor.clone();
-        let task = tokio::spawn(async move {
-            worker.execute(grant(&ctx, "printf ready > ready; (sleep 2; printf late > marker) & wait"),
-                &ctx, ApprovalPolicy::Ask, &cwd, || true).await
-        });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !dir.join("ready").exists() { tokio::time::sleep(Duration::from_millis(20)).await; }
-        }).await.unwrap();
-        assert_eq!(executor.slots.available_permits(), MAX_CONCURRENT - 1);
-        task.abort();
-        let _ = task.await;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while executor.slots.available_permits() != MAX_CONCURRENT {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        }).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(2200)).await;
-        assert!(!dir.join("marker").exists());
-        std::fs::remove_dir_all(&dir).unwrap();
+        // Exercise both cancellation near the initial fork and cancellation
+        // after the background shell has announced that it is running.
+        // The marker is gated until after cleanup, so a slow CI scheduler
+        // cannot let the fixture write before cancellation was requested.
+        for (command, ready) in [
+            ("printf ready > ready; (while [ ! -f release ]; do sleep 0.05; done; printf late > marker) & wait", "ready"),
+            ("(printf ready > child-ready; while [ ! -f release ]; do sleep 0.05; done; printf late > marker) & wait", "child-ready"),
+        ] {
+            let dir = std::env::temp_dir().join(format!("winkterm-cancel-{}", Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            let executor = Arc::new(LocalExecutor::default());
+            let ctx = context();
+            let cwd = dir.clone();
+            let worker = executor.clone();
+            let task = tokio::spawn(async move {
+                worker.execute(grant(&ctx, command), &ctx, ApprovalPolicy::Ask, &cwd, || true).await
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !dir.join(ready).exists() { tokio::time::sleep(Duration::from_millis(20)).await; }
+            }).await.unwrap();
+            assert_eq!(executor.slots.available_permits(), MAX_CONCURRENT - 1);
+            task.abort();
+            let _ = task.await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while executor.slots.available_permits() != MAX_CONCURRENT {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+            assert!(!dir.join("marker").exists());
+            std::fs::write(dir.join("release"), b"release").unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(!dir.join("marker").exists(), "Background process survived cleanup ({ready})");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[tokio::test]

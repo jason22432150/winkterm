@@ -2451,3 +2451,11 @@ old consent. The browser also checks it before sending material. Changes
 between observations that restore the same route are not detectable with
 the current route schema. Cancellation discards local results, not data
 already received by the provider. Full CI verification pending.
+
+
+macOS cancellation follow-up: group cleanup now repeats signals and checks
+that the pinned, unreaped leader is the sole exited member before reaping.
+Verification is bounded; failure is reported rather than claimed as
+successful cleanup. The regression gates the marker until after cleanup.
+This is not a guarantee against descendants escaping the process group.
+Reviewer acceptance passed Linux in CI 47103100264; full CI pending.

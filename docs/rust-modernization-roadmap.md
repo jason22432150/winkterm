@@ -1148,4 +1148,12 @@ analysis WebSocket E2E against the strict loopback provider.
 ### M2.4a.4 — Reviewer acceptance and configuration revision
 - [x] Bind review consent to canonical provider/model plus backend runtime epoch and managed registry revision; recheck server-side before inference. No endpoint or credential disclosure in inventory. Startup restart invalidates old consent; every managed registry edit invalidates it conservatively.
 - [x] Add same-name endpoint change and runtime restart regressions, stale revision denial, frontend consent reset, local cancellation/stale result, route disabled and operator/viewer isolation. Mark Reviewer implemented; Terminal remains unsupported.
-- [ ] CI verification pending. Existing limits: route changed and restored between observations is not detected; credential rotation with unchanged model registry is not a destination change. A provider request already delivered cannot be recalled. Real provider and desktop smoke tests remain pending.
+- [x] Reviewer backend, same-name endpoint change, restart and browser lifecycle regressions passed Linux in CI 47103100264 (ff76348). The macOS local-executor cancellation test failed; full CI remains pending.
+- [ ] Existing limits: route changed and restored between observations is not detected; credential rotation with unchanged model registry is not a destination change. A provider request already delivered cannot be recalled. Real provider and desktop smoke tests remain pending.
+
+
+### M2.4a.4 follow-up — macOS local executor cancellation
+- CI 47103100264: macOS cancellation fixture wrote its marker. All five other jobs passed. The cause may be a fork/signal race or fixture scheduling; do not claim the root cause is proven.
+- Strengthen Darwin cleanup to repeat group signaling and verify the unreaped leader alone twice before reaping. A bounded verification failure returns an error; process groups are not a sandbox. Keep the existing macOS 15 policy.
+- Gate marker writes on an explicit release after cancellation cleanup, and exercise both early-fork and established-child readiness. No skipped tests or relaxed assertion.
+- Full CI pending; Codex implementation remains a separate stage.
