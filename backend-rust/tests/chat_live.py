@@ -55,9 +55,11 @@ def event(sock, timeout=10):
             raise AssertionError(f"Unexpected WebSocket opcode {opcode}")
 
 
-def hello(sock):
-    assert event(sock) == {"type": "mode_changed", "mode": "chat"}
-    assert event(sock) == {"type": "model_changed", "model": "fixture"}
+def hello(sock, model="fixture"):
+    mode_event = event(sock)
+    assert mode_event == {"type": "mode_changed", "mode": "chat"}, mode_event
+    model_event = event(sock)
+    assert model_event == {"type": "model_changed", "model": model}, model_event
 
 
 def start(sock, conv, prompt):

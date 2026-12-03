@@ -252,7 +252,7 @@ def exercise_enabled(binary, directory, port, ask):
         status, sock = connect(port, chat_ticket(port, admin))
         assert status == 101
         with contextlib.closing(terminal), contextlib.closing(sock):
-            hello(sock)
+            hello(sock, model="ask-fixture")
             send(sock, type="preview_tool", mode="ask", conv_id="enabled-pwd",
                  content="enabled-pwd", target=target, scope="independent_local")
             assert event(sock)["type"] == "tool_preview_start"
