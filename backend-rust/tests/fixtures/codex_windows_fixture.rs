@@ -3,6 +3,29 @@ use std::{io::{Read,Write},time::Duration,path::Path};
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args == ["--version"] {
+        for key in ["WINKTERM_WEB_ACCESS_KEY", "OPENAI_API_KEY", "SSH_AUTH_SOCK", "HTTPS_PROXY"] {
+            assert!(std::env::var_os(key).is_none());
+        }
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        let root = home.parent().unwrap();
+        assert_eq!(std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap(),
+            std::fs::canonicalize(root.join("work")).unwrap());
+        assert_eq!(std::env::var_os("CODEX_HOME").unwrap(), root.join("codex").into_os_string());
+        assert_eq!(std::env::var_os("TEMP").unwrap(), root.join("tmp").into_os_string());
+        assert_eq!(std::env::var_os("USERPROFILE").unwrap(), home.into_os_string());
+        let mut input = Vec::new();
+        std::io::stdin().read_to_end(&mut input).unwrap();
+        assert!(input.is_empty());
+        match std::fs::read_to_string("mode").unwrap_or_default().as_str() {
+            "error" => std::process::exit(7),
+            "overflow" => { std::io::stderr().write_all(&vec![b'x'; 9000]).unwrap(); }
+            "timeout" => std::thread::sleep(Duration::from_secs(30)),
+            _ => {}
+        }
+        println!("codex-cli 0.123.4");
+        return;
+    }
     if args == ["child"] {
         std::fs::write("ready",b"ready").unwrap();
         while !Path::new("release").exists() { std::thread::sleep(Duration::from_millis(20)); }

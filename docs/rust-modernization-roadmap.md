@@ -1193,3 +1193,11 @@ CI 47114904268 passed all six jobs on 822f084, including the Windows native offl
 - [x] Reuse the existing Unix group supervisor and 32 KiB per-pipe capture bound, additionally reject diagnostic output above 8 KiB per pipe. Await supervisor cleanup before returning. Return only parsed version and false credentials_checked/inference_verified flags.
 - [x] Add synthetic Unix tests for argument/environment boundaries, EOF, root reuse, nonzero exit, excess output and timeout. No real CLI, account or inference in tests.
 - [ ] CI 47117815883 pending on 3e0a9c1. Windows offline mode fails closed pending native process/ACL integration. The original two-argument login-status probe remains unchanged for compatibility and still inherits the invoking user's environment; use only a separate trusted operator account. Environment isolation is not filesystem, keychain or network isolation. Group cleanup is not a sandbox; real account/inference and Apple Silicon acceptance remain pending. No HTTP route or Python deployment changes.
+
+CI 47118051277 passed all six jobs on d789e88 after superseding 47117815883.
+
+### M2.4b.4b — Windows version-only preflight
+- [x] Reuse creation-time Job Object, native fixed --version argv, explicit environment and null stdin. No credential check or inference.
+- [x] Create new local-drive directories with protected current-token-user DACL at creation, then read back owner, protection, and exact single inheritable full-access ACE; fail closed if unsupported. Never modify or reuse existing roots. Trusted local parent and executable required; retain root for inspection. Administrators, same-user processes and OS privileges are outside this boundary.
+- [x] Add native synthetic version-only fixture tests covering arguments, environment, EOF, root reuse, nonzero exit, output limits and timeout. No real CLI or credential access.
+- [ ] CI pending. Windows ACL behavior on real target OS and actual Codex compatibility remain unverified. No production agent execution or HTTP integration. Old login-status probe unchanged.

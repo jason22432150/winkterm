@@ -133,7 +133,29 @@ async fn offline_version(binary: &Path, root: &Path, deadline: Duration) -> anyh
     version(&output.stdout)
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+fn prepare_offline_root(root: &Path) -> anyhow::Result<std::path::PathBuf> {
+    crate::ai_windows_exec::prepare_codex_root(root)
+        .map_err(|_| anyhow::anyhow!("Cannot create or verify private offline Codex directory"))
+}
+
+#[cfg(windows)]
+async fn offline_version(binary: &Path, root: &Path, deadline: Duration) -> anyhow::Result<String> {
+    use crate::ai_windows_exec::{spawn_codex_version, supervise};
+    let child = spawn_codex_version(binary, root)
+        .map_err(|_| anyhow::anyhow!("Cannot start offline Codex diagnostic"))?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let worker = tokio::spawn(supervise(child, deadline, tx));
+    let result = rx.await.map_err(|_| anyhow::anyhow!("Offline Codex supervisor unavailable"))?;
+    worker.await.map_err(|_| anyhow::anyhow!("Offline Codex supervisor failed"))?;
+    let output = result.map_err(|_| anyhow::anyhow!("Offline Codex probe or cleanup failed"))?;
+    anyhow::ensure!(output.exit_code == Some(0), "Offline Codex version check failed");
+    anyhow::ensure!(output.stdout.len() <= MAX_PROBE_OUTPUT && output.stderr.len() <= MAX_PROBE_OUTPUT,
+        "Codex diagnostic output limit exceeded");
+    version(&output.stdout)
+}
+
+#[cfg(any(unix, windows))]
 async fn run_offline_check(binary: &Path, root: &Path) -> anyhow::Result<()> {
     let root = prepare_offline_root(root)?;
     let cli_version = offline_version(binary, &root, PROBE_TIMEOUT).await?;
@@ -150,9 +172,9 @@ async fn run_offline_check(binary: &Path, root: &Path) -> anyhow::Result<()> {
 pub async fn run_check(args: &[OsString]) -> anyhow::Result<()> {
     if args.len() == 4 && args[0] == "--binary" && args[2] == "--offline-root" {
         let binary = executable(Path::new(&args[1]))?;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         return run_offline_check(&binary, Path::new(&args[3])).await;
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = binary;
             anyhow::bail!("Offline Codex diagnostic is not yet supported on this platform");
@@ -324,6 +346,27 @@ printf 'codex-cli 0.123.4\n'
         std::fs::write(&script, "#!/bin/sh\nsleep 10\n").unwrap();
         assert!(offline_version(&script, &root, Duration::from_millis(200)).await.is_err());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn offline_windows_version_private_root_and_fixed_probe() {
+        let binary = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target").join("codex-windows-fixture.exe");
+        let root = std::env::temp_dir().join(format!("winkterm-offline-{}", uuid::Uuid::new_v4()));
+        let root = prepare_offline_root(&root).unwrap();
+        assert!(prepare_offline_root(&root).is_err());
+        assert!(prepare_offline_root(Path::new("relative")).is_err());
+        assert_eq!(offline_version(&binary, &root, Duration::from_secs(10)).await.unwrap(), "0.123.4");
+        // The trusted synthetic executable selects failure cases by marker in
+        // the private working directory; production argv stays fixed.
+        for mode in ["error", "overflow", "timeout"] {
+            std::fs::write(root.join("work").join("mode"), mode).unwrap();
+            let deadline = if mode == "timeout" { Duration::from_millis(300) }
+                else { Duration::from_secs(10) };
+            assert!(offline_version(&binary, &root, deadline).await.is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

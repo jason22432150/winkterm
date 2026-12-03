@@ -234,6 +234,137 @@ fn spawn_native(application: Vec<u16>, cwd: Vec<u16>, mut env: Vec<u16>,
     Ok(WindowsChild { job, process, stdout: OutputPipe::new(stdout), stderr: OutputPipe::new(stderr) })
 }
 
+// Create a fresh directory with a protected DACL for the current token
+// user; never modify ACLs on an existing path. Read back owner and DACL
+// before using it. A trusted local parent and binary remain prerequisites.
+pub(crate) fn prepare_codex_root(root: &Path) -> io::Result<PathBuf> {
+    use std::{ffi::c_void, os::windows::fs::MetadataExt};
+    use windows_sys::Win32::{
+        Foundation::{LocalFree, ERROR_INSUFFICIENT_BUFFER},
+        Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+            GetSecurityDescriptorControl, GetAce, EqualSid, IsValidSid, ACL, ACCESS_ALLOWED_ACE},
+        Security::Authorization::{ConvertSidToStringSidW,
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SE_FILE_OBJECT},
+        Storage::FileSystem::CreateDirectoryW,
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    struct Allocation(*mut c_void);
+    impl Drop for Allocation {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: allocation returned by a LocalFree-owning Win32 API.
+                unsafe { LocalFree(self.0); }
+            }
+        }
+    }
+    fn rejected() -> io::Error { io::Error::other("Offline Codex directory security unavailable") }
+    if !root.is_absolute() { return Err(rejected()); }
+    let name = root.file_name().ok_or_else(rejected)?;
+    let parent = root.parent().ok_or_else(rejected)?.canonicalize()?;
+    if !matches!(parent.components().next(), Some(Component::Prefix(p))
+        if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))) {
+        return Err(rejected());
+    }
+    let root = parent.join(name);
+    // SAFETY: current process pseudo-handle and writable token output.
+    let mut raw = null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
+        return Err(rejected());
+    }
+    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut needed = 0u32;
+    // SAFETY: the zero-length query writes the required buffer size.
+    if unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut needed) } != 0
+        || io::Error::last_os_error().raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32)
+        || needed < size_of::<TOKEN_USER>() as u32 || needed > 65536 {
+        return Err(rejected());
+    }
+    // Aligned storage for TOKEN_USER and its in-buffer SID.
+    let mut data = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+    if unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, data.as_mut_ptr().cast(),
+        needed, &mut needed) } == 0 { return Err(rejected()); }
+    // SAFETY: successful TokenUser query supplies a live SID in data.
+    let sid = unsafe { (*data.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    if sid.is_null() || unsafe { IsValidSid(sid) } == 0 { return Err(rejected()); }
+    let mut sid_text = null_mut();
+    if unsafe { ConvertSidToStringSidW(sid, &mut sid_text) } == 0 || sid_text.is_null() {
+        return Err(rejected());
+    }
+    let _sid_text = Allocation(sid_text.cast());
+    let mut len = 0;
+    // SAFETY: Win32 returns a NUL-terminated SID string.
+    while len < 256 && unsafe { *sid_text.add(len) } != 0 { len += 1; }
+    if len == 256 { return Err(rejected()); }
+    let sid_string = String::from_utf16(unsafe { std::slice::from_raw_parts(sid_text, len) })
+        .map_err(|_| rejected())?;
+    let sddl: Vec<u16> = format!("O:{sid_string}D:P(A;OICI;FA;;;{sid_string})")
+        .encode_utf16().chain(Some(0)).collect();
+    let mut descriptor = null_mut();
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1,
+        &mut descriptor, null_mut()) } == 0 || descriptor.is_null() { return Err(rejected()); }
+    let _descriptor = Allocation(descriptor);
+    let attributes = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor, bInheritHandle: 0 };
+    let create_private = |path: &Path| -> io::Result<()> {
+        let name = wide(path)?;
+        // No fallback to inherited/default ACL or existing directory.
+        if unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } == 0 { return Err(rejected()); }
+        let metadata = std::fs::symlink_metadata(path)?;
+        if !metadata.is_dir() || metadata.file_attributes() & 0x400 != 0 { return Err(rejected()); }
+        let mut owner = null_mut();
+        let mut dacl: *mut ACL = null_mut();
+        let mut actual = null_mut();
+        // OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
+        if unsafe { GetNamedSecurityInfoW(name.as_ptr(), SE_FILE_OBJECT, 5,
+            &mut owner, null_mut(), &mut dacl, null_mut(), &mut actual) } != 0 {
+            return Err(rejected());
+        }
+        let _actual = Allocation(actual);
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        // Require explicit protected DACL, current owner, and exactly one
+        // access-allowed ACE for that user, with full/inheritable rights.
+        if actual.is_null() || owner.is_null() || dacl.is_null() ||
+            unsafe { EqualSid(owner, sid) } == 0 ||
+            unsafe { GetSecurityDescriptorControl(actual, &mut control, &mut revision) } == 0 ||
+            control & 0x1004 != 0x1004 || unsafe { (*dacl).AceCount } != 1 {
+            return Err(rejected());
+        }
+        let mut ace = null_mut();
+        if unsafe { GetAce(dacl, 0, &mut ace) } == 0 || ace.is_null() { return Err(rejected()); }
+        // SAFETY: successful GetAce returns an ACE within the live DACL.
+        let ace = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+        if ace.Header.AceType != 0 || ace.Header.AceFlags != 3 || ace.Mask != 0x1f01ff ||
+            (ace.Header.AceSize as usize) < size_of::<ACCESS_ALLOWED_ACE>() ||
+            unsafe { EqualSid((&ace.SidStart as *const u32).cast_mut().cast(), sid) } == 0 {
+            return Err(rejected());
+        }
+        Ok(())
+    };
+    create_private(&root)?;
+    for name in ["home", "codex", "work", "tmp"] { create_private(&root.join(name))?; }
+    Ok(root)
+}
+
+pub(crate) fn spawn_codex_version(binary: &Path, root: &Path) -> io::Result<WindowsChild> {
+    let system = system_directory(false)?;
+    let windows = system_directory(true)?;
+    let home = root.join("home");
+    let codex = root.join("codex");
+    let work = root.join("work");
+    let temp = root.join("tmp");
+    let mut env = Vec::new();
+    for (key, value) in [("CODEX_HOME",&codex), ("HOME",&home), ("PATH",&system),
+        ("SystemRoot",&windows), ("TEMP",&temp), ("TMP",&temp), ("USERPROFILE",&home), ("WINDIR",&windows)] {
+        env.extend(key.encode_utf16());
+        env.push(b'=' as u16);
+        env.extend(wide(value)?);
+    }
+    env.push(0);
+    let line = "codex --version".encode_utf16().chain(Some(0)).collect();
+    spawn_native(wide(binary)?, wide(&work)?, env, line, None)
+}
+
 // Test-only native process path. No shell, arbitrary browser arguments or
 // inherited environment. The fixture binary is built from repository source.
 #[cfg(test)]
