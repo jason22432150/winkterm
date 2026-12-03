@@ -2512,3 +2512,11 @@ No inference, login/logout, browser API or model registration. The old
 implicit two-argument diagnostic now rejects the request. Directory checks
 are not a sandbox and cannot exclude same-user races, privileged processes,
 Unix ACLs or keychain access. Real account compatibility remains unverified.
+
+### M2.4b.5 — Real upstream CLI compatibility
+Version-only validation of official Codex CLI 0.173.0 passed on Linux x86_64,
+macOS 15 Intel and Windows x86_64 (CI 47126489633). The next CI revision
+also tests login status in a fresh private diagnostic root using disposable
+file-mode configuration without credentials. A null credentials_present
+means unconfirmed, not proof of logout. No real account, Apple Silicon,
+model inference or complete OS isolation has been validated.

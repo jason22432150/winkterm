@@ -1,6 +1,6 @@
-"""Pinned upstream binary smoke test: only WinkTerm's offline --version probe.
+"""Pinned upstream binary smoke test: version and empty-root login status.
 
-No authentication, installation into PATH, model invocation, or user secrets.
+No sign-in, installation into PATH, model invocation, or user secrets.
 Run on disposable CI workers, not on a production host.
 """
 import hashlib
@@ -101,6 +101,31 @@ def main():
                     "inference_verified": False}
         require(json.loads(result.stdout) == expected, "Unexpected diagnostic result")
         print(json.dumps({"target": target, "verified_archive": True, **expected}, sort_keys=True))
+
+        # A newly created private diagnostic root is intentionally unauthenticated.
+        # Pin file-mode auth for this disposable test to avoid OS keyring lookup.
+        # Never create auth.json, use synthetic tokens, or sign in to an account.
+        diagnostic = root / "diagnostic"
+        codex_home = diagnostic / "codex"
+        require(not any(codex_home.iterdir()), "Unexpected pre-existing Codex home contents")
+        require(not any((diagnostic / "work").iterdir()), "Unexpected work directory contents")
+        with (codex_home / "config.toml").open("x", encoding="utf-8") as config:
+            config.write('cli_auth_credentials_store = "file"\ncheck_for_update_on_startup = false\n')
+        result = subprocess.run(
+            [str(winkterm), "codex-check", "--binary", str(binary),
+             "--login-root", str(diagnostic)],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=90, check=False,
+        )
+        require(result.returncode == 0, "Real Codex empty-root login diagnostic failed")
+        require(len(result.stdout) <= 8192 and not result.stderr,
+                "Unexpected login diagnostic output")
+        expected = {"cli_version": VERSION, "credentials_checked": True,
+                    "credentials_present": None, "inference_verified": False}
+        # Codex exit 1 means either absent credentials or an error. The
+        # adapter must preserve that ambiguity; this is not proof of logout.
+        require(json.loads(result.stdout) == expected, "Unexpected empty-root login result")
+        require(not (codex_home / "auth.json").exists(), "Unexpected auth file created")
+        print(json.dumps({"target": target, "empty_root_login_probe": True, **expected}, sort_keys=True))
 
 if __name__ == "__main__":
     main()

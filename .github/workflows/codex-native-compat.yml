@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   version-only:
-    name: Real Codex version (${{ matrix.target }})
+    name: Real Codex diagnostics (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -49,7 +49,7 @@ jobs:
       - name: Build WinkTerm diagnostic
         working-directory: backend-rust
         run: cargo build --locked --bin winkterm-rust
-      - name: Verify pinned official Codex binary (no account or inference)
+      - name: Verify pinned official Codex diagnostics (no sign-in or inference)
         timeout-minutes: 8
         env:
           CODEX_COMPAT_TARGET: ${{ matrix.target }}

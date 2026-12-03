@@ -1217,3 +1217,10 @@ CI 47123054416 passed all six jobs on 9fd60d6, including isolated login-status s
 - [x] Pin official stable upstream rust-v0.173.0 (published 2026-12-02 UTC), three native release archives with exact byte sizes and SHA-256 from official GitHub release metadata. Download only from official release URLs; copy only expected regular executable, never extract archive paths or symlinks.
 - [x] Add separate path-filtered CI for Linux x86_64, macOS 15 Intel, Windows x86_64. Build locked WinkTerm and invoke its real offline diagnostic; assert exact version-only JSON. No login, API key, model invocation, PATH installation or cloud credentials. Separate workflow avoids making all ordinary CI jobs download these large archives.
 - [ ] First actual CI run pending. Apple Silicon, real login, filesystem/keychain isolation and model inference remain unverified. Version-only success does not prove account compatibility. No runtime or Python changes.
+
+CI 47126489633 passed all three official Codex 0.173.0 version-only jobs on 592cc80. Runtime CI 47126489377 passed all six jobs on the same commit.
+
+### M2.4b.5b.1 — Real empty-root login-status compatibility
+- [x] Check the pinned upstream login status implementation: both no credentials and auth errors exit 1. Preserve null/unknown for nonzero status; do not infer login method or logout.
+- [x] Extend the existing real CLI CI with fresh private root login-status probe, disposable config.toml selecting file credential storage and disabling startup update checks, no auth.json or account. Assert exact sanitized JSON, no stderr, no auth file creation, no inference. Do not print upstream status output.
+- [ ] CI pending. This checks real CLI negative-path compatibility, not actual login, positive credential presence or entitlement. The file-mode test configuration is only for disposable CI, not a guarantee of full OS or network isolation. Dedicated operator account verification remains required for M2.4b.5b.2, followed by isolated one-turn inference only after Gate C.
