@@ -1182,3 +1182,14 @@ analysis WebSocket E2E against the strict loopback provider.
 - [x] Test-only native executable selection, fixed argv and environment, separate fixture directories, tiny fixed stdin (no arbitrary synchronous pipe input). Compile checked-in synthetic Rust executable in Windows CI; no actual Codex binary or account.
 - [x] Test native argv, stdin/EOF, environment, JSONL, nonzero exit, tool rejection, output cap, timeout and descendant cancellation.
 - [ ] CI pending. The synthetic executable is a fixture, not proof of real Codex compatibility. Windows fixture directories inherit host ACLs; not a validated private credential store. Production execution, arbitrary stdin, live account and sandbox isolation remain pending.
+
+CI 47114904268 passed all six jobs on 822f084, including the Windows native offline process fixture.
+
+### M2.4b.3 — Native acceptance gate
+- [x] Define offline, real-login, OS-isolation and live-inference acceptance gates in docs/codex-native-acceptance.md (8546945).
+
+### M2.4b.4a — Unix version-only preflight
+- [x] Add local-only codex-check --binary <absolute executable> --offline-root <new absolute directory>. Run only --version with null stdin, a cleared environment and explicit private HOME/CODEX_HOME/work/tmp directories. Require a trusted parent and executable; refuse reuse of an existing root and retain the created root for inspection.
+- [x] Reuse the existing Unix group supervisor and 32 KiB per-pipe capture bound, additionally reject diagnostic output above 8 KiB per pipe. Await supervisor cleanup before returning. Return only parsed version and false credentials_checked/inference_verified flags.
+- [x] Add synthetic Unix tests for argument/environment boundaries, EOF, root reuse, nonzero exit, excess output and timeout. No real CLI, account or inference in tests.
+- [ ] CI 47117815883 pending on 3e0a9c1. Windows offline mode fails closed pending native process/ACL integration. The original two-argument login-status probe remains unchanged for compatibility and still inherits the invoking user's environment; use only a separate trusted operator account. Environment isolation is not filesystem, keychain or network isolation. Group cleanup is not a sandbox; real account/inference and Apple Silicon acceptance remain pending. No HTTP route or Python deployment changes.
