@@ -119,6 +119,28 @@ def exercise(binary, directory, port, provider, enabled, marker):
             assert time.monotonic() < deadline, "SSH actor remained attachable"
             time.sleep(0.1)
 
+    def release_closed_target(target):
+        # A 404 ticket proves the actor is no longer attachable, but its
+        # registry slot may survive until the periodic reaper. Explicitly
+        # release the original owner's capability before starting another
+        # fixture, without increasing the three-session owner quota.
+        import urllib.error
+        import urllib.request
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/sessions/" + target["session_id"],
+            headers={"x-access-key": owner,
+                     "x-ssh-connection-id": target["connection_id"]},
+            method="DELETE",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                assert response.status == 200
+                assert json.load(response) == {"ok": True, "session_id": target["session_id"]}
+        except urllib.error.HTTPError as error:
+            # The periodic reaper may already have removed this exact slot.
+            assert error.code == 404, error.code
+        expect_http_error(404, lambda: terminal_ticket(target))
+
     def wait_ready(path):
         deadline = time.monotonic() + 5
         while not path.exists():
@@ -197,6 +219,7 @@ def exercise(binary, directory, port, provider, enabled, marker):
             send(sock, type="stop")
             close_requested(sock, aid)
             wait_actor_closed(target)
+            release_closed_target(target)
             terminal.close()
 
             target = new_target("ai-ssh-disconnect")
@@ -206,6 +229,7 @@ def exercise(binary, directory, port, provider, enabled, marker):
                 wait_ready(Path(str(marker) + "-disconnect"))
                 detached.shutdown(socket.SHUT_RDWR)
             wait_actor_closed(target)
+            release_closed_target(target)
 
             target = new_target("ai-ssh-route")
             aid = propose(sock, target, "ssh-route")
@@ -214,6 +238,7 @@ def exercise(binary, directory, port, provider, enabled, marker):
             route("deny")
             close_requested(sock, aid)
             wait_actor_closed(target)
+            release_closed_target(target)
             route("ask")
 
             target = new_target("ai-ssh-revoke")
