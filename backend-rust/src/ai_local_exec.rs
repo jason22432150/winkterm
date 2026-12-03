@@ -13,6 +13,7 @@ pub(crate) const MAX_PIPE_BYTES: usize = 32 * 1024;
 #[cfg(any(unix, windows))]
 const EXECUTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+#[derive(Debug)]
 pub struct LocalOutput {
     /// None means the child terminated without a numeric exit code.
     pub exit_code: Option<i32>,
@@ -176,6 +177,22 @@ async fn wait_unreaped(pid: libc::pid_t) -> Result<(), &'static str> {
 }
 
 #[cfg(unix)]
+async fn cleanup_group(group: &GroupChild) -> Result<(), &'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        // A pipe may report its limit while the process is transitioning
+        // into a zombie, before waitid and proc_listpids agree. Retry the
+        // signal/verification without reaping the original group leader.
+        // Never accept EPERM by itself or signal a recycled group ID.
+        for _ in 0..10 {
+            if group.signal_group().is_ok() { return Ok(()); }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    group.signal_group()
+}
+
+#[cfg(unix)]
 async fn supervise_unix(mut group: GroupChild, deadline: std::time::Duration,
     mut tx: tokio::sync::oneshot::Sender<Result<LocalOutput, &'static str>>)
 {
@@ -198,7 +215,7 @@ async fn supervise_unix(mut group: GroupChild, deadline: std::time::Duration,
     };
     // Kill remaining same-group descendants even on successful shell exit.
     // Never signal a numeric group ID again once the leader has been reaped.
-    let cleanup = group.signal_group();
+    let cleanup = cleanup_group(&group).await;
     group.armed = false;
     if cleanup.is_err() { let _ = group.child.start_kill(); }
     // Retain the capacity permit in the supervisor until actual direct-child
@@ -363,9 +380,9 @@ mod tests {
         let result = run_unix("exec /bin/sleep 5",&cwd,Duration::from_millis(100)).await;
         assert!(matches!(result,Err("Local command timed out")));
         let result = run_unix("exec head -c 32769 /dev/zero",&cwd,Duration::from_secs(5)).await;
-        assert!(matches!(result,Err("Local command output limit exceeded")));
+        assert!(matches!(result,Err("Local command output limit exceeded")), "{result:?}");
         let result = run_unix("exec head -c 32769 /dev/zero >&2",&cwd,Duration::from_secs(5)).await;
-        assert!(matches!(result,Err("Local command output limit exceeded")));
+        assert!(matches!(result,Err("Local command output limit exceeded")), "{result:?}");
         let output = run_unix("exec head -c 32768 /dev/zero",&cwd,Duration::from_secs(5)).await.unwrap();
         assert_eq!(output.stdout.len(),MAX_PIPE_BYTES);
         assert_eq!(output.exit_code,Some(0));

@@ -949,3 +949,5 @@ Native ARM64 milestone validation remains outstanding.
 - [x] Collect separate bounded raw stdout/stderr (32 KiB each) using single-reader pipe polling, preserve the actual leader exit code, enforce 30-second deadline, terminate remaining job members and supervise cancellation with the shared capacity permit.
 - [x] Add native Windows approval, cwd, stdin, environment, output and timeout fixtures to existing CI.
 - [ ] CI pending. General command dispatch remains disconnected from the WebSocket. Windows output is raw bytes, not guaranteed UTF-8; UNC cwd is intentionally unsupported. Job accounting errors use kill-on-close fallback, not proof of cleanup; no sandbox.
+
+CI 47015626379: Linux, Secret Service, Docker and frontend passed. Windows cwd fixture and Darwin stderr output-limit test failed. Separate Windows shell assertions and add bounded Darwin group-cleanup retry before reaping; preserve output caps and fail-closed cleanup. Pending CI.

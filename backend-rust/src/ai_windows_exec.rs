@@ -313,9 +313,22 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let ctx = context();
         let executor = LocalExecutor::default();
-        let command = "if defined WINKTERM_WEB_ACCESS_KEY exit /b 9&if defined SSH_AUTH_SOCK exit /b 9&set /p line=&if not errorlevel 1 exit /b 9&echo fixture>marker&exit /b 0";
-        let result = executor.execute(grant(&ctx, command), &ctx, ApprovalPolicy::Ask, &dir, || true).await.unwrap();
-        assert_eq!(result.exit_code, Some(0));
+        // Separate the assertions: cmd.exe IF/SET /P and chained commands
+        // have subtle parser/errorlevel behavior. Do not infer that all
+        // commands ran merely from the final EXIT /B 0.
+        for command in ["if defined WINKTERM_WEB_ACCESS_KEY (exit /b 9) else (exit /b 0)",
+            "if defined SSH_AUTH_SOCK (exit /b 9) else (exit /b 0)",
+            "set /p line= & if errorlevel 1 (exit /b 0) else (exit /b 9)"] {
+            let result = executor.execute(grant(&ctx, command), &ctx, ApprovalPolicy::Ask, &dir, || true).await.unwrap();
+            assert_eq!(result.exit_code, Some(0), "fixture {command}: {result:?}");
+        }
+        let result = executor.execute(grant(&ctx, "cd"), &ctx, ApprovalPolicy::Ask, &dir, || true).await.unwrap();
+        assert_eq!(result.exit_code, Some(0), "{result:?}");
+        // Compare native paths (canonicalized) rather than drive-letter case.
+        let cwd_text = String::from_utf8(result.stdout).expect("ASCII CI fixture path");
+        assert_eq!(std::fs::canonicalize(cwd_text.trim_end()).unwrap(), std::fs::canonicalize(&dir).unwrap());
+        let result = executor.execute(grant(&ctx, "echo fixture>marker"), &ctx, ApprovalPolicy::Ask, &dir, || true).await.unwrap();
+        assert_eq!(result.exit_code, Some(0), "{result:?}");
         assert_eq!(std::fs::read(dir.join("marker")).unwrap(), b"fixture\r\n");
         std::fs::remove_dir_all(dir).unwrap();
     }
