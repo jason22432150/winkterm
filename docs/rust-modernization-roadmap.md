@@ -921,3 +921,12 @@ Keep this project on its rewrite branch until the above items are addressed.
 - [x] Start each approved shell in a fresh process group, observe leader termination without reaping via waitid/WNOWAIT, signal same-group descendants before reaping even on successful completion, and retain the capacity permit in a separate supervisor on caller cancellation.
 - [x] Add cancellation and background-child marker tests; preserve existing timeout/output/authorization tests on Linux and macOS 15.
 - [ ] CI pending. This is not hostile-code containment: setsid/setpgid descendants may escape, signal failure and runtime termination are not full containment, and Windows remains unsupported. Do not wire execution to the WebSocket until live dispatch checks and explicit independent-shell semantics are implemented.
+
+CI 46931316939 passed five jobs, including Linux, after the Send fix; macOS failed group cleanup. Commit 34fe4de adds a Darwin-only zombie group verification, pending CI. Older attempt 46919145714 is still reported queued; no direct cancellation or dispatch API is available from this development connection.
+
+## M2.3c.3a — Windows job object foundation
+
+- [x] Add an unnamed, non-inheritable kill-on-close Job Object with RAII ownership, explicit termination and active process accounting.
+- [x] Add a lifetime-bound, aligned STARTUPINFOEX attribute list for creation-time JOB_LIST association; no fallback to an uncontained running child. Windows 10/Server 2016 or newer required.
+- [x] Add Windows-only fixture tests for creation-time membership, terminating a suspended fixture, closing the job handle and preserving the actual exit code on normal execution. Run in the existing Windows CI job.
+- [ ] CI pending. General command launching, controlled environment/cwd, inherited pipe handle allowlist, output collection, cancellation supervision and WebSocket execution are not connected. The Windows module is a lifecycle building block, not a sandbox.

@@ -50,3 +50,6 @@ pub mod ai_tool;
 mod ai_target;
 
 pub mod ai_local_exec;
+
+#[cfg(windows)]
+pub mod ai_windows_job;

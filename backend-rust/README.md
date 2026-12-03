@@ -2189,3 +2189,15 @@ The waitid polling helper keeps native siginfo_t entirely within a
 synchronous call; the async supervisor carries only its boolean result.
 This preserves the Send bound without changing process-group cleanup.
 The full Linux/macOS validation is still required.
+
+Windows lifecycle foundation (M2.3c.3a): an unnamed Job Object with
+KILL_ON_JOB_CLOSE and a creation-time PROC_THREAD_ATTRIBUTE_JOB_LIST.
+No uncontained fallback is allowed. Requires Windows 10/Server 2016
+or newer and an environment that permits nested jobs. The existing
+Windows CI job exercises suspended fixture membership and cleanup.
+The general Windows executor and WebSocket command dispatch remain
+disabled until pipe inheritance, output, cancellation and authorization
+are integrated. See Microsoft documentation:
+https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects
+and https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute .
+CI pending.
