@@ -207,7 +207,10 @@ export function applyRustToolEvent(state: RustToolState, value: unknown, now: nu
 // so batched React renders cannot replay a decision or analysis request.
 export class RustToolSession {
   private value: RustToolState | null = null;
-  constructor(private readonly publish: (state: RustToolState | null) => void) {}
+  private readonly publish: (state: RustToolState | null) => void;
+  constructor(publish: (state: RustToolState | null) => void) {
+    this.publish = publish;
+  }
   get current(): RustToolState | null { return this.value; }
   get busy(): boolean { return rustToolBusy(this.value); }
   private update(value: RustToolState | null) {
