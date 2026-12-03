@@ -1,0 +1,56 @@
+name: Codex native CLI compatibility
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - '.github/workflows/codex-native-compat.yml'
+      - '.github/scripts/check-codex-native.py'
+      - 'backend-rust/src/ai_codex.rs'
+      - 'backend-rust/src/ai_windows_exec.rs'
+      - 'backend-rust/src/ai_local_exec.rs'
+      - 'backend-rust/src/ai_windows_job.rs'
+      - 'backend-rust/Cargo.toml'
+      - 'backend-rust/Cargo.lock'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codex-native-compat-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  version-only:
+    name: Real Codex version (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: backend-rust
+          key: codex-native-compat
+      - name: Build WinkTerm diagnostic
+        working-directory: backend-rust
+        run: cargo build --locked --bin winkterm-rust
+      - name: Verify pinned official Codex binary (no account or inference)
+        timeout-minutes: 8
+        env:
+          CODEX_COMPAT_TARGET: ${{ matrix.target }}
+        run: python .github/scripts/check-codex-native.py

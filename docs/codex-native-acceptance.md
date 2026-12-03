@@ -58,3 +58,7 @@ After Gate A, implement credential-free native preflight hardening and tests (fi
 - https://developers.openai.com/siwc/token-sharing-open-source
 - https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server
 - https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations
+
+## M2.4b.5a — Real version-only CI (pending)
+
+The separate Codex native CLI compatibility workflow pins official stable release rust-v0.173.0 and verifies archive sizes and SHA-256 before copying the expected regular executable. It exercises the real WinkTerm version-only diagnostic on Linux x86_64, macOS 15 Intel and Windows x86_64. No login or inference is performed. The workflow is path-filtered and is not a substitute for the six-job runtime CI. Apple Silicon and actual account-mode tests remain separate operator gates. Upstream release: https://github.com/openai/codex/releases/tag/rust-v0.173.0

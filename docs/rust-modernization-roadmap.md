@@ -1210,3 +1210,10 @@ CI 47120286712 passed all six jobs on a7ee739, including native Windows DACL cre
 - [x] Use fixed version/login-status argv and existing native supervisors, null stdin and cleared environment. Return true for successful status, null for other numeric exit codes, errors for abnormal termination or invalid output; never print raw status text. Zeroize returned capture buffers; not a guarantee for all internal copies.
 - [x] Synthetic tests cover status, unknown/error results, environment, legacy invocation rejection and root revalidation. No real credentials or inference.
 - [ ] CI pending. No auth mode or entitlement inference; no environment-supplied API keys. CLI may still access configuration and OS keychain. Same-user races, Unix ACLs and OS privilege boundaries remain unverified. Actual isolated login and inference require operator validation; no remote execution or Python changes.
+
+CI 47123054416 passed all six jobs on 9fd60d6, including isolated login-status synthetic regressions on all native platforms.
+
+### M2.4b.5a — Pinned real Codex CLI version compatibility
+- [x] Pin official stable upstream rust-v0.173.0 (published 2026-12-02 UTC), three native release archives with exact byte sizes and SHA-256 from official GitHub release metadata. Download only from official release URLs; copy only expected regular executable, never extract archive paths or symlinks.
+- [x] Add separate path-filtered CI for Linux x86_64, macOS 15 Intel, Windows x86_64. Build locked WinkTerm and invoke its real offline diagnostic; assert exact version-only JSON. No login, API key, model invocation, PATH installation or cloud credentials. Separate workflow avoids making all ordinary CI jobs download these large archives.
+- [ ] First actual CI run pending. Apple Silicon, real login, filesystem/keychain isolation and model inference remain unverified. Version-only success does not prove account compatibility. No runtime or Python changes.
