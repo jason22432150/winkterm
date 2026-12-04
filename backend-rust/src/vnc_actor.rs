@@ -1,6 +1,6 @@
 //! Dedicated bounded VNC byte-stream actor for the experimental socket route.
 //! A worker owns the transport and admission permit until actual teardown.
-use crate::{auth::ApiLease, storage::Store, vnc_tunnel::VncTunnel, vault::CredentialInfo, work_limit::WorkPermit};
+use crate::{auth::ApiLease, storage::Store, vnc_tunnel::VncTunnel, vault::CredentialInfo, vnc_limit::VncPermit};
 use std::{
     io::{self, Read, Write},
     sync::{Arc, atomic::{AtomicBool, Ordering}},
@@ -28,7 +28,7 @@ pub(crate) struct VncActor {
 impl VncActor {
     // The caller must obtain a worker permit and an authenticated ticket
     // claim before starting. The worker retains the permit through cleanup.
-    pub(crate) fn start(permit: WorkPermit, store: Arc<Store>, lease: ApiLease,
+    pub(crate) fn start(permit: VncPermit, store: Arc<Store>, lease: ApiLease,
         expected: CredentialInfo, port: u16) -> Self {
         let (input, rx) = mpsc::channel(QUEUE);
         let (tx, output) = mpsc::channel(QUEUE);

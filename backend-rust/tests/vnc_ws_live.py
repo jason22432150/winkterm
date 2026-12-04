@@ -122,6 +122,10 @@ def exercise(binary, directory):
             with contextlib.closing(sock):
                 assert connect(good, credential, vnc_port)[0] == 401
                 read_binary(sock, b"RFB 003.008\n")
+                # A second fresh capability cannot replace a live actor.
+                duplicate = ticket()
+                assert connect(duplicate, credential, vnc_port)[0] == 429
+                assert connect(duplicate, credential, vnc_port)[0] == 401
                 send_frame(sock, 2, bytes([0,255,128,1]))
                 read_binary(sock, bytes([8,0,255,9]))
                 stale = ticket()

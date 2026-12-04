@@ -198,7 +198,7 @@ mod tests {
     #[tokio::test]
     async fn real_vnc_actor_binary_round_trip_and_credential_revocation() {
         if std::env::var("WINKTERM_SSH_E2E").ok().as_deref() != Some("1") { return; }
-        use crate::{vnc_actor::VncActor, work_limit::WorkLimiter};
+        use crate::{vnc_actor::VncActor, vnc_limit::VncLimiter, work_limit::WorkLimiter};
         let password = std::env::var("WINKTERM_SSH_E2E_PASSWORD").unwrap();
         let expected = std::env::var("WINKTERM_SSH_E2E_FINGERPRINT").unwrap();
         let (store, cfg) = fixture();
@@ -231,13 +231,20 @@ mod tests {
             let mut tail = [0; 1];
             assert_eq!(tcp.read(&mut tail).unwrap(), 0, "Revoked tunnel remained open");
         });
-        let limiter = Arc::new(WorkLimiter::default());
-        let permit = limiter.acquire("alice").ok().unwrap();
-        let held = limiter.acquire("alice").ok().unwrap();
+        let limiter = Arc::new(VncLimiter::default());
+        let work = Arc::new(WorkLimiter::default());
+        let permit = limiter.acquire("alice", "desktop-1").ok().unwrap();
+        let held = limiter.acquire("alice", "desktop-2").ok().unwrap();
+        let work1 = work.acquire("alice").ok().unwrap();
+        let work2 = work.acquire("alice").ok().unwrap();
         let expected = saved_info(&store, "alice", &id).unwrap();
         let mut actor = VncActor::start(permit, store.clone(), alice, expected, port);
         assert!(tokio::time::timeout(Duration::from_secs(20), actor.ready()).await.unwrap());
-        assert!(limiter.acquire("alice").is_err());
+        assert!(limiter.acquire("alice", "desktop-1").is_err());
+        assert!(limiter.acquire("alice", "desktop-3").is_err());
+        assert!(work.acquire("alice").is_err());
+        drop((work1, work2));
+        assert!(work.acquire("alice").is_ok());
         async fn read_exact(actor: &mut VncActor, expected: &[u8]) {
             let mut bytes = Vec::new();
             while bytes.len() < expected.len() {
@@ -251,7 +258,7 @@ mod tests {
         assert!(store.delete_ssh_credential("alice", &id).unwrap());
         assert!(tokio::time::timeout(Duration::from_secs(8), actor.recv()).await.unwrap().is_none());
         tokio::time::timeout(Duration::from_secs(8), actor.finish()).await.unwrap().unwrap();
-        assert!(limiter.acquire("alice").is_ok());
+        assert!(limiter.acquire("alice", "desktop-1").is_ok());
         drop(held);
         peer.join().unwrap();
     }

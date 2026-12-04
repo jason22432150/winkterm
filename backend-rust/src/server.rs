@@ -167,6 +167,7 @@ pub fn router_with_chat_and_vnc(state: AppState, chat: Option<Arc<crate::ai_ws::
     routes.with_state(state)
         .layer(Extension(chat))
         .layer(Extension(Arc::new(WorkLimiter::default())))
+        .layer(Extension(Arc::new(crate::vnc_limit::VncLimiter::default())))
         .layer(Extension(Arc::new(SocketLimiter::default())))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(axum::middleware::from_fn_with_state(
@@ -1925,7 +1926,7 @@ async fn vnc_current(store: &Arc<Store>, lease: &ApiLease, expected: &Credential
 async fn vnc_ws(
     State(state): State<AppState>,
     Extension(sockets): Extension<Arc<SocketLimiter>>,
-    Extension(work): Extension<Arc<WorkLimiter>>,
+    Extension(vnc): Extension<Arc<crate::vnc_limit::VncLimiter>>,
     Path(id): Path<String>,
     Query(args): Query<VncWsArgs>,
     headers: HeaderMap,
@@ -1958,7 +1959,7 @@ async fn vnc_ws(
         Ok(permit) => permit,
         Err(response) => return response,
     };
-    let worker_permit = match work.acquire(&caller.id) {
+    let worker_permit = match vnc.acquire(&caller.id, &id) {
         Ok(permit) => permit,
         Err(response) => return response,
     };
@@ -1971,7 +1972,7 @@ async fn vnc_ws(
         }).into_response()
 }
 
-async fn vnc_socket(socket: WebSocket, permit: crate::work_limit::WorkPermit,
+async fn vnc_socket(socket: WebSocket, permit: crate::vnc_limit::VncPermit,
     store: Arc<Store>, lease: ApiLease, expected: CredentialInfo, port: u16)
 {
     use crate::vnc_actor::VncActor;
