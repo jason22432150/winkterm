@@ -240,6 +240,23 @@ try {
   await text(page,"無法確認資料夾是否建立");
   await verify(page,id);
   await text(page,folder);
+  step("rename remote directory from real browser");
+  const renamedFolder = folder + "-renamed";
+  const rowButton = await page.waitForFunction((name)=>{
+    const row=[...document.querySelectorAll("[data-sftp-entry]")].find(el=>el.getAttribute("data-sftp-entry")===name);
+    return [...(row?.querySelectorAll("button")||[])].find(el=>el.textContent.trim()==="重新命名遠端項目"&&!el.disabled);
+  },{},folder);
+  await rowButton.asElement().click();await rowButton.dispose();
+  await field(page,"遠端項目新名稱",renamedFolder);
+  page.once("dialog",dialog=>void dialog.accept());
+  const renamedRemote = await request(page,"/api/ssh/sftp/rename","POST",()=>button(page,"確認遠端重新命名"));
+  assertReference(renamedRemote,id);
+  assert.deepEqual(await renamedRemote.json(),{entry:{old_path:folder,relative_path:renamedFolder,is_dir:true}});
+  await text(page,"已重新命名遠端項目");
+  assert.equal(await page.evaluate((oldName,newName)=>{
+    const names=[...document.querySelectorAll("[data-sftp-entry]")].map(el=>el.getAttribute("data-sftp-entry"));
+    return !names.includes(oldName)&&names.includes(newName);
+  },folder,renamedFolder),true);
   await assertNotPersisted(page);
 
   step("owner isolation and viewer denial");

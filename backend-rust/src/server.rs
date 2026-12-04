@@ -154,6 +154,7 @@ pub fn router_with_chat_and_vnc(state: AppState, chat: Option<Arc<crate::ai_ws::
         .route("/api/ssh/credentials/{id}/replace", post(replace_ssh_credential).layer(DefaultBodyLimit::max(512 * 1024)))
         .route("/api/ssh/sftp/list", post(list_sftp_directory))
         .route("/api/ssh/sftp/mkdir", post(create_sftp_directory).layer(DefaultBodyLimit::max(512 * 1024)))
+        .route("/api/ssh/sftp/rename", post(rename_sftp_entry).layer(DefaultBodyLimit::max(512 * 1024)))
         .route("/api/ssh/sftp/download", post(download_sftp_file))
         .route("/api/ssh/sftp/download/range", post(download_sftp_range))
         .route("/api/ssh/sftp/upload", post(upload_sftp_file))
@@ -1077,6 +1078,67 @@ async fn create_sftp_directory(
         }
         Ok(Err(_)) => (StatusCode::BAD_GATEWAY,Json(json!({
             "detail":"Directory creation not confirmed; refresh the remote directory before retrying"
+        }))).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SftpRenameRequest {
+    credential_id: Option<String>,
+    host: String,
+    #[serde(default = "default_ssh_port_for_api")]
+    port: u16,
+    username: String,
+    auth_type: Option<String>,
+    password: Option<String>,
+    private_key: Option<String>,
+    passphrase: Option<String>,
+    path: String,
+    new_name: String,
+    is_dir: bool,
+}
+
+async fn rename_sftp_entry(
+    State(state): State<AppState>,
+    Extension(work): Extension<Arc<WorkLimiter>>,
+    headers: HeaderMap,
+    Json(request): Json<SftpRenameRequest>,
+) -> Response {
+    let (caller,lease) = match require_transfer_lease(&headers,&state).await {
+        Ok(value) => value, Err(response) => return response,
+    };
+    let target = SshTarget {host:request.host,port:request.port};
+    if target.validate().is_err() || sftp::validate_rename_path(&request.path,&request.new_name).is_err()
+        || request.username.trim().is_empty() || request.username.len() > 128
+        || request.username.chars().any(char::is_control)
+    {
+        return (StatusCode::BAD_REQUEST,Json(json!({"detail":"Invalid SFTP rename request"}))).into_response();
+    }
+    let credential = match resolve_sftp_credential(
+        &state,&caller,&target,&request.username,&lease,
+        request.credential_id,request.auth_type,request.password,
+        request.private_key,request.passphrase,
+    ).await { Ok(secret) => secret, Err(response) => return response };
+    let store = state.store.clone();
+    let permit = match work.acquire(&caller.id) {
+        Ok(permit) => permit, Err(response) => return response,
+    };
+    let work_lease = lease.clone();
+    let result = permit.spawn(move || sftp::rename_entry_checked(
+        target,request.username,credential,request.path,request.new_name,request.is_dir,
+        &store,&|| work_lease.check(),
+    )).await;
+    if lease.check_async().await.is_err() { return unauthorized(); }
+    match result {
+        Ok(Ok(entry)) => {
+            let mut response = Json(json!({"entry":entry})).into_response();
+            response.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("no-store"));
+            response
+        }
+        Ok(Err(_)) => (StatusCode::BAD_GATEWAY,Json(json!({
+            "detail":"Rename not confirmed; refresh the remote directory before retrying"
         }))).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }

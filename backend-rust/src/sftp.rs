@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use ssh2::{ErrorCode, OpenFlags, OpenType};
+use ssh2::{ErrorCode, OpenFlags, OpenType, RenameFlags};
 use std::{io::{Read, Seek, Write}, path::{Path, PathBuf}};
 
 const MAX_ENTRIES: usize = 200;
@@ -277,6 +277,96 @@ pub fn create_directory_checked(
     }
     check()?;
     Ok(DirectoryCreated { relative_path, created:true })
+}
+
+/// Rename one real file or directory within its existing parent.
+pub fn validate_rename_path(path: &str, new_name: &str) -> Result<String> {
+    validate_relative_path(path)?;
+    validate_relative_path(new_name)?;
+    if path == "." || new_name == "." || new_name.contains('/') || new_name.trim() != new_name {
+        bail!("Invalid rename scope");
+    }
+    let (parent, old_name) = path.rsplit_once('/').map_or((".",path), |(p,n)|(p,n));
+    if old_name == new_name { bail!("Source and destination are identical"); }
+    let destination = if parent == "." { new_name.to_owned() } else { format!("{parent}/{new_name}") };
+    validate_relative_path(&destination)?;
+    Ok(destination)
+}
+
+#[derive(Serialize)]
+pub struct EntryRenamed {
+    pub old_path: String,
+    pub relative_path: String,
+    pub is_dir: bool,
+}
+
+fn checked_entry_stat(sftp: &ssh2::Sftp, path: &Path, is_dir: bool) -> Result<ssh2::FileStat> {
+    let stat = sftp.lstat(path)?;
+    if !(if is_dir { stat.is_dir() } else { stat.is_file() }) {
+        bail!("Unexpected remote item type");
+    }
+    require_canonical(sftp,path)?;
+    Ok(stat)
+}
+
+fn same_entry_attributes(a: &ssh2::FileStat, b: &ssh2::FileStat, is_dir: bool) -> bool {
+    if !is_dir { return same_attributes(a,b); }
+    a.is_dir() && b.is_dir() && a.size == b.size && a.mtime == b.mtime &&
+        a.uid == b.uid && a.gid == b.gid && a.perm == b.perm
+}
+
+pub fn rename_entry_checked(
+    target: SshTarget, username: String, credential: SshCredential,
+    path: String, new_name: String, is_dir: bool, store: &Store,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<EntryRenamed> {
+    check()?;
+    let relative_path = validate_rename_path(&path,&new_name)?;
+    credential.validate()?;
+    let ssh = VerifiedSshSession::connect(target,store)?;
+    check()?;
+    ssh.authenticate(&username,&credential)?;
+    check()?;
+    drop(credential);
+    let sftp = ssh.open_sftp()?;
+    let (parent,name) = path.rsplit_once('/').map_or((".",path.as_str()), |(p,n)|(p,n));
+    let canonical = resolve_directory(&sftp,parent)?;
+    let source = remote_child(&canonical,name)?;
+    let destination = remote_child(&canonical,&new_name)?;
+    let before = checked_entry_stat(&sftp,&source,is_dir)?;
+    require_missing(&sftp,&destination)?;
+    if resolve_directory(&sftp,parent)? != canonical ||
+        !same_entry_attributes(&before,&checked_entry_stat(&sftp,&source,is_dir)?,is_dir) {
+        bail!("Remote source or parent changed");
+    }
+    require_missing(&sftp,&destination)?;
+    check()?;
+    // Never request OVERWRITE, ATOMIC or NATIVE (the latter may use a
+    // POSIX overwrite extension). No automatic retry or reverse rename.
+    sftp.rename(&source,&destination,Some(RenameFlags::empty()))?;
+    if resolve_directory(&sftp,parent)? != canonical ||
+        !same_entry_attributes(&before,&checked_entry_stat(&sftp,&destination,is_dir)?,is_dir) {
+        bail!("Remote rename could not be verified");
+    }
+    require_missing(&sftp,&source)?;
+    check()?;
+    Ok(EntryRenamed {old_path:path,relative_path,is_dir})
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+    #[test]
+    fn same_parent_rename_only() {
+        assert_eq!(validate_rename_path("folder/a","b").unwrap(),"folder/b");
+        assert_eq!(validate_rename_path("a","新名稱").unwrap(),"新名稱");
+        for (path,name) in [(".","a"),("a","a"),("a","."),("a",".."),("a","b/c"),
+            ("a","/b"),("a",".WINKTERM-UPLOAD-test"),("../a","b"),("a"," b"),("a","b\\c")] {
+            assert!(validate_rename_path(path,name).is_err());
+        }
+        let path = format!("{}/a","a".repeat(510));
+        assert!(validate_rename_path(&path,"longer").is_err());
+    }
 }
 
 /// Bounded file transfer responses must not echo credentials.

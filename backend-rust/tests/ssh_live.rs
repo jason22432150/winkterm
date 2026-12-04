@@ -282,6 +282,46 @@ async fn verified_openssh_shell_and_sftp_work() {
     })).await.unwrap();
     assert_eq!(ranged.status(),StatusCode::OK);
 
+    let rename = "/api/ssh/sftp/rename";
+    for (path,name) in [(".","new"),(filename.as_str(),"../new"),(filename.as_str(),"dir/new"),
+        (filename.as_str(),".winkterm-upload-x"),(filename.as_str(),filename.as_str())] {
+        assert_eq!(saved_sftp_request(rename,serde_json::json!({"path":path,"new_name":name,"is_dir":false}))
+            .await.unwrap().status(),StatusCode::BAD_REQUEST);
+    }
+    for (token,status) in [("C",StatusCode::NOT_FOUND),("D",StatusCode::FORBIDDEN)] {
+        let response = rbac_api.clone().oneshot(Request::builder()
+            .method("POST").uri(rename).header("content-type","application/json")
+            .header("x-access-key",token.repeat(40))
+            .body(Body::from(serde_json::json!({"host":"127.0.0.1","port":23222,
+                "username":"winktermtest","credential_id":credential_id,"path":filename,
+                "new_name":"denied-rename","is_dir":false}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(),status);
+    }
+    for (path,name,is_dir) in [(filename.as_str(),"ci-test-file.txt",false),
+        (filename.as_str(),"internal-file-link",false),(filename.as_str(),"wrong-kind",true),
+        ("internal-dir-link","renamed-link",true),("internal-file-link","renamed-link",false),
+        ("escape-external/passwd","renamed-passwd",false)] {
+        assert_eq!(saved_sftp_request(rename,serde_json::json!({"path":path,"new_name":name,"is_dir":is_dir}))
+            .await.unwrap().status(),StatusCode::BAD_GATEWAY);
+    }
+    let renamed_file = format!("renamed-{}",filename);
+    let response = saved_sftp_request(rename,serde_json::json!({"path":filename,"new_name":renamed_file,"is_dir":false})).await.unwrap();
+    assert_eq!(response.status(),StatusCode::OK);
+    let body:serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(),8192).await.unwrap()).unwrap();
+    assert_eq!(body,serde_json::json!({"entry":{"old_path":filename,"relative_path":renamed_file,"is_dir":false}}));
+    let response = saved_sftp_request("/api/ssh/sftp/download",serde_json::json!({"path":renamed_file})).await.unwrap();
+    assert_eq!(response.status(),StatusCode::OK);
+    let body:serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(),65536).await.unwrap()).unwrap();
+    assert_eq!(body["file"]["data_base64"],encoded);
+    assert_eq!(saved_sftp_request("/api/ssh/sftp/download",serde_json::json!({"path":filename})).await.unwrap().status(),StatusCode::BAD_GATEWAY);
+    let renamed_directory = format!("renamed-{}",new_directory);
+    let response = saved_sftp_request(rename,serde_json::json!({"path":new_directory,"new_name":renamed_directory,"is_dir":true})).await.unwrap();
+    assert_eq!(response.status(),StatusCode::OK);
+    let response = saved_sftp_request("/api/ssh/sftp/list",serde_json::json!({"path":format!("{renamed_directory}/child")})).await.unwrap();
+    assert_eq!(response.status(),StatusCode::OK);
+    assert_eq!(saved_sftp_request("/api/ssh/sftp/list",serde_json::json!({"path":new_directory})).await.unwrap().status(),StatusCode::BAD_GATEWAY);
+    println!("PASS: real OpenSSH SFTP file/directory rename, content preservation, existing destination, traversal, symlinks and owner/role isolation");
+
     let chunk_bytes = b"vault-resumable-chunk";
     let chunk_digest = format!("{:x}",sha2::Sha256::digest(chunk_bytes));
     let chunk_path = format!("vault-chunk-{}.txt",uuid::Uuid::new_v4());
