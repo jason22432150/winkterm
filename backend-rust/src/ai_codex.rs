@@ -120,7 +120,10 @@ async fn isolated_probe(binary: &Path, root: &Path, deadline: Duration, probe: P
         .env("CODEX_HOME", root.join("codex"))
         .env("TMPDIR", root.join("tmp"))
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let child = spawn_group(cmd).map_err(|_| anyhow::anyhow!("Cannot start offline Codex diagnostic"))?;
+    let child = spawn_group(cmd).map_err(|error| {
+        // Preserve only a numeric OS error for diagnostics, never command paths or output.
+        anyhow::anyhow!("Cannot start offline Codex diagnostic (OS error: {:?})", error.raw_os_error())
+    })?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     // Await cleanup before returning. The supervisor's pipe limit is 32 KiB;
     // the diagnostic additionally rejects either stream above 8 KiB.

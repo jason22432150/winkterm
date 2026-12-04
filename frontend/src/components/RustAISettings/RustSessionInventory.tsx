@@ -15,7 +15,7 @@ function parseSessions(value: unknown): Session[] {
   if (!value || typeof value !== "object" || !("sessions" in value) ||
       !Array.isArray(value.sessions)) throw new Error("Invalid session inventory");
   const seen = new Set<string>();
-  return value.sessions.map((item: unknown) => {
+  return value.sessions.map((item: unknown): Session => {
     if (!item || typeof item !== "object") throw new Error("Invalid session");
     const row = item as Record<string, unknown>;
     if (typeof row.id !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(row.id) ||
