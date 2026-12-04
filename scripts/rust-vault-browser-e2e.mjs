@@ -124,6 +124,42 @@ async function probe(page, initial = false) {
 async function listSaved(page, expected = 200) {
   return request(page, "/api/ssh/credentials", "GET", () => button(page, "重新整理我的憑證"), expected);
 }
+
+async function generatedFile(page, name, size) {
+  // Generate deterministic fixture bytes without sending a large CDP payload.
+  await page.evaluate((selector, filename, length) => {
+    const input = [...document.querySelectorAll(selector + ' input[type="file"]')]
+      .find(el => el.closest("label")?.textContent.includes("選擇檔案（單檔最多 32 MiB）"));
+    if (!input || input.disabled) throw Error("Unified upload picker is unavailable");
+    const bytes = new Uint8Array(length);
+    for (let i = 0; i < length; i += 1) bytes[i] = (i * 37 + 11) & 255;
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([bytes], filename, { type: "application/octet-stream" }));
+    input.files = transfer.files;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  }, panel, name, size);
+  await text(page, "已選擇：" + name);
+}
+function fixtureBytes(size) {
+  const bytes = Buffer.alloc(size);
+  for (let i = 0; i < size; i += 1) bytes[i] = (i * 37 + 11) & 255;
+  return bytes;
+}
+async function entryAction(page, name, label) {
+  const handle = await page.waitForFunction((target, action) => {
+    const row = [...document.querySelectorAll("[data-sftp-entry]")]
+      .find(el => el.getAttribute("data-sftp-entry") === target);
+    return [...(row?.querySelectorAll("button") || [])]
+      .find(el => el.textContent.trim() === action && !el.disabled);
+  }, {}, name, label);
+  assert.ok(handle.asElement(), "Missing enabled SFTP action: " + label);
+  try {
+    await handle.asElement().click();
+  } finally {
+    await handle.dispose();
+  }
+}
+
 function assertReference(response, id) {
   const data = JSON.parse(response.request().postData());
   assert.equal(data.credential_id, id);
