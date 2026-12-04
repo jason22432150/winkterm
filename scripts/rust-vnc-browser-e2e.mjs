@@ -1,0 +1,179 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import puppeteer from "puppeteer-core";
+
+const web = "http://127.0.0.1:3000/";
+const api = "http://127.0.0.1:8001";
+const admin = process.env.E2E_ADMIN_TOKEN;
+const owner = process.env.E2E_OPERATOR_TOKEN;
+const sshPassword = process.env.WINKTERM_SSH_E2E_PASSWORD;
+const fingerprint = process.env.WINKTERM_SSH_E2E_FINGERPRINT;
+const fixture = process.env.E2E_VNC_FIXTURE;
+const port = Number(process.env.E2E_VNC_PORT);
+assert.ok(admin && owner && sshPassword && fingerprint && fixture && process.env.CHROME_PATH);
+assert.ok(port >= 5900 && port <= 5999);
+const timeout = 30000;
+const panel = 'section[aria-label="Rust SSH 測試面板"]';
+const view = '[data-rust-vnc="true"]';
+let stage = "seed";
+function step(label) { stage = label; console.log("VNC E2E: " + label); }
+async function apiCall(token, path, body, expected = 200) {
+  const res = await fetch(api + path, {
+    method:"POST", headers:{"X-Access-Key":token,"Content-Type":"application/json"},
+    body:JSON.stringify(body), redirect:"error",
+  });
+  assert.equal(res.status, expected, "Fixture API request failed: " + path);
+  return res.json();
+}
+const host = {host:"127.0.0.1", port:23222};
+const probe = await apiCall(admin, "/api/ssh/host-key/probe", host);
+assert.equal(probe.fingerprint_sha256, fingerprint);
+await apiCall(admin, "/api/ssh/host-key/trust", {...host, expected_fingerprint_sha256:fingerprint});
+const credential = (await apiCall(owner, "/api/ssh/credentials", {...host, label:"VNC browser fixture",
+  username:"winktermtest", auth_type:"password", password:sshPassword}, 201)).credential.id;
+const browser = await puppeteer.launch({executablePath:process.env.CHROME_PATH, headless:true,
+  args:["--no-sandbox","--disable-dev-shm-usage"], defaultViewport:{width:1500,height:1000}});
+const context = await browser.createBrowserContext();
+const page = await context.newPage();
+page.setDefaultTimeout(timeout);
+const seen = [];
+const tickets = new Set();
+let repeated = false;
+const cdp = await page.createCDPSession();
+await cdp.send("Network.enable");
+cdp.on("Network.webSocketCreated", ({url}) => {
+  const u = new URL(url);
+  if (!u.pathname.startsWith("/ws/vnc/")) return;
+  const ticket = u.searchParams.get("ticket");
+  if (tickets.has(ticket)) repeated = true;
+  tickets.add(ticket);
+  seen.push({origin:u.origin, scope:u.pathname.startsWith("/ws/vnc/vnc-"),
+    keys:[...u.searchParams.keys()].sort().join(","), idMatches:u.searchParams.get("credential_id")===credential,
+    portMatches:u.searchParams.get("port")===String(port),
+    ticketValid:/^[0-9a-f-]{36}$/.test(ticket || ""), leaked:url.includes(owner) || url.includes(sshPassword)});
+});
+async function waitEvent(kind, connection, predicate = () => true) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    let events = [];
+    try { events = readFileSync(fixture + "/rfb-events.jsonl", "utf8").trim().split("\n")
+      .filter(Boolean).map(line => JSON.parse(line)); } catch {}
+    if (events.some(e => e.kind === kind && e.connection === connection && predicate(e))) return;
+    await new Promise(r => setTimeout(r, 100));
+  }
+  throw Error("Missing fixture event: " + kind + " #" + connection);
+}
+async function button(selector, label) {
+  const handle = await page.waitForFunction((sel, text) => [...document.querySelectorAll(sel+" button")]
+    .find(b => b.textContent.trim()===text && !b.disabled), {}, selector, label);
+  await handle.asElement().click();
+  await handle.dispose();
+}
+async function openTab() {
+  await page.click('.activity-item[title="SSH / File Transfer"]');
+  await page.waitForSelector(panel, {visible:true});
+  await button(panel, "重新整理我的憑證");
+  const selected = await page.waitForFunction(sel => [...document.querySelectorAll(sel+" li")]
+    .find(li => li.textContent.includes("VNC browser fixture"))?.querySelector("button:not([disabled])"), {}, panel);
+  await selected.asElement().click();
+  await selected.dispose();
+  await button(panel, "檢查 SSH 主機指紋");
+  await page.waitForFunction(sel => document.querySelector(sel)?.textContent.includes("已信任此 SSH 主機"), {}, panel);
+  const input = await page.waitForFunction(sel => [...document.querySelectorAll(sel+" label")]
+    .find(l => l.textContent.includes("VNC Port（5900–5999）"))?.querySelector("input"), {}, panel);
+  await input.asElement().click({clickCount:3});
+  await input.asElement().type(String(port));
+  await input.dispose();
+  await button(panel, "開啟 Rust VNC 分頁");
+  await page.waitForSelector(view + " input[type=password]", {visible:true});
+}
+async function connect(label = "VNC Connect") {
+  const response = page.waitForResponse(r => r.url() === api+"/api/auth/vnc-ticket" && r.request().method()==="POST");
+  await button(view, label);
+  const res = await response;
+  assert.equal(res.status(), 200);
+  const payload = JSON.parse(res.request().postData());
+  assert.deepEqual(Object.keys(payload).sort(), ["credential_id","port","session_id"]);
+  assert.equal(payload.credential_id, credential);
+  assert.equal(payload.port, port);
+}
+async function connected(index) {
+  await waitEvent("drawn", index);
+  await page.waitForFunction(sel => {
+    const el = document.querySelector(sel);
+    const canvas = el?.querySelector("canvas");
+    if (!canvas || el.querySelector(".vnc-overlay") || canvas.width !== 64 || canvas.height !== 48) return false;
+    const data = canvas.getContext("2d")?.getImageData(10,10,1,1).data;
+    return data && data[0] === 32 && data[1] === 96 && data[2] === 192 && data[3] === 255;
+  }, {}, view);
+}
+async function tabClick(vnc) {
+  const handle = await page.waitForFunction(wanted => [...document.querySelectorAll(".tab-bar-scroll .tab")]
+    .find(t => t.textContent.includes("(VNC:") === wanted), {}, vnc);
+  await handle.asElement().click();
+  await handle.dispose();
+}
+try {
+  await page.evaluateOnNewDocument((key, backend, origin) => {
+    if (location.origin !== origin) return;
+    localStorage.setItem("winkterm-backend-url", backend);
+    localStorage.setItem("winkterm-access-key", key);
+    localStorage.setItem("winkterm-language", "en");
+    localStorage.setItem("winkterm-theme", "dark");
+    localStorage.setItem("winkterm-ai-visible", "false");
+  }, owner, api, new URL(web).origin);
+  const status = page.waitForResponse(r => r.url()===api+"/api/auth/status" && r.request().method()==="GET");
+  await page.goto(web, {waitUntil:"load"});
+  assert.equal((await (await status).json()).user_id, "operator");
+  step("saved credential and explicit VNC tab");
+  await openTab();
+  assert.equal(seen.length, 0, "Tab creation must not connect automatically");
+  step("password-required negative handshake");
+  await connect();
+  await page.waitForSelector(view + " .vnc-overlay-error", {visible:true});
+  await waitEvent("closed", 1);
+  step("fresh ticket, RFB handshake and canvas pixel");
+  await connect("Reconnect");
+  await connected(2);
+  step("real keyboard and pointer input");
+  const canvas = await page.$(view+" canvas");
+  const box = await canvas.boundingBox();
+  await page.mouse.click(box.x+box.width/2, box.y+box.height/2);
+  await page.keyboard.press("a");
+  await waitEvent("pointer",2,e=>Boolean(e.mask & 1));
+  await waitEvent("key",2,e=>e.down===1 && e.key===97);
+  step("deactivate tab, then manual reconnect");
+  await tabClick(false);
+  await waitEvent("closed",2);
+  await tabClick(true);
+  await page.waitForSelector(view+" input[type=password]",{visible:true});
+  assert.equal(seen.length,2,"Tab activation must not reconnect");
+  await connect();
+  await connected(3);
+  step("password and Rust tab never persisted");
+  assert.equal(await page.evaluate((id, secret) => [localStorage,sessionStorage].some(s =>
+    Object.values(s).some(v => v.includes(id) || v.includes(secret) || v.includes("rustVncCredentialId"))),
+    credential,sshPassword),false);
+  // Close the active Rust tab, not a terminal session route.
+  let deletes = 0;
+  page.on("request", r => {if(r.method()==="DELETE" && new URL(r.url()).pathname.startsWith("/api/sessions/")) deletes++;});
+  await page.click(".tab-bar-scroll .tab.active .tab-close");
+  await page.waitForFunction(sel => !document.querySelector(sel),{},view);
+  await waitEvent("closed",3);
+  assert.equal(deletes,0);
+  assert.equal(seen.length,3);
+  assert.equal(repeated,false);
+  for (const info of seen) assert.deepEqual(info,{origin:"ws://127.0.0.1:8001",scope:true,
+    keys:"credential_id,port,ticket",idMatches:true,portMatches:true,ticketValid:true,leaked:false});
+  await page.reload({waitUntil:"load"});
+  await page.waitForSelector(".tab-bar-scroll .tab",{visible:true});
+  assert.equal(await page.$(view),null);
+  console.log("PASS: real Chromium/noVNC RFB pixels, keyboard/pointer, manual reconnect, fresh tickets and tab teardown");
+} catch {
+  // Puppeteer/network errors can contain request URLs or capability tokens.
+  console.error("VNC browser E2E failed at stage: " + stage);
+  process.exitCode = 1;
+} finally {
+  await context.close();
+  await browser.close();
+}

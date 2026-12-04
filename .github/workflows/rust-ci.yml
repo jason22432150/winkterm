@@ -3,7 +3,7 @@ name: Rust backend CI
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
-    paths: ["backend-rust/**", "frontend/**", ".github/workflows/rust-ci.yml", "Dockerfile.rust", "docker-compose.rust.yml", "scripts/rust-vault-browser-e2e.mjs", "scripts/rust-chat-browser-e2e.mjs", "scripts/package*.json", ".github/scripts/setup-sshd-test.sh", ".github/scripts/check-rust-advisories.py"]
+    paths: ["backend-rust/**", "frontend/**", ".github/workflows/rust-ci.yml", "Dockerfile.rust", "docker-compose.rust.yml", "scripts/rust-vault-browser-e2e.mjs", "scripts/rust-chat-browser-e2e.mjs", "scripts/rust-vnc-browser-e2e.mjs", "scripts/rust-vnc-rfb-fixture.py", "scripts/package*.json", ".github/scripts/setup-sshd-test.sh", ".github/scripts/check-rust-advisories.py"]
   workflow_dispatch:
     inputs:
       macos_runner:
@@ -174,10 +174,12 @@ jobs:
       - name: Browser credential vault E2E (real Rust and OpenSSH)
         env:
           NEXT_PUBLIC_EXPERIMENTAL_RUST_SSH: "1"
+          NEXT_PUBLIC_EXPERIMENTAL_RUST_VNC: "1"
           NEXT_PUBLIC_API_URL: "http://127.0.0.1:8001"
           NEXT_PUBLIC_WS_URL: "ws://127.0.0.1:8001/ws/terminal"
           WINKTERM_BIND: "127.0.0.1:8001"
           WINKTERM_ALLOWED_ORIGINS: "http://127.0.0.1:3000"
+          WINKTERM_VNC_EXPERIMENTAL: "1"
           WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
         run: |
           set -euo pipefail
@@ -185,7 +187,9 @@ jobs:
           fixture="$(mktemp -d "$RUNNER_TEMP/winkterm-browser.XXXXXX")"
           rust_pid=""
           web_pid=""
+          rfb_pid=""
           cleanup() {
+            if [ -n "$rfb_pid" ]; then kill "$rfb_pid" 2>/dev/null || true; wait "$rfb_pid" 2>/dev/null || true; fi
             if [ -n "$web_pid" ]; then kill "$web_pid" 2>/dev/null || true; wait "$web_pid" 2>/dev/null || true; fi
             if [ -n "$rust_pid" ]; then kill "$rust_pid" 2>/dev/null || true; wait "$rust_pid" 2>/dev/null || true; fi
             rm -rf "$fixture"
@@ -224,6 +228,17 @@ jobs:
           kill -0 "$rust_pid" "$web_pid"
           export CHROME_PATH="$(command -v google-chrome || command -v chromium)"
           node scripts/rust-vault-browser-e2e.mjs
+          export E2E_VNC_FIXTURE="$fixture"
+          python3 -u scripts/rust-vnc-rfb-fixture.py "$fixture" > "$fixture/rfb.log" 2>&1 &
+          rfb_pid=$!
+          for attempt in $(seq 1 50); do
+            if [ -s "$fixture/rfb.port" ]; then break; fi
+            kill -0 "$rfb_pid"
+            sleep 0.2
+          done
+          export E2E_VNC_PORT="$(cat "$fixture/rfb.port")"
+          [[ "$E2E_VNC_PORT" =~ ^59[0-9][0-9]$ ]]
+          timeout 180s node scripts/rust-vnc-browser-e2e.mjs
       - name: Browser AI chat E2E (real Rust, OpenSSH and mock model)
         timeout-minutes: 8
         env:
