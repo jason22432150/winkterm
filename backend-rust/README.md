@@ -31,6 +31,14 @@ Draft PR: https://github.com/jason22432150/winkterm/pull/1
 - Real Linux OpenSSH/browser E2E and native credential-source CI for
   Linux, macOS and Windows.
 
+## Experimental Rust VNC
+
+The Linux real OpenSSH/Chromium/x11vnc graphical test and negotiated
+synthetic resize test have passed. The feature remains opt-in; use the
+[isolated VNC deployment and acceptance guide](../docs/vnc-rust-deployment.md).
+Native VNC admission coverage is separate from positive native graphical
+acceptance. Do not treat this as a release or Python migration.
+
 ## Remaining personal-use features
 
 - Complete AI Chat/Craft/Ask inference, per-task providers, Reviewer/Codex
