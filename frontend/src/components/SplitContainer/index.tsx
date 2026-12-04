@@ -8,6 +8,8 @@ import type { TerminalPanelRef } from "@/components/Terminal";
 import Terminal from "@/components/Terminal";
 import MobileTerminalKeys from "@/components/Terminal/MobileTerminalKeys";
 import TabBar from "@/components/TabBar";
+import { useBackendEngine } from "@/lib/backendEngine";
+import { useI18n } from "@/lib/i18n";
 import "./SplitContainer.css";
 
 const VNCViewer = dynamic(() => import("@/components/VNCViewer"), { ssr: false });
@@ -40,6 +42,8 @@ export default function SplitContainer({
   onToggleAI,
   aiVisible,
 }: SplitContainerProps) {
+  const { engine } = useBackendEngine();
+  const { t } = useI18n();
   const containerRef = useRef<HTMLDivElement>(null);
   const layoutRetryRef = useRef<number | null>(null);
   const updateAndFitRef = useRef<() => void>(() => {});
@@ -301,7 +305,10 @@ export default function SplitContainer({
             className="terminal-instance"
             style={{ display: "none" }}
           >
-            {tab.type === "vnc" ? tab.rustVncCredentialId ? (
+            {tab.type === "vnc" ? (
+              (engine === "rust") !== Boolean(tab.rustVncCredentialId)
+                ? <div role="status">{t("backend.incompatibleTab")}</div>
+                : tab.rustVncCredentialId ? (
               <RustVNCViewer sessionId={tab.id} credentialId={tab.rustVncCredentialId}
                 port={tab.vncPort!} isActive={activeTabSet.has(tab.id)} isCompact={isCompact} />
             ) : (
@@ -313,7 +320,7 @@ export default function SplitContainer({
                 isActive={activeTabSet.has(tab.id)}
                 isCompact={isCompact}
               />
-            ) : (
+            )) : (
               <Terminal
                 ref={setTerminalRef(tab.id)}
                 sessionId={tab.id}

@@ -3,7 +3,8 @@
 import { useEffect, useRef } from "react";
 import { getApiBaseUrl } from "@/lib/config";
 import { getAccessKey } from "@/lib/auth";
-import { chatEngine } from "@/lib/chatTransport";
+import { chatApiOrigin, chatEngine } from "@/lib/chatTransport";
+import { useBackendEngine } from "@/lib/backendEngine";
 
 export interface SessionInfo {
   id: string;
@@ -41,10 +42,18 @@ export function useSessionsStream({
   onReconnecting,
   onMaxReconnectFailed,
 }: Options): void {
+  const backend = useBackendEngine();
   const handlersRef = useRef({ onCreated, onClosed, onSnapshot, onReconnecting, onMaxReconnectFailed });
   handlersRef.current = { onCreated, onClosed, onSnapshot, onReconnecting, onMaxReconnectFailed };
 
   useEffect(() => {
+    if (backend.engine !== "python") return;
+    const key = getAccessKey();
+    const current = () => {
+      try { return getAccessKey() === key &&
+        chatApiOrigin(window.location.href, getApiBaseUrl(), backend.origin) === backend.origin; }
+      catch { return false; }
+    };
     let es: EventSource | null = null;
     let stopped = false;
     let reconnectTimer: number | null = null;
@@ -53,14 +62,13 @@ export function useSessionsStream({
     let healthAbort: AbortController | null = null;
 
     const connect = async () => {
-      if (stopped) return;
-      const base = getApiBaseUrl();
+      if (stopped || !current()) return;
       // Rust does not implement the legacy session EventSource endpoint.
       // Do not send a permanent access key in a query string until the
       // backend has positively identified itself as legacy Python.
       let origin: string;
       try {
-        origin = new URL(base || window.location.origin, window.location.href).origin;
+        origin = backend.origin;
         {
           const abort = new AbortController();
           healthAbort = abort;
@@ -72,7 +80,7 @@ export function useSessionsStream({
             if (!response.ok) throw new Error("Session backend health unavailable");
             const engine = chatEngine(await response.json());
             if (stopped) return;
-            if (engine === "rust") return;
+            if (engine !== "python") return;
           } finally {
             window.clearTimeout(timer);
             if (healthAbort === abort) healthAbort = null;
@@ -82,11 +90,11 @@ export function useSessionsStream({
         if (!stopped) scheduleReconnect();
         return;
       }
-      if (stopped || getApiBaseUrl() !== base) return;
-      const key = getAccessKey();
-      const url = `${base}/api/sessions/stream${key ? `?key=${encodeURIComponent(key)}` : ""}`;
+      if (stopped || !current()) return;
+      const url = new URL("/api/sessions/stream", backend.origin);
+      if (key) url.searchParams.set("key", key);
       try {
-        es = new EventSource(url);
+        es = new EventSource(url.href);
       } catch (e) {
         console.error("[sessions-stream] open failed:", e);
         scheduleReconnect();
@@ -132,7 +140,7 @@ export function useSessionsStream({
     };
 
     const scheduleReconnect = () => {
-      if (stopped) return;
+      if (stopped || !current()) return;
       if (reconnectTimer) return;
       if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
         console.warn("[sessions-stream] max reconnect attempts reached, giving up");
@@ -161,5 +169,5 @@ export function useSessionsStream({
         es = null;
       }
     };
-  }, []);
+  }, [backend]);
 }

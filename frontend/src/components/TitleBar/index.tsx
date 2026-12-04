@@ -3,6 +3,9 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { WinkTermLogo } from "@/components/Logo";
 import { useI18n } from "@/lib/i18n";
+import { useBackendEngine } from "@/lib/backendEngine";
+import { getApiBaseUrl } from "@/lib/config";
+import { chatApiOrigin } from "@/lib/chatTransport";
 import "./TitleBar.css";
 
 // pywebview API types
@@ -285,6 +288,7 @@ interface TitleBarProps {
 
 export default function TitleBar({ onToggleAI, aiVisible }: TitleBarProps) {
   const { t } = useI18n();
+  const backend = useBackendEngine();
   const [isMaximized, setIsMaximized] = useState(false);
   const [isDesktop, setIsDesktop] = useState(
     () => typeof window !== "undefined" && !!window.pywebview?.api
@@ -350,22 +354,17 @@ export default function TitleBar({ onToggleAI, aiVisible }: TitleBarProps) {
 
   const handleClose = async () => {
     try {
-      // Try pywebview API first
+      // Native window closing remains owned by the native bridge.
       if (window.pywebview?.api?.close) {
         await window.pywebview.api.close();
-      } else {
-        // Fall back to HTTP request
-        await fetch("/exit", { method: "POST" });
+        return;
       }
-    } catch (e) {
-      console.error("Close failed:", e);
-      // Try HTTP request as fallback
-      try {
-        await fetch("/exit", { method: "POST" });
-      } catch (e2) {
-        console.error("HTTP exit also failed:", e2);
-      }
-    }
+    } catch { /* Only the legacy same-origin desktop may use HTTP fallback. */ }
+    if (backend.engine !== "python") return;
+    try {
+      if (chatApiOrigin(window.location.href, getApiBaseUrl(), backend.origin) !== window.location.origin) return;
+      await fetch("/exit", { method:"POST", redirect:"error" });
+    } catch { /* Never forward /exit to a different service. */ }
   };
 
   // Hide title bar outside desktop app

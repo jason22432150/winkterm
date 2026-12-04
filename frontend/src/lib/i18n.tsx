@@ -29,6 +29,7 @@ const translations = {
   "tabbar.close": { zh: "关闭", en: "Close", fr: "Fermer" },
   "tabbar.newTerminal": { zh: "新建终端", en: "New Terminal", fr: "Nouveau terminal" },
   "tabbar.localTerminal": { zh: "本地终端", en: "Local Terminal", fr: "Terminal local" },
+  "backend.incompatibleTab": { zh: "此分頁與目前後端不相容，請關閉後重新建立。", en: "This tab is incompatible with the current backend. Close it and create a new one.", fr: "Cet onglet est incompatible avec le serveur actuel. Fermez-le et créez-en un autre." },
   "backend.detecting": { zh: "正在辨識後端…", en: "Detecting backend…", fr: "Identification du serveur…" },
   "backend.unavailable": { zh: "無法辨識後端，請確認服務後重試。", en: "Backend unavailable or unrecognized. Check the service and retry.", fr: "Serveur indisponible ou non reconnu. Réessayez." },
   "backend.rustSshDisabled": { zh: "Rust SSH 面板尚未啟用，請使用實驗性建置。", en: "Rust SSH panel is disabled. Use the experimental build.", fr: "Le panneau SSH Rust est désactivé. Utilisez la version expérimentale." },

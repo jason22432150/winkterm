@@ -1,17 +1,41 @@
 export type TerminalBackend = { engine: "rust" | "python"; origin: string };
 
-export function terminalSocketBase(origin: string, wsBase: string): URL {
+export function matchedSocketBase(origin: string, wsBase: string, path: "/ws/terminal" | "/ws/chat" | "/ws/vnc"): URL {
   const http = new URL(origin);
   const ws = new URL(wsBase);
   if (!["http:", "https:"].includes(http.protocol) || http.username || http.password ||
       http.pathname !== "/" || http.search || http.hash ||
       ws.protocol !== (http.protocol === "https:" ? "wss:" : "ws:") ||
-      ws.host !== http.host || ws.pathname !== "/ws/terminal" ||
+      ws.host !== http.host || ws.pathname !== path ||
       ws.username || ws.password || ws.search || ws.hash ||
       wsBase.includes("\\") || wsBase.includes("?") || wsBase.includes("#")) {
     throw new Error("Terminal backend origin mismatch");
   }
   return ws;
+}
+
+export function terminalSocketBase(origin: string, wsBase: string): URL {
+  return matchedSocketBase(origin, wsBase, "/ws/terminal");
+}
+
+export function legacyChatSocketUrl(backend: TerminalBackend, terminalBase: string, key: string): string {
+  if (backend.engine !== "python") throw new Error("Legacy chat unavailable");
+  const url = terminalSocketBase(backend.origin, terminalBase);
+  url.pathname = "/ws/chat";
+  if (key) url.searchParams.set("key", key);
+  return url.href;
+}
+
+export function legacyVncSocketUrl(backend: TerminalBackend, base: string, sessionId: string,
+  connectionId: string, port: number, key: string): string {
+  if (backend.engine !== "python" || !/^[A-Za-z0-9_-]{1,80}$/.test(sessionId) ||
+      !connectionId || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid legacy VNC scope");
+  const url = matchedSocketBase(backend.origin, base, "/ws/vnc");
+  url.pathname += "/" + sessionId;
+  url.searchParams.set("connection_id", connectionId);
+  url.searchParams.set("port", String(port));
+  if (key) url.searchParams.set("key", key);
+  return url.href;
 }
 
 export function terminalSocketUrl(backend: TerminalBackend, wsBase: string,
