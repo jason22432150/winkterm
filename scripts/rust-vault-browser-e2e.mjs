@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import puppeteer from "puppeteer-core";
+import { createHash } from "node:crypto";
 
 // All credentials and the SSH server are disposable, loopback-only CI fixtures.
 const web = "http://127.0.0.1:3000/";
@@ -344,6 +345,169 @@ try {
   await page.waitForFunction(name=>[...document.querySelectorAll("[data-sftp-entry]")].some(el=>el.getAttribute("data-sftp-entry")===name),{},uploadName);
   await assertNotPersisted(page);
 
+
+  step("interrupted browser chunk upload retains the confirmed checkpoint");
+  const chunkName = folder + "-chunk.bin";
+  const chunkSize = 1024 * 1024 + 19;
+  const sourceBytes = fixtureBytes(chunkSize);
+  const sourceSha = createHash("sha256").update(sourceBytes).digest("hex");
+  await generatedFile(page, chunkName, chunkSize);
+  await text(page, "分段上傳（256 KiB，可續傳）");
+  await field(page, "遠端相對檔名（同名檔案會拒絕）", chunkName);
+  let writes = 0;
+  const interruptSecondWrite = intercepted => {
+    if (intercepted.url() === api + "/api/ssh/sftp/chunk/write" &&
+        intercepted.method() === "POST") {
+      writes += 1;
+      if (writes === 2) {
+        void intercepted.abort("failed");
+        return;
+      }
+    }
+    void intercepted.continue();
+  };
+  await page.setRequestInterception(true);
+  page.on("request", interruptSecondWrite);
+  let stagedId;
+  try {
+    const firstWritePromise = page.waitForResponse(r =>
+      r.url() === api + "/api/ssh/sftp/chunk/write" &&
+      r.request().method() === "POST" && r.status() === 200, { timeout });
+    const started = await request(page, "/api/ssh/sftp/chunk/start", "POST",
+      () => button(page, "上傳新檔案"));
+    assertReference(started, id);
+    stagedId = (await started.json()).upload.upload_id;
+    assert.ok(/^[-0-9a-f]{32,36}$/i.test(stagedId), "Missing staged upload ID");
+    const written = await firstWritePromise;
+    assertReference(written, id);
+    assert.equal((await written.json()).upload.offset, 256 * 1024);
+    await text(page, "分段上傳中斷");
+  } finally {
+    page.off("request", interruptSecondWrite);
+    await page.setRequestInterception(false);
+  }
+  assert.equal(writes, 2, "Fixture did not interrupt the second chunk write");
+  const pending = await request(page, "/api/ssh/sftp/chunk/list", "POST",
+    () => button(page, "查看本 SSH 帳號的未完成上傳"));
+  assertReference(pending, id);
+  const staged = (await pending.json()).uploads.find(item => item.upload_id === stagedId);
+  assert.ok(staged, "Server lost interrupted upload checkpoint");
+  assert.equal(staged.relative_path, chunkName);
+  assert.equal(staged.offset, 256 * 1024);
+  assert.equal(staged.total_bytes, chunkSize);
+  assert.equal(staged.expected_sha256, sourceSha);
+  await assertNotPersisted(page);
+
+  step("reload and recover the exact original SFTP upload");
+  await authenticatedNavigation(page, "operator", () => page.reload({ waitUntil: "load" }));
+  await enterPanel(page);
+  await listSaved(page);
+  await button(page, "選取");
+  await probe(page);
+  await verify(page, id);
+  await generatedFile(page, chunkName, chunkSize);
+  await field(page, "遠端相對檔名（同名檔案會拒絕）", chunkName);
+  const recovered = await request(page, "/api/ssh/sftp/chunk/list", "POST",
+    () => button(page, "登入 SSH 並搜尋可續傳的暫存上傳"));
+  assertReference(recovered, id);
+  await text(page, "已找回 SQLite 上傳進度");
+  await text(page, "已確認 25%");
+  const status = await request(page, "/api/ssh/sftp/chunk/status", "POST",
+    () => button(page, "查詢進度並續傳"));
+  assertReference(status, id);
+  const checkpoint = (await status.json()).upload;
+  assert.equal(checkpoint.upload_id, stagedId);
+  assert.equal(checkpoint.offset, 256 * 1024);
+  await text(page, "分段上傳與 SHA-256 完整性驗證完成");
+  await request(page, "/api/ssh/sftp/list", "POST",
+    () => button(page, "重新整理目前目錄"));
+  await page.waitForFunction(name =>
+    [...document.querySelectorAll("[data-sftp-entry]")]
+      .some(el => el.getAttribute("data-sftp-entry") === name), {}, chunkName);
+  const noPending = await request(page, "/api/ssh/sftp/chunk/list", "POST",
+    () => button(page, "查看本 SSH 帳號的未完成上傳"));
+  assert.equal((await noPending.json()).uploads.some(item => item.upload_id === stagedId), false,
+    "Completed checkpoint remained in server upload list");
+
+  step("browser ranged download verifies every chunk before reporting success");
+  const firstRange = await request(page, "/api/ssh/sftp/download/range", "POST",
+    () => entryAction(page, chunkName, "分段下載"));
+  assertReference(firstRange, id);
+  const first = (await firstRange.json()).range;
+  assert.equal(first.relative_path, chunkName);
+  assert.equal(first.total_bytes, chunkSize);
+  assert.equal(first.offset, 0);
+  assert.equal(first.length, 256 * 1024);
+  const firstBytes = Buffer.from(first.data_base64, "base64");
+  assert.equal(createHash("sha256").update(firstBytes).digest("hex"), first.sha256);
+  assert.deepEqual(firstBytes, sourceBytes.subarray(0, first.length));
+  await text(page, "分段下載完成：全部區塊 SHA-256 校驗通過");
+  await assertNotPersisted(page);
+
+  step("small-file browser download and full remote file lifecycle");
+  const smallDownloaded = await request(page, "/api/ssh/sftp/download", "POST",
+    () => entryAction(page, uploadName, "下載"));
+  assertReference(smallDownloaded, id);
+  const smallFile = (await smallDownloaded.json()).file;
+  assert.equal(smallFile.relative_path, uploadName);
+  assert.equal(Buffer.from(smallFile.data_base64, "base64").toString(), "winkterm browser upload");
+  assert.equal(createHash("sha256").update(Buffer.from(smallFile.data_base64, "base64")).digest("hex"),
+    smallFile.sha256);
+  await text(page, "下載完成，SHA-256 校驗通過");
+  const renamedChunk = chunkName + "-renamed";
+  await entryAction(page, chunkName, "重新命名遠端項目");
+  await field(page, "遠端項目新名稱", renamedChunk);
+  page.once("dialog", dialog => void dialog.accept());
+  const fileRename = await request(page, "/api/ssh/sftp/rename", "POST",
+    () => button(page, "確認遠端重新命名"));
+  assertReference(fileRename, id);
+  assert.equal((await fileRename.json()).entry.relative_path, renamedChunk);
+  await page.waitForFunction(name =>
+    [...document.querySelectorAll("[data-sftp-entry]")]
+      .some(el => el.getAttribute("data-sftp-entry") === name), {}, renamedChunk);
+  for (const name of [renamedChunk, uploadName]) {
+    await entryAction(page, name, "刪除遠端項目");
+    await field(page, "輸入完整相對路徑確認刪除", name);
+    const removed = await request(page, "/api/ssh/sftp/delete", "POST",
+      () => button(page, "永久刪除遠端項目"));
+    assertReference(removed, id);
+    assert.equal((await removed.json()).entry.deleted, true);
+    await page.waitForFunction(deletedName =>
+      ![...document.querySelectorAll("[data-sftp-entry]")]
+        .some(el => el.getAttribute("data-sftp-entry") === deletedName), {}, name);
+  }
+  await assertNotPersisted(page);
+
+  step("abandon a distinct pending upload without creating its final file");
+  const abortName = folder + "-aborted.bin";
+  const startBody = { credential_id: id, host: "127.0.0.1", port: 23222,
+    username: "winktermtest", path: abortName, total_bytes: 1024,
+    sha256: createHash("sha256").update(Buffer.alloc(1024)).digest("hex") };
+  const abortStart = await fetch(api + "/api/ssh/sftp/chunk/start", {
+    method: "POST", redirect: "error",
+    headers: { "X-Access-Key": process.env.E2E_OPERATOR_TOKEN,
+      "Content-Type": "application/json" }, body: JSON.stringify(startBody),
+  });
+  assert.equal(abortStart.status, 200);
+  const abortId = (await abortStart.json()).upload.upload_id;
+  const pendingAbort = await request(page, "/api/ssh/sftp/chunk/list", "POST",
+    () => button(page, "查看本 SSH 帳號的未完成上傳"));
+  assert.equal((await pendingAbort.json()).uploads.length, 1);
+  assert.equal((await pendingAbort.json()).uploads[0].upload_id, abortId);
+  page.once("dialog", dialog => void dialog.accept());
+  const aborted = await request(page, "/api/ssh/sftp/chunk/abort", "POST",
+    () => button(page, "清理此暫存檔"));
+  assertReference(aborted, id);
+  assert.equal((await aborted.json()).aborted, true);
+  const afterAbort = await request(page, "/api/ssh/sftp/chunk/list", "POST",
+    () => button(page, "查看本 SSH 帳號的未完成上傳"));
+  assert.deepEqual((await afterAbort.json()).uploads, []);
+  const finalListing = await request(page, "/api/ssh/sftp/list", "POST",
+    () => button(page, "重新整理目前目錄"));
+  assert.equal((await finalListing.json()).directory.entries.some(item =>
+    [chunkName, renamedChunk, uploadName, abortName].includes(item.name)), false);
+  await assertNotPersisted(page);
+
   step("owner isolation and viewer denial");
   const other = await openPanel(process.env.E2E_ADMIN_TOKEN, "admin");
   const otherList = await listSaved(other.page);
@@ -387,7 +551,7 @@ try {
   assertReference(shell, keyId);
   assert.ok((await shell.json()).connection_id);
   await context.close();
-  console.log("PASS: browser vault password/PEM, host trust, ownership, viewer denial, deletion, SFTP and SSH session");
+  console.log("PASS: browser vault, resumable SFTP interruption/recovery/range download/cleanup, ownership and SSH");
 } catch (error) {
   // Report the stage only; never dump DOM, storage, request bodies or keys.
   console.error("Browser E2E failed at stage: " + stage);
