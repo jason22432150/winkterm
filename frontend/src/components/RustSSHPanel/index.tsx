@@ -6,6 +6,8 @@ import { isAxiosError } from "axios";
 import axios from "@/lib/axios";
 import { getApiBaseUrl } from "@/lib/config";
 import { buildSshAuth, inlineSshAuth, assertSafeTransport, parseSshPort } from "./credentialAuth";
+import { validDirectoryPath, sftpChild, breadcrumbs, parentPath, visibleEntries, formatSftpSize,
+  formatSftpModified, type SftpEntry, type SftpSort } from "./sftpNavigation";
 
 interface SavedCredential {
   id: string;
@@ -35,7 +37,7 @@ interface ObservedHost {
 }
 interface SftpListing {
   relative_path: string;
-  entries: Array<{ name: string; is_dir: boolean; size?: number | null }>;
+  entries: SftpEntry[];
   truncated: boolean;
 }
 interface TransferResult {
@@ -105,6 +107,9 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
   const [message, setMessage] = useState("");
   const [remotePath, setRemotePath] = useState(".");
   const [listing, setListing] = useState<SftpListing | null>(null);
+  const [fileSearch, setFileSearch] = useState("");
+  const [fileSort, setFileSort] = useState<SftpSort>("name");
+  const [sortDescending, setSortDescending] = useState(false);
   const [newDirectoryName, setNewDirectoryName] = useState("");
   const [entryRename, setEntryRename] = useState<{parent:string;name:string;is_dir:boolean}|null>(null);
   const [entryRenameName, setEntryRenameName] = useState("");
@@ -142,6 +147,11 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
 
   const resetTransferView = () => {
     setListing(null);
+    setRemotePath(".");
+    setFileSearch("");
+    setUploadFile(null);
+    setUploadPath("");
+    setFilePickerKey(value=>value+1);
     setNewDirectoryName("");
     setEntryRename(null);
     setEntryRenameName("");
@@ -381,7 +391,11 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
     }
   };
 
-  const listSftp = async () => {
+  const listSftp = async (path = remotePath || ".") => {
+    if (busy || !validDirectoryPath(path)) return;
+    setRemotePath(path);
+    setFileSearch("");
+    setNewDirectoryName("");
     setEntryRename(null);
     setEntryRenameName("");
     setEntryDelete(null);
@@ -401,8 +415,9 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
         port: observed.port,
         username,
         ...sshAuth(),
-        path: remotePath || ".",
+        path,
       });
+      if (response.data.directory.relative_path !== path) throw new Error("Unexpected directory listing");
       setListing(response.data.directory);
       if (credentialId) setMessage("已使用儲存的憑證完成 SSH 認證並讀取 SFTP 目錄。");
     } catch (error) {
@@ -433,9 +448,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
     if (!listing || listing.relative_path !== (remotePath || ".")) return null;
     if (!name || name !== name.trim() || name === "." || name === ".." ||
         /[/:\\\x00-\x1f\x7f]/.test(name) || name.toLowerCase().startsWith(".winkterm-upload-")) return null;
-    const path = listing.relative_path === "." ? name : listing.relative_path + "/" + name;
-    if (new TextEncoder().encode(path).length > 512 || path.split("/").length > 32) return null;
-    return path;
+    return sftpChild(listing.relative_path,name);
   };
 
   const newDirectoryPath = () => childPath(newDirectoryName);
@@ -451,8 +464,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
         !listing.entries.some(item=>item.name===entryDelete.name && item.is_dir===entryDelete.is_dir)) return null;
     // Existing names may have leading/trailing spaces; never trim the
     // displayed name or exact confirmation into another remote path.
-    const path = entryDelete.parent === "." ? entryDelete.name : entryDelete.parent + "/" + entryDelete.name;
-    return new TextEncoder().encode(path).length <= 512 && path.split("/").length <= 32 ? path : null;
+    return sftpChild(entryDelete.parent,entryDelete.name);
   };
 
   const deleteEntry = async () => {
@@ -492,7 +504,8 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
     const destination = renameDestination();
     const item = entryRename;
     if (busy || !destination || !item || !readyForTransfer()) return;
-    const path = item.parent === "." ? item.name : item.parent + "/" + item.name;
+    const path = sftpChild(item.parent,item.name);
+    if (!path) return;
     if (!window.confirm("確定重新命名「" + path + "」為「" + destination + "」？不覆蓋同名項目。")) return;
     setBusy(true);
     setMessage("");
@@ -1050,7 +1063,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
                 <label>
                   SSH 密碼
                   <input type="password" autoComplete="off" value={password} disabled={busy}
-                    onChange={(e) => setPassword(e.target.value)} />
+                    onChange={(e) => { resetTransferView(); setPassword(e.target.value); }} />
                 </label>
               ) : (
                 <>
@@ -1064,7 +1077,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
                   <label>
                     私鑰密碼（如有）
                     <input type="password" autoComplete="off" value={passphrase} disabled={busy}
-                      onChange={(e) => setPassphrase(e.target.value)} />
+                      onChange={(e) => { resetTransferView(); setPassphrase(e.target.value); }} />
                   </label>
                 </>
               )}
@@ -1104,22 +1117,41 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
                 </div>
               )}
               <div style={{ display: "grid", gap: 8 }}>
-                <h4>SFTP 目錄與檔案下載</h4>
+                <h4>SFTP 遠端檔案管理</h4>
                 {downloadProgress !== null && <p>下載進度：{downloadProgress}%</p>}
                 <p>僅允許家目錄內的相對路徑。上傳／下載支援最多 32 MiB（分段）；只允許刪除單一檔案或空資料夾，不支援遞迴刪除。</p>
                 <label>
                   相對路徑（. 表示家目錄）
                   <input value={remotePath} disabled={busy}
-                    onChange={(e) => { setRemotePath(e.target.value); setListing(null); setNewDirectoryName(""); setEntryRename(null); setEntryRenameName(""); setEntryDelete(null); setDeleteConfirmation(""); }} />
+                    onChange={(e) => { setRemotePath(e.target.value); setListing(null); setFileSearch(""); setNewDirectoryName(""); setEntryRename(null); setEntryRenameName(""); setEntryDelete(null); setDeleteConfirmation(""); }} />
                 </label>
-                <button disabled={busy || !username ||
+                <button disabled={busy || !username || !validDirectoryPath(remotePath || ".") ||
                   !hasAuth()}
                   onClick={() => void listSftp()}>{credentialId ? "驗證憑證並讀取 SFTP 目錄" : "讀取 SFTP 目錄"}</button>
                 <button disabled={busy} onClick={clearSecrets}>清除登入憑證</button>
                 {listing && (
                   <div>
+                    <nav aria-label="SFTP 目錄導覽" style={{display:"flex",flexWrap:"wrap",gap:4,alignItems:"center"}}>
+                      {breadcrumbs(listing.relative_path).map(crumb=><button key={crumb.path}
+                        aria-current={crumb.path===listing.relative_path?"page":undefined}
+                        disabled={busy || !readyForTransfer() || crumb.path===listing.relative_path}
+                        onClick={()=>void listSftp(crumb.path)}>{crumb.name}</button>)}
+                    </nav>
+                    <button disabled={busy || !readyForTransfer() || parentPath(listing.relative_path)===null}
+                      onClick={()=>{const path=parentPath(listing.relative_path);if(path!==null)void listSftp(path);}}>返回上層目錄</button>
                     <p>目錄：{listing.relative_path}（{listing.entries.length} 項）</p>
-                    {listing.truncated && <p>資料超過 200 項，只顯示部分結果。</p>}
+                    {listing.truncated && <p role="status">清單已截斷，最多顯示 200 項；搜尋與排序僅涵蓋已載入項目。</p>}
+                    <label>搜尋目前目錄
+                      <input value={fileSearch} disabled={busy} onChange={e=>setFileSearch(e.target.value)} />
+                    </label>
+                    <label>檔案排序
+                      <select value={fileSort} disabled={busy} onChange={e=>setFileSort(e.target.value as SftpSort)}>
+                        <option value="name">名稱</option><option value="size">大小</option><option value="modified">修改時間</option>
+                      </select>
+                    </label>
+                    <button disabled={busy} aria-pressed={sortDescending}
+                      onClick={()=>setSortDescending(value=>!value)}>{sortDescending?"降冪":"升冪"}</button>
+                    <p>顯示 {visibleEntries(listing.entries,fileSearch,fileSort,sortDescending).length} / {listing.entries.length} 項（資料夾優先）</p>
                     <div style={{display:"grid",gap:6}}>
                       <label>新資料夾名稱
                         <input value={newDirectoryName} disabled={busy} maxLength={512}
@@ -1151,10 +1183,12 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
                       <button disabled={busy} onClick={()=>{setEntryDelete(null);setDeleteConfirmation("");}}>取消遠端刪除</button>
                     </div>}
                     <ul>
-                      {listing.entries.map((entry) => (
+                      {visibleEntries(listing.entries,fileSearch,fileSort,sortDescending).map((entry) => (
                         <li key={entry.name} data-sftp-entry={entry.name}>
-                          {entry.is_dir ? "📁" : "📄"} {entry.name}
-                          {typeof entry.size === "number" ? " (" + entry.size + " bytes)" : ""}
+                          {entry.is_dir ? <button disabled={busy || !readyForTransfer() || !sftpChild(listing.relative_path,entry.name)}
+                            onClick={()=>{const path=sftpChild(listing.relative_path,entry.name);if(path)void listSftp(path);}}>📁 {entry.name}</button>
+                            : <span>📄 {entry.name}</span>}
+                          <small style={{display:"block",overflowWrap:"anywhere"}}>大小：{entry.is_dir?"—":formatSftpSize(entry.size)}｜修改時間：{formatSftpModified(entry.modified)}</small>
                           <button disabled={busy || !readyForTransfer() || Boolean(chunkUpload) || Boolean(entryDelete)}
                             onClick={()=>{setEntryRename({parent:listing.relative_path,name:entry.name,is_dir:entry.is_dir});setEntryRenameName(entry.name);}}>重新命名遠端項目</button>
                           <button disabled={busy || !readyForTransfer() || Boolean(chunkUpload) || Boolean(entryRename)}
@@ -1163,8 +1197,8 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
                             <button disabled={busy || !readyForTransfer() ||
                               (typeof entry.size === "number" && entry.size > 32 * 1024 * 1024)}
                               onClick={() => {
-                                const path = listing.relative_path === "."
-                                  ? entry.name : listing.relative_path + "/" + entry.name;
+                                const path = sftpChild(listing.relative_path,entry.name);
+                                if (!path) return;
                                 if (typeof entry.size === "number" && entry.size > 1024 * 1024) {
                                   void downloadByRanges(path);
                                 } else {
@@ -1179,13 +1213,14 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
                 )}
                 <div style={{ display: "grid", gap: 8 }}>
                   <h4>SFTP 安全上傳（不覆蓋）</h4>
+                  <small>選擇新檔案時預設使用目前已讀取目錄；未讀取目錄時使用家目錄。已選定的上傳路徑不會因導覽而自動改變。</small>
                   <label>
                     選擇檔案（單檔最多 1 MiB）
                     <input key={filePickerKey} type="file" disabled={busy || chunkUpload !== null}
                       onChange={(event) => {
                         const file = event.target.files?.[0] || null;
                         setUploadFile(file);
-                        setUploadPath(file?.name || "");
+                        setUploadPath(file ? sftpChild(listing?.relative_path ?? ".",file.name) || "" : "");
                       }} />
                   </label>
                   <label>

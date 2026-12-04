@@ -393,6 +393,9 @@ jobs:
         run: npm audit --omit=dev --audit-level=high
       - name: Test Rust SSH credential request boundaries
         run: node --experimental-strip-types --test tests/rust-credential-auth.test.mjs
+      - name: Test SFTP navigation and listing helpers
+        working-directory: frontend
+        run: node --experimental-strip-types --test tests/sftp-navigation.test.mjs
       - name: Test terminal transport boundaries
         working-directory: frontend
         run: node --experimental-strip-types --test tests/terminal-transport.test.mjs

@@ -240,6 +240,52 @@ try {
   await text(page,"無法確認資料夾是否建立");
   await verify(page,id);
   await text(page,folder);
+  step("browse remote directory, create nested folder and navigate breadcrumbs");
+  const enterFolder = async(name,path) => {
+    const handle=await page.waitForFunction(n=>{
+      const row=[...document.querySelectorAll("[data-sftp-entry]")].find(el=>el.getAttribute("data-sftp-entry")===n);
+      return [...(row?.querySelectorAll("button")||[])].find(el=>el.textContent.trim()==="📁 "+n&&!el.disabled);
+    },{},name);
+    const result=await request(page,"/api/ssh/sftp/list","POST",()=>handle.asElement().click());
+    await handle.dispose();
+    assertReference(result,id);
+    assert.equal((await result.json()).directory.relative_path,path);
+    await text(page,"目錄："+path+"（");
+  };
+  await enterFolder(folder,folder);
+  const child="nested";
+  await field(page,"新資料夾名稱",child);
+  const nested=await request(page,"/api/ssh/sftp/mkdir","POST",()=>button(page,"建立資料夾"),201);
+  assertReference(nested,id);
+  assert.equal((await nested.json()).directory.relative_path,folder+"/"+child);
+  await text(page,"已建立遠端資料夾");
+  await enterFolder(child,folder+"/"+child);
+  const up=await request(page,"/api/ssh/sftp/list","POST",()=>button(page,"返回上層目錄"));
+  assert.equal((await up.json()).directory.relative_path,folder);
+  await text(page,"目錄："+folder+"（");
+  const nestedDelete=await page.waitForFunction(()=>[...document.querySelectorAll('[data-sftp-entry="nested"] button')].find(el=>el.textContent==="刪除遠端項目"&&!el.disabled));
+  await nestedDelete.asElement().click();await nestedDelete.dispose();
+  await field(page,"輸入完整相對路徑確認刪除",folder+"/"+child);
+  await request(page,"/api/ssh/sftp/delete","POST",()=>button(page,"永久刪除遠端項目"));
+  await text(page,"已刪除遠端項目");
+  const home=await request(page,"/api/ssh/sftp/list","POST",()=>button(page,"家目錄"));
+  assert.equal((await home.json()).directory.relative_path,".");
+  await text(page,"目錄：.（");
+  await field(page,"搜尋目前目錄",folder);
+  await page.waitForFunction(n=>{
+    const rows=[...document.querySelectorAll("[data-sftp-entry]")];
+    return rows.length===1&&rows[0].getAttribute("data-sftp-entry")===n;
+  },{},folder);
+  await page.evaluate(()=>{
+    const input=[...document.querySelectorAll("label")].find(el=>el.textContent.trim()==="搜尋目前目錄")?.querySelector("input");
+    if(!input)throw Error("Search input missing");
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(input,"");
+    input.dispatchEvent(new Event("input",{bubbles:true}));
+  });
+  await page.waitForFunction(()=>document.querySelectorAll("[data-sftp-entry]").length>1);
+  await button(page,"升冪");
+  await text(page,"降冪");
+  await button(page,"降冪");
   step("rename remote directory from real browser");
   const renamedFolder = folder + "-renamed";
   const rowButton = await page.waitForFunction((name)=>{
