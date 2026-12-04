@@ -11,6 +11,7 @@ import TabBar from "@/components/TabBar";
 import "./SplitContainer.css";
 
 const VNCViewer = dynamic(() => import("@/components/VNCViewer"), { ssr: false });
+const RustVNCViewer = dynamic(() => import("@/components/VNCViewer/RustVNCViewer"), { ssr: false });
 
 interface SplitContainerProps {
   layout: LayoutType;
@@ -300,7 +301,10 @@ export default function SplitContainer({
             className="terminal-instance"
             style={{ display: "none" }}
           >
-            {tab.type === "vnc" ? (
+            {tab.type === "vnc" ? tab.rustVncCredentialId ? (
+              <RustVNCViewer sessionId={tab.id} credentialId={tab.rustVncCredentialId}
+                port={tab.vncPort!} isActive={activeTabSet.has(tab.id)} isCompact={isCompact} />
+            ) : (
               <VNCViewer
                 sessionId={tab.id}
                 sshConnectionId={tab.sshConnectionId!}

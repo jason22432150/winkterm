@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { parseVncPort } from "@/components/VNCViewer/rustTransport";
 import { isAxiosError } from "axios";
 import axios from "@/lib/axios";
 import { getApiBaseUrl } from "@/lib/config";
@@ -67,6 +68,7 @@ interface ChunkUploadResponse {
 }
 interface Props {
   onConnect: (conn: { id: string; sessionId: string; title: string; host: string }) => void;
+  onVncConnect?: (credentialId: string, title: string, port: number) => void;
 }
 
 function requireSafeTransport() {
@@ -77,7 +79,9 @@ function newId(prefix: string): string {
   return prefix + "-" + crypto.randomUUID().replace(/-/g, "");
 }
 
-export default function RustSSHPanel({ onConnect }: Props) {
+export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
+  const [vncPortInput, setVncPortInput] = useState("5900");
+  const vncPort = parseVncPort(vncPortInput);
   const [host, setHost] = useState("");
   const [portInput, setPortInput] = useState("22");
   const port = parseSshPort(portInput);
@@ -861,6 +865,24 @@ export default function RustSSHPanel({ onConnect }: Props) {
               <button disabled={busy || !username ||
                 !hasAuth()}
                 onClick={() => void connect()}>建立 Rust SSH 終端機</button>
+              {onVncConnect && (
+                <div style={{ display: "grid", gap: 8 }}>
+                  <h4>Rust VNC — Alpha</h4>
+                  <p>僅使用目前帳號的已儲存 SSH 憑證；不需要先開啟終端機。VNC 密碼在新分頁輸入，不會儲存。</p>
+                  <label>VNC Port（5900–5999）
+                    <input value={vncPortInput} inputMode="numeric" disabled={busy}
+                      onChange={e => setVncPortInput(e.target.value)} aria-invalid={vncPort === null} />
+                  </label>
+                  <button disabled={busy || !credentialId || !hasAuth() || vncPort === null}
+                    onClick={() => {
+                      if (!credentialId || !hasAuth() || vncPort === null) return;
+                      try {
+                        requireSafeTransport();
+                        onVncConnect(credentialId, username + "@" + observed.host, vncPort);
+                      } catch { setMessage("VNC 需要安全的後端連線，請確認 HTTPS 或本機測試環境。"); }
+                    }}>開啟 Rust VNC 分頁</button>
+                </div>
+              )}
               <div style={{ display: "grid", gap: 8 }}>
                 <h4>SFTP 目錄與檔案下載</h4>
                 {downloadProgress !== null && <p>下載進度：{downloadProgress}%</p>}

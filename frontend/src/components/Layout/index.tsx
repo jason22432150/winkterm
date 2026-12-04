@@ -249,13 +249,17 @@ export default function SplitLayout({ aiPanel }: LayoutProps) {
     // Never put it in the URL; only the specific closing request carries it.
     const tab = panes.find((pane) => pane.id === paneId)?.tabs.find((t) => t.id === tabId);
     const sshConnectionId = tab?.type === "ssh" ? tab.sshConnectionId : undefined;
+    if (tab?.rustVncCredentialId) {
+      closeTabById(tabId);
+      return; // Rust VNC lifetime belongs to the socket, not /api/sessions.
+    }
     closeTab(paneId, tabId);
     import("@/lib/axios").then(({ default: axios }) => {
       axios.delete("/api/sessions/" + encodeURIComponent(tabId), {
         headers: sshConnectionId ? { "x-ssh-connection-id": sshConnectionId } : {},
       }).catch(() => {});
     });
-  }, [closeTab, panes]);
+  }, [closeTab, closeTabById, panes]);
 
   // Handle SSH connection — add to first pane
   const handleSSHConnect = (conn: { id: string; sessionId?: string; title: string; host: string; color?: string }) => {
@@ -284,6 +288,15 @@ export default function SplitLayout({ aiPanel }: LayoutProps) {
     setActiveActivity("terminal");
   };
 
+  const handleRustVNCConnect = (credentialId: string, title: string, vncPort: number) => {
+    addTab(panes[0].id, {
+      id: "vnc-" + crypto.randomUUID().replace(/-/g, ""),
+      type: "vnc", rustVncCredentialId: credentialId, vncPort,
+      title: title + " (VNC:" + vncPort + ")",
+    });
+    setActiveActivity("terminal");
+  };
+
   // Narrow viewport: single pane (merged tabs) without changing persisted layout preference
   const { effectiveLayout, effectivePanes } = useMemo(() => {
     if (!isTablet || layout === "single") {
@@ -308,7 +321,8 @@ export default function SplitLayout({ aiPanel }: LayoutProps) {
       : !isCompact && (activeActivity === "ssh" || activeActivity === "settings");
 
   const sshPanel = process.env.NEXT_PUBLIC_EXPERIMENTAL_RUST_SSH === "1"
-    ? <RustSSHPanel onConnect={handleSSHConnect} />
+    ? <RustSSHPanel onConnect={handleSSHConnect}
+      onVncConnect={process.env.NEXT_PUBLIC_EXPERIMENTAL_RUST_VNC === "1" ? handleRustVNCConnect : undefined} />
     : <SSHPanel onConnect={handleSSHConnect} onVNCConnect={handleVNCConnect} />;
 
   return (

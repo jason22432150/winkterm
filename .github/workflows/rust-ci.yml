@@ -361,6 +361,8 @@ jobs:
         run: npm audit --omit=dev --audit-level=high
       - name: Test Rust SSH credential request boundaries
         run: node --experimental-strip-types --test tests/rust-credential-auth.test.mjs
+      - name: Test Rust VNC transport boundaries
+        run: node --experimental-strip-types --test tests/rust-vnc-transport.test.mjs
       - name: Test AI chat transport boundaries
         run: node --experimental-strip-types --test tests/chat-transport.test.mjs
       - name: Check TypeScript
