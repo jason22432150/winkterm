@@ -181,7 +181,7 @@ try {
   await probe(page);
   await field(page, "使用者名稱", "winktermtest");
   await field(page, "SSH 密碼", password);
-  const id = await save(page, "CI password");
+  let id = await save(page, "CI password");
   step("rename saved SSH credential without resubmitting secret");
   const renamePath = "/api/ssh/credentials/" + id + "/label";
   await button(page, "重新命名");
@@ -207,6 +207,25 @@ try {
   await renameStatus(process.env.E2E_OPERATOR_TOKEN,{expected_label:"CI renamed password",label:"new",host:"other.invalid"},422);
   await renameStatus(process.env.E2E_OPERATOR_TOKEN,{expected_label:"CI renamed password",label:" "},400);
   await verify(page, id);
+  step("atomic saved profile replacement");
+  const oldId = id;
+  await button(page,"更換連線設定");
+  await text(page,"正在替換：CI renamed password");
+  await probe(page);
+  await field(page,"SSH 密碼",password);
+  await field(page,"憑證名稱","CI replacement password");
+  page.once("dialog",dialog=>void dialog.accept());
+  const replaced = await request(page,"/api/ssh/credentials/"+oldId+"/replace","POST",
+    ()=>button(page,"確認替換加密憑證"));
+  const newInfo = (await replaced.json()).credential;
+  assert.notEqual(newInfo.id,oldId);
+  assert.equal(newInfo.label,"CI replacement password");
+  for (const name of ["password","private_key","passphrase"]) assert.ok(!Object.hasOwn(newInfo,name));
+  id=newInfo.id;
+  await text(page,"已選取：CI replacement password");
+  const current=await listSaved(page);
+  assert.deepEqual((await current.json()).credentials.map(x=>x.id),[id]);
+  await verify(page,id);
   await assertNotPersisted(page);
 
   step("owner isolation and viewer denial");
@@ -225,7 +244,7 @@ try {
   await authenticatedNavigation(page, "operator", () => page.reload({ waitUntil: "load" }));
   await enterPanel(page);
   await listSaved(page);
-  await text(page, "CI renamed password");
+  await text(page, "CI replacement password");
   await button(page, "選取");
   assert.equal(await page.evaluate(selector =>
     [...document.querySelectorAll(selector + " button")].some(el =>

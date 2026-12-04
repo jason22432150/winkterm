@@ -544,6 +544,53 @@ impl Store {
         Ok(Some(info))
     }
 
+    /// Replace the entire record, never reuse the old secret. A fresh UUID
+    /// invalidates old saved references (including VNC snapshots/tickets).
+    /// Delete+insert is atomic and works at the per-owner capacity limit.
+    pub(crate) fn replace_ssh_credential_checked(
+        &self, id: &str, expected_label: &str, replacement: &CredentialInfo,
+        secret: &SshCredential, fingerprint: &str, lease: &ApiLease,
+    ) -> Result<Option<CredentialInfo>> {
+        if uuid::Uuid::parse_str(id).is_err() { return Ok(None); }
+        if replacement.owner_id != lease.owner_id() || replacement.id == id {
+            bail!("Invalid replacement scope");
+        }
+        let key = self.require_vault()?;
+        let (new_nonce, new_ciphertext) = key.seal(replacement, secret)?;
+        let mut db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::check_storage_lease(&tx, Some(lease), true)?;
+        let item = tx.query_row(
+            "SELECT id,owner_id,label,host,port,username,auth_type,nonce,ciphertext
+             FROM ssh_saved_credentials WHERE id=?1 AND owner_id=?2",
+            params![id, lease.owner_id()],
+            |row| Ok((CredentialInfo {
+                id: row.get(0)?, owner_id: row.get(1)?, label: row.get(2)?,
+                host: row.get(3)?, port: row.get(4)?, username: row.get(5)?,
+                auth_type: row.get(6)?,
+            }, row.get::<_,Vec<u8>>(7)?, row.get::<_,Vec<u8>>(8)?)),
+        ).optional()?;
+        let Some((old,nonce,ciphertext)) = item else { return Ok(None); };
+        if old.label != expected_label { bail!("Saved SSH credential label conflict"); }
+        // Verify the old authenticated envelope, but never transfer its secret.
+        drop(key.open(&old, &nonce, &ciphertext)?);
+        let pinned: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ssh_host_keys WHERE host=?1 AND port=?2 AND fingerprint_sha256=?3)",
+            params![replacement.host,replacement.port,fingerprint], |row| row.get(0),
+        )?;
+        if !pinned { bail!("Replacement target is not pinned"); }
+        if tx.execute("DELETE FROM ssh_saved_credentials WHERE id=?1 AND owner_id=?2",
+            params![id,lease.owner_id()])? != 1 { bail!("Replacement source disappeared"); }
+        tx.execute(
+            "INSERT INTO ssh_saved_credentials (id,owner_id,label,host,port,username,auth_type,nonce,ciphertext)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![replacement.id,replacement.owner_id,replacement.label,replacement.host,
+                replacement.port,replacement.username,replacement.auth_type,&new_nonce[..],new_ciphertext],
+        )?;
+        tx.commit()?;
+        Ok(Some(replacement.clone()))
+    }
+
     /// Deleting a foreign credential is indistinguishable from a missing
     /// identifier, and it never returns the underlying credential secret.
     pub fn delete_ssh_credential(&self, owner_id: &str, id: &str) -> Result<bool> {
@@ -1648,7 +1695,52 @@ mod checked_storage_tests {
             .unwrap_err().is::<StaleStorageAuthorization>());
         assert_eq!(store.list_ssh_credentials("alice").unwrap().len(), 1);
         let fresh = lease(digest("C"), Role::Operator);
-        assert!(store.delete_ssh_credential_checked("alice", &info.id, &fresh).unwrap());
+        let mut replacement = renamed.clone();
+        replacement.id = uuid::Uuid::new_v4().to_string();
+        replacement.label = "Replacement".into();
+        replacement.host = "new.example.org".into();
+        let new_secret = SshCredential::Password(Zeroizing::new("replacement password".into()));
+        let pin = crate::ssh::ObservedHostKey::from_key(replacement.host.clone(), 22,
+            "Ed25519".into(), b"fixture host key".to_vec());
+        assert!(store.replace_ssh_credential_checked(&info.id, &renamed.label, &replacement,
+            &new_secret, &pin.fingerprint_sha256, &fresh).is_err());
+        store.pin_ssh_host_key(&pin).unwrap();
+        assert!(store.replace_ssh_credential_checked(&info.id, &renamed.label, &replacement,
+            &new_secret, &pin.fingerprint_sha256, &alice).unwrap_err().is::<StaleStorageAuthorization>());
+        assert!(store.replace_ssh_credential_checked(&info.id, "stale", &replacement,
+            &new_secret, &pin.fingerprint_sha256, &fresh).is_err());
+        assert_eq!(store.list_ssh_credentials("alice").unwrap()[0].id, info.id);
+        // Force a duplicate ID on insert after delete; the transaction must restore the source.
+        let mut collision = replacement.clone();
+        collision.id = uuid::Uuid::new_v4().to_string();
+        store.save_ssh_credential_checked(&collision, &new_secret, &fresh).unwrap();
+        assert!(store.replace_ssh_credential_checked(&info.id, &renamed.label, &collision,
+            &new_secret, &pin.fingerprint_sha256, &fresh).is_err());
+        assert_eq!(store.list_ssh_credentials("alice").unwrap().len(), 2);
+        assert!(store.load_ssh_credential("alice", &info.id, &target, &info.username).unwrap().is_some());
+        assert!(store.delete_ssh_credential_checked("alice", &collision.id, &fresh).unwrap());
+        // Capacity stays constant even when all 12 slots are occupied.
+        let mut fillers = Vec::new();
+        for _ in 0..11 {
+            let mut filler = replacement.clone();
+            filler.id = uuid::Uuid::new_v4().to_string();
+            store.save_ssh_credential_checked(&filler, &new_secret, &fresh).unwrap();
+            fillers.push(filler.id);
+        }
+        let updated = store.replace_ssh_credential_checked(&info.id, &renamed.label, &replacement,
+            &new_secret, &pin.fingerprint_sha256, &fresh).unwrap().unwrap();
+        assert_eq!(updated.id, replacement.id);
+        assert_eq!(store.list_ssh_credentials("alice").unwrap().len(), 12);
+        assert!(store.load_ssh_credential("alice", &info.id, &target, &info.username).unwrap().is_none());
+        let new_target = SshTarget {host:replacement.host.clone(),port:22};
+        match store.load_ssh_credential("alice", &replacement.id, &new_target, &replacement.username).unwrap().unwrap() {
+            SshCredential::Password(password) => assert_eq!(password.as_str(), "replacement password"),
+            _ => panic!("Wrong saved credential type"),
+        }
+        assert!(store.replace_ssh_credential_checked(&info.id, &renamed.label, &replacement,
+            &new_secret, &pin.fingerprint_sha256, &fresh).unwrap().is_none());
+        for id in fillers { assert!(store.delete_ssh_credential_checked("alice", &id, &fresh).unwrap()); }
+        assert!(store.delete_ssh_credential_checked("alice", &replacement.id, &fresh).unwrap());
         let route = ModelRoute { mode: "chat".into(), provider: "ollama".into(),
             model: "fixture".into(), approval: "read_only".into() };
         let ai = crate::vault::AiKeyInfo {id:uuid::Uuid::new_v4().to_string(),provider:"openai".into(),

@@ -92,6 +92,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
   const [credentialLabel, setCredentialLabel] = useState("");
   const [renameTarget, setRenameTarget] = useState<SavedCredential | null>(null);
   const [renameLabel, setRenameLabel] = useState("");
+  const [replaceTarget, setReplaceTarget] = useState<SavedCredential | null>(null);
   const [keyPickerVersion, setKeyPickerVersion] = useState(0);
   const [password, setPassword] = useState("");
   const [authType, setAuthType] = useState<"password" | "key">("password");
@@ -173,6 +174,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
   };
 
   const selectCredential = (item: SavedCredential) => {
+    setReplaceTarget(null);
     clearInlineSecrets();
     setHost(item.host);
     setPortInput(String(item.port));
@@ -182,30 +184,56 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
     setMessage("已選取憑證，請重新檢查並確認 SSH 主機指紋。");
   };
 
+  const beginReplacement = (item: SavedCredential) => {
+    setRenameTarget(null);
+    setRenameLabel("");
+    setReplaceTarget(item);
+    setCredentialId("");
+    clearInlineSecrets();
+    setHost(item.host);
+    setPortInput(String(item.port));
+    setUsername(item.username);
+    setAuthType(item.auth_type);
+    setCredentialLabel(item.label);
+    invalidateKey();
+    setMessage("請重新檢查主機指紋並輸入新的登入資料；原憑證仍保留至替換成功。");
+  };
+
   const saveCredential = async () => {
     if (!vaultAvailable || credentialId || !observed || observed.trust !== "trusted"
       || !username.trim() || !credentialLabel.trim() || !hasInlineAuth()) return;
     const auth = inlineAuth();
     if (!auth) return;
+    const old = replaceTarget;
+    if (old && !window.confirm("確定以新登入資料替換「" + old.label + "」？舊憑證 ID 將失效，已建立的 SSH 連線可能仍存在，VNC 需重新連線。")) return;
     setBusy(true);
     setMessage("");
     try {
       requireSafeTransport();
-      const response = await axios.post<{ credential: SavedCredential }>("/api/ssh/credentials", {
+      const response = await axios.post<{ credential: SavedCredential }>(
+        old ? "/api/ssh/credentials/" + encodeURIComponent(old.id) + "/replace" : "/api/ssh/credentials", {
         label: credentialLabel.trim(),
         host: observed.host,
         port: observed.port,
         username,
         ...auth,
+        ...(old ? {expected_label:old.label,fingerprint_sha256:observed.fingerprint_sha256} : {}),
       });
       const item = response.data.credential;
-      setCredentials(items => [...items.filter(existing => existing.id !== item.id), item]);
+      if (old && (item.id === old.id || item.label !== credentialLabel.trim() ||
+          item.host !== observed.host.toLowerCase() || item.port !== observed.port ||
+          item.username !== username || item.auth_type !== auth.auth_type))
+        throw new Error("Unexpected replacement response");
+      setCredentials(items => [...items.filter(existing => existing.id !== item.id && existing.id !== old?.id), item]);
       setCredentialId(item.id);
+      setReplaceTarget(null);
       setCredentialLabel("");
       resetTransferView();
-      setMessage("已加密儲存並選取憑證。儲存不代表遠端登入已驗證；可讀取 SFTP 目錄或建立 SSH 終端機確認。");
+      setMessage(old ? "已替換並選取新憑證，請驗證遠端登入。"
+        : "已加密儲存並選取憑證。儲存不代表遠端登入已驗證；可讀取 SFTP 目錄或建立 SSH 終端機確認。");
     } catch (error) {
-      setMessage(vaultError(error));
+      setMessage(old && isAxiosError(error) && error.response?.status === 409
+        ? "替換未完成，請重新整理憑證並確認主機指紋及登入資料。" : vaultError(error));
     } finally {
       clearInlineSecrets();
       setBusy(false);
@@ -741,6 +769,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
   const clearSecrets = () => {
     clearInlineSecrets();
     setCredentialId("");
+    setReplaceTarget(null);
     resetTransferView();
   };
 
@@ -777,7 +806,9 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
       <div style={{ display: "grid", gap: 8 }}>
         <h4>加密 SSH 憑證庫</h4>
         <button disabled={busy} onClick={() => {
-          setRenameTarget(null); setRenameLabel(""); void refreshCredentials();
+          setRenameTarget(null); setRenameLabel("");
+          if (replaceTarget) { setReplaceTarget(null); clearInlineSecrets(); setCredentialLabel(""); invalidateKey(); }
+          void refreshCredentials();
         }}>重新整理我的憑證</button>
         {vaultAvailable && <p>已儲存 {credentials.length} / 12 筆；只顯示目前登入帳號的憑證資料。</p>}
         {credentials.length > 0 && (
@@ -786,8 +817,9 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
               <li key={item.id}>
                 <span>{item.label} — {item.username}@{item.host}:{item.port}（{item.auth_type === "key" ? "私鑰" : "密碼"}）</span>
                 <button disabled={busy} onClick={() => selectCredential(item)}>選取</button>
-                <button disabled={busy} onClick={() => { setRenameTarget(item); setRenameLabel(item.label); }}>重新命名</button>
-                <button disabled={busy || renameTarget?.id === item.id} onClick={() => void deleteCredential(item)}>刪除</button>
+                <button disabled={busy || Boolean(replaceTarget)} onClick={() => { setRenameTarget(item); setRenameLabel(item.label); }}>重新命名</button>
+                <button disabled={busy || Boolean(renameTarget)} onClick={() => beginReplacement(item)}>更換連線設定</button>
+                <button disabled={busy || renameTarget?.id === item.id || replaceTarget?.id === item.id} onClick={() => void deleteCredential(item)}>刪除</button>
               </li>
             ))}
           </ul>
@@ -803,6 +835,12 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
               new TextEncoder().encode(renameLabel.trim()).length > 80}
               onClick={() => void renameCredential()}>儲存新名稱</button>
             <button disabled={busy} onClick={() => {setRenameTarget(null);setRenameLabel("");}}>取消重新命名</button>
+          </div>
+        )}
+        {replaceTarget && (
+          <div role="status">
+            正在替換：{replaceTarget.label}。請核對主機並重新輸入密碼或私鑰；成功後舊 ID 失效。
+            <button disabled={busy} onClick={() => selectCredential(replaceTarget)}>取消替換</button>
           </div>
         )}
         {selectedCredential && (
@@ -900,8 +938,8 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
                       onChange={(e) => setCredentialLabel(e.target.value)} />
                   </label>
                   <button disabled={busy || !username.trim() || !credentialLabel.trim()
-                    || !hasInlineAuth() || credentials.length >= 12}
-                    onClick={() => void saveCredential()}>加密儲存並選取登入憑證</button>
+                    || !hasInlineAuth() || (!replaceTarget && credentials.length >= 12)}
+                    onClick={() => void saveCredential()}>{replaceTarget ? "確認替換加密憑證" : "加密儲存並選取登入憑證"}</button>
                 </>
               )}
               </>

@@ -151,6 +151,7 @@ pub fn router_with_chat_and_vnc(state: AppState, chat: Option<Arc<crate::ai_ws::
             .post(save_ssh_credential))
         .route("/api/ssh/credentials/{id}", axum::routing::delete(delete_ssh_credential))
         .route("/api/ssh/credentials/{id}/label", put(rename_ssh_credential).layer(DefaultBodyLimit::max(2048)))
+        .route("/api/ssh/credentials/{id}/replace", post(replace_ssh_credential).layer(DefaultBodyLimit::max(512 * 1024)))
         .route("/api/ssh/sftp/list", post(list_sftp_directory))
         .route("/api/ssh/sftp/download", post(download_sftp_file))
         .route("/api/ssh/sftp/download/range", post(download_sftp_range))
@@ -614,6 +615,68 @@ async fn rename_ssh_credential(
             Err(_) => (StatusCode::CONFLICT, Json(json!({
                 "detail":"Cannot rename saved SSH credential; refresh the list and verify the vault"
             }))).into_response(),
+        }
+    }).await.unwrap_or_else(|response| response)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplaceSshCredentialRequest {
+    expected_label: String,
+    label: String,
+    host: String,
+    port: u16,
+    username: String,
+    auth_type: String,
+    fingerprint_sha256: String,
+    password: Option<String>,
+    private_key: Option<String>,
+    passphrase: Option<String>,
+}
+
+async fn replace_ssh_credential(
+    State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap,
+    Json(request): Json<ReplaceSshCredentialRequest>,
+) -> Response {
+    let (caller, lease) = match require_transfer_lease(&headers, &state).await {
+        Ok(value) => value, Err(response) => return response,
+    };
+    if state.config.rbac_accounts.is_none() || !state.store.vault_enabled() {
+        return forbidden("Encrypted SSH vault is disabled");
+    }
+    let replacement = CredentialInfo {
+        id: uuid::Uuid::new_v4().to_string(), owner_id: caller.id,
+        label: request.label, host: request.host.to_ascii_lowercase(),
+        port: request.port, username: request.username, auth_type: request.auth_type.clone(),
+    };
+    let valid_expected = !request.expected_label.is_empty() && request.expected_label.len() <= 80 &&
+        !request.expected_label.chars().any(char::is_control);
+    let fingerprint = request.fingerprint_sha256;
+    if replacement.validate().is_err() || replacement.label.trim() != replacement.label ||
+        !valid_expected || !fingerprint.starts_with("SHA256:") || fingerprint.len() > 128 ||
+        fingerprint.chars().any(char::is_control) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid replacement metadata"}))).into_response();
+    }
+    let secret = match (request.auth_type.as_str(), request.password.map(Zeroizing::new),
+        request.private_key.map(Zeroizing::new), request.passphrase.map(Zeroizing::new)) {
+        ("password", Some(password), None, None) => SshCredential::Password(password),
+        ("key", None, Some(pem), passphrase) => SshCredential::PrivateKey {pem, passphrase},
+        _ => return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Enter a new SSH secret"}))).into_response(),
+    };
+    if secret.validate().is_err() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SSH secret"}))).into_response();
+    }
+    storage_job(state.store.clone(), move || {
+        if lease.check().is_err() { return unauthorized(); }
+        match state.store.replace_ssh_credential_checked(&id,&request.expected_label,&replacement,&secret,&fingerprint,&lease) {
+            Ok(Some(info)) => {
+                let mut response = Json(json!({"credential":info})).into_response();
+                response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                response
+            }
+            Ok(None) => StatusCode::NOT_FOUND.into_response(),
+            Err(err) if err.is::<StaleStorageAuthorization>() => unauthorized(),
+            Err(_) => (StatusCode::CONFLICT, Json(json!({"detail":"Replacement rejected; refresh the credential and verify host trust"}))).into_response(),
         }
     }).await.unwrap_or_else(|response| response)
 }
