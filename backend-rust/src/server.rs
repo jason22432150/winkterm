@@ -96,6 +96,11 @@ pub fn router(state: AppState) -> Router {
 }
 
 pub fn router_with_chat(state: AppState, chat: Option<Arc<crate::ai_ws::ChatRuntime>>) -> Router {
+    router_with_chat_and_vnc(state, chat, false)
+}
+
+/// VNC transport is opt-in until actual browser and cross-platform acceptance.
+pub fn router_with_chat_and_vnc(state: AppState, chat: Option<Arc<crate::ai_ws::ChatRuntime>>, vnc: bool) -> Router {
     // Explicit browser origins for the separate React dev server and desktop UI.
     // Keep this aligned with the WebSocket Origin allowlist.
     let origins = state
@@ -116,7 +121,7 @@ pub fn router_with_chat(state: AppState, chat: Option<Arc<crate::ai_ws::ChatRunt
     let identity_admission = crate::rate_limit::IdentityAdmission::new(
         state.config.clone(), state.store.clone(),
     );
-    Router::new()
+    let routes = Router::new()
         .route("/", get(root))
         .route("/health", get(health))
         .route("/api/auth/status", get(auth_status))
@@ -157,8 +162,9 @@ pub fn router_with_chat(state: AppState, chat: Option<Arc<crate::ai_ws::ChatRunt
         .route("/api/ssh/sftp/chunk/abort", post(abort_chunk_upload))
         .route("/api/ai/routes/{mode}", put(save_route).delete(delete_route))
         .route("/ws/terminal/{id}", get(terminal_ws))
-        .route("/ws/chat", get(chat_ws))
-        .with_state(state)
+        .route("/ws/chat", get(chat_ws));
+    let routes = if vnc { routes.route("/ws/vnc/{id}", get(vnc_ws)) } else { routes };
+    routes.with_state(state)
         .layer(Extension(chat))
         .layer(Extension(Arc::new(WorkLimiter::default())))
         .layer(Extension(Arc::new(SocketLimiter::default())))
@@ -1882,6 +1888,161 @@ async fn chat_ws(
             crate::ai_ws::socket(socket, chat, lease, state.store.clone(),
                 state.sessions.clone(), state.ssh_sessions.clone()).await;
         }).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VncWsArgs {
+    ticket: String,
+    credential_id: String,
+    port: u16,
+}
+
+/// A snapshot of the same owner-scoped saved credential metadata is
+/// revalidated before dialing and before forwarding each browser frame.
+/// All blocking SQLite work remains in the bounded storage worker pool.
+async fn vnc_snapshot(store: Arc<Store>, lease: ApiLease, id: String)
+    -> Result<CredentialInfo, Response>
+{
+    storage_job(store.clone(), move || {
+        if lease.check().is_err() { return Err(unauthorized()); }
+        let result = store.list_ssh_credentials(lease.owner_id());
+        if lease.check().is_err() { return Err(unauthorized()); }
+        match result {
+            Ok(records) => records.into_iter().find(|r|
+                r.id == id && r.owner_id == lease.owner_id() && r.validate().is_ok())
+                .ok_or_else(|| StatusCode::NOT_FOUND.into_response()),
+            Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE.into_response()),
+        }
+    }).await?
+}
+
+async fn vnc_current(store: &Arc<Store>, lease: &ApiLease, expected: &CredentialInfo) -> bool {
+    vnc_snapshot(store.clone(), lease.clone(), expected.id.clone()).await
+        .is_ok_and(|current| crate::vnc_tunnel::same_record(expected, &current))
+}
+
+async fn vnc_ws(
+    State(state): State<AppState>,
+    Extension(sockets): Extension<Arc<SocketLimiter>>,
+    Extension(work): Extension<Arc<WorkLimiter>>,
+    Path(id): Path<String>,
+    Query(args): Query<VncWsArgs>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !origin_allowed(&headers, &state.config) {
+        return forbidden("WebSocket Origin is not allowed");
+    }
+    let Some(ticket) = state.tickets.consume_vnc_for(
+        &args.ticket, &id, &args.credential_id, args.port
+    ) else { return unauthorized(); };
+    let caller = match principal_for_digest_async(&ticket.credential_digest, &state.config, &state.store).await {
+        Ok(Some(caller)) => caller,
+        Ok(None) => return unauthorized(),
+        Err(_) => return auth_unavailable_response(),
+    };
+    if caller.id != ticket.owner_id || !caller.role.permits(Role::Operator) {
+        return unauthorized();
+    }
+    if state.config.rbac_accounts.is_none() || !state.store.vault_enabled() {
+        return forbidden("VNC requires an encrypted SSH vault and RBAC");
+    }
+    let lease = ApiLease::new(state.config.clone(), state.store.clone(),
+        &caller, ticket.credential_digest, Role::Operator);
+    let expected = match vnc_snapshot(state.store.clone(), lease.clone(), args.credential_id).await {
+        Ok(info) => info,
+        Err(response) => return response,
+    };
+    let socket_permit = match sockets.acquire(&caller.id) {
+        Ok(permit) => permit,
+        Err(response) => return response,
+    };
+    let worker_permit = match work.acquire(&caller.id) {
+        Ok(permit) => permit,
+        Err(response) => return response,
+    };
+    ws.max_message_size(crate::vnc_actor::CHUNK)
+        .max_frame_size(crate::vnc_actor::CHUNK)
+        .max_write_buffer_size(512 * 1024)
+        .on_upgrade(move |socket| async move {
+            let _socket_permit = socket_permit;
+            vnc_socket(socket, worker_permit, state.store.clone(), lease, expected, args.port).await;
+        }).into_response()
+}
+
+async fn vnc_socket(socket: WebSocket, permit: crate::work_limit::WorkPermit,
+    store: Arc<Store>, lease: ApiLease, expected: CredentialInfo, port: u16)
+{
+    use crate::vnc_actor::VncActor;
+    use std::time::{Duration, Instant};
+    if !vnc_current(&store, &lease, &expected).await { return; }
+    let mut actor = VncActor::start(permit, store.clone(), lease.clone(), expected.clone(), port);
+    let (mut sender, mut receiver) = socket.split();
+    // RFB clients wait for the server banner. Reject early application
+    // frames, and cancel setup on disconnect instead of waiting blindly.
+    let ready = {
+        let setup = tokio::time::timeout(Duration::from_secs(30), actor.ready());
+        tokio::pin!(setup);
+        loop {
+            tokio::select! {
+                result = &mut setup => break result.unwrap_or(false),
+                next = receiver.next() => match next {
+                    Some(Ok(Message::Ping(payload))) => {
+                        if !send_bounded(&mut sender, Message::Pong(payload)).await { break false; }
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    _ => break false,
+                }
+            }
+        }
+    };
+    if ready && vnc_current(&store, &lease, &expected).await {
+        let mut heartbeat = Heartbeat::new(Instant::now());
+        let mut recheck = tokio::time::interval(Duration::from_millis(500));
+        recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = recheck.tick() => {
+                    if !vnc_current(&store, &lease, &expected).await { break; }
+                    match heartbeat.poll(Instant::now()) {
+                        HeartbeatAction::Idle => {}
+                        HeartbeatAction::Expired => break,
+                        HeartbeatAction::Ping(nonce) => {
+                            if !send_bounded(&mut sender, Message::Ping(nonce.to_vec().into())).await { break; }
+                        }
+                    }
+                }
+                next = receiver.next() => match next {
+                    Some(Ok(Message::Binary(bytes))) => {
+                        if !vnc_current(&store, &lease, &expected).await { break; }
+                        if !bytes.is_empty() && actor.send(&bytes).is_err() { break; }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if !send_bounded(&mut sender, Message::Pong(payload)).await { break; }
+                    }
+                    Some(Ok(Message::Pong(payload))) => heartbeat.pong(Instant::now(), &payload),
+                    // RFB is binary only. No text control or credential messages.
+                    _ => break,
+                },
+                next = actor.recv() => match next {
+                    Some(bytes) => {
+                        if !vnc_current(&store, &lease, &expected).await
+                            || !send_bounded(&mut sender, Message::Binary(bytes.into())).await { break; }
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    actor.stop();
+    // Abandon any partially progressed sink after timeout. Dropping the
+    // socket closes it; no further application frames are sent.
+    drop(sender);
+    drop(receiver);
+    // Bounded wait for cleanup; dropping a blocking JoinHandle cannot
+    // abort the worker. Its permit remains owned until actual exit.
+    let _ = tokio::time::timeout(Duration::from_secs(2), actor.finish()).await;
 }
 
 async fn terminal_ws(

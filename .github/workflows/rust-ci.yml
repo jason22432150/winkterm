@@ -118,6 +118,12 @@ jobs:
           WINKTERM_SSH_E2E: "1"
           WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
         run: timeout 90s cargo test --locked --lib vnc_tunnel::tests::real_vnc_actor_binary_round_trip_and_credential_revocation -- --exact --nocapture
+      - name: Real experimental VNC WebSocket relay
+        working-directory: backend-rust
+        env:
+          WINKTERM_SSH_E2E: "1"
+          WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
+        run: timeout 120s python3 tests/vnc_ws_live.py target/debug/winkterm-rust
       - name: Real independent SSH actor exec
         working-directory: backend-rust
         env:

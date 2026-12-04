@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tracing::info;
 use winkterm_rust::{
     config::Config,
-    server::{router_with_chat, AppState},
+    server::{router_with_chat_and_vnc, AppState},
     storage::Store,
     terminal::Sessions,
     ssh_terminal::RemoteSessions,
@@ -80,7 +80,9 @@ async fn main() -> Result<()> {
             }
         }
     });
-    let result = axum::serve(listener, router_with_chat(state, chat).into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
+    let vnc = std::env::var("WINKTERM_VNC_EXPERIMENTAL").ok().as_deref() == Some("1");
+    if vnc { info!("Experimental VNC WebSocket enabled"); }
+    let result = axum::serve(listener, router_with_chat_and_vnc(state, chat, vnc).into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
     reaper.abort();
     let _ = reaper.await;
     result?;

@@ -1,0 +1,139 @@
+"""Real HTTP/WebSocket -> verified OpenSSH -> synthetic loopback RFB.
+No real desktop, no external service, no credentials outside disposable CI.
+"""
+import contextlib
+import concurrent.futures
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import sys
+import tempfile
+import time
+
+from ai_vault_live import backend, key_file
+from chat_live import api_request, expect_http_error
+from ws_live import ORIGIN, exact, recv_frame, send_frame, upgrade
+
+
+def listener():
+    for port in range(5900, 6000):
+        sock = socket.socket()
+        try:
+            sock.bind(("127.0.0.1", port))
+            sock.listen(2)
+            sock.settimeout(15)
+            return sock
+        except OSError:
+            sock.close()
+    raise RuntimeError("No fixture port")
+
+
+def read_binary(sock, expected):
+    data = bytearray()
+    deadline = time.monotonic() + 10
+    while len(data) < len(expected):
+        opcode, payload = recv_frame(sock, deadline)
+        if opcode == 9:
+            send_frame(sock, 10, payload)
+        else:
+            assert opcode == 2, opcode
+            data.extend(payload)
+    assert bytes(data) == expected
+
+
+def expect_closed(sock):
+    deadline = time.monotonic() + 10
+    try:
+        while True:
+            opcode, payload = recv_frame(sock, deadline)
+            if opcode == 8:
+                return
+            if opcode == 9:
+                send_frame(sock, 10, payload)
+            else:
+                raise AssertionError("Unexpected data after closure request")
+    except (EOFError, ConnectionResetError):
+        return
+
+
+def exercise(binary, directory):
+    with socket.socket() as reserve:
+        reserve.bind(("127.0.0.1", 0))
+        port = reserve.getsockname()[1]
+    admin, owner, other = [secrets.token_hex(32) for _ in range(3)]
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("WINKTERM_")}
+    env.update({
+        "WINKTERM_BIND": f"127.0.0.1:{port}",
+        "WINKTERM_DB_PATH": str(directory / "vnc.sqlite3"),
+        "WINKTERM_VAULT_KEY_FILE": key_file(directory / "master.key"),
+        "WINKTERM_ALLOWED_ORIGINS": ORIGIN,
+        "WINKTERM_RBAC_USERS_JSON": json.dumps([
+            {"id":"admin","role":"admin","token":admin},
+            {"id":"owner","role":"operator","token":owner},
+            {"id":"other","role":"operator","token":other},
+        ]),
+    })
+    def connect(ticket, credential, target_port, session="vnc-ci", origin=ORIGIN):
+        return upgrade(port, ticket, path=f"/ws/vnc/{session}?ticket={ticket}&credential_id={credential}&port={target_port}", origin=origin)
+    with backend(binary, env, port):
+        assert connect("invalid", "invalid", 5901)[0] == 404
+
+    host = {"host":"127.0.0.1","port":23222}
+    env["WINKTERM_VNC_EXPERIMENTAL"] = "1"
+    with backend(binary, env, port), listener() as remote:
+        vnc_port = remote.getsockname()[1]
+        fingerprint = os.environ["WINKTERM_SSH_E2E_FINGERPRINT"]
+        probe = api_request(port, "/api/ssh/host-key/probe", admin, host)
+        assert probe["fingerprint_sha256"] == fingerprint
+        assert api_request(port, "/api/ssh/host-key/trust", admin,
+            dict(host, expected_fingerprint_sha256=fingerprint))["trust"] == "trusted"
+        credential = api_request(port, "/api/ssh/credentials", owner, dict(host,
+            label="VNC fixture", username="winktermtest", auth_type="password",
+            password=os.environ["WINKTERM_SSH_E2E_PASSWORD"]))["credential"]["id"]
+        body = {"session_id":"vnc-ci","credential_id":credential,"port":vnc_port}
+        def ticket(key=owner):
+            return api_request(port, "/api/auth/vnc-ticket", key, body)["ticket"]
+        expect_http_error(404, lambda: ticket(other))
+        expect_http_error(404, lambda: ticket(admin))
+        bad = ticket()
+        wrong_port = 5900 if vnc_port != 5900 else 5901
+        assert connect(bad, credential, wrong_port)[0] == 401
+        assert connect(bad, credential, vnc_port)[0] == 401
+        bad = ticket()
+        assert connect(bad, credential, vnc_port, session="wrong")[0] == 401
+        assert connect(bad, credential, vnc_port)[0] == 401
+        good = ticket()
+        assert connect(good, credential, vnc_port, origin="http://wrong.invalid")[0] == 403
+
+        def remote_peer():
+            with remote.accept()[0] as peer:
+                peer.sendall(b"RFB 003.008\n")
+                assert exact(peer, 4, time.monotonic() + 10) == bytes([0,255,128,1])
+                peer.sendall(bytes([8,0,255,9]))
+                peer.settimeout(10)
+                assert peer.recv(1) == b"", "Tunnel remained open after deletion"
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(remote_peer)
+            status, sock = connect(good, credential, vnc_port)
+            assert status == 101
+            with contextlib.closing(sock):
+                assert connect(good, credential, vnc_port)[0] == 401
+                read_binary(sock, b"RFB 003.008\n")
+                send_frame(sock, 2, bytes([0,255,128,1]))
+                read_binary(sock, bytes([8,0,255,9]))
+                stale = ticket()
+                api_request(port, "/api/ssh/credentials/" + credential, owner, method="DELETE")
+                expect_closed(sock)
+                assert connect(stale, credential, vnc_port)[0] == 404
+                assert connect(stale, credential, vnc_port)[0] == 401
+            future.result(timeout=12)
+    print("PASS: opt-in VNC upgrade, exact ticket scope, binary relay and credential deletion", flush=True)
+
+
+if __name__ == "__main__":
+    assert os.environ.get("WINKTERM_SSH_E2E") == "1", "Requires disposable OpenSSH fixture"
+    with tempfile.TemporaryDirectory(prefix="winkterm-vnc-ws-") as tmp:
+        exercise(str(Path(sys.argv[1]).resolve()), Path(tmp))

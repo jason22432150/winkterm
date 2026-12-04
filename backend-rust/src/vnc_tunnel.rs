@@ -16,7 +16,7 @@ pub(crate) struct VncTunnel {
     info: CredentialInfo,
 }
 
-fn same_record(a: &CredentialInfo, b: &CredentialInfo) -> bool {
+pub(crate) fn same_record(a: &CredentialInfo, b: &CredentialInfo) -> bool {
     a.id == b.id && a.owner_id == b.owner_id && a.label == b.label
         && a.host == b.host && a.port == b.port && a.username == b.username
         && a.auth_type == b.auth_type
@@ -48,6 +48,13 @@ impl VncTunnel {
         store: &Store, lease: &ApiLease, credential_id: &str, port: u16,
         active: &dyn Fn() -> bool,
     ) -> Result<Self> {
+        Self::connect_bound_checked(store, lease, credential_id, port, None, active)
+    }
+
+    pub(crate) fn connect_bound_checked(
+        store: &Store, lease: &ApiLease, credential_id: &str, port: u16,
+        expected: Option<&CredentialInfo>, active: &dyn Fn() -> bool,
+    ) -> Result<Self> {
         if !(5900..=5999).contains(&port) || uuid::Uuid::parse_str(credential_id).is_err() {
             bail!("Invalid VNC scope");
         }
@@ -59,6 +66,7 @@ impl VncTunnel {
         };
         authorize()?;
         let info = saved_info(store, lease.owner_id(), credential_id)?;
+        if expected.is_some_and(|expected| !same_record(expected, &info)) { bail!("VNC credential changed"); }
         let recheck = || -> Result<()> {
             authorize()?;
             let current = saved_info(store, lease.owner_id(), credential_id)?;
@@ -226,7 +234,8 @@ mod tests {
         let limiter = Arc::new(WorkLimiter::default());
         let permit = limiter.acquire("alice").ok().unwrap();
         let held = limiter.acquire("alice").ok().unwrap();
-        let mut actor = VncActor::start(permit, store.clone(), alice, id.clone(), port);
+        let expected = saved_info(&store, "alice", &id).unwrap();
+        let mut actor = VncActor::start(permit, store.clone(), alice, expected, port);
         assert!(tokio::time::timeout(Duration::from_secs(20), actor.ready()).await.unwrap());
         assert!(limiter.acquire("alice").is_err());
         async fn read_exact(actor: &mut VncActor, expected: &[u8]) {

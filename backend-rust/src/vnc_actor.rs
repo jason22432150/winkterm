@@ -1,7 +1,6 @@
-//! Dedicated bounded VNC byte-stream actor. Internal only; no socket route.
+//! Dedicated bounded VNC byte-stream actor for the experimental socket route.
 //! A worker owns the transport and admission permit until actual teardown.
-#![allow(dead_code)] // Wired to WebSocket in M3.1c.
-use crate::{auth::ApiLease, storage::Store, vnc_tunnel::VncTunnel, work_limit::WorkPermit};
+use crate::{auth::ApiLease, storage::Store, vnc_tunnel::VncTunnel, vault::CredentialInfo, work_limit::WorkPermit};
 use std::{
     io::{self, Read, Write},
     sync::{Arc, atomic::{AtomicBool, Ordering}},
@@ -30,7 +29,7 @@ impl VncActor {
     // The caller must obtain a worker permit and an authenticated ticket
     // claim before starting. The worker retains the permit through cleanup.
     pub(crate) fn start(permit: WorkPermit, store: Arc<Store>, lease: ApiLease,
-        id: String, port: u16) -> Self {
+        expected: CredentialInfo, port: u16) -> Self {
         let (input, rx) = mpsc::channel(QUEUE);
         let (tx, output) = mpsc::channel(QUEUE);
         let (ready_tx, ready) = oneshot::channel();
@@ -39,7 +38,7 @@ impl VncActor {
         let worker = permit.spawn(move || {
             let _stop = StopOnDrop(running.clone());
             let allowed = || running.load(Ordering::Acquire) && !tx.is_closed();
-            let mut tunnel = match VncTunnel::connect_checked(&store, &lease, &id, port, &allowed) {
+            let mut tunnel = match VncTunnel::connect_bound_checked(&store, &lease, &expected.id, port, Some(&expected), &allowed) {
                 Ok(tunnel) => tunnel,
                 Err(_) => { let _ = ready_tx.send(false); return; }
             };
