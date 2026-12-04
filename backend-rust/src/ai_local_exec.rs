@@ -153,15 +153,15 @@ fn spawn_unix(command: &str, cwd: &Path) -> Result<GroupChild, &'static str> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    spawn_group(command_builder)
+    spawn_group(command_builder).map_err(|_| "Cannot start independent local command")
 }
 
 #[cfg(unix)]
-pub(crate) fn spawn_group(mut command_builder: tokio::process::Command) -> Result<GroupChild, &'static str> {
+pub(crate) fn spawn_group(mut command_builder: tokio::process::Command) -> std::io::Result<GroupChild> {
     command_builder.kill_on_drop(true).process_group(0);
-    let child = command_builder.spawn().map_err(|_| "Cannot start independent local command")?;
+    let child = command_builder.spawn()?;
     let pgid = child.id().and_then(|id| libc::pid_t::try_from(id).ok())
-        .filter(|id| *id > 1).ok_or("Invalid local process group")?;
+        .filter(|id| *id > 1).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid local process group"))?;
     Ok(GroupChild { child, pgid, armed: true })
 }
 
