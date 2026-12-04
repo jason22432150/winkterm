@@ -544,7 +544,7 @@ try {
   await other.page.waitForSelector(".rust-ai-settings " + keyRow);
   other.page.once("dialog", dialog => void dialog.accept());
   await other.page.click(".rust-model-probe");
-  await other.page.waitForFunction(() => document.querySelector(".rust-ai-settings [role=status]")?.textContent === "Model connection test passed." && document.querySelector(".rust-ai-settings")?.getAttribute("aria-busy") === "false");
+  await other.page.waitForFunction(() => document.querySelector(".rust-ai-settings [data-rust-ai-message]")?.textContent === "Model connection test passed." && document.querySelector(".rust-ai-settings")?.getAttribute("aria-busy") === "false");
   assert.deepEqual(await history(admin), []);
   await other.page.select("#rust-route-craft", JSON.stringify(["openai", "fixture"]));
   await other.page.waitForFunction(() => document.querySelector("#rust-route-craft")?.value === JSON.stringify(["openai", "fixture"]) &&
@@ -576,7 +576,7 @@ try {
     profilePage.once("dialog", dialog => void dialog.accept());
     await profilePage.click(".rust-managed-save");
     await profilePage.waitForFunction(() =>
-      document.querySelector(".rust-ai-settings [role=status]")?.textContent === "Saved." &&
+      document.querySelector(".rust-ai-settings [data-rust-ai-message]")?.textContent === "Saved." &&
       document.querySelector(".rust-ai-settings")?.getAttribute("aria-busy") === "false" &&
       document.querySelector(".rust-managed-save")?.disabled === true);
     const result = await apiCall(admin, "/api/ai/profiles");

@@ -201,7 +201,7 @@ export default function RustAISettings() {
     <div className="settings-header"><span className="settings-header-title">{tr("Rust AI settings", "Rust AI 設定")}</span></div>
     <div className="rust-ai-content">
       <RustSessionInventory />
-      {message && <p role="status">{message}</p>}
+      {message && <p role="status" data-rust-ai-message>{message}</p>}
       {inventory && <>
         <p>{tr("Configuration status does not indicate live connectivity.", "配置狀態不代表已連線。")}</p>
         {registry ? <ManagedProfilesEditor key={registry.revision} registry={registry} busy={busy} zh={zh} onSave={saveProfiles} /> : admin && <p>{tr("Model profiles are startup-managed or the managed registry is unavailable. Enable WINKTERM_AI_MANAGED=1 with RBAC and vault to edit profiles.", "模型由啟動設定管理，或管理模式無法使用。啟用 WINKTERM_AI_MANAGED=1、RBAC 及 Vault 後即可編輯。")}</p>}
