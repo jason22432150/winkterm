@@ -288,6 +288,12 @@ const translations = {
   "settings.agentAccessCopied": { zh: "已复制", en: "Copied", fr: "Copié" },
 
   // === VNC ===
+  "vnc.displayControls": { zh: "顯示控制", en: "Display controls", fr: "Contrôles d’affichage" },
+  "vnc.fit": { zh: "符合視窗", en: "Fit to window", fr: "Adapter à la fenêtre" },
+  "vnc.viewOnly": { zh: "唯讀模式", en: "View only", fr: "Lecture seule" },
+  "vnc.remoteResize": { zh: "請求遠端解析度調整", en: "Request remote resize", fr: "Demander le redimensionnement distant" },
+  "vnc.remoteResizeHint": { zh: "僅支援此協定的伺服器可能接受調整；不保證成功。", en: "Only supporting servers may accept resize requests; success is not guaranteed.", fr: "Le serveur doit prendre en charge cette demande ; réussite non garantie." },
+  "vnc.disconnectAction": { zh: "中斷連線", en: "Disconnect", fr: "Déconnecter" },
   "vnc.connect": { zh: "VNC 连接", en: "VNC Connect", fr: "Connexion VNC" },
   "vnc.connectTo": { zh: "VNC 连接到 ", en: "VNC Connect to ", fr: "Connexion VNC à " },
   "vnc.port": { zh: "VNC 端口", en: "VNC Port", fr: "Port VNC" },

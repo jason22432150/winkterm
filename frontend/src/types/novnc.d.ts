@@ -14,6 +14,7 @@ declare module "@novnc/novnc" {
     );
 
     scaleViewport: boolean;
+    resizeSession: boolean;
     clipViewport: boolean;
     focusOnClick: boolean;
     viewOnly: boolean;

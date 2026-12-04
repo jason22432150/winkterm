@@ -21,6 +21,9 @@ export default function RustVNCViewer({ sessionId, credentialId, port, isActive,
   const [password, setPassword] = useState("");
   const [status, setStatus] = useState<Status>("idle");
   const [message, setMessage] = useState("");
+  const [fit, setFit] = useState(true);
+  const [viewOnly, setViewOnly] = useState(false);
+  const [remoteResize, setRemoteResize] = useState(false);
 
   const stop = useCallback(() => {
     ++generation.current;
@@ -30,7 +33,9 @@ export default function RustVNCViewer({ sessionId, credentialId, port, isActive,
     timer.current = null;
     const rfb = current.current;
     current.current = null;
-    try { rfb?.disconnect(); } catch { /* already closed */ }
+    try {
+      if (rfb) { rfb.resizeSession = false; rfb.disconnect(); }
+    } catch { /* already closed */ }
     // noVNC owns children of this dedicated node, not the React overlay.
     screen.current?.replaceChildren();
   }, []);
@@ -53,6 +58,9 @@ export default function RustVNCViewer({ sessionId, credentialId, port, isActive,
     setPassword("");
     setStatus("connecting");
     setMessage("");
+    setFit(true);
+    setViewOnly(false);
+    setRemoteResize(false);
     const live = () => generation.current === gen && !abort.signal.aborted && screen.current === node;
     const fail = (reason: string) => {
       if (!live()) return;
@@ -94,6 +102,7 @@ export default function RustVNCViewer({ sessionId, credentialId, port, isActive,
       rfb.clipViewport = isCompact;
       rfb.focusOnClick = true;
       rfb.viewOnly = false;
+      rfb.resizeSession = false;
       rfb.addEventListener("connect", () => {
         if (!owns()) return;
         if (timer.current !== null) window.clearTimeout(timer.current);
@@ -113,9 +122,48 @@ export default function RustVNCViewer({ sessionId, credentialId, port, isActive,
     }
   };
 
+  const changeFit = () => {
+    const rfb = current.current;
+    if (!rfb || status !== "connected") return;
+    const next = !fit;
+    rfb.scaleViewport = next;
+    setFit(next);
+  };
+
+  const changeViewOnly = () => {
+    const rfb = current.current;
+    if (!rfb || status !== "connected") return;
+    const next = !viewOnly;
+    if (next) {
+      rfb.resizeSession = false;
+      setRemoteResize(false);
+    }
+    rfb.viewOnly = next;
+    setViewOnly(next);
+  };
+
+  const changeRemoteResize = () => {
+    const rfb = current.current;
+    if (!rfb || status !== "connected" || viewOnly) return;
+    const next = !remoteResize;
+    // noVNC negotiates ExtendedDesktopSize support and sends at most one
+    // outstanding request. This is an opt-in request, not a success claim.
+    rfb.resizeSession = next;
+    setRemoteResize(next);
+  };
+
   return (
-    <div className={`vnc-container${isCompact ? " vnc-container-mobile" : ""}`} data-rust-vnc="true">
-      <div ref={screen} style={{ width: "100%", height: "100%" }} />
+    <div className={`vnc-container rust-vnc-container${isCompact ? " vnc-container-mobile" : ""}`} data-rust-vnc="true">
+      {status === "connected" && (
+        <div className="rust-vnc-toolbar" role="group" aria-label={t("vnc.displayControls")}>
+          <button type="button" data-vnc-action="fit" aria-pressed={fit} onClick={changeFit}>{t("vnc.fit")}</button>
+          <button type="button" data-vnc-action="view-only" aria-pressed={viewOnly} onClick={changeViewOnly}>{t("vnc.viewOnly")}</button>
+          <button type="button" data-vnc-action="resize" aria-pressed={remoteResize} disabled={viewOnly}
+            title={t("vnc.remoteResizeHint")} onClick={changeRemoteResize}>{t("vnc.remoteResize")}</button>
+          <button type="button" onClick={() => { stop(); setStatus("idle"); setMessage(""); }}>{t("vnc.disconnectAction")}</button>
+        </div>
+      )}
+      <div ref={screen} className="rust-vnc-screen" />
       {status !== "connected" && (
         <div className={`vnc-overlay${status === "error" ? " vnc-overlay-error" : ""}`}>
           <p className="vnc-overlay-text" role="status">

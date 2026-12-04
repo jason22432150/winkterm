@@ -57,6 +57,15 @@ def serve(sock, index):
     sock.sendall(struct.pack("!HH", WIDTH, HEIGHT) + fmt + struct.pack("!I", len(name)) + name)
     record("ready", connection=index)
     drawn = False
+    advertised = False
+    supports_resize = False
+    width, height = WIDTH, HEIGHT
+
+    def desktop_size(reason, status, w, h):
+        # ExtendedDesktopSize: one screen, fixed id and flags.
+        return (struct.pack("!HHHHi", reason, status, w, h, -308) +
+                struct.pack("!BxxxIHHHHI", 1, 0, 0, 0, w, h, 0))
+
     while True:
         msg = exact(sock, 1)[0]
         if msg == 0:
@@ -65,7 +74,8 @@ def serve(sock, index):
         elif msg == 2:
             _, count = struct.unpack("!BH", exact(sock, 3))
             assert count <= 256
-            exact(sock, count * 4)
+            encodings = struct.unpack("!" + "i" * count, exact(sock, count * 4))
+            supports_resize = -308 in encodings
         elif msg == 3:
             exact(sock, 9)
             if drawn:
@@ -74,7 +84,15 @@ def serve(sock, index):
             assert bpp in (8, 16, 32) and true == 1
             pixel = sum((c * maximum // 255) << shift for c, maximum, shift in zip(COLOR, (rmax, gmax, bmax), (rs, gs, bs)))
             raw = pixel.to_bytes(bpp // 8, "big" if endian else "little")
-            sock.sendall(struct.pack("!BBHHHHHi", 0, 0, 1, 0, 0, WIDTH, HEIGHT, 0) + raw * WIDTH * HEIGHT)
+            # Advertise the extension before the first pixel rectangle,
+            # but only if the real client requested that encoding.
+            if supports_resize and not advertised:
+                sock.sendall(struct.pack("!BBH", 0, 0, 1) + desktop_size(0, 0, width, height))
+                advertised = True
+                record("resize_advertised", connection=index)
+            # Keep payload bounded even after a larger negotiated desktop.
+            pw, ph = min(width, WIDTH), min(height, HEIGHT)
+            sock.sendall(struct.pack("!BBHHHHHi", 0, 0, 1, 0, 0, pw, ph, 0) + raw * pw * ph)
             drawn = True
             record("drawn", connection=index)
         elif msg == 4:
@@ -89,6 +107,16 @@ def serve(sock, index):
             exact(sock, size)
         elif msg == 150:
             exact(sock, 9)  # EnableContinuousUpdates
+        elif msg == 251:
+            _, w, h, screens, _ = struct.unpack("!BHHBB", exact(sock, 7))
+            assert advertised and screens == 1
+            sid, x, y, sw, sh, flags = struct.unpack("!IHHHHI", exact(sock, 16))
+            assert (sid, x, y, sw, sh, flags) == (0, 0, 0, w, h, 0)
+            assert 1 <= w <= 4096 and 1 <= h <= 2160
+            width, height = w, h
+            record("resize_requested", connection=index, width=w, height=h)
+            sock.sendall(struct.pack("!BBH", 0, 0, 1) + desktop_size(1, 0, w, h))
+            drawn = False
         elif msg == 248:
             flags, size = struct.unpack("!xxxIB", exact(sock, 8))
             assert size <= 64
