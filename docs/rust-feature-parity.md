@@ -1,0 +1,80 @@
+# M3.2a — Functional parity audit (personal use)
+
+Baseline: `8fb8ee78a5be41f37b90c9334d9a27d77212e55d`, draft PR #1.
+Source audit of actual route registrations, selected shared React components,
+and existing automated evidence. This is not a complete behavioral audit
+or a percentage estimate of the entire rewrite. Python remains the default.
+
+## Evidence boundary
+
+- Rust CI [47288129961](https://github.com/jason22432150/winkterm/actions/runs/47288129961)
+  6/6; ARM64 milestone [47290187390](https://github.com/jason22432150/winkterm/actions/runs/47290187390)
+  6/6; native Codex [47288129867](https://github.com/jason22432150/winkterm/actions/runs/47288129867) 4/4.
+- Linux positive SSH/VNC, actual Chromium and x11vnc, synthetic negotiated
+  resize. macOS 15 Intel/ARM64 and Windows native VNC unit/admission smoke
+  only, not positive native remote desktop.
+- Distinguish implemented route, alternative capability, browser integration,
+  automated positive E2E and real-device acceptance. Route existence is not
+  functional parity. Do not reintroduce insecure legacy behaviors.
+
+## Capability comparison
+
+| Area | Python interface / source | Rust implementation | Gap / decision |
+| --- | --- | --- | --- |
+| Local terminal | /ws/terminal/{session_id}, /api/sessions | scoped /ws/terminal/{id}, list/delete, native PTY smoke | retain; real-device checks |
+| Session events | /api/sessions/stream; agent event streams | list/delete + bounded terminal replay | no same SSE route; inspect UI consumers |
+| Authentication | /api/auth/status, login, setup | status/login, disabled setup, pre-provisioned tokens, RBAC | intentional no unauthenticated setup |
+| Saved SSH connections | /api/ssh/connections CRUD, restore, runbook, Electerm import | /api/ssh/credentials list/create/delete; host-key probe/pin and /api/ssh/sessions | alternative secure vault; no equivalent profile editing/import/runbook routes |
+| SFTP | legacy connection-scoped files/content, directories, paths, local transfer jobs | list, bounded download/upload/range and resumable chunks | mkdir/delete/edit and native file picker/job flows not route-equivalent; 32 MiB cap |
+| VNC | /ws/vnc/{session_id}, legacy connection settings | opt-in owner-bound ticket + SSH vault + Rust viewer | automated M3.1 complete; no saved VNC password, native positive E2E pending |
+| AI inference | /ws/chat, legacy model/settings APIs | /ws/chat, AI profiles/models/probe/keys/routes and approval flows | alternative schema; real provider and intended-device acceptance needed |
+| Conversation history | list, title, delete, title generation, suggestions | list/read/delete/rename | generated title/suggestions routes absent; deliberate feature decisions needed |
+| Reviewer/Codex | legacy /api/codex/status/login/logout/oauth endpoints | text reviewer and official native CLI version/login status diagnostics | real inference gated; do not reproduce token extraction or legacy OAuth shortcuts |
+| Settings | /api/settings, settings/export, token/reveal, agents-md, memory-md, model fetch/test | managed AI profiles and key vault, auth and route config | legacy settings surface not interchangeable; no secret reveal/export compatibility shim |
+| External agent | /api/agent terminal/run/file/event API, public skill/http/install/handshake docs; /ws/agent | scoped interactive terminal and consented AI execution, no matching external agent API | decide minimum personal-use external agent API, independent authorization |
+| Desktop/update | /api/app/update/check/install, /api/open-url, /exit, Python desktop bridge/static serving | separate Rust HTTP service and static React build | native shell/installer/update rollback not implemented as equivalent routes |
+
+Sources inspected: backend/main.py, backend/api/{routes,auth_routes,
+agent_routes,sessions_routes,ssh_routes,ws_routes}.py,
+backend-rust/src/server.rs, frontend/src/components/{Layout,SettingsPanel,
+RustSSHPanel}/index.tsx. Existing Rust documentation and tests supply context;
+this review has not run every user flow.
+
+## Prioritized remaining work
+
+### M3.2b — Backend-aware shared UI (next)
+
+Concrete observed mismatches: TabBar calls legacy /api/ssh/connections;
+SettingsPanel still uses /api/settings, /api/codex/*, /api/models/*,
+settings export and updater APIs. Layout chooses the Rust SSH/VNC panel
+by public build flags. Confirm runtime engine detection and all remaining
+legacy consumers before implementation. Provide explicit disabled states
+or Rust replacements; no automatic Python fallback, no secrets on the
+wrong backend. Preserve Python UX and default build. Test both engine
+paths, unsupported controls, origin changes and no legacy calls in
+Rust mode. Do not claim that all settings have migrated.
+
+### M3.2c — SSH/SFTP everyday UX
+
+Prioritize saved profile metadata/selection, practical folder creation,
+safe file management, and transfer UX after reviewing exact current
+requirements. Separate destructive operations from read-only actions.
+Require existing owner/lease/verified SSH and bounded path checks.
+No blind reuse of Python connection secrets, no automatic import or
+overwrite. Import/runbook/native transfer jobs only after explicit
+scope and schema review.
+
+### M3.2d — Remaining personal-use decisions
+
+Assess session event consumers, local UI preferences, conversation
+conveniences, external agent API and native shell integration. Do not
+add enterprise MFA, centralized audit or broad public API by default.
+Keep real Codex login/inference under the separate operator acceptance
+gates. Then proceed to performance and packaging with explicit measured
+baselines and real-device testing.
+
+## Definition of done for this audit
+
+Inventory and priorities documented; not a migration, not release approval.
+M3.1 automated VNC acceptance is closed, with physical/non-Linux positive
+graphical validation still outstanding. M3.2b implementation pending.

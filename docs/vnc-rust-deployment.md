@@ -94,9 +94,9 @@ Don't reuse an existing named volume or change production Compose settings.
 | Target | Automated evidence | Remaining acceptance |
 | --- | --- | --- |
 | Linux x86_64 | Real OpenSSH, RFB, Chromium, Xvfb/x11vnc password/input/rendering; synthetic ExtendedDesktopSize | actual resize-capable desktop and WAN test |
-| macOS 15 Intel | Native compilation, PTY, Keychain; VNC filtered unit and route smoke added in M3.1g.1 (pending CI) | positive native SSH/VNC browser run |
-| macOS 15 ARM64 | Prior Codex CLI compatibility; same Rust native job selectable via workflow_dispatch macos_runner=macos-15 | same-commit native VNC tests and positive native SSH/VNC browser run |
-| Windows x86_64 | Native compilation, PTY and Credential Manager; VNC filtered unit and route smoke added (pending CI) | positive native SSH/VNC browser run |
+| macOS 15 Intel | Native compilation, PTY, Keychain; 12 VNC filtered units and native admission passed (47288129961) | positive native SSH/VNC browser run |
+| macOS 15 ARM64 | macOS 15.8.2 ARM64; native PTY, 12 VNC units and admission passed (47290187390); Codex passed | positive native SSH/VNC browser run |
+| Windows x86_64 | Native compilation, PTY and Credential Manager; 12 VNC filtered units and native admission passed (47288129961) | positive native SSH/VNC browser run |
 | Android/native packaging | Not covered by VNC browser CI | real-device acceptance |
 
 Keep macOS 15 (Intel daily job; native ARM64 milestone dispatch after the
@@ -123,3 +123,12 @@ private keys, raw WebSocket URLs, actual remote desktop images or customer data.
 - No claim of full resource isolation, hard blocking SSH/DNS cancellation,
   production throughput, complete desktop protocol compatibility, or
   native platform positive graphical E2E.
+
+### Verified automated baseline
+
+Commit `8fb8ee78a5be41f37b90c9334d9a27d77212e55d`:
+- [Default Rust CI 47288129961](https://github.com/jason22432150/winkterm/actions/runs/47288129961): 6/6.
+- [Native ARM64 Rust CI 47290187390](https://github.com/jason22432150/winkterm/actions/runs/47290187390): 6/6; verified macOS 15.8.2 and ARM64 from job log.
+- [Codex CI 47288129867](https://github.com/jason22432150/winkterm/actions/runs/47288129867): 4/4.
+
+These are automated baseline results, not positive remote desktop evidence on every platform. Real-device acceptance remains open. No production activation or Python migration.
