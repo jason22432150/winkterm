@@ -1,0 +1,164 @@
+// Real static frontend/Chromium. Rust first-run uses the live Rust backend;
+// Python/unknown/redirect cases use controlled loopback HTTP contracts,
+// not a claim of running the full Python backend.
+import assert from "node:assert/strict";
+import http from "node:http";
+import puppeteer from "puppeteer-core";
+
+const web = "http://127.0.0.1:3000/";
+const origin = new URL(web).origin;
+const rust = "http://127.0.0.1:8001";
+assert.ok(process.env.CHROME_PATH && process.env.E2E_ADMIN_TOKEN);
+const legacy = /^\/api\/(settings(?:\/|$)|app\/update\/|ssh\/connections(?:\/|$)|sessions\/stream$|codex\/|models\/)/;
+let stage = "initialization";
+function step(name) { stage = name; console.log("Backend E2E: " + name); }
+const servers = [];
+async function contract(initialMode) {
+  const state = {mode:initialMode, requests:[]};
+  const server = http.createServer((req,res)=>{
+    const url = new URL(req.url,"http://127.0.0.1");
+    const path = url.pathname;
+    res.setHeader("Access-Control-Allow-Origin",origin);
+    res.setHeader("Access-Control-Allow-Headers","Content-Type,X-Access-Key");
+    res.setHeader("Access-Control-Allow-Methods","GET,POST,OPTIONS");
+    res.setHeader("Cache-Control","no-store");
+    if(req.method==="OPTIONS"){res.writeHead(204);res.end();return;}
+    state.requests.push({path,method:req.method,hasKey:Boolean(req.headers["x-access-key"]),queryKey:url.searchParams.has("key")});
+    function json(body,status=200){res.writeHead(status,{"Content-Type":"application/json"});res.end(JSON.stringify(body));}
+    if(path==="/health"){
+      if(state.mode==="redirect"){res.writeHead(302,{Location:"/redirect-target"});res.end();return;}
+      if(state.mode==="failed"){json({},503);return;}
+      json(state.mode==="python"?{status:"ok",version:"fixture-1"}:{status:"ok",engine:"future"});
+    }else if(path==="/api/auth/status"){
+      json({local:true,configured:true,authenticated:true});
+    }else if(path==="/api/settings"){
+      json({language:"en",theme:"dark"});
+    }else if(path==="/api/app/update/check"){
+      json({update_available:false});
+    }else if(path==="/api/ssh/connections"){
+      json({connections:[{id:"fixture-connection",title:"Legacy SSH fixture",host:"fixture.invalid",port:22,username:"fixture"}]});
+    }else if(path==="/api/sessions/stream"){
+      res.writeHead(200,{"Content-Type":"text/event-stream"});
+      res.end('event: snapshot\ndata: {"sessions":[]}\n\n');
+    }else if(path==="/api/settings/agents-md" || path==="/api/settings/memory-md"){
+      json({content:""});
+    }else if(path==="/api/codex/status"){
+      json({logged_in:false});
+    }else{
+      json({},404);
+    }
+  });
+  server.on("upgrade",(_req,socket)=>socket.destroy());
+  await new Promise((resolve,reject)=>{server.once("error",reject);server.listen(0,"127.0.0.1",resolve);});
+  servers.push(server);
+  return {state,base:"http://127.0.0.1:"+server.address().port};
+}
+const browser = await puppeteer.launch({executablePath:process.env.CHROME_PATH,headless:true,
+  args:["--no-sandbox","--disable-dev-shm-usage"],defaultViewport:{width:1500,height:1000}});
+async function open(base, key, preferences=true) {
+  const ctx=await browser.createBrowserContext();
+  const page=await ctx.newPage();
+  page.setDefaultTimeout(20000);
+  // Seed once, not at every reload: origin-switch acceptance must observe
+  // actual shared localStorage after the old key has been removed.
+  const init=await page.evaluateOnNewDocument((backend,token,webOrigin,prefs)=>{
+    if(location.origin!==webOrigin || sessionStorage.getItem("backend-test-seeded"))return;
+    sessionStorage.setItem("backend-test-seeded","1");
+    localStorage.setItem("winkterm-backend-url",backend);
+    localStorage.setItem("winkterm-access-key",token);
+    localStorage.setItem("winkterm-ai-visible","false");
+    if(prefs){localStorage.setItem("winkterm-language","en");localStorage.setItem("winkterm-theme","dark");}
+  },base,key,origin,preferences);
+  const legacyCalls=[];
+  const healthHeaders=[];
+  page.on("request",req=>{
+    const u=new URL(req.url());
+    if(u.origin===base && legacy.test(u.pathname))legacyCalls.push(u.pathname);
+    if(u.origin===base && u.pathname==="/health")healthHeaders.push(Boolean(req.headers()["x-access-key"]));
+  });
+  await page.goto(web,{waitUntil:"load"});
+  await page.removeScriptToEvaluateOnNewDocument(init.identifier);
+  return {ctx,page,legacyCalls,healthHeaders};
+}
+async function workspace(page){await page.waitForSelector(".layout-container",{visible:true});}
+async function blocked(page){
+  await page.waitForFunction(()=>document.body.textContent.includes("Backend unavailable or unrecognized"));
+  assert.equal(await page.$(".layout-container"),null);
+}
+async function retry(page){
+  const el=await page.waitForFunction(()=>[...document.querySelectorAll("button")].find(b=>b.textContent.trim()==="Retry"));
+  await el.asElement().click();
+  await el.dispose();
+}
+async function assertPython(page, state){
+  await workspace(page);
+  await page.click('.activity-item[title="SSH / File Transfer"]');
+  await page.waitForSelector(".ssh-panel",{visible:true});
+  await page.waitForFunction(()=>document.querySelector(".ssh-panel")?.textContent.includes("Legacy SSH fixture"));
+  assert.equal(await page.$('section[aria-label="Rust SSH 測試面板"]'),null);
+  await page.click('.activity-item[title="Settings"]');
+  await page.waitForSelector(".settings-panel:not(.rust-ai-settings)",{visible:true});
+  assert.equal(await page.$(".rust-ai-settings"),null);
+  assert.ok(state.requests.some(x=>x.path==="/api/ssh/connections"));
+  assert.ok(state.requests.some(x=>x.path==="/api/app/update/check"));
+}
+try{
+  step("real Rust first-run language preference");
+  const first=await open(rust,process.env.E2E_ADMIN_TOKEN,false);
+  await first.page.waitForSelector(".language-selector-overlay",{visible:true});
+  const english=await first.page.waitForFunction(()=>[...document.querySelectorAll(".language-selector-option")].find(b=>b.textContent.includes("English")));
+  await english.asElement().click();await english.dispose();
+  await workspace(first.page);
+  assert.equal(await first.page.evaluate(()=>localStorage.getItem("winkterm-language")),"en");
+  assert.deepEqual(first.legacyCalls,[]);
+  assert.ok(first.healthHeaders.length && first.healthHeaders.every(x=>!x));
+  await first.ctx.close();
+  step("Python contract selects legacy UI despite Rust build flags");
+  const python=await contract("python");
+  const old=await open(python.base,"fixture-old-token",false);
+  await assertPython(old.page,python.state);
+  assert.equal(await old.page.evaluate(()=>localStorage.getItem("winkterm-language")),"en");
+  assert.ok(python.state.requests.some(x=>x.path==="/api/settings"));
+  assert.ok(python.state.requests.filter(x=>x.path==="/health").every(x=>!x.hasKey&&!x.queryKey));
+  await old.ctx.close();
+  for(const mode of ["unknown","failed","redirect"]){
+    step("fail closed for "+mode+" health");
+    const target=await contract(mode);
+    const session=await open(target.base,"fixture-token");
+    await blocked(session.page);
+    assert.deepEqual(session.legacyCalls,[]);
+    assert.ok(target.state.requests.some(x=>x.path==="/health"));
+    assert.ok(target.state.requests.every(x=>x.path==="/api/auth/status"||x.path==="/health"));
+    assert.ok(target.state.requests.filter(x=>x.path==="/health").every(x=>!x.hasKey&&!x.queryKey));
+    target.state.mode="python";
+    await retry(session.page);
+    await assertPython(session.page,target.state);
+    await session.ctx.close();
+  }
+  step("cross-tab backend change unmounts workspace and clears old access key before reload");
+  const previous=await contract("python");
+  const next=await contract("unknown");
+  const session=await open(previous.base,"fixture-old-token");
+  await workspace(session.page);
+  const peer=await session.ctx.newPage();
+  // Same-origin inert page with no app or AuthGate, genuine StorageEvent.
+  await peer.setRequestInterception(true);
+  peer.on("request",req=>{if(req.isNavigationRequest())void req.respond({status:200,contentType:"text/html",body:"<!doctype html><title>Storage fixture</title>"});else void req.abort();});
+  await peer.goto(web);
+  await peer.evaluate(base=>localStorage.setItem("winkterm-backend-url",base),next.base);
+  await blocked(session.page);
+  await retry(session.page);
+  await blocked(session.page);
+  await session.page.waitForFunction(()=>localStorage.getItem("winkterm-access-key")===null);
+  assert.ok(next.state.requests.some(x=>x.path==="/api/auth/status"));
+  assert.ok(next.state.requests.every(x=>!x.hasKey&&!x.queryKey));
+  assert.equal(await session.page.$(".layout-container"),null);
+  await session.ctx.close();
+  console.log("PASS: backend-aware Rust first-run, Python contract, health fail-closed/retry and cross-tab key isolation");
+}catch{
+  console.error("Backend browser E2E failed at stage: "+stage);
+  process.exitCode=1;
+}finally{
+  await browser.close();
+  for(const server of servers){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
+}

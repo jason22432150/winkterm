@@ -3,6 +3,7 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import axios from "./axios";
 import { getApiBaseUrl } from "./config";
+import { clearAccessKey } from "./auth";
 import { chatApiOrigin, chatEngine, type ChatEngine } from "./chatTransport";
 import { useI18n } from "./i18n";
 
@@ -65,7 +66,13 @@ export function BackendEngineGate({ children }: { children: ReactNode }) {
     {failed && <button type="button" onClick={() => {
       // Retry the same configured origin; changed origin requires reload.
       try { chatApiOrigin(window.location.href, getApiBaseUrl(), axios.defaults.baseURL || ""); }
-      catch { window.location.reload(); return; }
+      catch {
+        // A cross-tab configuration change might have left a key from the
+        // old backend in shared storage. Never reuse it on the new origin.
+        clearAccessKey();
+        window.location.reload();
+        return;
+      }
       setFailed(false);
       setAttempt(value => value + 1);
     }}>{t("auth.retry")}</button>}

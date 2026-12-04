@@ -3,7 +3,7 @@ name: Rust backend CI
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
-    paths: ["backend-rust/**", "frontend/**", ".github/workflows/rust-ci.yml", "Dockerfile.rust", "docker-compose.rust.yml", "scripts/rust-vault-browser-e2e.mjs", "scripts/rust-chat-browser-e2e.mjs", "scripts/rust-vnc-browser-e2e.mjs", "scripts/rust-vnc-rfb-fixture.py", "scripts/rust-vnc-desktop-fixture.py", "scripts/rust-vnc-desktop-e2e.sh", "scripts/package*.json", ".github/scripts/setup-sshd-test.sh", ".github/scripts/check-rust-advisories.py"]
+    paths: ["backend-rust/**", "frontend/**", ".github/workflows/rust-ci.yml", "Dockerfile.rust", "docker-compose.rust.yml", "scripts/rust-vault-browser-e2e.mjs", "scripts/rust-chat-browser-e2e.mjs", "scripts/rust-vnc-browser-e2e.mjs", "scripts/rust-backend-browser-e2e.mjs", "scripts/rust-vnc-rfb-fixture.py", "scripts/rust-vnc-desktop-fixture.py", "scripts/rust-vnc-desktop-e2e.sh", "scripts/package*.json", ".github/scripts/setup-sshd-test.sh", ".github/scripts/check-rust-advisories.py"]
   workflow_dispatch:
     inputs:
       macos_runner:
@@ -236,6 +236,7 @@ jobs:
           kill -0 "$rust_pid" "$web_pid"
           export CHROME_PATH="$(command -v google-chrome || command -v chromium)"
           node scripts/rust-vault-browser-e2e.mjs
+          timeout 180s node scripts/rust-backend-browser-e2e.mjs
           export E2E_VNC_FIXTURE="$fixture"
           python3 -u scripts/rust-vnc-rfb-fixture.py "$fixture" > "$fixture/rfb.log" 2>&1 &
           rfb_pid=$!

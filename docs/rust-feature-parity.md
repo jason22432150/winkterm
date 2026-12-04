@@ -94,3 +94,20 @@ backend URL change unmounts workspace and requires re-detection/reload.
 Browser regression seeds a legacy VNC tab and verifies no legacy requests.
 Pending: Python positive browser fixture, unknown/failed detection regression,
 first-run preference coverage, full shared component audit, real-device testing.
+
+### M3.2b.2a — Dual-engine browser contracts and stale-origin isolation
+
+M3.2b.1 verified in Rust 47295476164 (6/6, 231 Linux library tests and both
+real VNC browser fixtures). Codex 47295476159 three x86_64 passed; ARM64
+cancelled (previous all-green runs remain historical evidence).
+Add browser coverage on the same experimental static export: real Rust
+first-run language, local persistence and no legacy calls; controlled
+loopback Python contract selects original SSH/settings panels; unknown,
+failed and redirecting health fail closed, retry after recovery; genuine
+cross-tab storage change unmounts workspace and retry reload clears old
+access key. Shared axios rejects configured/actual base mismatch before
+attaching credentials. Home settings/update requests abort on unmount;
+legacy updater polling is single-flight and stops on failure/unmount.
+No Python runtime modification; Python contract fixture is not full Python
+backend E2E. CI pending. Not a guarantee against hostile same-origin scripts,
+server replacement at the same origin or all in-flight requests.
