@@ -138,6 +138,7 @@ try{
     r.url() === rust + "/api/sessions" && r.request().method() === "GET");
   await first.page.click(inventory + " button");
   const snapshot = await sessionResponse;
+  step("session inventory: verify response metadata");
   assert.equal(snapshot.status(), 200);
   assert.equal(snapshot.headers()["cache-control"], "no-store");
   assert.ok(snapshot.request().headers()["x-access-key"]);
@@ -145,10 +146,12 @@ try{
   const rows = (await snapshot.json()).sessions;
   assert.ok(rows.some(s => s.type === "local"));
   assert.ok(rows.every(s => !Object.hasOwn(s, "connection_id")));
+  step("session inventory: compare rendered collection");
   await first.page.waitForSelector(inventory + '[data-status="ready"]');
   const visibleIds = await first.page.$eval(inventory + " [data-session-id]", items =>
     items.map(el => el.getAttribute("data-session-id")).sort());
   assert.deepEqual(visibleIds, rows.map(s => s.id).sort());
+  step("session inventory: refresh again");
   const refreshed = first.page.waitForResponse(r =>
     r.url() === rust + "/api/sessions" && r.request().method() === "GET");
   await first.page.click(inventory + " button");
