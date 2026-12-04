@@ -66,25 +66,61 @@ async function waitEvent(kind, connection, predicate = () => true) {
 async function button(selector, label) {
   const handle = await page.waitForFunction((sel, text) => [...document.querySelectorAll(sel+" button")]
     .find(b => b.textContent.trim()===text && !b.disabled), {}, selector, label);
-  await handle.asElement().click();
+  const el = handle.asElement();
+  assert.ok(el, "Expected enabled action");
+  await el.evaluate(node => node.scrollIntoView({block:"center", inline:"nearest"}));
+  await el.click();
   await handle.dispose();
 }
 async function openTab() {
-  await page.click('.activity-item[title="SSH / File Transfer"]');
+  step("open SSH activity");
+  const activity = '.activity-item[title="SSH / File Transfer"]';
+  await page.waitForSelector(activity, {visible:true});
+  await page.click(activity);
   await page.waitForSelector(panel, {visible:true});
+  step("load current owner's saved credentials");
+  const listing = page.waitForResponse(r => r.url() === api+"/api/ssh/credentials" && r.request().method()==="GET");
   await button(panel, "重新整理我的憑證");
+  const listed = await listing;
+  assert.equal(listed.status(), 200);
+  assert.ok((await listed.json()).credentials.some(item => item.id === credential), "Expected fixture credential missing");
+  step("select exact saved credential");
   const selected = await page.waitForFunction(sel => [...document.querySelectorAll(sel+" li")]
     .find(li => li.textContent.includes("VNC browser fixture"))?.querySelector("button:not([disabled])"), {}, panel);
   await selected.asElement().click();
   await selected.dispose();
+  await page.waitForFunction(sel => document.querySelector(sel)?.textContent.includes("已選取：VNC browser fixture"), {}, panel);
+  step("probe pinned SSH host");
+  const probing = page.waitForResponse(r => r.url()===api+"/api/ssh/host-key/probe" && r.request().method()==="POST");
   await button(panel, "檢查 SSH 主機指紋");
+  const probed = await probing;
+  assert.equal(probed.status(),200);
+  const observed = await probed.json();
+  assert.equal(observed.trust,"trusted");
+  assert.equal(observed.fingerprint_sha256,fingerprint);
   await page.waitForFunction(sel => document.querySelector(sel)?.textContent.includes("已信任此 SSH 主機"), {}, panel);
+  step("verify VNC build flag and edit port");
   const input = await page.waitForFunction(sel => [...document.querySelectorAll(sel+" label")]
-    .find(l => l.textContent.includes("VNC Port（5900–5999）"))?.querySelector("input"), {}, panel);
-  await input.asElement().click({clickCount:3});
-  await input.asElement().type(String(port));
+    .find(l => l.textContent.includes("VNC Port（5900–5999）"))?.querySelector("input:not([disabled])"), {}, panel);
+  const field = input.asElement();
+  assert.ok(field);
+  await field.click();
+  await page.keyboard.down("Control");
+  try { await page.keyboard.press("a"); }
+  finally { await page.keyboard.up("Control"); }
+  await page.keyboard.press("Backspace");
+  assert.equal(await field.evaluate(el => el.value === ""), true, "VNC port did not clear");
+  assert.equal(await field.evaluate(el => el.getAttribute("aria-invalid")), "true");
+  await field.type(String(port));
+  assert.equal(await field.evaluate((el, expected) => el.value === expected, String(port)), true, "VNC port edit failed");
+  assert.equal(await field.evaluate(el => el.getAttribute("aria-invalid")), "false");
   await input.dispose();
+  step("click enabled VNC tab action");
   await button(panel, "開啟 Rust VNC 分頁");
+  step("wait for active Rust VNC tab");
+  await page.waitForFunction(() => [...document.querySelectorAll(".tab-bar-scroll .tab.active")]
+    .some(tab => tab.textContent.includes("(VNC:")));
+  step("wait for visible Rust VNC viewer");
   await page.waitForSelector(view + " input[type=password]", {visible:true});
 }
 async function connect(label = "VNC Connect") {
