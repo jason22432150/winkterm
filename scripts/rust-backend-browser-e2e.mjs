@@ -28,7 +28,8 @@ async function contract(initialMode) {
     if(path==="/health"){
       if(state.mode==="redirect"){res.writeHead(302,{Location:"/redirect-target"});res.end();return;}
       if(state.mode==="failed"){json({},503);return;}
-      json(state.mode==="python"?{status:"ok",version:"fixture-1"}:{status:"ok",engine:"future"});
+      json(state.mode==="python"?{status:"ok",version:"fixture-1"}:
+        {status:"ok",engine:state.mode==="rust-ticket-denied"?"rust":"future"});
     }else if(path==="/api/auth/status"){
       json({local:true,configured:true,authenticated:true});
     }else if(path==="/api/settings"){
@@ -48,7 +49,11 @@ async function contract(initialMode) {
       json({},404);
     }
   });
-  server.on("upgrade",(_req,socket)=>socket.destroy());
+  server.on("upgrade",(req,socket)=>{
+    const u=new URL(req.url,"http://127.0.0.1");
+    state.requests.push({path:u.pathname,method:"WS",hasKey:false,queryKey:u.searchParams.has("key")});
+    socket.destroy();
+  });
   await new Promise((resolve,reject)=>{server.once("error",reject);server.listen(0,"127.0.0.1",resolve);});
   servers.push(server);
   return {state,base:"http://127.0.0.1:"+server.address().port};
@@ -71,6 +76,15 @@ async function open(base, key, preferences=true) {
   },base,key,origin,preferences);
   const legacyCalls=[];
   const healthHeaders=[];
+  const terminalSockets=[];
+  const cdp=await page.createCDPSession();
+  await cdp.send("Network.enable");
+  cdp.on("Network.webSocketCreated",({url})=>{
+    const u=new URL(url);
+    if(u.pathname.startsWith("/ws/terminal/"))terminalSockets.push({
+      host:u.host,key:u.searchParams.has("key"),ticket:u.searchParams.has("ticket"),
+    });
+  });
   page.on("request",req=>{
     const u=new URL(req.url());
     if(u.origin===base && legacy.test(u.pathname))legacyCalls.push(u.pathname);
@@ -78,7 +92,7 @@ async function open(base, key, preferences=true) {
   });
   await page.goto(web,{waitUntil:"load"});
   await page.removeScriptToEvaluateOnNewDocument(init.identifier);
-  return {ctx,page,legacyCalls,healthHeaders};
+  return {ctx,page,legacyCalls,healthHeaders,terminalSockets};
 }
 async function workspace(page){await page.waitForSelector(".layout-container",{visible:true});}
 async function blocked(page){
@@ -112,6 +126,10 @@ try{
   assert.equal(await first.page.evaluate(()=>localStorage.getItem("winkterm-language")),"en");
   assert.deepEqual(first.legacyCalls,[]);
   assert.ok(first.healthHeaders.length && first.healthHeaders.every(x=>!x));
+  await first.page.waitForSelector(".terminal-container .xterm",{visible:true});
+  for(let i=0;!first.terminalSockets.length && i<100;i++)await new Promise(r=>setTimeout(r,100));
+  assert.ok(first.terminalSockets.length>0,"Real Rust terminal socket must be created");
+  assert.ok(first.terminalSockets.every(s=>s.host===new URL(rust).host && s.ticket && !s.key));
   await first.ctx.close();
   step("Python contract selects legacy UI despite Rust build flags");
   const python=await contract("python");
@@ -120,7 +138,19 @@ try{
   assert.equal(await old.page.evaluate(()=>localStorage.getItem("winkterm-language")),"en");
   assert.ok(python.state.requests.some(x=>x.path==="/api/settings"));
   assert.ok(python.state.requests.filter(x=>x.path==="/health").every(x=>!x.hasKey&&!x.queryKey));
+  assert.ok(!python.state.requests.some(x=>x.path==="/api/auth/ws-ticket"));
   await old.ctx.close();
+  step("Rust terminal ticket 404 must not fall back to permanent key");
+  const denied=await contract("rust-ticket-denied");
+  const deniedSession=await open(denied.base,"fixture-token");
+  await workspace(deniedSession.page);
+  // Require two actual denied requests, including the scheduled retry.
+  for(let i=0;denied.state.requests.filter(x=>x.path==="/api/auth/ws-ticket").length<2 && i<100;i++)
+    await new Promise(r=>setTimeout(r,100));
+  assert.ok(denied.state.requests.filter(x=>x.path==="/api/auth/ws-ticket").length>=2);
+  assert.deepEqual(deniedSession.terminalSockets,[]);
+  assert.ok(!denied.state.requests.some(x=>x.method==="WS"));
+  await deniedSession.ctx.close();
   for(const mode of ["unknown","failed","redirect"]){
     step("fail closed for "+mode+" health");
     const target=await contract(mode);

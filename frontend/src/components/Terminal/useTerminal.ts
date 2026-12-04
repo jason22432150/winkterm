@@ -1,8 +1,10 @@
-import { useEffect, useRef, useCallback } from "react";
+import { useEffect, useRef, useCallback, useState } from "react";
 import type { Terminal } from "@xterm/xterm";
 import type { FitAddon } from "@xterm/addon-fit";
 import type { SerializeAddon } from "@xterm/addon-serialize";
-import { getWebSocket } from "@/lib/websocket";
+import { TerminalWebSocket } from "@/lib/websocket";
+import { useBackendEngine } from "@/lib/backendEngine";
+import { terminalLink } from "@/lib/terminalTransport";
 import { xtermDarkTheme, xtermLightTheme } from "@/lib/theme";
 import { useI18n } from "@/lib/i18n";
 import { useToast } from "@/lib/toast";
@@ -56,7 +58,10 @@ export function useTerminal(
   const termRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
   const serializeAddonRef = useRef<SerializeAddon | null>(null);
-  const wsRef = useRef(getWebSocket(sessionId, terminalType, sshConnectionId));
+  const backend = useBackendEngine();
+  // The mounted terminal owns its socket; no cross-workspace cache reuse.
+  const [socket] = useState(() => new TerminalWebSocket(backend, sessionId, terminalType, sshConnectionId));
+  const wsRef = useRef(socket);
   const initRef = useRef(false);
   const screenSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // i18n + toast for connection-failure notifications.
@@ -116,11 +121,15 @@ export function useTerminal(
     const serializeAddon = new SerializeAddon();
     term.loadAddon(fitAddon);
     term.loadAddon(serializeAddon);
-    // Custom link handler: open in system browser via backend API
+    // Rust has no legacy open-url route. Open only HTTP(S) links directly
+    // from the user gesture; Python keeps its desktop bridge behavior.
     term.loadAddon(new WebLinksAddon((_event: MouseEvent, uri: string) => {
-      axios.post("/api/open-url", { url: uri }).catch((e) => {
-        console.error("打开链接失败:", e);
-      });
+      if (backend.engine === "python") {
+        axios.post("/api/open-url", { url: uri }).catch(() => {});
+      } else {
+        try { window.open(terminalLink(uri), "_blank", "noopener,noreferrer"); }
+        catch { /* Unsupported URL; never forward it to the backend. */ }
+      }
     }));
     term.open(containerRef.current);
     fitAddon.fit();
@@ -223,7 +232,7 @@ export function useTerminal(
     ws.connect();
 
     DEBUG && console.log(`[useTerminal] 初始化完成, sessionId=${sessionId}, type=${terminalType}, cols=`, cols, "rows=", rows);
-  }, [containerRef, sessionId, terminalType, sshConnectionId, isCompact, resolvedTheme]);
+  }, [containerRef, sessionId, terminalType, sshConnectionId, isCompact, resolvedTheme, backend]);
 
   // Update font size and refit on mobile/desktop switch
   useEffect(() => {
