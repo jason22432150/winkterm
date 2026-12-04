@@ -411,7 +411,7 @@ try {
     () => button(page, "登入 SSH 並搜尋可續傳的暫存上傳"));
   assertReference(recovered, id);
   await text(page, "已找回 SQLite 上傳進度");
-  await text(page, "已確認 25%");
+  await text(page, "已確認 " + Math.floor(256 * 1024 * 100 / chunkSize) + "%");
   const status = await request(page, "/api/ssh/sftp/chunk/status", "POST",
     () => button(page, "查詢進度並續傳"));
   assertReference(status, id);
@@ -492,8 +492,9 @@ try {
   const abortId = (await abortStart.json()).upload.upload_id;
   const pendingAbort = await request(page, "/api/ssh/sftp/chunk/list", "POST",
     () => button(page, "查看本 SSH 帳號的未完成上傳"));
-  assert.equal((await pendingAbort.json()).uploads.length, 1);
-  assert.equal((await pendingAbort.json()).uploads[0].upload_id, abortId);
+  const pendingAbortItems = (await pendingAbort.json()).uploads;
+  assert.equal(pendingAbortItems.length, 1);
+  assert.equal(pendingAbortItems[0].upload_id, abortId);
   page.once("dialog", dialog => void dialog.accept());
   const aborted = await request(page, "/api/ssh/sftp/chunk/abort", "POST",
     () => button(page, "清理此暫存檔"));
