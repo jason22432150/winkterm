@@ -9,6 +9,7 @@ import { assertSafeTransport } from "@/components/RustSSHPanel/credentialAuth";
 import { chatApiOrigin } from "@/lib/chatTransport";
 import "@/components/SettingsPanel/SettingsPanel.css";
 import "./RustAISettings.css";
+import RustSessionInventory from "./RustSessionInventory";
 import ManagedProfilesEditor, { type ManagedRegistry, type ManagedProfile } from "./ManagedProfilesEditor";
 
 type Model = { provider: string; model: string; is_default: boolean };
@@ -199,6 +200,7 @@ export default function RustAISettings() {
   return <section className="settings-panel rust-ai-settings" aria-busy={busy}>
     <div className="settings-header"><span className="settings-header-title">{tr("Rust AI settings", "Rust AI 設定")}</span></div>
     <div className="rust-ai-content">
+      <RustSessionInventory />
       {message && <p role="status">{message}</p>}
       {inventory && <>
         <p>{tr("Configuration status does not indicate live connectivity.", "配置狀態不代表已連線。")}</p>

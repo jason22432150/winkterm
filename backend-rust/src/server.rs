@@ -1583,13 +1583,16 @@ async fn list_sessions(State(state): State<AppState>, headers: HeaderMap) -> Res
             let mut sessions = ids.into_iter().map(|id| {
                 json!({"session_id":id,"id":id,"type":"local","user_visible":true})
             }).collect::<Vec<_>>();
-            // Never return another user's SSH sessions or attachment ID.
+            // Operators see only their own SSH sessions; administrators see all.
+            // Do not expose any SSH attachment capability.
             sessions.extend(state.ssh_sessions.list_visible(
                 &caller.id, caller.role == Role::Admin
             ).into_iter().map(|(id, _)| {
                 json!({"session_id":id,"id":id,"type":"ssh","user_visible":true})
             }));
-            Json(json!({"sessions":sessions})).into_response()
+            let mut response = Json(json!({"sessions":sessions})).into_response();
+            response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
         }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }

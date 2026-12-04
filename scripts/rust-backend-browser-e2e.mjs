@@ -130,6 +130,31 @@ try{
   for(let i=0;!first.terminalSockets.length && i<100;i++)await new Promise(r=>setTimeout(r,100));
   assert.ok(first.terminalSockets.length>0,"Real Rust terminal socket must be created");
   assert.ok(first.terminalSockets.every(s=>s.host===new URL(rust).host && s.ticket && !s.key));
+  step("real Rust read-only terminal session inventory");
+  await first.page.click('.activity-item[title="Settings"]');
+  const inventory = '[data-rust-session-inventory]';
+  await first.page.waitForSelector(inventory, {visible:true});
+  const sessionResponse = first.page.waitForResponse(r =>
+    r.url() === rust + "/api/sessions" && r.request().method() === "GET");
+  await first.page.click(inventory + " button");
+  const snapshot = await sessionResponse;
+  assert.equal(snapshot.status(), 200);
+  assert.equal(snapshot.headers()["cache-control"], "no-store");
+  assert.ok(snapshot.request().headers()["x-access-key"]);
+  assert.equal(new URL(snapshot.url()).search, "");
+  const rows = (await snapshot.json()).sessions;
+  assert.ok(rows.some(s => s.type === "local"));
+  assert.ok(rows.every(s => !Object.hasOwn(s, "connection_id")));
+  await first.page.waitForSelector(inventory + '[data-status="ready"]');
+  const visibleIds = await first.page.$eval(inventory + " [data-session-id]", items =>
+    items.map(el => el.getAttribute("data-session-id")).sort());
+  assert.deepEqual(visibleIds, rows.map(s => s.id).sort());
+  const refreshed = first.page.waitForResponse(r =>
+    r.url() === rust + "/api/sessions" && r.request().method() === "GET");
+  await first.page.click(inventory + " button");
+  assert.equal((await refreshed).status(), 200);
+  await first.page.waitForSelector(inventory + '[data-status="ready"]');
+  assert.deepEqual(first.legacyCalls, []);
   await first.ctx.close();
   step("Python contract selects legacy UI despite Rust build flags");
   const python=await contract("python");
