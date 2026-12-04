@@ -322,6 +322,45 @@ async fn verified_openssh_shell_and_sftp_work() {
     assert_eq!(saved_sftp_request("/api/ssh/sftp/list",serde_json::json!({"path":new_directory})).await.unwrap().status(),StatusCode::BAD_GATEWAY);
     println!("PASS: real OpenSSH SFTP file/directory rename, content preservation, existing destination, traversal, symlinks and owner/role isolation");
 
+    let delete = "/api/ssh/sftp/delete";
+    for (path,confirmation) in [(".","."),("../escape","../escape"),
+        (renamed_file.as_str(),"wrong"),(".winkterm-upload-test",".winkterm-upload-test")] {
+        assert_eq!(saved_sftp_request(delete,serde_json::json!({"path":path,"confirmation":confirmation,"is_dir":false}))
+            .await.unwrap().status(),StatusCode::BAD_REQUEST);
+    }
+    for (token,status) in [("C",StatusCode::NOT_FOUND),("D",StatusCode::FORBIDDEN)] {
+        let response = rbac_api.clone().oneshot(Request::builder()
+            .method("POST").uri(delete).header("content-type","application/json")
+            .header("x-access-key",token.repeat(40))
+            .body(Body::from(serde_json::json!({"host":"127.0.0.1","port":23222,
+                "username":"winktermtest","credential_id":credential_id,"path":renamed_file,
+                "confirmation":renamed_file,"is_dir":false}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(),status);
+    }
+    for (path,is_dir) in [(renamed_file.as_str(),true),(renamed_directory.as_str(),false),
+        (renamed_directory.as_str(),true),("internal-dir-link",true),("internal-file-link",false),
+        ("escape-external/passwd",false)] {
+        assert_eq!(saved_sftp_request(delete,serde_json::json!({"path":path,"confirmation":path,"is_dir":is_dir}))
+            .await.unwrap().status(),StatusCode::BAD_GATEWAY);
+    }
+    // The failed nonempty-directory operation leaves its child untouched.
+    let child = format!("{renamed_directory}/child");
+    assert_eq!(saved_sftp_request("/api/ssh/sftp/list",serde_json::json!({"path":child})).await.unwrap().status(),StatusCode::OK);
+    let response = saved_sftp_request("/api/ssh/sftp/download",serde_json::json!({"path":renamed_file})).await.unwrap();
+    assert_eq!(response.status(),StatusCode::OK);
+    let body:serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(),65536).await.unwrap()).unwrap();
+    assert_eq!(body["file"]["data_base64"],encoded);
+    for (path,is_dir) in [(renamed_file.as_str(),false),(child.as_str(),true),(renamed_directory.as_str(),true)] {
+        let response = saved_sftp_request(delete,serde_json::json!({"path":path,"confirmation":path,"is_dir":is_dir})).await.unwrap();
+        assert_eq!(response.status(),StatusCode::OK);
+        let body:serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(),8192).await.unwrap()).unwrap();
+        assert_eq!(body,serde_json::json!({"entry":{"relative_path":path,"is_dir":is_dir,"deleted":true}}));
+        assert_eq!(saved_sftp_request(delete,serde_json::json!({"path":path,"confirmation":path,"is_dir":is_dir})).await.unwrap().status(),StatusCode::BAD_GATEWAY);
+    }
+    assert_eq!(saved_sftp_request("/api/ssh/sftp/download",serde_json::json!({"path":renamed_file})).await.unwrap().status(),StatusCode::BAD_GATEWAY);
+    assert_eq!(saved_sftp_request("/api/ssh/sftp/list",serde_json::json!({"path":renamed_directory})).await.unwrap().status(),StatusCode::BAD_GATEWAY);
+    println!("PASS: real OpenSSH SFTP file and empty-directory deletion, nonempty preservation, exact confirmation and scope denial");
+
     let chunk_bytes = b"vault-resumable-chunk";
     let chunk_digest = format!("{:x}",sha2::Sha256::digest(chunk_bytes));
     let chunk_path = format!("vault-chunk-{}.txt",uuid::Uuid::new_v4());

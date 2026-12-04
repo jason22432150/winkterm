@@ -108,6 +108,8 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
   const [newDirectoryName, setNewDirectoryName] = useState("");
   const [entryRename, setEntryRename] = useState<{parent:string;name:string;is_dir:boolean}|null>(null);
   const [entryRenameName, setEntryRenameName] = useState("");
+  const [entryDelete, setEntryDelete] = useState<{parent:string;name:string;is_dir:boolean}|null>(null);
+  const [deleteConfirmation, setDeleteConfirmation] = useState("");
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadPath, setUploadPath] = useState("");
   const [filePickerKey, setFilePickerKey] = useState(0);
@@ -143,6 +145,8 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
     setNewDirectoryName("");
     setEntryRename(null);
     setEntryRenameName("");
+    setEntryDelete(null);
+    setDeleteConfirmation("");
     setPendingUploads([]);
     setChunkUpload(null);
     setChunkProgress(0);
@@ -380,6 +384,8 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
   const listSftp = async () => {
     setEntryRename(null);
     setEntryRenameName("");
+    setEntryDelete(null);
+    setDeleteConfirmation("");
     if (!observed || observed.trust !== "trusted" || !username ||
         !hasAuth()) {
       setMessage("請先驗證 SSH 主機並提供登入憑證。");
@@ -438,6 +444,48 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
         entryRename.name === entryRenameName ||
         !listing.entries.some(item=>item.name===entryRename.name && item.is_dir===entryRename.is_dir)) return null;
     return childPath(entryRenameName);
+  };
+
+  const deletePath = () => {
+    if (!entryDelete || entryDelete.parent !== listing?.relative_path ||
+        !listing.entries.some(item=>item.name===entryDelete.name && item.is_dir===entryDelete.is_dir)) return null;
+    // Existing names may have leading/trailing spaces; never trim the
+    // displayed name or exact confirmation into another remote path.
+    const path = entryDelete.parent === "." ? entryDelete.name : entryDelete.parent + "/" + entryDelete.name;
+    return new TextEncoder().encode(path).length <= 512 && path.split("/").length <= 32 ? path : null;
+  };
+
+  const deleteEntry = async () => {
+    const path = deletePath();
+    const item = entryDelete;
+    if (busy || chunkUpload || !path || !item || deleteConfirmation !== path || !readyForTransfer()) return;
+    setBusy(true);
+    setMessage("");
+    let confirmed = false;
+    try {
+      requireSafeTransport();
+      const auth = transferAuth();
+      const response = await axios.post<{entry:{relative_path:string;is_dir:boolean;deleted:boolean}}>("/api/ssh/sftp/delete",{
+        ...auth,path,confirmation:deleteConfirmation,is_dir:item.is_dir,
+      });
+      const result = response.data.entry;
+      if (result.relative_path !== path || result.is_dir !== item.is_dir || result.deleted !== true)
+        throw new Error("Unexpected deletion acknowledgement");
+      confirmed = true;
+      requireSafeTransport();
+      const refreshed = await axios.post<{directory:SftpListing}>("/api/ssh/sftp/list",{...auth,path:item.parent});
+      if (refreshed.data.directory.relative_path !== item.parent) throw new Error("Unexpected directory listing");
+      setListing(refreshed.data.directory);
+      setMessage("已刪除遠端項目。");
+    } catch {
+      setListing(null);
+      setMessage(confirmed ? "刪除已完成，但清單更新失敗，請重新讀取目錄。"
+        : "無法確認刪除結果，請重新讀取目錄確認後再試。只能刪除空資料夾。");
+    } finally {
+      setEntryDelete(null);
+      setDeleteConfirmation("");
+      setBusy(false);
+    }
   };
 
   const renameEntry = async () => {
@@ -1058,11 +1106,11 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
               <div style={{ display: "grid", gap: 8 }}>
                 <h4>SFTP 目錄與檔案下載</h4>
                 {downloadProgress !== null && <p>下載進度：{downloadProgress}%</p>}
-                <p>僅允許家目錄內的相對路徑。上傳／下載支援最多 32 MiB（分段）；不支援刪除。</p>
+                <p>僅允許家目錄內的相對路徑。上傳／下載支援最多 32 MiB（分段）；只允許刪除單一檔案或空資料夾，不支援遞迴刪除。</p>
                 <label>
                   相對路徑（. 表示家目錄）
                   <input value={remotePath} disabled={busy}
-                    onChange={(e) => { setRemotePath(e.target.value); setListing(null); setNewDirectoryName(""); setEntryRename(null); setEntryRenameName(""); }} />
+                    onChange={(e) => { setRemotePath(e.target.value); setListing(null); setNewDirectoryName(""); setEntryRename(null); setEntryRenameName(""); setEntryDelete(null); setDeleteConfirmation(""); }} />
                 </label>
                 <button disabled={busy || !username ||
                   !hasAuth()}
@@ -1077,7 +1125,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
                         <input value={newDirectoryName} disabled={busy} maxLength={512}
                           onChange={e=>setNewDirectoryName(e.target.value)} placeholder="folder" />
                       </label>
-                      <button disabled={busy || Boolean(entryRename) || !readyForTransfer() || !newDirectoryPath()}
+                      <button disabled={busy || Boolean(entryRename) || Boolean(entryDelete) || !readyForTransfer() || !newDirectoryPath()}
                         onClick={()=>void createDirectory()}>建立資料夾</button>
                       <small>建立於目前已讀取的目錄，不覆蓋同名項目，也不自動建立多層目錄。</small>
                     </div>
@@ -1091,13 +1139,26 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
                         onClick={()=>void renameEntry()}>確認遠端重新命名</button>
                       <button disabled={busy} onClick={()=>{setEntryRename(null);setEntryRenameName("");}}>取消遠端重新命名</button>
                     </div>}
+                    {entryDelete && <div role="group" aria-label="確認刪除遠端項目" style={{display:"grid",gap:6}}>
+                      <p role="alert">永久刪除{entryDelete.is_dir ? "空資料夾" : "檔案"}：{deletePath()}。無資源回收桶，無法復原。</p>
+                      <label>輸入完整相對路徑確認刪除
+                        <input value={deleteConfirmation} disabled={busy} maxLength={512}
+                          autoComplete="off" onChange={e=>setDeleteConfirmation(e.target.value)} />
+                      </label>
+                      <button disabled={busy || Boolean(chunkUpload) || !readyForTransfer() ||
+                        !deletePath() || deleteConfirmation !== deletePath()}
+                        onClick={()=>void deleteEntry()}>永久刪除遠端項目</button>
+                      <button disabled={busy} onClick={()=>{setEntryDelete(null);setDeleteConfirmation("");}}>取消遠端刪除</button>
+                    </div>}
                     <ul>
                       {listing.entries.map((entry) => (
                         <li key={entry.name} data-sftp-entry={entry.name}>
                           {entry.is_dir ? "📁" : "📄"} {entry.name}
                           {typeof entry.size === "number" ? " (" + entry.size + " bytes)" : ""}
-                          <button disabled={busy || !readyForTransfer() || Boolean(chunkUpload)}
+                          <button disabled={busy || !readyForTransfer() || Boolean(chunkUpload) || Boolean(entryDelete)}
                             onClick={()=>{setEntryRename({parent:listing.relative_path,name:entry.name,is_dir:entry.is_dir});setEntryRenameName(entry.name);}}>重新命名遠端項目</button>
+                          <button disabled={busy || !readyForTransfer() || Boolean(chunkUpload) || Boolean(entryRename)}
+                            onClick={()=>{setEntryDelete({parent:listing.relative_path,name:entry.name,is_dir:entry.is_dir});setDeleteConfirmation("");}}>刪除遠端項目</button>
                           {!entry.is_dir && (
                             <button disabled={busy || !readyForTransfer() ||
                               (typeof entry.size === "number" && entry.size > 32 * 1024 * 1024)}

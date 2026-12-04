@@ -369,6 +369,66 @@ mod rename_tests {
     }
 }
 
+/// Only an explicitly named regular file or empty real directory can be
+/// deleted. The home, staging namespace and recursive deletion are excluded.
+pub fn validate_delete_path(path: &str, confirmation: &str) -> Result<()> {
+    validate_relative_path(path)?;
+    if path == "." || path != confirmation { bail!("Invalid deletion scope or confirmation"); }
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub struct EntryDeleted {
+    pub relative_path: String,
+    pub is_dir: bool,
+    pub deleted: bool,
+}
+
+pub fn delete_entry_checked(
+    target: SshTarget, username: String, credential: SshCredential,
+    path: String, confirmation: String, is_dir: bool, store: &Store,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<EntryDeleted> {
+    check()?;
+    validate_delete_path(&path,&confirmation)?;
+    credential.validate()?;
+    let ssh = VerifiedSshSession::connect(target,store)?;
+    check()?;
+    ssh.authenticate(&username,&credential)?;
+    check()?;
+    drop(credential);
+    let sftp = ssh.open_sftp()?;
+    let (parent,name) = path.rsplit_once('/').map_or((".",path.as_str()), |(p,n)|(p,n));
+    let canonical = resolve_directory(&sftp,parent)?;
+    let source = remote_child(&canonical,name)?;
+    let before = checked_entry_stat(&sftp,&source,is_dir)?;
+    if resolve_directory(&sftp,parent)? != canonical ||
+        !same_entry_attributes(&before,&checked_entry_stat(&sftp,&source,is_dir)?,is_dir) {
+        bail!("Remote source or parent changed");
+    }
+    check()?;
+    // rmdir is a single server-side empty-directory operation. Never scan
+    // and remove its contents, use a shell, or fall back to another kind.
+    if is_dir { sftp.rmdir(&source)?; } else { sftp.unlink(&source)?; }
+    if resolve_directory(&sftp,parent)? != canonical { bail!("Remote parent changed after deletion"); }
+    require_missing(&sftp,&source)?;
+    check()?;
+    Ok(EntryDeleted {relative_path:path,is_dir,deleted:true})
+}
+
+#[cfg(test)]
+mod delete_tests {
+    use super::*;
+    #[test]
+    fn exact_delete_confirmation_and_relative_path_required() {
+        assert!(validate_delete_path("dir/file","dir/file").is_ok());
+        for (path,confirm) in [(".","."),("a","b"),("a",""),("../a","../a"),
+            ("/etc/file","/etc/file"),("a//b","a//b"),(".WINKTERM-UPLOAD-x",".WINKTERM-UPLOAD-x")] {
+            assert!(validate_delete_path(path,confirm).is_err());
+        }
+    }
+}
+
 /// Bounded file transfer responses must not echo credentials.
 #[derive(Serialize)]
 pub struct FileDownload {

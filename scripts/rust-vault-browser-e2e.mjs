@@ -257,6 +257,20 @@ try {
     const names=[...document.querySelectorAll("[data-sftp-entry]")].map(el=>el.getAttribute("data-sftp-entry"));
     return !names.includes(oldName)&&names.includes(newName);
   },folder,renamedFolder),true);
+  step("delete empty remote directory from real browser with exact confirmation");
+  const deleteButton = await page.waitForFunction((name)=>{
+    const row=[...document.querySelectorAll("[data-sftp-entry]")].find(el=>el.getAttribute("data-sftp-entry")===name);
+    return [...(row?.querySelectorAll("button")||[])].find(el=>el.textContent.trim()==="刪除遠端項目"&&!el.disabled);
+  },{},renamedFolder);
+  await deleteButton.asElement().click();await deleteButton.dispose();
+  await field(page,"輸入完整相對路徑確認刪除","wrong");
+  assert.equal(await page.evaluate(()=>[...document.querySelectorAll("button")].find(el=>el.textContent.trim()==="永久刪除遠端項目")?.disabled),true);
+  await field(page,"輸入完整相對路徑確認刪除",renamedFolder);
+  const deleted = await request(page,"/api/ssh/sftp/delete","POST",()=>button(page,"永久刪除遠端項目"));
+  assertReference(deleted,id);
+  assert.deepEqual(await deleted.json(),{entry:{relative_path:renamedFolder,is_dir:true,deleted:true}});
+  await text(page,"已刪除遠端項目");
+  assert.equal(await page.evaluate(name=>[...document.querySelectorAll("[data-sftp-entry]")].some(el=>el.getAttribute("data-sftp-entry")===name),renamedFolder),false);
   await assertNotPersisted(page);
 
   step("owner isolation and viewer denial");
