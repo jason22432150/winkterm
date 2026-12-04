@@ -39,7 +39,7 @@ fn prepare(binary: &Path, root: &Path) -> anyhow::Result<tokio::process::Command
 fn start(command: tokio::process::Command, timeout: Duration)
     -> Result<(oneshot::Receiver<Result<LocalOutput, &'static str>>, tokio::task::JoinHandle<()>), &'static str>
 {
-    let group = spawn_group(command)?;
+    let group = spawn_group(command).map_err(|_| "Cannot start independent local command")?;
     let (tx,rx) = oneshot::channel();
     let worker = tokio::spawn(supervise_group(group,timeout,tx,Some(FIXTURE_PROMPT.as_bytes().to_vec())));
     Ok((rx,worker))
