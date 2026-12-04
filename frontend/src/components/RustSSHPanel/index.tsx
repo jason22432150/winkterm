@@ -90,6 +90,8 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
   const [vaultAvailable, setVaultAvailable] = useState(false);
   const [credentialId, setCredentialId] = useState("");
   const [credentialLabel, setCredentialLabel] = useState("");
+  const [renameTarget, setRenameTarget] = useState<SavedCredential | null>(null);
+  const [renameLabel, setRenameLabel] = useState("");
   const [keyPickerVersion, setKeyPickerVersion] = useState(0);
   const [password, setPassword] = useState("");
   const [authType, setAuthType] = useState<"password" | "key">("password");
@@ -208,6 +210,32 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
       clearInlineSecrets();
       setBusy(false);
     }
+  };
+
+  const renameCredential = async () => {
+    const item = renameTarget;
+    const label = renameLabel.trim();
+    if (!item || busy || !label || label === item.label ||
+        new TextEncoder().encode(label).length > 80 || /[\x00-\x1f\x7f-\x9f]/.test(label)) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      requireSafeTransport();
+      const response = await axios.put<{ credential: SavedCredential }>(
+        "/api/ssh/credentials/" + encodeURIComponent(item.id) + "/label",
+        { expected_label: item.label, label });
+      const updated = response.data.credential;
+      if (updated.id !== item.id || updated.label !== label || updated.host !== item.host ||
+          updated.port !== item.port || updated.username !== item.username || updated.auth_type !== item.auth_type)
+        throw new Error("Unexpected saved credential response");
+      setCredentials(items => items.map(existing => existing.id === item.id ? updated : existing));
+      setRenameTarget(null);
+      setRenameLabel("");
+      setMessage("已更新憑證名稱，登入資料及主機設定未變更。");
+    } catch (error) {
+      const status = isAxiosError(error) ? error.response?.status : undefined;
+      setMessage(status === 409 ? "名稱已變更或憑證庫無法驗證，請取消編輯並重新整理清單。" : vaultError(error));
+    } finally { setBusy(false); }
   };
 
   const deleteCredential = async (item: SavedCredential) => {
@@ -748,7 +776,9 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
       <p>僅供 Alpha 測試。臨時登入資料不會儲存；只有明確儲存到憑證庫時才會由 Rust 後端加密保存。遠端 API 需要 HTTPS。</p>
       <div style={{ display: "grid", gap: 8 }}>
         <h4>加密 SSH 憑證庫</h4>
-        <button disabled={busy} onClick={() => void refreshCredentials()}>重新整理我的憑證</button>
+        <button disabled={busy} onClick={() => {
+          setRenameTarget(null); setRenameLabel(""); void refreshCredentials();
+        }}>重新整理我的憑證</button>
         {vaultAvailable && <p>已儲存 {credentials.length} / 12 筆；只顯示目前登入帳號的憑證資料。</p>}
         {credentials.length > 0 && (
           <ul>
@@ -756,10 +786,24 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
               <li key={item.id}>
                 <span>{item.label} — {item.username}@{item.host}:{item.port}（{item.auth_type === "key" ? "私鑰" : "密碼"}）</span>
                 <button disabled={busy} onClick={() => selectCredential(item)}>選取</button>
-                <button disabled={busy} onClick={() => void deleteCredential(item)}>刪除</button>
+                <button disabled={busy} onClick={() => { setRenameTarget(item); setRenameLabel(item.label); }}>重新命名</button>
+                <button disabled={busy || renameTarget?.id === item.id} onClick={() => void deleteCredential(item)}>刪除</button>
               </li>
             ))}
           </ul>
+        )}
+        {renameTarget && (
+          <div style={{display:"grid",gap:6}}>
+            <label>新憑證名稱
+              <input value={renameLabel} maxLength={80} disabled={busy}
+                onChange={e => setRenameLabel(e.target.value)} />
+            </label>
+            <small>只修改名稱，不變更主機或登入資料。正在使用此憑證的 Rust VNC 可能中斷，需手動重新連線。</small>
+            <button disabled={busy || !renameLabel.trim() || renameLabel.trim() === renameTarget.label ||
+              new TextEncoder().encode(renameLabel.trim()).length > 80}
+              onClick={() => void renameCredential()}>儲存新名稱</button>
+            <button disabled={busy} onClick={() => {setRenameTarget(null);setRenameLabel("");}}>取消重新命名</button>
+          </div>
         )}
         {selectedCredential && (
           <p>已選取：{selectedCredential.label} <button disabled={busy}

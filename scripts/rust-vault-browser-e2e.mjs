@@ -182,6 +182,30 @@ try {
   await field(page, "使用者名稱", "winktermtest");
   await field(page, "SSH 密碼", password);
   const id = await save(page, "CI password");
+  step("rename saved SSH credential without resubmitting secret");
+  const renamePath = "/api/ssh/credentials/" + id + "/label";
+  await button(page, "重新命名");
+  await field(page, "新憑證名稱", "CI renamed password");
+  const renamed = await request(page, renamePath, "PUT", () => button(page, "儲存新名稱"));
+  assert.deepEqual(JSON.parse(renamed.request().postData()), {expected_label:"CI password",label:"CI renamed password"});
+  const metadata = (await renamed.json()).credential;
+  assert.equal(metadata.id,id);
+  assert.equal(metadata.label,"CI renamed password");
+  assert.equal(metadata.host,"127.0.0.1");
+  assert.equal(metadata.username,"winktermtest");
+  assert.equal(metadata.port,23222);
+  for (const name of ["password","private_key","passphrase"]) assert.ok(!Object.hasOwn(metadata,name));
+  await text(page,"已選取：CI renamed password");
+  const renameStatus = async (token, body, status) => {
+    const response = await fetch(api+renamePath,{method:"PUT",redirect:"error",
+      headers:{"X-Access-Key":token,"Content-Type":"application/json"},body:JSON.stringify(body)});
+    assert.equal(response.status,status,"Rename authorization or validation mismatch");
+  };
+  await renameStatus(process.env.E2E_ADMIN_TOKEN,{expected_label:"CI renamed password",label:"foreign"},404);
+  await renameStatus(process.env.E2E_VIEWER_TOKEN,{expected_label:"CI renamed password",label:"viewer"},403);
+  await renameStatus(process.env.E2E_OPERATOR_TOKEN,{expected_label:"CI password",label:"stale"},409);
+  await renameStatus(process.env.E2E_OPERATOR_TOKEN,{expected_label:"CI renamed password",label:"new",host:"other.invalid"},422);
+  await renameStatus(process.env.E2E_OPERATOR_TOKEN,{expected_label:"CI renamed password",label:" "},400);
   await verify(page, id);
   await assertNotPersisted(page);
 
@@ -201,6 +225,7 @@ try {
   await authenticatedNavigation(page, "operator", () => page.reload({ waitUntil: "load" }));
   await enterPanel(page);
   await listSaved(page);
+  await text(page, "CI renamed password");
   await button(page, "選取");
   assert.equal(await page.evaluate(selector =>
     [...document.querySelectorAll(selector + " button")].some(el =>

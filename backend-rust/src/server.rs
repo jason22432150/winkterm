@@ -150,6 +150,7 @@ pub fn router_with_chat_and_vnc(state: AppState, chat: Option<Arc<crate::ai_ws::
         .route("/api/ssh/credentials", get(list_saved_ssh_credentials)
             .post(save_ssh_credential))
         .route("/api/ssh/credentials/{id}", axum::routing::delete(delete_ssh_credential))
+        .route("/api/ssh/credentials/{id}/label", put(rename_ssh_credential).layer(DefaultBodyLimit::max(2048)))
         .route("/api/ssh/sftp/list", post(list_sftp_directory))
         .route("/api/ssh/sftp/download", post(download_sftp_file))
         .route("/api/ssh/sftp/download/range", post(download_sftp_range))
@@ -571,6 +572,48 @@ async fn list_saved_ssh_credentials(
         }
         Ok(_) => unauthorized(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    }).await.unwrap_or_else(|response| response)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenameSshCredentialRequest {
+    expected_label: String,
+    label: String,
+}
+
+async fn rename_ssh_credential(
+    State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap,
+    Json(request): Json<RenameSshCredentialRequest>,
+) -> Response {
+    let caller = match require_role(&headers, &state, Role::Operator).await {
+        Ok(p) => p, Err(response) => return response,
+    };
+    if state.config.rbac_accounts.is_none() || !state.store.vault_enabled() {
+        return forbidden("Encrypted SSH vault is disabled");
+    }
+    let Some(digest) = token_digest_from_header(&headers) else { return unauthorized(); };
+    let valid_label = |value: &str| !value.is_empty() && value.len() <= 80 &&
+        !value.chars().any(char::is_control);
+    if !valid_label(&request.expected_label) || !valid_label(&request.label) ||
+        request.label.trim() != request.label {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail":"Invalid SSH credential label"}))).into_response();
+    }
+    let lease = ApiLease::new(state.config.clone(), state.store.clone(), &caller, digest, Role::Operator);
+    storage_job(state.store.clone(), move || {
+        if lease.check().is_err() { return unauthorized(); }
+        match state.store.rename_ssh_credential_checked(&id, &request.expected_label, &request.label, &lease) {
+            Ok(Some(info)) => {
+                let mut response = Json(json!({"credential":info})).into_response();
+                response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                response
+            }
+            Ok(None) => StatusCode::NOT_FOUND.into_response(),
+            Err(err) if err.is::<StaleStorageAuthorization>() => unauthorized(),
+            Err(_) => (StatusCode::CONFLICT, Json(json!({
+                "detail":"Cannot rename saved SSH credential; refresh the list and verify the vault"
+            }))).into_response(),
         }
     }).await.unwrap_or_else(|response| response)
 }

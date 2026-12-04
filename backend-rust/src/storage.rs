@@ -504,6 +504,46 @@ impl Store {
         Ok(Some(key.open(&info, &nonce, &ciphertext)?))
     }
 
+    /// Rename only the label. It is part of the authenticated envelope,
+    /// so verify and reseal under the same transaction with a fresh nonce.
+    /// The owner comes exclusively from the current authorization lease.
+    pub(crate) fn rename_ssh_credential_checked(
+        &self, id: &str, expected_label: &str, label: &str, lease: &ApiLease,
+    ) -> Result<Option<CredentialInfo>> {
+        if uuid::Uuid::parse_str(id).is_err() { return Ok(None); }
+        let key = self.require_vault()?;
+        let mut db = self.db.lock().map_err(|_| anyhow::anyhow!("Database lock poisoned"))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::check_storage_lease(&tx, Some(lease), true)?;
+        let item = tx.query_row(
+            "SELECT id,owner_id,label,host,port,username,auth_type,nonce,ciphertext
+             FROM ssh_saved_credentials WHERE id=?1 AND owner_id=?2",
+            params![id, lease.owner_id()],
+            |row| Ok((CredentialInfo {
+                id: row.get(0)?, owner_id: row.get(1)?, label: row.get(2)?,
+                host: row.get(3)?, port: row.get(4)?, username: row.get(5)?,
+                auth_type: row.get(6)?,
+            }, row.get::<_, Vec<u8>>(7)?, row.get::<_, Vec<u8>>(8)?)),
+        ).optional()?;
+        let Some((mut info, nonce, ciphertext)) = item else { return Ok(None); };
+        if info.label != expected_label { bail!("Saved SSH credential label conflict"); }
+        let secret = key.open(&info, &nonce, &ciphertext)?;
+        if info.label != label {
+            info.label = label.to_owned();
+            info.validate()?;
+            let (new_nonce, new_ciphertext) = key.seal(&info, &secret)?;
+            let changed = tx.execute(
+                "UPDATE ssh_saved_credentials SET label=?1,nonce=?2,ciphertext=?3
+                 WHERE id=?4 AND owner_id=?5 AND label=?6",
+                params![info.label, &new_nonce[..], new_ciphertext, id, lease.owner_id(), expected_label],
+            )?;
+            if changed != 1 { bail!("Saved SSH credential label conflict"); }
+        }
+        drop(secret);
+        tx.commit()?;
+        Ok(Some(info))
+    }
+
     /// Deleting a foreign credential is indistinguishable from a missing
     /// identifier, and it never returns the underlying credential secret.
     pub fn delete_ssh_credential(&self, owner_id: &str, id: &str) -> Result<bool> {
@@ -1565,7 +1605,41 @@ mod checked_storage_tests {
         };
         let secret = SshCredential::Password(Zeroizing::new("fixture password".into()));
         store.save_ssh_credential_checked(&info, &secret, &alice).unwrap();
+        assert!(store.rename_ssh_credential_checked(&info.id, "fixture", "foreign", &root).unwrap().is_none());
+        let original = {
+            let db = store.db.lock().unwrap();
+            db.query_row("SELECT nonce,ciphertext FROM ssh_saved_credentials WHERE id=?1",
+                [&info.id], |r| Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,Vec<u8>>(1)?))).unwrap()
+        };
+        assert!(store.rename_ssh_credential_checked(&info.id, "fixture", "", &alice).is_err());
+        assert_eq!(store.list_ssh_credentials("alice").unwrap()[0].label, "fixture");
+        let renamed = store.rename_ssh_credential_checked(&info.id, "fixture", "Renamed fixture", &alice)
+            .unwrap().unwrap();
+        assert_eq!(renamed.id, info.id);
+        assert_eq!(renamed.host, info.host);
+        assert_eq!(renamed.port, info.port);
+        assert_eq!(renamed.username, info.username);
+        assert_eq!(renamed.auth_type, info.auth_type);
+        let updated = {
+            let db = store.db.lock().unwrap();
+            db.query_row("SELECT nonce,ciphertext FROM ssh_saved_credentials WHERE id=?1",
+                [&info.id], |r| Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,Vec<u8>>(1)?))).unwrap()
+        };
+        assert_ne!(original.0, updated.0);
+        assert_ne!(original.1, updated.1);
+        let key = store.require_vault().unwrap();
+        assert!(key.open(&info, &updated.0, &updated.1).is_err());
+        assert!(key.open(&renamed, &original.0, &original.1).is_err());
+        let target = SshTarget {host:info.host.clone(),port:info.port};
+        match store.load_ssh_credential("alice", &info.id, &target, &info.username).unwrap().unwrap() {
+            SshCredential::Password(password) => assert_eq!(password.as_str(), "fixture password"),
+            _ => panic!("Wrong saved credential type"),
+        }
+        assert!(store.rename_ssh_credential_checked(&info.id, "fixture", "stale", &alice).is_err());
+        assert_eq!(store.list_ssh_credentials("alice").unwrap()[0].label, "Renamed fixture");
         store.rotate_api_token(&cfg, "alice", digest("C")).unwrap();
+        assert!(store.rename_ssh_credential_checked(&info.id, "Renamed fixture", "stale lease", &alice)
+            .unwrap_err().is::<StaleStorageAuthorization>());
         assert!(store.delete_ssh_credential_checked("alice", &info.id, &alice)
             .unwrap_err().is::<StaleStorageAuthorization>());
         let mut second = info.clone();
