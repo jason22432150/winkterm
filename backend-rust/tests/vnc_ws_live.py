@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import select
 import socket
 import sys
 import tempfile
@@ -75,8 +76,8 @@ def exercise(binary, directory):
             {"id":"other","role":"operator","token":other},
         ]),
     })
-    def connect(ticket, credential, target_port, session="vnc-ci", origin=ORIGIN):
-        return upgrade(port, ticket, path=f"/ws/vnc/{session}?ticket={ticket}&credential_id={credential}&port={target_port}", origin=origin)
+    def connect(ticket, credential, target_port, session="vnc-ci", origin=ORIGIN, receive_buffer=None):
+        return upgrade(port, ticket, path=f"/ws/vnc/{session}?ticket={ticket}&credential_id={credential}&port={target_port}", origin=origin, receive_buffer=receive_buffer)
     with backend(binary, env, port):
         assert connect("invalid", "invalid", 5901)[0] == 404
 
@@ -107,10 +108,10 @@ def exercise(binary, directory):
         good = ticket()
         assert connect(good, credential, vnc_port, origin="http://wrong.invalid")[0] == 403
 
-        def attach(key=owner):
+        def attach(key=owner, receive_buffer=None):
             deadline = time.monotonic() + 8
             while True:
-                status, sock = connect(ticket(key), credential, vnc_port)
+                status, sock = connect(ticket(key), credential, vnc_port, receive_buffer=receive_buffer)
                 if status == 101:
                     return sock
                 assert status == 429 and time.monotonic() < deadline, status
@@ -160,6 +161,97 @@ def exercise(binary, directory):
         reject_frame(1, b"not RFB")
         reject_frame(2, bytes(16 * 1024 + 1))
         print("PASS: clean close, text and oversized binary rejection; same-session recovery", flush=True)
+
+        # Stall the actual SSH handshake on a private loopback socket.
+        # No SSH banner/key is sent by this fixture, so authentication
+        # cannot start. Wait for accept before cancelling the browser.
+        with socket.socket() as stalled:
+            stalled.bind(("127.0.0.1", 0))
+            stalled.listen(1)
+            stalled.settimeout(10)
+            slow_credential = api_request(port, "/api/ssh/credentials", owner, {
+                "host":"127.0.0.1", "port":stalled.getsockname()[1],
+                "label":"Stalled SSH handshake fixture", "username":"winktermtest",
+                "auth_type":"password", "password":"disposable-not-used",
+            })["credential"]["id"]
+            slow_body = dict(body, credential_id=slow_credential)
+            slow_ticket = api_request(port, "/api/auth/vnc-ticket", owner, slow_body)["ticket"]
+            status, pending = connect(slow_ticket, slow_credential, vnc_port)
+            assert status == 101
+            with contextlib.closing(pending), stalled.accept()[0] as fake_ssh:
+                duplicate = ticket()
+                assert connect(duplicate, credential, vnc_port)[0] == 429
+                # Abrupt TCP disconnect, not a graceful application close.
+                # The SSH peer is still holding the incomplete handshake.
+                pending.shutdown(socket.SHUT_RDWR)
+                pending.close()
+                # Release the simulated blocked handshake. The next
+                # real attach must reclaim the same owner/session slot.
+            api_request(port, "/api/ssh/credentials/" + slow_credential, owner, method="DELETE")
+
+        def reconnect_peer():
+            with remote.accept()[0] as peer:
+                peer.sendall(b"RFB 003.008\n")
+                peer.settimeout(10)
+                assert peer.recv(1) == b"", "Reconnected tunnel remained open"
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(reconnect_peer)
+            with contextlib.closing(attach()) as sock:
+                read_binary(sock, b"RFB 003.008\n")
+                send_frame(sock, 8)
+                expect_closed(sock)
+            future.result(timeout=12)
+        print("PASS: disconnect during accepted SSH handshake; same-session recovery", flush=True)
+
+        # A real client TCP window, constrained before the handshake,
+        # not just an unread in-process Actor queue. Never drain the
+        # browser socket until the remote has observed teardown.
+        def slow_peer():
+            with remote.accept()[0] as peer:
+                peer.sendall(b"RFB 003.008\n")
+                assert exact(peer, 1, time.monotonic() + 10) == b"!"
+                peer.settimeout(0.25)
+                block = b"\xA5" * 65536
+                sent = 0
+                deadline = time.monotonic() + 25
+                while time.monotonic() < deadline and sent < 32 * 1024 * 1024:
+                    readable, _, _ = select.select([peer], [], [], 0)
+                    if readable:
+                        try:
+                            assert peer.recv(1) == b"", "Unexpected browser input"
+                        except ConnectionResetError:
+                            pass
+                        return sent
+                    try:
+                        n = peer.send(block[:min(len(block), 32 * 1024 * 1024 - sent)])
+                        assert n > 0
+                        sent += n
+                    except TimeoutError:
+                        continue
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                        return sent
+                raise AssertionError("Slow TCP client did not cause autonomous SSH teardown")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(slow_peer)
+            with contextlib.closing(attach(receive_buffer=4096)) as sock:
+                read_binary(sock, b"RFB 003.008\n")
+                send_frame(sock, 2, b"!")
+                start = time.monotonic()
+                sent = future.result(timeout=28)
+                elapsed = time.monotonic() - start
+                assert sent > 0
+                print(f"PASS: unread TCP client caused remote teardown in {elapsed:.2f}s ({sent} bytes accepted by fixture TCP)", flush=True)
+                # Keep the unread client open while demonstrating that the
+                # worker reservation has been released, not just hidden.
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as recovery:
+                    peer = recovery.submit(reconnect_peer)
+                    with contextlib.closing(attach()) as again:
+                        read_binary(again, b"RFB 003.008\n")
+                        send_frame(again, 8)
+                        expect_closed(again)
+                    peer.result(timeout=12)
+        print("PASS: slow-client reservation recovered without closing old client first", flush=True)
 
         # Large exact binary stream, plus paced bidirectional chunks. Do not
         # use the input queue as an unbounded burst buffer.
