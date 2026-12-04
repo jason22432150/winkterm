@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import subprocess
 import sys
 import tempfile
 import urllib.error
@@ -21,9 +22,17 @@ def run(binary, root):
         port = reserve.getsockname()[1]
     admin, operator, viewer = [secrets.token_hex(32) for _ in range(3)]
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("WINKTERM_")}
+    database_dir = root
+    if os.name == "nt":
+        # Match the already verified native PTY fixture: production startup
+        # validates the SQLite parent ACL even when the vault is disabled.
+        # Use the real private-directory initializer, never weaken that ACL.
+        database_dir = root / "private"
+        subprocess.run([binary, "vault-init-private-dir", "--output", str(database_dir)],
+                       env=env, check=True, timeout=20)
     env.update({
         "WINKTERM_BIND": f"127.0.0.1:{port}",
-        "WINKTERM_DB_PATH": str(root / "native-vnc.sqlite3"),
+        "WINKTERM_DB_PATH": str(database_dir / "native-vnc.sqlite3"),
         "WINKTERM_ALLOWED_ORIGINS": ORIGIN,
         "WINKTERM_RBAC_USERS_JSON": json.dumps([
             {"id": "admin", "role": "admin", "token": admin},
@@ -59,9 +68,11 @@ def run(binary, root):
             error.close()
         assert status == expected, "Unexpected native VNC ticket status"
 
+    print("Native VNC smoke: default-disabled startup", flush=True)
     with backend(binary, env, port):
         socket_status(404)
     env["WINKTERM_VNC_EXPERIMENTAL"] = "1"
+    print("Native VNC smoke: opt-in startup and denied admission", flush=True)
     with backend(binary, env, port):
         socket_status(401)
         socket_status(403, origin="http://wrong.invalid")
