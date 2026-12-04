@@ -319,6 +319,31 @@ try {
   assert.equal(await page.evaluate(name=>[...document.querySelectorAll("[data-sftp-entry]")].some(el=>el.getAttribute("data-sftp-entry")===name),renamedFolder),false);
   await assertNotPersisted(page);
 
+  step("unified transfer entry and real small upload");
+  const uploadName=folder+"-upload.txt";
+  await page.evaluate((selector,name)=>{
+    const input=[...document.querySelectorAll(selector+' input[type="file"]')].find(el=>el.closest("label")?.textContent.includes("選擇檔案（單檔最多 32 MiB）"));
+    if(!input||input.disabled)throw Error("Unified file picker unavailable");
+    const files=new DataTransfer();
+    files.items.add(new File(["winkterm browser upload"],name,{type:"text/plain"}));
+    input.files=files.files;
+    input.dispatchEvent(new Event("change",{bubbles:true}));
+  },panel,uploadName);
+  await text(page,"單次上傳（SHA-256 校驗）");
+  await field(page,"遠端相對檔名（同名檔案會拒絕）","../forbidden");
+  await page.waitForFunction(selector=>[...document.querySelectorAll(selector+" button")].find(el=>el.textContent.trim()==="上傳新檔案")?.disabled===true,{},panel);
+  await field(page,"遠端相對檔名（同名檔案會拒絕）",uploadName);
+  const uploaded=await request(page,"/api/ssh/sftp/upload","POST",()=>button(page,"上傳新檔案"));
+  assertReference(uploaded,id);
+  const uploadedFile=(await uploaded.json()).file;
+  assert.equal(uploadedFile.relative_path,uploadName);
+  assert.equal(uploadedFile.created,true);
+  assert.equal(uploadedFile.size,23);
+  await text(page,"上傳完成。");
+  await request(page,"/api/ssh/sftp/list","POST",()=>button(page,"重新整理目前目錄"));
+  await page.waitForFunction(name=>[...document.querySelectorAll("[data-sftp-entry]")].some(el=>el.getAttribute("data-sftp-entry")===name),{},uploadName);
+  await assertNotPersisted(page);
+
   step("owner isolation and viewer denial");
   const other = await openPanel(process.env.E2E_ADMIN_TOKEN, "admin");
   const otherList = await listSaved(other.page);

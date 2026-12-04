@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {validDirectoryPath,sftpChild,breadcrumbs,parentPath,visibleEntries,formatSftpSize,formatSftpModified} from "../src/components/RustSSHPanel/sftpNavigation.ts";
+import {validDirectoryPath,sftpChild,breadcrumbs,parentPath,visibleEntries,formatSftpSize,formatSftpModified,uploadMode,downloadMode} from "../src/components/RustSSHPanel/sftpNavigation.ts";
 test("relative navigation and exact existing names",()=>{
   assert.equal(sftpChild(".","folder"),"folder");
   assert.equal(sftpChild("folder"," 中文 "), "folder/ 中文 ");
@@ -26,4 +26,21 @@ test("filters loaded rows, directories first, missing metadata last, source immu
   assert.equal(formatSftpSize(null),"—");
   assert.equal(formatSftpModified(Number.MAX_SAFE_INTEGER),"—");
   assert.notEqual(formatSftpModified(0),"—");
+});
+
+test("one upload entry selects bounded mode and exact relative destination",()=>{
+  const mib=1024*1024;
+  assert.equal(uploadMode(1,"a"),"single");
+  assert.equal(uploadMode(mib,"a"),"single");
+  assert.equal(uploadMode(mib+1,"a"),"chunked");
+  assert.equal(uploadMode(32*mib,"dir/a"),"chunked");
+  assert.equal(uploadMode(1,"a",true),"chunked");
+  for(const size of [0,-1,NaN,1.5,32*mib+1])assert.equal(uploadMode(size,"a"),null);
+  for(const path of [".","","../a","/a","a//b",".winkterm-upload-x"])assert.equal(uploadMode(1,path),null);
+  assert.equal(downloadMode(0),"single");
+  assert.equal(downloadMode(null),"single");
+  assert.equal(downloadMode(mib),"single");
+  assert.equal(downloadMode(mib+1),"chunked");
+  assert.equal(downloadMode(32*mib+1),null);
+  assert.equal(downloadMode(-1),null);
 });

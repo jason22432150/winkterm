@@ -7,7 +7,7 @@ import axios from "@/lib/axios";
 import { getApiBaseUrl } from "@/lib/config";
 import { buildSshAuth, inlineSshAuth, assertSafeTransport, parseSshPort } from "./credentialAuth";
 import { validDirectoryPath, sftpChild, breadcrumbs, parentPath, visibleEntries, formatSftpSize,
-  formatSftpModified, type SftpEntry, type SftpSort } from "./sftpNavigation";
+  formatSftpModified, uploadMode, downloadMode, MAX_TRANSFER_BYTES, type SftpEntry, type SftpSort } from "./sftpNavigation";
 
 interface SavedCredential {
   id: string;
@@ -117,6 +117,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
   const [deleteConfirmation, setDeleteConfirmation] = useState("");
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadPath, setUploadPath] = useState("");
+  const [preferResumable, setPreferResumable] = useState(false);
   const [filePickerKey, setFilePickerKey] = useState(0);
   const [chunkUpload, setChunkUpload] = useState<{
     uploadId: string; size: number; fullSha256: string; path: string; fileName: string;
@@ -125,6 +126,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
   const [pendingUploads, setPendingUploads] = useState<ChunkUploadStatus[]>([]);
   const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
 
+  const selectedUploadMode = uploadFile ? uploadMode(uploadFile.size, uploadPath, preferResumable || chunkUpload !== null) : null;
   const selectedCredential = credentials.find(item => item.id === credentialId);
   const inlineAuth = () => inlineSshAuth({ authType, password, privateKey, passphrase });
   const hasInlineAuth = () => inlineAuth() !== null;
@@ -151,6 +153,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
     setFileSearch("");
     setUploadFile(null);
     setUploadPath("");
+    setPreferResumable(false);
     setFilePickerKey(value=>value+1);
     setNewDirectoryName("");
     setEntryRename(null);
@@ -592,7 +595,9 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
         ...transferAuth(), path,
       });
       const file = response.data.file;
-      if (!file.data_base64 || file.size > 1024 * 1024) {
+      if (file.relative_path !== path || typeof file.data_base64 !== "string" ||
+          !Number.isSafeInteger(file.size) || file.size < 0 || file.size > 1024 * 1024 ||
+          file.data_base64.length > Math.ceil(file.size / 3) * 4) {
         throw new Error("Invalid download metadata");
       }
       const binary = atob(file.data_base64);
@@ -621,7 +626,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
   };
 
   const uploadSelected = async () => {
-    if (!readyForTransfer() || !uploadFile || !uploadPath.trim()) {
+    if (busy || chunkUpload || !readyForTransfer() || !uploadFile || uploadMode(uploadFile.size, uploadPath) !== "single") {
       setMessage("請先選擇 1 MiB 內的檔案、上傳位置及有效的 SSH 憑證。");
       return;
     }
@@ -641,12 +646,14 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
         data_base64: encodeBase64(new Uint8Array(data)),
         sha256,
       });
-      if (response.data.file.sha256 !== sha256 ||
+      if (response.data.file.relative_path !== uploadPath || response.data.file.sha256 !== sha256 ||
           response.data.file.size !== uploadFile.size ||
           !response.data.file.created) {
         throw new Error("Upload acknowledgement failed integrity checks");
       }
       setUploadFile(null);
+      setUploadPath("");
+      setPreferResumable(false);
       setFilePickerKey(value => value + 1);
       setMessage("上傳完成。伺服器不會覆蓋同名檔案，請重新讀取目錄確認。");
     } catch {
@@ -678,7 +685,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
           ...(modified === null ? {} : { expected_modified: modified }),
         });
         const range: DownloadRange = result.data.range;
-        if (!Number.isSafeInteger(range.total_bytes) || range.total_bytes <= 0 ||
+        if (range.relative_path !== path || !Number.isSafeInteger(range.total_bytes) || range.total_bytes <= 0 ||
             range.total_bytes > 32 * 1024 * 1024 || range.offset !== offset ||
             range.length <= 0 || range.length > 256 * 1024 ||
             offset + range.length > range.total_bytes ||
@@ -723,8 +730,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
   };
 
   const uploadByChunks = async () => {
-    if (!readyForTransfer() || !uploadFile || !uploadPath.trim() ||
-        uploadFile.size === 0 || uploadFile.size > 32 * 1024 * 1024) {
+    if (busy || !readyForTransfer() || !uploadFile || !uploadMode(uploadFile.size, uploadPath, true)) {
       setMessage("請選擇不超過 32 MiB 的檔案並提供有效的 SSH 憑證。");
       return;
     }
@@ -763,8 +769,11 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
         };
         setChunkUpload(session);
       }
+      const matchesStatus = (value: ChunkUploadStatus) => value.upload_id === session?.uploadId &&
+        value.relative_path === uploadPath && value.expected_sha256 === fileSha256 &&
+        value.total_bytes === uploadFile.size && value.chunk_bytes === 256 * 1024;
       let offset = status.offset;
-      if (!Number.isSafeInteger(offset) || offset < 0 || offset > uploadFile.size) {
+      if (!matchesStatus(status) || !Number.isSafeInteger(offset) || offset < 0 || offset > uploadFile.size) {
         throw new Error("Invalid upload resume offset");
       }
       setChunkProgress(Math.floor(offset * 100 / uploadFile.size));
@@ -776,7 +785,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
           ...auth, upload_id: session.uploadId,
           offset, data_base64: encodeBase64(new Uint8Array(chunk)), sha256,
         });
-        if (response.data.upload.offset !== end) {
+        if (!matchesStatus(response.data.upload) || response.data.upload.offset !== end) {
           throw new Error("Remote SFTP offset mismatch");
         }
         offset = end;
@@ -786,9 +795,11 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
         ...auth, upload_id: session.uploadId,
       });
       if (!complete.data.completed) throw new Error("SFTP upload not completed");
+      setPendingUploads(items => items.filter(item => item.upload_id !== session.uploadId));
       setChunkUpload(null);
       setUploadFile(null);
       setUploadPath("");
+      setPreferResumable(false);
       setFilePickerKey(value => value + 1);
       setChunkProgress(100);
       setMessage("分段上傳與 SHA-256 完整性驗證完成，未覆蓋任何既有目的檔名。");
@@ -855,7 +866,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
   };
 
   const recoverChunkUpload = async () => {
-    if (!readyForTransfer() || !uploadFile || !uploadPath.trim()) {
+    if (busy || chunkUpload || !readyForTransfer() || !uploadFile || !uploadMode(uploadFile.size, uploadPath, true)) {
       setMessage("請先重新選擇原始檔案、輸入 SSH 登入資訊與目的檔名。");
       return;
     }
@@ -907,6 +918,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
         ...transferAuth(), upload_id: chunkUpload.uploadId,
       });
       if (!response.data.aborted) throw new Error("Unable to abort remote upload");
+      setPendingUploads(items => items.filter(item => item.upload_id !== chunkUpload.uploadId));
       setChunkUpload(null);
       setChunkProgress(0);
       setMessage("已取消分段上傳並移除已建立的遠端暫存檔。");
@@ -1140,6 +1152,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
                     <button disabled={busy || !readyForTransfer() || parentPath(listing.relative_path)===null}
                       onClick={()=>{const path=parentPath(listing.relative_path);if(path!==null)void listSftp(path);}}>返回上層目錄</button>
                     <p>目錄：{listing.relative_path}（{listing.entries.length} 項）</p>
+                    <button disabled={busy || !readyForTransfer()} onClick={()=>void listSftp(listing.relative_path)}>重新整理目前目錄</button>
                     {listing.truncated && <p role="status">清單已截斷，最多顯示 200 項；搜尋與排序僅涵蓋已載入項目。</p>}
                     <label>搜尋目前目錄
                       <input value={fileSearch} disabled={busy} onChange={e=>setFileSearch(e.target.value)} />
@@ -1195,16 +1208,14 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
                             onClick={()=>{setEntryDelete({parent:listing.relative_path,name:entry.name,is_dir:entry.is_dir});setDeleteConfirmation("");}}>刪除遠端項目</button>
                           {!entry.is_dir && (
                             <button disabled={busy || !readyForTransfer() ||
-                              (typeof entry.size === "number" && entry.size > 32 * 1024 * 1024)}
+                              !sftpChild(listing.relative_path,entry.name) || !downloadMode(entry.size)}
                               onClick={() => {
                                 const path = sftpChild(listing.relative_path,entry.name);
-                                if (!path) return;
-                                if (typeof entry.size === "number" && entry.size > 1024 * 1024) {
-                                  void downloadByRanges(path);
-                                } else {
-                                  void downloadFile(path);
-                                }
-                              }}>下載（最多 32 MiB）</button>
+                                const mode = downloadMode(entry.size);
+                                if (!path || !mode) return;
+                                if (mode === "chunked") void downloadByRanges(path);
+                                else void downloadFile(path);
+                              }}>{downloadMode(entry.size)==="chunked"?"分段下載":"下載"}</button>
                           )}
                         </li>
                       ))}
@@ -1215,7 +1226,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
                   <h4>SFTP 安全上傳（不覆蓋）</h4>
                   <small>選擇新檔案時預設使用目前已讀取目錄；未讀取目錄時使用家目錄。已選定的上傳路徑不會因導覽而自動改變。</small>
                   <label>
-                    選擇檔案（單檔最多 1 MiB）
+                    選擇檔案（單檔最多 32 MiB）
                     <input key={filePickerKey} type="file" disabled={busy || chunkUpload !== null}
                       onChange={(event) => {
                         const file = event.target.files?.[0] || null;
@@ -1225,13 +1236,24 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
                   </label>
                   <label>
                     遠端相對檔名（同名檔案會拒絕）
-                    <input value={uploadPath} disabled={busy}
+                    <input value={uploadPath} disabled={busy || chunkUpload !== null}
                       onChange={(event) => setUploadPath(event.target.value)}
                       placeholder="notes.txt" />
                   </label>
-                  <button disabled={busy || chunkUpload !== null || !readyForTransfer() || !uploadFile ||
-                    uploadFile.size === 0 || uploadFile.size > 1024 * 1024}
-                    onClick={() => void uploadSelected()}>上傳新檔案（1 MiB 內）</button>
+                  {uploadFile && <p>已選擇：{uploadFile.name}（{formatSftpSize(uploadFile.size)}）</p>}
+                  {uploadFile && !selectedUploadMode && <p role="alert">{uploadFile.size===0?"不支援空檔案上傳。":uploadFile.size>MAX_TRANSFER_BYTES?"檔案超過 32 MiB 上限。":"請輸入有效的遠端相對檔名。"}</p>}
+                  <label><input type="checkbox" checked={preferResumable} disabled={busy || chunkUpload!==null}
+                    onChange={event=>setPreferResumable(event.target.checked)} /> 小檔案也使用可續傳模式</label>
+                  {selectedUploadMode && <small>傳輸方式：{selectedUploadMode==="single"?"單次上傳（SHA-256 校驗）":"分段上傳（256 KiB，可續傳）"}</small>}
+                  <button disabled={busy || !readyForTransfer() || !selectedUploadMode}
+                    onClick={() => {if(selectedUploadMode==="single") void uploadSelected(); else if(selectedUploadMode==="chunked") void uploadByChunks();}}>
+                    {chunkUpload ? "查詢進度並續傳" : "上傳新檔案"}
+                  </button>
+                  {chunkUpload && <p>暫存上傳：{chunkUpload.path}，已確認 {chunkProgress}%</p>}
+                  {chunkUpload && <button disabled={busy || !readyForTransfer()}
+                    onClick={()=>{if(window.confirm("確定放棄上傳並清理遠端暫存檔？"))void abortChunkUpload();}}>
+                    放棄上傳並刪除遠端暫存檔
+                  </button>}
                   <h4>找回或清理未完成上傳</h4>
                   <p>重新輸入或選取 SSH 憑證後，可搜尋本帳號的上傳紀錄。</p>
                   <button disabled={busy || !readyForTransfer()}
@@ -1253,29 +1275,11 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
                       ))}
                     </ul>
                   )}
-                  <h4>SFTP 分段上傳（最多 32 MiB）</h4>
-                  <p>每塊 256 KiB。Rust 重啟後可從 SQLite 找回進度；仍需重新輸入或選取 SSH 憑證。</p>
-                  {chunkUpload && (
-                    <p>暫存上傳：{chunkUpload.path}，已確認 {chunkProgress}%</p>
-                  )}
-                  {!chunkUpload && (
-                    <button disabled={busy || !readyForTransfer() || !uploadFile ||
-                      uploadFile.size === 0 || uploadFile.size > 32 * 1024 * 1024}
-                      onClick={() => void recoverChunkUpload()}>
-                      登入 SSH 並搜尋可續傳的暫存上傳
-                    </button>
-                  )}
-                  <button disabled={busy || !readyForTransfer() || !uploadFile ||
-                    uploadFile.size === 0 || uploadFile.size > 32 * 1024 * 1024}
-                    onClick={() => void uploadByChunks()}>
-                    {chunkUpload ? "查詢進度並續傳" : "開始分段上傳"}
-                  </button>
-                  {chunkUpload && (
-                    <button disabled={busy || !readyForTransfer()}
-                      onClick={() => void abortChunkUpload()}>
-                      放棄上傳並刪除遠端暫存檔
-                    </button>
-                  )}
+                  <p>Rust 重啟後仍可從 SQLite 找回進度。請重新選取原始檔案、相同目的路徑及 SSH 憑證。</p>
+                  {!chunkUpload && <button disabled={busy || !readyForTransfer() || !selectedUploadMode}
+                    onClick={()=>void recoverChunkUpload()}>
+                    登入 SSH 並搜尋可續傳的暫存上傳
+                  </button>}
                 </div>
               </div>
             </>

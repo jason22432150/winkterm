@@ -54,3 +54,15 @@ export function formatSftpModified(seconds:number|null|undefined):string {
   const date=new Date(value*1000);
   return Number.isFinite(date.getTime())?date.toLocaleString():"—";
 }
+
+export const SINGLE_TRANSFER_BYTES = 1024 * 1024;
+export const MAX_TRANSFER_BYTES = 32 * SINGLE_TRANSFER_BYTES;
+export function uploadMode(size:number, path:string, resumable=false):"single"|"chunked"|null {
+  if(!Number.isSafeInteger(size)||size<=0||size>MAX_TRANSFER_BYTES||path==="."||!validDirectoryPath(path))return null;
+  return resumable||size>SINGLE_TRANSFER_BYTES?"chunked":"single";
+}
+export function downloadMode(size:number|null|undefined):"single"|"chunked"|null {
+  if(size==null)return "single"; // Unknown metadata: bounded request only; no fallback.
+  if(!Number.isSafeInteger(size)||size<0||size>MAX_TRANSFER_BYTES)return null;
+  return size>SINGLE_TRANSFER_BYTES?"chunked":"single";
+}
