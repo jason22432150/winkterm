@@ -105,6 +105,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
   const [message, setMessage] = useState("");
   const [remotePath, setRemotePath] = useState(".");
   const [listing, setListing] = useState<SftpListing | null>(null);
+  const [newDirectoryName, setNewDirectoryName] = useState("");
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadPath, setUploadPath] = useState("");
   const [filePickerKey, setFilePickerKey] = useState(0);
@@ -137,6 +138,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
 
   const resetTransferView = () => {
     setListing(null);
+    setNewDirectoryName("");
     setPendingUploads([]);
     setChunkUpload(null);
     setChunkProgress(0);
@@ -413,6 +415,46 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
       username,
       ...sshAuth(),
     };
+  };
+
+  const newDirectoryPath = () => {
+    if (!listing || listing.relative_path !== (remotePath || ".")) return null;
+    const name = newDirectoryName;
+    if (!name || name !== name.trim() || name === "." || name === ".." ||
+        /[/:\\\x00-\x1f\x7f]/.test(name) || name.toLowerCase().startsWith(".winkterm-upload-")) return null;
+    const path = listing.relative_path === "." ? name : listing.relative_path + "/" + name;
+    if (new TextEncoder().encode(path).length > 512 || path.split("/").length > 32) return null;
+    return path;
+  };
+
+  const createDirectory = async () => {
+    const path = newDirectoryPath();
+    const parent = listing?.relative_path;
+    if (busy || !path || !parent || !readyForTransfer()) return;
+    setBusy(true);
+    setMessage("");
+    let confirmed = false;
+    try {
+      requireSafeTransport();
+      const auth = transferAuth();
+      const response = await axios.post<{directory:{relative_path:string;created:boolean}}>("/api/ssh/sftp/mkdir", {
+        ...auth, path,
+      });
+      if (response.status !== 201 || response.data.directory.relative_path !== path ||
+          response.data.directory.created !== true) throw new Error("Directory creation not confirmed");
+      confirmed = true;
+      setNewDirectoryName("");
+      // Refresh the same parent with the same selected authentication.
+      requireSafeTransport();
+      const refreshed = await axios.post<{directory:SftpListing}>("/api/ssh/sftp/list",{...auth,path:parent});
+      if (refreshed.data.directory.relative_path !== parent) throw new Error("Unexpected directory listing");
+      setListing(refreshed.data.directory);
+      setMessage("已建立遠端資料夾。");
+    } catch {
+      setListing(null);
+      setMessage(confirmed ? "資料夾已建立，但清單更新失敗，請重新讀取目錄。"
+        : "無法確認資料夾是否建立，請重新讀取目錄確認後再試；同名項目不會覆蓋。");
+    } finally { setBusy(false); }
   };
 
   const digestHex = async (value: ArrayBuffer) => {
@@ -972,7 +1014,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
                 <label>
                   相對路徑（. 表示家目錄）
                   <input value={remotePath} disabled={busy}
-                    onChange={(e) => { setRemotePath(e.target.value); setListing(null); }} />
+                    onChange={(e) => { setRemotePath(e.target.value); setListing(null); setNewDirectoryName(""); }} />
                 </label>
                 <button disabled={busy || !username ||
                   !hasAuth()}
@@ -982,6 +1024,15 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
                   <div>
                     <p>目錄：{listing.relative_path}（{listing.entries.length} 項）</p>
                     {listing.truncated && <p>資料超過 200 項，只顯示部分結果。</p>}
+                    <div style={{display:"grid",gap:6}}>
+                      <label>新資料夾名稱
+                        <input value={newDirectoryName} disabled={busy} maxLength={512}
+                          onChange={e=>setNewDirectoryName(e.target.value)} placeholder="folder" />
+                      </label>
+                      <button disabled={busy || !readyForTransfer() || !newDirectoryPath()}
+                        onClick={()=>void createDirectory()}>建立資料夾</button>
+                      <small>建立於目前已讀取的目錄，不覆蓋同名項目，也不自動建立多層目錄。</small>
+                    </div>
                     <ul>
                       {listing.entries.map((entry) => (
                         <li key={entry.name}>

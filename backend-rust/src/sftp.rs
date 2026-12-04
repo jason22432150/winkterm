@@ -235,6 +235,50 @@ mod tests {
 }
 
 
+/// Create exactly one directory under an already existing canonical parent.
+#[derive(Serialize)]
+pub struct DirectoryCreated {
+    pub relative_path: String,
+    pub created: bool,
+}
+
+pub fn create_directory_checked(
+    target: SshTarget, username: String, credential: SshCredential,
+    relative_path: String, store: &Store, check: &dyn Fn() -> Result<()>,
+) -> Result<DirectoryCreated> {
+    check()?;
+    validate_relative_path(&relative_path)?;
+    if relative_path == "." { bail!("A new directory name is required"); }
+    credential.validate()?;
+    let ssh = VerifiedSshSession::connect(target, store)?;
+    check()?;
+    ssh.authenticate(&username, &credential)?;
+    check()?;
+    drop(credential);
+    let sftp = ssh.open_sftp()?;
+    let (parent, name) = relative_path.rsplit_once('/')
+        .map_or((".", relative_path.as_str()), |(dir, name)| (dir, name));
+    let canonical_parent = resolve_directory(&sftp, parent)?;
+    let remote = remote_child(&canonical_parent, name)?;
+    require_missing(&sftp, &remote)?;
+    // Re-resolve the entire parent chain immediately before mutation.
+    if resolve_directory(&sftp, parent)? != canonical_parent {
+        bail!("Remote directory parent changed");
+    }
+    require_missing(&sftp, &remote)?;
+    check()?;
+    // SFTP mkdir is non-recursive and fails on an existing name.
+    // Request private permissions; the server may apply its own umask.
+    sftp.mkdir(&remote, 0o700)?;
+    // No automatic rollback: a later error does not prove that a remote
+    // mkdir failed, nor that the name still refers to the created directory.
+    if resolve_directory(&sftp, &relative_path)? != remote {
+        bail!("Remote directory changed after creation");
+    }
+    check()?;
+    Ok(DirectoryCreated { relative_path, created:true })
+}
+
 /// Bounded file transfer responses must not echo credentials.
 #[derive(Serialize)]
 pub struct FileDownload {

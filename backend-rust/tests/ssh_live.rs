@@ -223,6 +223,43 @@ async fn verified_openssh_shell_and_sftp_work() {
     ).await.unwrap();
     assert_eq!(saved_list.status(),StatusCode::OK);
 
+    let new_directory = format!("vault-dir-{}",uuid::Uuid::new_v4().simple());
+    let nested = format!("{new_directory}/child");
+    let mkdir = "/api/ssh/sftp/mkdir";
+    for invalid in [".","../escape","/tmp/escape","a/../b",".winkterm-upload-test","a//b"] {
+        let response = saved_sftp_request(mkdir,serde_json::json!({"path":invalid})).await.unwrap();
+        assert_eq!(response.status(),StatusCode::BAD_REQUEST);
+    }
+    for (token,status) in [("C",StatusCode::NOT_FOUND),("D",StatusCode::FORBIDDEN)] {
+        let response = rbac_api.clone().oneshot(Request::builder()
+            .method("POST").uri(mkdir).header("content-type","application/json")
+            .header("x-access-key",token.repeat(40))
+            .body(Body::from(serde_json::json!({"host":"127.0.0.1","port":23222,
+                "username":"winktermtest","credential_id":credential_id,"path":new_directory}).to_string())).unwrap()
+        ).await.unwrap();
+        assert_eq!(response.status(),status);
+    }
+    for invalid in ["escape-external/winkterm-mkdir-test","internal-dir-link/winkterm-mkdir-test",
+        "internal-dir-link","ci-test-file.txt","internal-file-link",nested.as_str()] {
+        let response = saved_sftp_request(mkdir,serde_json::json!({"path":invalid})).await.unwrap();
+        assert_eq!(response.status(),StatusCode::BAD_GATEWAY);
+    }
+    let created = saved_sftp_request(mkdir,serde_json::json!({"path":new_directory})).await.unwrap();
+    assert_eq!(created.status(),StatusCode::CREATED);
+    let body:serde_json::Value = serde_json::from_slice(&to_bytes(created.into_body(),8192).await.unwrap()).unwrap();
+    assert_eq!(body,serde_json::json!({"directory":{"relative_path":new_directory,"created":true}}));
+    assert_eq!(saved_sftp_request(mkdir,serde_json::json!({"path":new_directory})).await.unwrap().status(),StatusCode::BAD_GATEWAY);
+    assert_eq!(saved_sftp_request(mkdir,serde_json::json!({"path":nested})).await.unwrap().status(),StatusCode::CREATED);
+    let children = saved_sftp_request("/api/ssh/sftp/list",serde_json::json!({"path":new_directory})).await.unwrap();
+    assert_eq!(children.status(),StatusCode::OK);
+    let body:serde_json::Value = serde_json::from_slice(&to_bytes(children.into_body(),16384).await.unwrap()).unwrap();
+    assert!(body["directory"]["entries"].as_array().unwrap().iter().any(|entry|entry["name"]=="child" && entry["is_dir"]==true));
+    let empty = saved_sftp_request("/api/ssh/sftp/list",serde_json::json!({"path":nested})).await.unwrap();
+    assert_eq!(empty.status(),StatusCode::OK);
+    let body:serde_json::Value = serde_json::from_slice(&to_bytes(empty.into_body(),8192).await.unwrap()).unwrap();
+    assert_eq!(body["directory"]["entries"],serde_json::json!([]));
+    println!("PASS: real OpenSSH SFTP mkdir, nested directory, conflict, traversal, symlinks and owner/role isolation");
+
     let bytes = b"saved-credential-sftp-upload";
     let filename = format!("vault-file-{}.txt",uuid::Uuid::new_v4());
     let digest = format!("{:x}", sha2::Sha256::digest(bytes));

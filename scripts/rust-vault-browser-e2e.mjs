@@ -226,6 +226,20 @@ try {
   const current=await listSaved(page);
   assert.deepEqual((await current.json()).credentials.map(x=>x.id),[id]);
   await verify(page,id);
+  step("create remote directory from the real browser using saved credential");
+  const folder = "browser-dir-" + crypto.randomUUID();
+  await field(page,"新資料夾名稱",folder);
+  const created = await request(page,"/api/ssh/sftp/mkdir","POST",()=>button(page,"建立資料夾"),201);
+  assertReference(created,id);
+  assert.deepEqual(await created.json(),{directory:{relative_path:folder,created:true}});
+  await text(page,"已建立遠端資料夾");
+  await text(page,folder);
+  await field(page,"新資料夾名稱",folder);
+  const duplicate = await request(page,"/api/ssh/sftp/mkdir","POST",()=>button(page,"建立資料夾"),502);
+  assertReference(duplicate,id);
+  await text(page,"無法確認資料夾是否建立");
+  await verify(page,id);
+  await text(page,folder);
   await assertNotPersisted(page);
 
   step("owner isolation and viewer denial");
