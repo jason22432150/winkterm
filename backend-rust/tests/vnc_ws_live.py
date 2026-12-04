@@ -107,13 +107,38 @@ def exercise(binary, directory):
         good = ticket()
         assert connect(good, credential, vnc_port, origin="http://wrong.invalid")[0] == 403
 
+        def attach(key=owner):
+            deadline = time.monotonic() + 8
+            while True:
+                status, sock = connect(ticket(key), credential, vnc_port)
+                if status == 101:
+                    return sock
+                assert status == 429 and time.monotonic() < deadline, status
+                time.sleep(0.5)
+
+        # Each malformed frame is tested only after a successful RFB banner,
+        # ensuring it hits the running relay rather than the setup gate.
+        def reject_frame(opcode, payload):
+            def peer():
+                with remote.accept()[0] as sock:
+                    sock.sendall(b"RFB 003.008\n")
+                    sock.settimeout(10)
+                    assert sock.recv(1) == b"", "Invalid payload reached RFB or tunnel stayed open"
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(peer)
+                with contextlib.closing(attach()) as sock:
+                    read_binary(sock, b"RFB 003.008\n")
+                    send_frame(sock, opcode, payload)
+                    expect_closed(sock)
+                future.result(timeout=12)
+
         def remote_peer():
             with remote.accept()[0] as peer:
                 peer.sendall(b"RFB 003.008\n")
                 assert exact(peer, 4, time.monotonic() + 10) == bytes([0,255,128,1])
                 peer.sendall(bytes([8,0,255,9]))
                 peer.settimeout(10)
-                assert peer.recv(1) == b"", "Tunnel remained open after deletion"
+                assert peer.recv(1) == b"", "Tunnel remained open after clean close"
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(remote_peer)
@@ -128,8 +153,66 @@ def exercise(binary, directory):
                 assert connect(duplicate, credential, vnc_port)[0] == 401
                 send_frame(sock, 2, bytes([0,255,128,1]))
                 read_binary(sock, bytes([8,0,255,9]))
+                send_frame(sock, 8)
+                expect_closed(sock)
+            future.result(timeout=12)
+
+        reject_frame(1, b"not RFB")
+        reject_frame(2, bytes(16 * 1024 + 1))
+        print("PASS: clean close, text and oversized binary rejection; same-session recovery", flush=True)
+
+        # Large exact binary stream, plus paced bidirectional chunks. Do not
+        # use the input queue as an unbounded burst buffer.
+        block = bytes(range(256)) * 64
+        bulk = block * 64
+        def bulk_peer():
+            with remote.accept()[0] as peer:
+                peer.settimeout(10)
+                peer.sendall(b"RFB 003.008\n")
+                assert exact(peer, 1, time.monotonic() + 10) == b"!"
+                peer.sendall(bulk)
+                for i in range(8):
+                    payload = bytes([i]) + block[1:]
+                    assert exact(peer, len(payload), time.monotonic() + 10) == payload
+                    peer.sendall(payload)
+                peer.settimeout(10)
+                assert peer.recv(1) == b"", "Rotated token left remote connection open"
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(bulk_peer)
+            with contextlib.closing(attach()) as sock:
+                read_binary(sock, b"RFB 003.008\n")
+                start = time.monotonic()
+                send_frame(sock, 2, b"!")
+                read_binary(sock, bulk)
+                elapsed = time.monotonic() - start
+                print(f"PASS: 1 MiB exact RFB output, observed {1 / max(elapsed, 0.001):.2f} MiB/s (loopback fixture, not benchmark)", flush=True)
+                for i in range(8):
+                    payload = bytes([i]) + block[1:]
+                    send_frame(sock, 2, payload)
+                    read_binary(sock, payload)
                 stale = ticket()
-                api_request(port, "/api/ssh/credentials/" + credential, owner, method="DELETE")
+                rotated = api_request(port, "/api/admin/accounts/owner/rotate", admin, method="POST")
+                assert rotated["rotated"] is True
+                new_key = rotated["token"]
+                assert new_key != owner
+                expect_closed(sock)
+                assert connect(stale, credential, vnc_port)[0] == 401
+                expect_http_error(401, lambda: ticket(owner))
+            future.result(timeout=12)
+        print("PASS: bidirectional 16 KiB chunks and live account token rotation", flush=True)
+
+        def deletion_peer():
+            with remote.accept()[0] as peer:
+                peer.sendall(b"RFB 003.008\n")
+                peer.settimeout(10)
+                assert peer.recv(1) == b"", "Tunnel remained open after deletion"
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(deletion_peer)
+            with contextlib.closing(attach(new_key)) as sock:
+                read_binary(sock, b"RFB 003.008\n")
+                stale = ticket(new_key)
+                api_request(port, "/api/ssh/credentials/" + credential, new_key, method="DELETE")
                 expect_closed(sock)
                 assert connect(stale, credential, vnc_port)[0] == 404
                 assert connect(stale, credential, vnc_port)[0] == 401

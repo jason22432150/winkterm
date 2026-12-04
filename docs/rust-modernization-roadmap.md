@@ -1278,3 +1278,10 @@ CI 47246841955 and 47246841985 both completed successfully on 36c8e37 (six runti
 - [x] Separate VncLimiter/VncPermit (global 4, per owner 2); owner+session reservation prevents duplicate concurrent transports, including connecting/stopping workers. Non-queuing 429 with retry-after; release only when actual blocking worker exits or unstarted reservation drops. VNC no longer consumes SSH/SFTP WorkLimiter capacity; existing shared WebSocket limit and DB pools unchanged.
 - [x] Unit coverage for owner/global/duplicate/invalid scope, independence from WorkLimiter, cancelled waiter and worker panic cleanup. Real actor fixture exercises independent budgets; real WebSocket fixture checks fresh duplicate ticket rejection and consumed-ticket replay. CI pending.
 - [ ] M3.1d.2: oversized/text/slow peer, setup cancellation, rotation and throughput stress. Initial 4/2 policy chosen conservatively for personal use, not measured capacity. Experimental route stays opt-in. No native real desktop/browser validation.
+
+CI 47248348910 and 47248348899 passed all six Rust and four native Codex jobs on 2353464. VNC independent reservation slice verified.
+
+### M3.1d.2a — VNC malformed-frame and transport pressure fixtures
+- [x] Extend real HTTP/WS + OpenSSH fixture: clean close, same-session reconnect with fresh ticket, reject text and oversized binary after RFB banner, exact 1 MiB RFB output and eight paced 16 KiB round trips, active account rotation, old ticket/key rejection, new-key reconnect then saved-credential deletion. Record only observed loopback transfer rate, not a performance guarantee.
+- [x] Real OpenSSH actor test stops consuming 256 KiB output queue while remote sends 512 KiB and remains open. Require autonomous stall teardown, remote EOF and capacity recovery without caller stop.
+- [ ] CI pending; full slow-browser TCP sink and deterministic setup-cancellation stress are separate follow-up M3.1d.2b. No production code changes in this test slice; per-frame SQLite overhead and real graphical desktop throughput remain unvalidated.

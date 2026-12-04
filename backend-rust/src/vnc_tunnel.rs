@@ -263,4 +263,60 @@ mod tests {
         peer.join().unwrap();
     }
 
+    #[tokio::test]
+    async fn real_vnc_actor_stalled_output_reclaims_capacity() {
+        if std::env::var("WINKTERM_SSH_E2E").ok().as_deref() != Some("1") { return; }
+        use crate::{vnc_actor::VncActor, vnc_limit::VncLimiter};
+        let (store, cfg) = fixture();
+        let id = save(&store, std::env::var("WINKTERM_SSH_E2E_PASSWORD").unwrap());
+        let alice = lease(&store, &cfg, "alice");
+        let observed = probe_host(SshTarget { host: "127.0.0.1".into(), port: 23222 }).unwrap();
+        assert_eq!(observed.fingerprint_sha256, std::env::var("WINKTERM_SSH_E2E_FINGERPRINT").unwrap());
+        store.pin_ssh_host_key(&observed).unwrap();
+        let listener = (5900..=5999).find_map(|p| TcpListener::bind(("127.0.0.1", p)).ok()).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+        let peer = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut tcp = loop {
+                match listener.accept() {
+                    Ok((tcp, _)) => break tcp,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                        std::thread::sleep(Duration::from_millis(10)),
+                    Err(e) => panic!("Fixture accept failed: {e}"),
+                }
+            };
+            tcp.set_nonblocking(false).unwrap();
+            tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+            // Twice the actor's 256 KiB output queue; remain open and
+            // wait for actual remote disconnect, not synthetic EOF.
+            tcp.write_all(&vec![0xA5; 512 * 1024]).unwrap();
+            sent_tx.send(()).unwrap();
+            let mut byte = [0; 1];
+            assert_eq!(tcp.read(&mut byte).unwrap(), 0, "Stalled tunnel remained open");
+        });
+        let limiter = Arc::new(VncLimiter::default());
+        let permit = limiter.acquire("alice", "slow-output").ok().unwrap();
+        let expected = saved_info(&store, "alice", &id).unwrap();
+        let mut actor = VncActor::start(permit, store, alice, expected, port);
+        assert!(tokio::time::timeout(Duration::from_secs(20), actor.ready()).await.unwrap());
+        tokio::time::timeout(Duration::from_secs(8), sent_rx).await.unwrap().unwrap();
+        assert!(limiter.acquire("alice", "slow-output").is_err());
+        // Do not receive output or stop the actor. The 5s queue stall
+        // must close the worker autonomously and release its reservation.
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                if let Ok(permit) = limiter.acquire("alice", "slow-output") {
+                    drop(permit);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.unwrap();
+        actor.finish().await.unwrap();
+        peer.join().unwrap();
+    }
+
 }
