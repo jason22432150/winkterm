@@ -112,6 +112,12 @@ jobs:
           WINKTERM_SSH_E2E: "1"
           WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
         run: timeout 90s cargo test --locked --lib vnc_tunnel::tests::real_verified_vnc_direct_tcpip_round_trip -- --exact --nocapture
+      - name: Real VNC actor binary relay and credential revocation
+        working-directory: backend-rust
+        env:
+          WINKTERM_SSH_E2E: "1"
+          WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
+        run: timeout 90s cargo test --locked --lib vnc_tunnel::tests::real_vnc_actor_binary_round_trip_and_credential_revocation -- --exact --nocapture
       - name: Real independent SSH actor exec
         working-directory: backend-rust
         env:

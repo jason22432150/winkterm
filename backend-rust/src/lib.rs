@@ -79,3 +79,5 @@ mod ai_codex_windows;
 
 // Internal VNC transport foundation; no WebSocket route yet.
 mod vnc_tunnel;
+
+mod vnc_actor;

@@ -13,6 +13,7 @@ use anyhow::{anyhow, bail, Result};
 pub(crate) struct VncTunnel {
     pub(crate) channel: ssh2::Channel,
     pub(crate) ssh: VerifiedSshSession,
+    info: CredentialInfo,
 }
 
 fn same_record(a: &CredentialInfo, b: &CredentialInfo) -> bool {
@@ -31,6 +32,15 @@ fn saved_info(store: &Store, owner: &str, id: &str) -> Result<CredentialInfo> {
 
 #[allow(dead_code)]
 impl VncTunnel {
+    /// Metadata/lease revalidation during the dedicated transport lifetime.
+    /// No database lock remains held when the caller performs SSH I/O.
+    pub(crate) fn revalidate(&self, store: &Store, lease: &ApiLease) -> Result<()> {
+        lease.check_role(Role::Operator)?;
+        let current = saved_info(store, lease.owner_id(), &self.info.id)?;
+        if !same_record(&self.info, &current) { bail!("VNC credential changed"); }
+        lease.check_role(Role::Operator)
+    }
+
     /// Requires an original identity-bound lease and a live cancellation
     /// check. Future upgrade handler must consume the exact VNC ticket and
     /// reserve worker/socket capacity before calling this method.
@@ -69,7 +79,7 @@ impl VncTunnel {
         recheck()?;
         let channel = ssh.open_vnc_channel(port)?;
         recheck()?;
-        Ok(Self { channel, ssh })
+        Ok(Self { channel, ssh, info })
     }
 }
 
@@ -177,4 +187,64 @@ mod tests {
         drop(tunnel);
         server.join().unwrap();
     }
+    #[tokio::test]
+    async fn real_vnc_actor_binary_round_trip_and_credential_revocation() {
+        if std::env::var("WINKTERM_SSH_E2E").ok().as_deref() != Some("1") { return; }
+        use crate::{vnc_actor::VncActor, work_limit::WorkLimiter};
+        let password = std::env::var("WINKTERM_SSH_E2E_PASSWORD").unwrap();
+        let expected = std::env::var("WINKTERM_SSH_E2E_FINGERPRINT").unwrap();
+        let (store, cfg) = fixture();
+        let id = save(&store, password);
+        let alice = lease(&store, &cfg, "alice");
+        let observed = probe_host(SshTarget { host: "127.0.0.1".into(), port: 23222 }).unwrap();
+        assert_eq!(observed.fingerprint_sha256, expected);
+        store.pin_ssh_host_key(&observed).unwrap();
+        let listener = (5900..=5999).find_map(|p| TcpListener::bind(("127.0.0.1", p)).ok()).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let peer = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut tcp = loop {
+                match listener.accept() {
+                    Ok((tcp, _)) => break tcp,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                        std::thread::sleep(Duration::from_millis(10)),
+                    Err(e) => panic!("Fixture accept failed: {e}"),
+                }
+            };
+            tcp.set_nonblocking(false).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            tcp.write_all(b"RFB 003.008\n").unwrap();
+            let mut input = [0; 4];
+            tcp.read_exact(&mut input).unwrap();
+            assert_eq!(input, [0, 255, 128, 1]);
+            tcp.write_all(&[8, 0, 255, 9]).unwrap();
+            let mut tail = [0; 1];
+            assert_eq!(tcp.read(&mut tail).unwrap(), 0, "Revoked tunnel remained open");
+        });
+        let limiter = Arc::new(WorkLimiter::default());
+        let permit = limiter.acquire("alice").ok().unwrap();
+        let held = limiter.acquire("alice").ok().unwrap();
+        let mut actor = VncActor::start(permit, store.clone(), alice, id.clone(), port);
+        assert!(tokio::time::timeout(Duration::from_secs(20), actor.ready()).await.unwrap());
+        assert!(limiter.acquire("alice").is_err());
+        async fn read_exact(actor: &mut VncActor, expected: &[u8]) {
+            let mut bytes = Vec::new();
+            while bytes.len() < expected.len() {
+                bytes.extend(tokio::time::timeout(Duration::from_secs(5), actor.recv()).await.unwrap().unwrap());
+            }
+            assert_eq!(bytes, expected);
+        }
+        read_exact(&mut actor, b"RFB 003.008\n").await;
+        actor.send(&[0, 255, 128, 1]).unwrap();
+        read_exact(&mut actor, &[8, 0, 255, 9]).await;
+        assert!(store.delete_ssh_credential("alice", &id).unwrap());
+        assert!(tokio::time::timeout(Duration::from_secs(8), actor.recv()).await.unwrap().is_none());
+        tokio::time::timeout(Duration::from_secs(8), actor.finish()).await.unwrap().unwrap();
+        assert!(limiter.acquire("alice").is_ok());
+        drop(held);
+        peer.join().unwrap();
+    }
+
 }
