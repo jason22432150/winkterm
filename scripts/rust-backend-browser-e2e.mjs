@@ -148,8 +148,9 @@ try{
   assert.ok(rows.every(s => !Object.hasOwn(s, "connection_id")));
   step("session inventory: compare rendered collection");
   await first.page.waitForSelector(inventory + '[data-status="ready"]');
-  const visibleIds = await first.page.$eval(inventory + " [data-session-id]", items =>
-    items.map(el => el.getAttribute("data-session-id")).sort());
+  const visibleIds = await first.page.evaluate(selector =>
+    Array.from(document.querySelectorAll(selector + " [data-session-id]"),
+      el => el.getAttribute("data-session-id")).sort(), inventory);
   assert.deepEqual(visibleIds, rows.map(s => s.id).sort());
   step("session inventory: refresh again");
   const refreshed = first.page.waitForResponse(r =>
