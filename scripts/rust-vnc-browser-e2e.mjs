@@ -227,6 +227,12 @@ async function desktopExercise() {
   console.log("PASS: real Xvfb/x11vnc password authentication, actual X11 pointer/key changes, canvas updates and manual reconnect");
 }
 
+const forbiddenLegacy = [];
+const legacyPath = /^\/api\/(settings(?:\/|$)|app\/update\/|ssh\/connections(?:\/|$)|sessions\/stream$|codex\/|models\/)/;
+page.on("request", request => {
+  const u = new URL(request.url());
+  if (u.origin === api && legacyPath.test(u.pathname)) forbiddenLegacy.push(u.pathname);
+});
 try {
   await page.evaluateOnNewDocument((key, backend, origin) => {
     if (location.origin !== origin) return;
@@ -235,10 +241,26 @@ try {
     localStorage.setItem("winkterm-language", "en");
     localStorage.setItem("winkterm-theme", "dark");
     localStorage.setItem("winkterm-ai-visible", "false");
+    // A legacy Python tab is intentionally present before startup. It must
+    // not mount a legacy VNC viewer, and its original state stays untouched.
+    localStorage.setItem("winkterm-split-state", JSON.stringify({
+      layout:"single", panes:[{id:"pane-1",activeTabId:"tab-999",tabs:[
+        {id:"tab-999",title:"Legacy fixture VNC",type:"vnc",sshConnectionId:"legacy-fixture",vncPort:5900,vncPassword:"fixture-not-real"}
+      ]}]
+    }));
   }, owner, api, new URL(web).origin);
   const status = page.waitForResponse(r => r.url()===api+"/api/auth/status" && r.request().method()==="GET");
   await page.goto(web, {waitUntil:"load"});
   assert.equal((await (await status).json()).user_id, "operator");
+  step("backend-aware Rust workspace and legacy tab isolation");
+  await page.waitForSelector(".tab-bar-scroll .tab",{visible:true});
+  assert.equal(await page.evaluate(()=>document.body.textContent.includes("Legacy fixture VNC")),false);
+  await page.click(".tab-bar-scroll .tab-add");
+  await page.waitForSelector(".tab-add-dropdown",{visible:true});
+  assert.equal(await page.$eval(".tab-add-dropdown",el=>el.textContent.includes("Open SSH/SFTP from the sidebar")),true);
+  await page.click(".tab-bar-scroll .tab-add");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem("winkterm-split-state")).panes[0].tabs[0].id),"tab-999");
+  assert.deepEqual(forbiddenLegacy,[]);
   step("saved credential and explicit VNC tab");
   await openTab();
   assert.equal(seen.length, 0, "Tab creation must not connect automatically");
@@ -313,6 +335,8 @@ try {
   assert.equal(await page.$(view),null);
   console.log("PASS: real Chromium/noVNC RFB pixels, keyboard/pointer, manual reconnect, fresh tickets and tab teardown");
   }
+  assert.deepEqual(forbiddenLegacy, []);
+  console.log("PASS: Rust workspace never calls legacy settings/updater/SSH/session APIs and preserves Python pane state");
 } catch {
   // Puppeteer/network errors can contain request URLs or capability tokens.
   console.error("VNC browser E2E failed at stage: " + stage);

@@ -2,6 +2,7 @@
 
 import { useState, useCallback, useEffect } from "react";
 import type { TabState } from "./useTabs";
+import { useBackendEngine } from "@/lib/backendEngine";
 
 // Layout type
 export type LayoutType = "single" | "horizontal" | "vertical" | "grid";
@@ -72,10 +73,10 @@ function syncCountersFromState(state: SplitState) {
 syncCountersFromState(getDefaultState());
 
 // Load state from localStorage (client only)
-function loadStateFromStorage(): SplitState | null {
+function loadStateFromStorage(storageKey: string): SplitState | null {
   if (typeof window === "undefined") return null;
   try {
-    const saved = localStorage.getItem(STORAGE_KEY);
+    const saved = localStorage.getItem(storageKey);
     if (saved) {
       const parsed = JSON.parse(saved) as SplitState;
       if (parsed.panes && parsed.panes.length > 0) {
@@ -111,10 +112,10 @@ function withoutRustVncTabs(state: SplitState): SplitState {
   }) };
 }
 
-function saveState(state: SplitState) {
+function saveState(state: SplitState, storageKey: string) {
   if (typeof window === "undefined") return;
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(withoutRustVncTabs(state)));
+    localStorage.setItem(storageKey, JSON.stringify(withoutRustVncTabs(state)));
   } catch (e) {
     console.error("Failed to save split state:", e);
   }
@@ -210,13 +211,17 @@ export interface UsePanesReturn {
 }
 
 export function usePanes(): UsePanesReturn {
+  const { engine, origin } = useBackendEngine();
+  // Never restore legacy connection IDs or VNC passwords into Rust.
+  // Keep Python's existing storage untouched; Rust state is origin-scoped.
+  const storageKey = engine === "python" ? STORAGE_KEY : STORAGE_KEY + ":rust:" + origin;
   // Initialize with default state (SSR-safe)
   const [state, setState] = useState<SplitState>(getDefaultState);
   const [isHydrated, setIsHydrated] = useState(false);
 
   // Client hydration: load from localStorage
   useEffect(() => {
-    const savedState = loadStateFromStorage();
+    const savedState = loadStateFromStorage(storageKey);
     if (savedState) {
       const layoutNormalized = normalizeSplitState(savedState);
       syncCountersFromState(layoutNormalized);
@@ -227,14 +232,14 @@ export function usePanes(): UsePanesReturn {
       syncCountersFromState(getDefaultState());
     }
     setIsHydrated(true);
-  }, []);
+  }, [storageKey]);
 
   // Persist state (only after hydration completes)
   useEffect(() => {
     if (isHydrated) {
-      saveState(state);
+      saveState(state, storageKey);
     }
-  }, [state, isHydrated]);
+  }, [state, isHydrated, storageKey]);
 
   // Switch layout
   const setLayout = useCallback((layout: LayoutType) => {

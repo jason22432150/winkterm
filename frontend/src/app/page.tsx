@@ -7,6 +7,7 @@ import LanguageSelector from "@/components/LanguageSelector";
 import axios from "@/lib/axios";
 import { useI18n } from "@/lib/i18n";
 import { useTheme } from "@/lib/theme";
+import { BackendEngineGate, useBackendEngine } from "@/lib/backendEngine";
 
 interface UpdateInfo {
   current_version: string;
@@ -55,6 +56,11 @@ const formatBytes = (bytes: number) => {
 };
 
 export default function Home() {
+  return <BackendEngineGate><HomeContent /></BackendEngineGate>;
+}
+
+function HomeContent() {
+  const { engine } = useBackendEngine();
   const { t, setLocale } = useI18n();
   const { setThemeMode } = useTheme();
   const [showLangSelector, setShowLangSelector] = useState(false);
@@ -77,6 +83,12 @@ export default function Home() {
       return;
     }
 
+    if (engine === "rust") {
+      if (!savedLang) setShowLangSelector(true);
+      setReady(true);
+      return;
+    }
+
     axios.get("/api/settings").then((res) => {
       if (!savedLang) {
         const lang = res.data.language;
@@ -94,10 +106,11 @@ export default function Home() {
       if (!savedLang) setShowLangSelector(true);
       setReady(true);
     });
-  }, [setLocale, setThemeMode]);
+  }, [engine, setLocale, setThemeMode]);
 
   useEffect(() => {
     setIsDesktop(isDesktopRuntime());
+    if (engine !== "python") return;
     axios.get("/api/app/update/check").then((res) => {
       const latest = res.data?.latest_version;
       const skipped = latest && localStorage.getItem("winkterm-skip-update-version") === latest;
@@ -105,7 +118,7 @@ export default function Home() {
         setUpdateInfo(res.data);
       }
     }).catch(() => {});
-  }, []);
+  }, [engine]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setIsDesktop(isDesktopRuntime()), 300);
@@ -116,11 +129,11 @@ export default function Home() {
     setLocale(language);
     setShowLangSelector(false);
     // Save to backend config
-    axios.post("/api/settings", { language }).catch(() => {});
+    if (engine === "python") axios.post("/api/settings", { language }).catch(() => {});
   };
 
   const handleInstallUpdate = async () => {
-    if (!updateInfo) return;
+    if (engine !== "python" || !updateInfo) return;
     if (!updateInfo.platform_supported) {
       window.open(updateInfo.release_url, "_blank", "noopener,noreferrer");
       return;

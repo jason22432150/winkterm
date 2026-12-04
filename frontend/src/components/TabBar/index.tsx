@@ -6,6 +6,7 @@ import type { TabState } from "@/hooks/useTabs";
 import axios from "@/lib/axios";
 import { useI18n } from "@/lib/i18n";
 import { useBreakpoint } from "@/hooks/useBreakpoint";
+import { useBackendEngine } from "@/lib/backendEngine";
 import FileTransferDialog from "@/components/FileTransferDialog";
 import "./TabBar.css";
 
@@ -114,6 +115,8 @@ export default function TabBar({
   const [showDropdown, setShowDropdown] = useState(false);
   const [showTabList, setShowTabList] = useState(false);
   const { t } = useI18n();
+  const { engine } = useBackendEngine();
+  const legacy = engine === "python";
   const breakpoint = useBreakpoint();
   const [isDesktopApp, setIsDesktopApp] = useState(
     () => typeof window !== "undefined" && !!window.pywebview?.api
@@ -153,14 +156,17 @@ export default function TabBar({
 
   // Load SSH connection list
   useEffect(() => {
-    axios.get("/api/ssh/connections").then((res) => {
-      setSSHConnections(res.data.connections || []);
+    if (!legacy) return;
+    const abort = new AbortController();
+    axios.get("/api/ssh/connections", {signal:abort.signal}).then((res) => {
+      if (!abort.signal.aborted) setSSHConnections(res.data.connections || []);
     }).catch(() => {});
-  }, []);
+    return () => abort.abort();
+  }, [legacy]);
 
   const handleDropdownToggle = () => {
     setShowTabList(false);
-    if (!showDropdown) {
+    if (!showDropdown && legacy) {
       // Reload SSH list each time dropdown opens
       axios.get("/api/ssh/connections").then((res) => {
         setSSHConnections(res.data.connections || []);
@@ -235,6 +241,7 @@ export default function TabBar({
 
   const handleNewSSH = (e: React.MouseEvent, conn: SSHConnection) => {
     e.stopPropagation();
+    if (!legacy) return;
     onTabAdd({
       type: "ssh",
       sshConnectionId: conn.id,
@@ -281,7 +288,7 @@ export default function TabBar({
               )}
             </button>
             <div className="tab-bar-mobile-actions">
-              {activeTab?.type === "ssh" && activeTab.sshConnectionId && (
+              {legacy && activeTab?.type === "ssh" && activeTab.sshConnectionId && (
                 <button
                   type="button"
                   className="tab-bar-transfer-toggle"
@@ -469,7 +476,8 @@ export default function TabBar({
             <span>{t("tabbar.localTerminal")}</span>
           </div>
 
-          {sshConnections.length > 0 && (
+          {!legacy && <div className="dropdown-header">{t("backend.rustSshSidebar")}</div>}
+          {legacy && sshConnections.length > 0 && (
             <>
               <div className="dropdown-divider" />
               <div className="dropdown-header">{t("tabbar.sshConnection")}</div>
@@ -490,7 +498,7 @@ export default function TabBar({
         document.body
       )}
 
-      {fileTransferTarget && (
+      {legacy && fileTransferTarget && (
         <FileTransferDialog
           open={true}
           connectionId={fileTransferTarget.connectionId}

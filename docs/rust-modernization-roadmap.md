@@ -1339,3 +1339,11 @@ M3.1g.1-fix1 and M3.1g.2 automated acceptance verified on 8fb8ee78a5be41f37b90c9
 - [ ] M3.2b: make the shared UI backend-aware for remaining legacy calls and provide explicit unavailable states; no fallback of secrets or mutating requests to Python. Preserve Python default behavior.
 - [ ] M3.2c: practical saved SSH profile and SFTP file management parity (runbook/import separately, no plaintext export or blind overwrite).
 - [ ] M3.2d: session history/settings/agent API scope and native packaging decisions; use test evidence, not raw route counts, for completion. Real Codex inference remains gated independently.
+
+M3.2a documentation baseline 55a4ced passed Rust 47292393916 six/six and Codex 47292393583 four/four. ARM64 milestone label removed; default Intel restored.
+
+### M3.2b.1 — Backend-aware workspace entrypoints
+- [x] Credential-free no-redirect /health gate before workspace mount; bind recognized engine to configured HTTP origin, reject unknown, abort/retry, invalidate on cross-tab backend URL change.
+- [x] Guard home legacy preferences/updater, TabBar legacy saved SSH/transfer controls, select SSH/settings panels by actual engine plus Rust opt-in flags; no fallback to Python. Rust pane storage separately scoped by origin; Python old storage unchanged; original Rust VNC non-persistence retained.
+- [x] Existing real Chromium VNC fixture checks seeded legacy pane isolation and no legacy API requests in Rust. CI pending.
+- [ ] M3.2b.2: Python and unknown engine browser regression, first-run preferences, remaining shared calls and backend-switch behavior. No production backend changes, no merge.

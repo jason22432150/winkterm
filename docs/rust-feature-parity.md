@@ -78,3 +78,19 @@ baselines and real-device testing.
 Inventory and priorities documented; not a migration, not release approval.
 M3.1 automated VNC acceptance is closed, with physical/non-Linux positive
 graphical validation still outstanding. M3.2b implementation pending.
+
+### M3.2b.1 — Workspace identity and legacy entrypoints
+
+Completed implementation (CI pending): credential-free no-redirect health gate
+at Home, exact configured/HTTP client origin check, no unknown-to-Python
+fallback. Python continues using legacy SSH/settings/update paths even in
+experimental build. Rust requires SSH build flag, no legacy SSH dropdown,
+mobile transfer dialog, home preferences fetch/write or updater requests.
+Existing Rust settings selector now uses the shared identity. Existing
+session SSE already detects engine independently; unchanged. Rust pane
+storage uses an origin-specific key rather than loading Python VNC passwords
+or connection IDs. Legacy Python pane key remains unchanged. Cross-tab
+backend URL change unmounts workspace and requires re-detection/reload.
+Browser regression seeds a legacy VNC tab and verifies no legacy requests.
+Pending: Python positive browser fixture, unknown/failed detection regression,
+first-run preference coverage, full shared component audit, real-device testing.

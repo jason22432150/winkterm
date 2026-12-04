@@ -6,6 +6,7 @@ import { useSessionsStream, type SessionInfo } from "@/hooks/useSessionsStream";
 import { useBreakpoint } from "@/hooks/useBreakpoint";
 import { useI18n } from "@/lib/i18n";
 import { useToast } from "@/lib/toast";
+import { useBackendEngine } from "@/lib/backendEngine";
 import Terminal from "@/components/Terminal";
 import SettingsPanel from "@/components/RustAISettings/BackendSettings";
 import SSHPanel from "@/components/SSHPanel";
@@ -97,6 +98,8 @@ const MOBILE_NAV_ITEMS: typeof ACTIVITY_ITEMS = [
 ];
 
 export default function SplitLayout({ aiPanel }: LayoutProps) {
+  const { engine } = useBackendEngine();
+  const rustSshEnabled = engine === "rust" && process.env.NEXT_PUBLIC_EXPERIMENTAL_RUST_SSH === "1";
   const { t } = useI18n();
   const toast = useToast();
   const {
@@ -320,10 +323,12 @@ export default function SplitLayout({ aiPanel }: LayoutProps) {
       ? true
       : !isCompact && (activeActivity === "ssh" || activeActivity === "settings");
 
-  const sshPanel = process.env.NEXT_PUBLIC_EXPERIMENTAL_RUST_SSH === "1"
-    ? <RustSSHPanel onConnect={handleSSHConnect}
-      onVncConnect={process.env.NEXT_PUBLIC_EXPERIMENTAL_RUST_VNC === "1" ? handleRustVNCConnect : undefined} />
-    : <SSHPanel onConnect={handleSSHConnect} onVNCConnect={handleVNCConnect} />;
+  const sshPanel = engine === "python"
+    ? <SSHPanel onConnect={handleSSHConnect} onVNCConnect={handleVNCConnect} />
+    : rustSshEnabled
+      ? <RustSSHPanel onConnect={handleSSHConnect}
+        onVncConnect={process.env.NEXT_PUBLIC_EXPERIMENTAL_RUST_VNC === "1" ? handleRustVNCConnect : undefined} />
+      : <div className="settings-panel" role="status">{t("backend.rustSshDisabled")}</div>;
 
   return (
     <div
