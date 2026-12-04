@@ -9,6 +9,10 @@ const owner = process.env.E2E_OPERATOR_TOKEN;
 const sshPassword = process.env.WINKTERM_SSH_E2E_PASSWORD;
 const fingerprint = process.env.WINKTERM_SSH_E2E_FINGERPRINT;
 const fixture = process.env.E2E_VNC_FIXTURE;
+const desktopMode = process.env.E2E_VNC_DESKTOP === "1";
+const vncPassword = process.env.E2E_VNC_PASSWORD;
+const label = desktopMode ? "VNC real desktop fixture" : "VNC browser fixture";
+if (desktopMode) assert.ok(vncPassword && vncPassword.length === 8, "Missing disposable desktop password");
 const port = Number(process.env.E2E_VNC_PORT);
 assert.ok(admin && owner && sshPassword && fingerprint && fixture && process.env.CHROME_PATH);
 assert.ok(port >= 5900 && port <= 5999);
@@ -29,7 +33,7 @@ const host = {host:"127.0.0.1", port:23222};
 const probe = await apiCall(admin, "/api/ssh/host-key/probe", host);
 assert.equal(probe.fingerprint_sha256, fingerprint);
 await apiCall(admin, "/api/ssh/host-key/trust", {...host, expected_fingerprint_sha256:fingerprint});
-const credential = (await apiCall(owner, "/api/ssh/credentials", {...host, label:"VNC browser fixture",
+const credential = (await apiCall(owner, "/api/ssh/credentials", {...host, label,
   username:"winktermtest", auth_type:"password", password:sshPassword}, 201)).credential.id;
 const browser = await puppeteer.launch({executablePath:process.env.CHROME_PATH, headless:true,
   args:["--no-sandbox","--disable-dev-shm-usage"], defaultViewport:{width:1500,height:1000}});
@@ -50,7 +54,8 @@ cdp.on("Network.webSocketCreated", ({url}) => {
   seen.push({origin:u.origin, scope:u.pathname.startsWith("/ws/vnc/vnc-"),
     keys:[...u.searchParams.keys()].sort().join(","), idMatches:u.searchParams.get("credential_id")===credential,
     portMatches:u.searchParams.get("port")===String(port),
-    ticketValid:/^[0-9a-f-]{36}$/.test(ticket || ""), leaked:url.includes(owner) || url.includes(sshPassword)});
+    ticketValid:/^[0-9a-f-]{36}$/.test(ticket || ""), leaked:url.includes(owner) || url.includes(sshPassword) ||
+      (desktopMode && url.includes(vncPassword))});
 });
 async function waitEvent(kind, connection, predicate = () => true) {
   const deadline = Date.now() + timeout;
@@ -85,11 +90,11 @@ async function openTab() {
   assert.equal(listed.status(), 200);
   assert.ok((await listed.json()).credentials.some(item => item.id === credential), "Expected fixture credential missing");
   step("select exact saved credential");
-  const selected = await page.waitForFunction(sel => [...document.querySelectorAll(sel+" li")]
-    .find(li => li.textContent.includes("VNC browser fixture"))?.querySelector("button:not([disabled])"), {}, panel);
+  const selected = await page.waitForFunction((sel, name) => [...document.querySelectorAll(sel+" li")]
+    .find(li => li.textContent.includes(name))?.querySelector("button:not([disabled])"), {}, panel, label);
   await selected.asElement().click();
   await selected.dispose();
-  await page.waitForFunction(sel => document.querySelector(sel)?.textContent.includes("已選取：VNC browser fixture"), {}, panel);
+  await page.waitForFunction((sel, name) => document.querySelector(sel)?.textContent.includes("已選取：" + name), {}, panel, label);
   step("probe pinned SSH host");
   const probing = page.waitForResponse(r => r.url()===api+"/api/ssh/host-key/probe" && r.request().method()==="POST");
   await button(panel, "檢查 SSH 主機指紋");
@@ -149,6 +154,65 @@ async function tabClick(vnc) {
   await handle.asElement().click();
   await handle.dispose();
 }
+async function desktopPixel(rgb) {
+  await page.waitForFunction((sel, rgb) => {
+    const el = document.querySelector(sel);
+    const canvas = el?.querySelector("canvas");
+    if (!canvas || el.querySelector(".vnc-overlay") || canvas.width !== 320 || canvas.height !== 240) return false;
+    const p = canvas.getContext("2d")?.getImageData(40,40,1,1).data;
+    // Actual VNC encoding may use lossy compression; check a distinct
+    // color region with a small tolerance, not an exact codec assumption.
+    return p && p[3] === 255 && rgb.every((v,i) => Math.abs(v-p[i]) <= 16);
+  }, {}, view, rgb);
+}
+
+async function desktopConnect(expected) {
+  const input = await page.waitForSelector(view + " input[type=password]", {visible:true});
+  await input.type(vncPassword);
+  await connect();
+  await desktopPixel(expected);
+  assert.equal(await page.$(view + " input[type=password]"), null);
+}
+
+async function desktopExercise() {
+  step("real x11vnc password authentication and initial framebuffer");
+  await desktopConnect([32,96,192]);
+  step("real X11 pointer event changes window color");
+  const canvas = await page.$(view+" canvas");
+  const box = await canvas.boundingBox();
+  assert.ok(box);
+  await page.mouse.click(box.x+box.width/2, box.y+box.height/2);
+  await desktopPixel([192,32,48]);
+  step("real X11 keyboard event changes window color");
+  await page.keyboard.press("a");
+  await desktopPixel([32,160,64]);
+  step("deactivate and reconnect authenticated desktop");
+  await tabClick(false);
+  await tabClick(true);
+  await page.waitForSelector(view+" input[type=password]", {visible:true});
+  assert.equal(seen.length,1,"Tab activation must not auto-connect");
+  await desktopConnect([32,160,64]);
+  step("no VNC password or capability in browser storage");
+  const persisted = await page.evaluate((id, password, ssh) =>
+    [localStorage,sessionStorage].some(s=>Object.values(s).some(v=>
+      v.includes(id) || v.includes(password) || v.includes(ssh) || v.includes("rustVncCredentialId"))),
+    credential,vncPassword,sshPassword);
+  assert.equal(persisted,false);
+  let deletes = 0;
+  page.on("request", r => {if(r.method()==="DELETE" && new URL(r.url()).pathname.startsWith("/api/sessions/")) deletes++;});
+  await page.click(".tab-bar-scroll .tab.active .tab-close");
+  await page.waitForFunction(sel=>!document.querySelector(sel),{},view);
+  assert.equal(deletes,0);
+  assert.equal(seen.length,2);
+  assert.equal(repeated,false);
+  for (const info of seen) assert.deepEqual(info,{origin:"ws://127.0.0.1:8001",scope:true,
+    keys:"credential_id,port,ticket",idMatches:true,portMatches:true,ticketValid:true,leaked:false});
+  await page.reload({waitUntil:"load"});
+  await page.waitForSelector(".tab-bar-scroll .tab",{visible:true});
+  assert.equal(await page.$(view),null);
+  console.log("PASS: real Xvfb/x11vnc password authentication, actual X11 pointer/key changes, canvas updates and manual reconnect");
+}
+
 try {
   await page.evaluateOnNewDocument((key, backend, origin) => {
     if (location.origin !== origin) return;
@@ -164,6 +228,9 @@ try {
   step("saved credential and explicit VNC tab");
   await openTab();
   assert.equal(seen.length, 0, "Tab creation must not connect automatically");
+  if (desktopMode) {
+    await desktopExercise();
+  } else {
   step("password-required negative handshake");
   await connect();
   await page.waitForSelector(view + " .vnc-overlay-error", {visible:true});
@@ -205,6 +272,7 @@ try {
   await page.waitForSelector(".tab-bar-scroll .tab",{visible:true});
   assert.equal(await page.$(view),null);
   console.log("PASS: real Chromium/noVNC RFB pixels, keyboard/pointer, manual reconnect, fresh tickets and tab teardown");
+  }
 } catch {
   // Puppeteer/network errors can contain request URLs or capability tokens.
   console.error("VNC browser E2E failed at stage: " + stage);
