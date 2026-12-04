@@ -236,7 +236,11 @@ jobs:
           kill -0 "$rust_pid" "$web_pid"
           export CHROME_PATH="$(command -v google-chrome || command -v chromium)"
           node scripts/rust-vault-browser-e2e.mjs
+          # Serve an inert same-origin peer page for genuine cross-tab storage
+          # events; avoid Chromium request interception in this fixture.
+          printf '%s\n' '<!doctype html><title>Storage fixture</title>' > frontend/out/backend-storage-fixture.html
           timeout 180s node scripts/rust-backend-browser-e2e.mjs
+          rm -f frontend/out/backend-storage-fixture.html
           export E2E_VNC_FIXTURE="$fixture"
           python3 -u scripts/rust-vnc-rfb-fixture.py "$fixture" > "$fixture/rfb.log" 2>&1 &
           rfb_pid=$!

@@ -140,25 +140,48 @@ try{
   const next=await contract("unknown");
   const session=await open(previous.base,"fixture-old-token");
   await workspace(session.page);
+  step("cross-tab: create second browser page");
   const peer=await session.ctx.newPage();
-  // Same-origin inert page with no app or AuthGate, genuine StorageEvent.
-  await peer.setRequestInterception(true);
-  peer.on("request",req=>{if(req.isNavigationRequest())void req.respond({status:200,contentType:"text/html",body:"<!doctype html><title>Storage fixture</title>"});else void req.abort();});
-  await peer.goto(web);
+  peer.setDefaultTimeout(15000);
+  peer.setDefaultNavigationTimeout(15000);
+  step("cross-tab: load same-origin static storage fixture");
+  const response=await peer.goto(new URL("/backend-storage-fixture.html",web).href,{waitUntil:"domcontentloaded"});
+  assert.equal(response?.status(),200);
+  assert.equal(await peer.title(),"Storage fixture");
+  step("cross-tab: verify old key and origin are shared");
+  assert.equal(await peer.evaluate((base,key)=>localStorage.getItem("winkterm-backend-url")===base &&
+    localStorage.getItem("winkterm-access-key")===key,previous.base,"fixture-old-token"),true);
+  step("cross-tab: mutate backend URL via actual peer storage");
   await peer.evaluate(base=>localStorage.setItem("winkterm-backend-url",base),next.base);
+  await peer.close();
+  await session.page.bringToFront();
+  step("cross-tab: observe unmounted workspace before retry");
   await blocked(session.page);
-  await retry(session.page);
+  assert.equal(next.state.requests.length,0,"New backend contacted before retry");
+  step("cross-tab: retry with explicit navigation synchronization");
+  const navigation=session.page.waitForNavigation({waitUntil:"domcontentloaded",timeout:20000});
+  await Promise.all([navigation,session.page.evaluate(()=>{
+    const button=[...document.querySelectorAll("button")].find(b=>b.textContent.trim()==="Retry");
+    if(!button)throw new Error("Retry action missing");
+    button.click();
+  })]);
+  step("cross-tab: verify new backend authentication and health");
   await blocked(session.page);
   await session.page.waitForFunction(()=>localStorage.getItem("winkterm-access-key")===null);
+  assert.equal(await session.page.evaluate(base=>localStorage.getItem("winkterm-backend-url")===base,next.base),true);
   assert.ok(next.state.requests.some(x=>x.path==="/api/auth/status"));
+  assert.ok(next.state.requests.some(x=>x.path==="/health"));
   assert.ok(next.state.requests.every(x=>!x.hasKey&&!x.queryKey));
   assert.equal(await session.page.$(".layout-container"),null);
   await session.ctx.close();
   console.log("PASS: backend-aware Rust first-run, Python contract, health fail-closed/retry and cross-tab key isolation");
-}catch{
-  console.error("Backend browser E2E failed at stage: "+stage);
+}catch(error){
+  // Do not print assertion values, raw URLs, headers or credentials.
+  const category=error?.name==="TimeoutError"?"timeout":error?.name==="AssertionError"?"assertion":"other";
+  console.error("Backend browser E2E failed at stage: "+stage+" ("+category+")");
   process.exitCode=1;
 }finally{
+  console.log("Backend E2E: close browser and contract servers");
   await browser.close();
   for(const server of servers){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
 }
