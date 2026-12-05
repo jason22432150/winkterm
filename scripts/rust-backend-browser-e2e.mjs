@@ -264,8 +264,24 @@ try{
   const input = terminal + " .xterm-helper-textarea";
   const key = "winkterm-rust-terminal-appearance";
   const initialSockets = first.terminalSockets.length;
-  const clip = () => first.page.evaluate(()=>navigator.clipboard.readText());
-  const seedClip = () => first.page.evaluate(()=>navigator.clipboard.writeText("clipboard-sentinel"));
+  // Report only fixed error categories, never raw clipboard data or URLs.
+  const clipboardOp = async (write) => {
+    const result=await first.page.evaluate(async write=>{
+      try {
+        if(!document.hasFocus())return {error:"document-not-focused"};
+        if(!navigator.clipboard)return {error:"clipboard-unavailable"};
+        if(write){await navigator.clipboard.writeText("clipboard-sentinel");return {ok:true};}
+        const text=await navigator.clipboard.readText();
+        return {ok:true,fixture:text==="WINKTERM_COPY_FIXTURE",sentinel:text==="clipboard-sentinel"};
+      }catch(error){
+        return {error:["NotAllowedError","NotFoundError","SecurityError","AbortError"].includes(error?.name)?error.name:"other"};
+      }
+    },write);
+    assert.ok(result.ok,"Clipboard operation failed: "+result.error);
+    return result.fixture?"WINKTERM_COPY_FIXTURE":result.sentinel?"clipboard-sentinel":"other";
+  };
+  const clip = () => clipboardOp(false);
+  const seedClip = () => clipboardOp(true);
   const setCopy = async (copyOnSelection,copyShortcut) => {
     await first.page.evaluate((key,copyOnSelection,copyShortcut)=>{
       const p=JSON.parse(localStorage.getItem(key));
@@ -294,19 +310,43 @@ try{
   const selectFixture=async()=>{
     const point=await first.page.evaluate(()=>{
       const row=[...document.querySelectorAll(".terminal-container .xterm-rows > div")].find(r=>r.textContent.trim()==="WINKTERM_COPY_FIXTURE");
-      if(!row)throw Error("Missing fixture row");
+      if(!row)return {error:"missing-row"};
+      const walker=document.createTreeWalker(row,NodeFilter.SHOW_TEXT);
+      const chars=[];
+      while(walker.nextNode()){
+        const node=walker.currentNode;
+        for(let offset=0;offset<node.textContent.length;offset++)chars.push({node,offset,char:node.textContent[offset]});
+      }
+      const start=chars.map(c=>c.char).join("").indexOf("WINKTERM_COPY_FIXTURE");
+      if(start<0)return {error:"missing-text"};
+      const first=chars[start],last=chars[start+"WINKTERM_COPY_FIXTURE".length-1];
       const range=document.createRange();
-      range.selectNodeContents(row);
+      range.setStart(first.node,first.offset);
+      range.setEnd(last.node,last.offset+1);
       const rect=range.getBoundingClientRect();
-      if(!rect.width||!rect.height)throw Error("Fixture row not rendered");
+      if(!rect.width||!rect.height)return {error:"zero-text-bounds"};
       return {x:rect.left+rect.width/2,y:rect.top+rect.height/2};
     });
+    assert.ok(!point.error,"Fixture selection failed: "+point.error);
     await first.page.mouse.click(point.x,point.y,{clickCount:2});
+    await first.page.waitForFunction(()=>!!document.querySelector(".terminal-container .xterm-selection > div"));
   };
   step("clipboard: disabled selection copy");
   await setCopy(false,"terminal");
+  step("clipboard: verify focused page and permissions");
+  const permission=await first.page.evaluate(async()=>{
+    const state=async name=>{try{return (await navigator.permissions.query({name})).state;}catch{return "unsupported";}};
+    return {focused:document.hasFocus(),read:await state("clipboard-read"),write:await state("clipboard-write")};
+  });
+  console.log("Clipboard fixture permission states: "+JSON.stringify(permission));
+  assert.ok(permission.focused,"Clipboard page not focused");
+  step("clipboard: seed sentinel");
   await seedClip();
+  step("clipboard: read seeded sentinel");
+  assert.equal(await clip(),"clipboard-sentinel");
+  step("clipboard: select fixture with auto-copy disabled");
   await selectFixture();
+  step("clipboard: read after disabled selection");
   assert.equal(await clip(),"clipboard-sentinel","Disabled auto-copy changed clipboard");
   step("clipboard: explicit copy shortcut");
   const before=first.interruptCount();
@@ -431,6 +471,8 @@ try{
   // Do not print assertion values, raw URLs, headers or credentials.
   const category=error?.name==="TimeoutError"?"timeout":error?.name==="AssertionError"?"assertion":"other";
   console.error("Backend browser E2E failed at stage: "+stage+" ("+category+")");
+  // These messages are constructed exclusively from fixed diagnostic tokens.
+  if(category==="assertion" && /^(Clipboard operation failed: (document-not-focused|clipboard-unavailable|NotAllowedError|NotFoundError|SecurityError|AbortError|other)|Fixture selection failed: (missing-row|missing-text|zero-text-bounds)|Clipboard page not focused)$/.test(error.message))console.error(error.message);
   process.exitCode=1;
 }finally{
   console.log("Backend E2E: close browser and contract servers");
