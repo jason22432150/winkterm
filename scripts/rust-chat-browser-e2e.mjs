@@ -230,6 +230,36 @@ try {
   assert.equal(suggestionRequests, 2);
   assert.equal((await history(operator))[0].title, "CI chat title");
 
+  step("two browser contexts reject a stale title edit and refresh the winner");
+  const peer = await openPage(operator, "operator");
+  try {
+    await ready(peer.page);
+    await peer.page.waitForFunction(() => document.querySelector(".ai-tab.active .ai-tab-title")?.textContent === "CI chat title");
+    const titlePath = api + "/api/chat/conversations/" + first.id + "/title";
+    const winner = peer.page.waitForResponse(r => r.url() === titlePath && r.request().method() === "POST", { timeout });
+    peer.page.once("dialog", d => void d.accept("Concurrent winner"));
+    await peer.page.click(".ai-tab.active .ai-tab-regen");
+    assert.equal((await winner).status(), 200);
+    const rejected = page.waitForResponse(r => r.url() === titlePath && r.request().method() === "POST", { timeout });
+    const refreshed = page.waitForResponse(r => r.url() === titlePath.slice(0, -6) && r.request().method() === "GET", { timeout });
+    page.once("dialog", d => void d.accept("Stale edit"));
+    await page.click(".ai-tab.active .ai-tab-regen");
+    assert.equal((await rejected).status(), 409);
+    assert.equal((await refreshed).status(), 200);
+    await page.waitForFunction(() => document.querySelector(".ai-tab.active .ai-tab-title")?.textContent === "Concurrent winner" &&
+      document.querySelector(".ai-error")?.textContent.includes("Your edit was not saved."));
+    assert.equal((await history(operator))[0].title, "Concurrent winner");
+    const restored = page.waitForResponse(r => r.url() === titlePath && r.request().method() === "POST", { timeout });
+    page.once("dialog", d => void d.accept("CI chat title"));
+    await page.click(".ai-tab.active .ai-tab-regen");
+    assert.equal((await restored).status(), 200);
+    await page.waitForFunction(() => document.querySelector(".ai-tab.active .ai-tab-title")?.textContent === "CI chat title" &&
+      !document.querySelector(".ai-error"));
+  } finally {
+    await peer.context.close();
+    diagnosticRecord = record;
+  }
+
   step("stop isolated conversation and regenerate");
   await page.click(".ai-tab-new");
   await page.waitForFunction(() => document.querySelectorAll(".ai-tab").length === 2 &&

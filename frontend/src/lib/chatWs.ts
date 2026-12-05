@@ -7,6 +7,7 @@ import { getAccessKey } from "./auth";
 import { useBackendEngine } from "./backendEngine";
 import { legacyChatSocketUrl } from "./terminalTransport";
 import axios from "./axios";
+import { isAxiosError } from "axios";
 import { RustToolSession, isRustToolEvent, type RustToolState, type ToolMode,
   type ToolTarget, type ExecutionScope, type AnalysisSelection } from "./rustToolProtocol";
 
@@ -850,6 +851,26 @@ export function useChatWs() {
     setState((s) => ({ ...s, model }));
   }, []);
 
+  // A conflict is never retried automatically. Refresh only the title, not
+  // the message context, and discard responses from an invalidated identity.
+  const recoverTitleConflict = useCallback(async (id: string, guard: () => void) => {
+    const message = "Conversation title changed elsewhere. Your edit was not saved.";
+    try {
+      guard();
+      const response = await axios.get("/api/chat/conversations/" + encodeURIComponent(id), { timeout: 10000 });
+      guard();
+      const current = response.data?.conversation;
+      if (current?.id !== id || typeof current.title !== "string" ||
+          new TextEncoder().encode(current.title).length > 256) throw new Error("Invalid conversation");
+      setState(s => ({ ...updateConv(s, id, c => ({ ...c, title: current.title })), error: message }));
+    } catch {
+      try {
+        guard();
+        setState(s => ({ ...s, error: message + " Reconnect to refresh." }));
+      } catch { /* Scope changed; discard the result. */ }
+    }
+  }, []);
+
   // Suggestion is read-only until the caller explicitly accepts a title.
   const suggestConvTitle = useCallback(async (id: string, expectedTitle: string, confirmTitle: (title: string) => string | null) => {
     if (engineRef.current !== "rust" || historyMutation.current || isStreamingRef.current ||
@@ -884,11 +905,13 @@ export function useChatWs() {
       await axios.post(path + "/title", { title, expected_title: expectedTitle }, { timeout: 10000 });
       guard();
       setState(s => ({ ...updateConv(s, id, c => ({ ...c, title })), error: null }));
-    } catch {
-      if (attempt === connectAttempt.current && key === getAccessKey())
+    } catch (error) {
+      if (isAxiosError(error) && error.response?.status === 409) {
+        await recoverTitleConflict(id, guard);
+      } else if (attempt === connectAttempt.current && key === getAccessKey())
         setState(s => ({ ...s, error: "Cannot generate or save conversation title" }));
     } finally { historyMutation.current = false; }
-  }, []);
+  }, [recoverTitleConflict]);
 
   // Update conversation title
   const updateConvTitle = useCallback(async (id: string, title: string, expectedTitle?: string) => {
@@ -903,15 +926,28 @@ export function useChatWs() {
       historyMutation.current = true;
       const attempt = connectAttempt.current;
       const key = getAccessKey();
+      const origin = axios.defaults.baseURL || "";
+      const guard = () => {
+        if (attempt !== connectAttempt.current || key !== getAccessKey() ||
+            engineRef.current !== "rust" || origin !== (axios.defaults.baseURL || ""))
+          throw new Error("Conversation identity changed");
+        chatApiOrigin(window.location.href, getApiBaseUrl(), origin);
+        if (!rustSocketCheck.current) throw new Error("Missing socket identity");
+        rustSocketCheck.current();
+      };
       try {
-        chatApiOrigin(window.location.href, getApiBaseUrl(), axios.defaults.baseURL || "");
+        guard();
         if (expectedTitle === undefined) throw new Error("Missing original title");
         await axios.post("/api/chat/conversations/" + encodeURIComponent(id) + "/title", { title, expected_title: expectedTitle });
-        if (attempt === connectAttempt.current && key === getAccessKey()) {
-          setState((s) => updateConv(s, id, (c) => ({ ...c, title: title.trim() })));
+        guard();
+        setState(s => ({ ...updateConv(s, id, c => ({ ...c, title: title.trim() })), error: null }));
+      } catch (error) {
+        if (isAxiosError(error) && error.response?.status === 409) {
+          await recoverTitleConflict(id, guard);
+        } else {
+          try { guard(); setState(s => ({ ...s, error: "Cannot rename conversation" })); }
+          catch { /* Scope changed; discard the result. */ }
         }
-      } catch {
-        if (attempt === connectAttempt.current) setState((s) => ({ ...s, error: "Cannot rename conversation" }));
       } finally { historyMutation.current = false; }
       return;
     }
@@ -931,7 +967,7 @@ export function useChatWs() {
     // Persist to backend
     axios.post(`/api/chat/conversations/${encodeURIComponent(id)}/title`, { title })
       .catch(() => {});
-  }, []);
+  }, [recoverTitleConflict]);
 
   // Rust tool requests use the same authenticated socket but never chat history.
   const runRustTool = useCallback((action: (session: RustToolSession,

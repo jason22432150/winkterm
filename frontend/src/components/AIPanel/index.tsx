@@ -716,7 +716,9 @@ export default function AIPanel({ onClose, toolTargets = [] }: { onClose?: () =>
 
       {error && (
         <div className="ai-error">
-          <span>{error}</span>
+          <span>{locale === "zh" && error.startsWith("Conversation title changed elsewhere.")
+            ? "對話標題已在其他地方修改，本次修改未儲存。" + (error.endsWith("Reconnect to refresh.") ? " 請重新連線以更新。" : "")
+            : error}</span>
           <button className="ai-error-retry" onClick={reconnect}>
             Reconnect
           </button>
