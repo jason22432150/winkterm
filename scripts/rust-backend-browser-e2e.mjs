@@ -77,13 +77,22 @@ async function open(base, key, preferences=true) {
   const legacyCalls=[];
   const healthHeaders=[];
   const terminalSockets=[];
+  const terminalRequestIds=new Set();
+  let interrupts=0;
+  let fixtureInputs=0;
   const cdp=await page.createCDPSession();
   await cdp.send("Network.enable");
-  cdp.on("Network.webSocketCreated",({url})=>{
+  cdp.on("Network.webSocketCreated",({url,requestId})=>{
     const u=new URL(url);
-    if(u.pathname.startsWith("/ws/terminal/"))terminalSockets.push({
-      host:u.host,key:u.searchParams.has("key"),ticket:u.searchParams.has("ticket"),
-    });
+    if(u.pathname.startsWith("/ws/terminal/")){
+      terminalRequestIds.add(requestId);
+      terminalSockets.push({host:u.host,key:u.searchParams.has("key"),ticket:u.searchParams.has("ticket")});
+    }
+  });
+  cdp.on("Network.webSocketFrameSent",({requestId,response})=>{
+    if(!terminalRequestIds.has(requestId)||response.opcode!==1)return;
+    if(response.payloadData==="\x03")interrupts++;
+    if(response.payloadData==="\r")fixtureInputs++;
   });
   page.on("request",req=>{
     const u=new URL(req.url());
@@ -92,7 +101,7 @@ async function open(base, key, preferences=true) {
   });
   await page.goto(web,{waitUntil:"load"});
   await page.removeScriptToEvaluateOnNewDocument(init.identifier);
-  return {ctx,page,legacyCalls,healthHeaders,terminalSockets};
+  return {ctx,page,legacyCalls,healthHeaders,terminalSockets,interruptCount:()=>interrupts,inputCount:()=>fixtureInputs};
 }
 async function workspace(page){await page.waitForSelector(".layout-container",{visible:true});}
 async function blocked(page){
@@ -239,6 +248,70 @@ try{
   assert.equal(await first.page.$eval("#rust-terminal-copy-shortcut",el=>el.value),"terminal");
   await first.page.select("#rust-terminal-size","18");
   await renderedSize(18);
+  step("Rust real clipboard and terminal interrupt shortcuts");
+  await first.ctx.overridePermissions(origin,["clipboard-read","clipboard-write"]);
+  const terminal = ".terminal-container .xterm";
+  const input = terminal + " .xterm-helper-textarea";
+  const key = "winkterm-rust-terminal-appearance";
+  const initialSockets = first.terminalSockets.length;
+  const clip = () => first.page.evaluate(()=>navigator.clipboard.readText());
+  const seedClip = () => first.page.evaluate(()=>navigator.clipboard.writeText("clipboard-sentinel"));
+  const setCopy = async (copyOnSelection,copyShortcut) => {
+    await first.page.evaluate((key,copyOnSelection,copyShortcut)=>{
+      const p=JSON.parse(localStorage.getItem(key));
+      localStorage.setItem(key,JSON.stringify({...p,copyOnSelection,copyShortcut}));
+      window.dispatchEvent(new Event("winkterm-rust-terminal-appearance-changed"));
+    },key,copyOnSelection,copyShortcut);
+  };
+  await first.page.bringToFront();
+  await first.page.click(terminal);
+  await first.page.focus(input);
+  const inputBefore=first.inputCount();
+  await first.page.keyboard.type("printf 'WINKTERM_COPY_FIXTURE\\n'");
+  await first.page.keyboard.press("Enter");
+  await first.page.waitForFunction(()=>[...document.querySelectorAll(".terminal-container .xterm-rows > div")].some(r=>r.textContent.trim()==="WINKTERM_COPY_FIXTURE"));
+  assert.ok(first.inputCount()>inputBefore);
+  // Select a known harmless output line using real mouse gestures, not a
+  // programmatic xterm selection or mocked clipboard implementation.
+  const selectFixture=async()=>{
+    const point=await first.page.evaluate(()=>{
+      const row=[...document.querySelectorAll(".terminal-container .xterm-rows > div")].find(r=>r.textContent.trim()==="WINKTERM_COPY_FIXTURE");
+      if(!row)throw Error("Missing fixture row");
+      const range=document.createRange();
+      range.selectNodeContents(row);
+      const rect=range.getBoundingClientRect();
+      if(!rect.width||!rect.height)throw Error("Fixture row not rendered");
+      return {x:rect.left+rect.width/2,y:rect.top+rect.height/2};
+    });
+    await first.page.mouse.click(point.x,point.y,{clickCount:2});
+  };
+  await setCopy(false,"terminal");
+  await seedClip();
+  await selectFixture();
+  assert.equal(await clip(),"clipboard-sentinel","Disabled auto-copy changed clipboard");
+  const before=first.interruptCount();
+  await first.page.keyboard.down("Control");
+  await first.page.keyboard.down("Shift");
+  await first.page.keyboard.press("KeyC");
+  await first.page.keyboard.up("Shift");
+  await first.page.keyboard.up("Control");
+  assert.equal(await clip(),"WINKTERM_COPY_FIXTURE");
+  assert.equal(first.interruptCount(),before,"Explicit copy sent interrupt");
+  await first.page.focus(input);
+  await first.page.keyboard.down("Control");
+  await first.page.keyboard.press("KeyC");
+  await first.page.keyboard.up("Control");
+  for(let i=0;first.interruptCount()===before&&i<50;i++)await new Promise(r=>setTimeout(r,100));
+  assert.equal(first.interruptCount(),before+1);
+  await setCopy(true,"terminal");
+  await seedClip();
+  await first.page.click(terminal);
+  await selectFixture();
+  for(let i=0;await clip()!=="WINKTERM_COPY_FIXTURE"&&i<50;i++)await new Promise(r=>setTimeout(r,100));
+  assert.equal(await clip(),"WINKTERM_COPY_FIXTURE");
+  assert.equal(first.interruptCount(),before+1);
+  assert.equal(first.terminalSockets.length,initialSockets);
+  await setCopy(false,"terminal");
   step("Rust local language and theme preferences persist");
   await first.page.waitForSelector("#rust-pref-language",{visible:true});
   await first.page.select("#rust-pref-language","zh");
