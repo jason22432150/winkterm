@@ -1416,3 +1416,7 @@
 }
 .ai-history-search span, .ai-history-empty { font-size: 11px; color: var(--fg-secondary); }
 .ai-history-empty { padding: 6px 8px; white-space: nowrap; }
+
+.ai-title-actions { flex-shrink: 0; padding: 4px 8px; }
+.ai-title-actions button { color: var(--fg-primary); background: var(--bg-tertiary); border: 1px solid var(--border-default); border-radius: 4px; padding: 4px 8px; cursor: pointer; }
+.ai-title-actions button:disabled { opacity: .5; cursor: default; }

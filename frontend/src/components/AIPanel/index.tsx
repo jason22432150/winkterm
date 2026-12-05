@@ -408,8 +408,10 @@ function ConvTabs({
 }
 
 export default function AIPanel({ onClose, toolTargets = [] }: { onClose?: () => void; toolTargets?: ToolTargetOption[] }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const chat = useChatWs();
+  const [titleBusy, setTitleBusy] = useState(false);
+  const titlePending = useRef(false);
   const { rustToolBusy, engine, conversations, activeConvId, messages, isStreaming, isConnected, error, mode, model, inputTokens, outputTokens, maxContext, messageQueue, pendingApproval, sendMessage, stopGeneration, sendToolDecision, interruptAndSend, removeFromQueue, newConversation, switchConversation, deleteConversation, updateConvTitle, switchMode, switchModel, reconnect } = chat;
   const [input, setInput] = useState("");
   const [suggestions, setSuggestions] = useState<string[]>([]);
@@ -523,6 +525,27 @@ export default function AIPanel({ onClose, toolTargets = [] }: { onClose?: () =>
       .catch(() => {});
   }, [engine, isStreaming, rustToolBusy, isConnected, conversations, updateConvTitle]);
 
+  const handleSuggestTitle = async () => {
+    if (engine !== "rust" || isStreaming || rustToolBusy || !isConnected || titlePending.current ||
+        !conversations.find(c => c.id === activeConvId)?.messages.length) return;
+    const local = (en: string, zh: string, fr: string) => locale === "zh" ? zh : locale === "fr" ? fr : en;
+    if (!window.confirm(local(
+      "Send up to 512 characters of the first retained message to the configured Chat model to suggest a title? Model charges may apply.",
+      "將第一則保留訊息的前 512 個字元傳送至已設定的 Chat 模型以建議標題？可能產生模型費用。",
+      "Envoyer les 512 premiers caractères du premier message conservé au modèle Chat configuré ? Des frais peuvent s’appliquer."))) return;
+    titlePending.current = true;
+    setTitleBusy(true);
+    try {
+      await chat.suggestConvTitle(activeConvId, suggestion => window.prompt(local(
+        "Review or edit the suggested title. OK saves it; Cancel keeps the current title.",
+        "確認或修改建議標題。按確定儲存，取消則保留原標題。",
+        "Vérifiez ou modifiez le titre proposé. OK enregistre, Annuler conserve le titre actuel."), suggestion));
+    } finally {
+      titlePending.current = false;
+      setTitleBusy(false);
+    }
+  };
+
   const handleModeSelect = (m: ChatMode) => {
     switchMode(m);
     setModeDropdownOpen(false);
@@ -584,8 +607,14 @@ export default function AIPanel({ onClose, toolTargets = [] }: { onClose?: () =>
         onDelete={deleteConversation}
         onRegenerateTitle={handleRegenerateTitle}
         rustMode={engine === "rust"}
-        busy={engine === "rust" && (isStreaming || rustToolBusy || !isConnected)}
+        busy={engine === "rust" && (isStreaming || rustToolBusy || !isConnected || titleBusy)}
       />
+      {engine === "rust" && <div className="ai-title-actions">
+        <button type="button" data-ai-suggest-title disabled={titleBusy || isStreaming || rustToolBusy || !isConnected || !messages.length}
+          onClick={() => void handleSuggestTitle()}>{titleBusy
+          ? (locale === "zh" ? "產生標題中…" : locale === "fr" ? "Génération…" : "Generating title…")
+          : (locale === "zh" ? "AI 智慧命名" : locale === "fr" ? "Proposer un titre IA" : "Suggest AI title")}</button>
+      </div>}
 
       <div className="ai-messages">
         {messages.length === 0 && (

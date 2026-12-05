@@ -192,6 +192,44 @@ try {
   assert.equal((await rename).status(), 200);
   await page.waitForFunction(() => document.querySelector(".ai-tab.active .ai-tab-title")?.textContent === "CI chat title");
 
+  step("AI title suggestion consent and editable preview");
+  const suggestionPath = api + "/api/chat/conversations/" + first.id + "/suggest-title";
+  let suggestionRequests = 0;
+  const countSuggestions = req => { if (req.url() === suggestionPath && req.method() === "POST") suggestionRequests++; };
+  page.on("request", countSuggestions);
+  page.once("dialog", dialog => void dialog.dismiss());
+  await page.click("[data-ai-suggest-title]");
+  assert.equal(suggestionRequests, 0);
+  let dialogs = 0;
+  const cancelPreview = async dialog => {
+    if (++dialogs === 1) await dialog.accept();
+    else await dialog.dismiss();
+  };
+  page.on("dialog", cancelPreview);
+  const suggested = page.waitForResponse(r => r.url() === suggestionPath && r.request().method() === "POST", { timeout });
+  await page.click("[data-ai-suggest-title]");
+  assert.equal((await suggested).status(), 200);
+  await page.waitForFunction(() => !document.querySelector("[data-ai-suggest-title]")?.disabled);
+  page.off("dialog", cancelPreview);
+  assert.equal(dialogs, 2);
+  assert.equal((await history(operator))[0].title, "CI chat title");
+  dialogs = 0;
+  const acceptPreview = async dialog => {
+    if (++dialogs === 1) await dialog.accept();
+    else await dialog.accept("CI chat title");
+  };
+  page.on("dialog", acceptPreview);
+  const savedTitle = page.waitForResponse(r => r.url() === api + "/api/chat/conversations/" + first.id + "/title" &&
+    r.request().method() === "POST", { timeout });
+  await page.click("[data-ai-suggest-title]");
+  assert.equal((await savedTitle).status(), 200);
+  await page.waitForFunction(() => !document.querySelector("[data-ai-suggest-title]")?.disabled);
+  page.off("dialog", acceptPreview);
+  page.off("request", countSuggestions);
+  assert.equal(dialogs, 2);
+  assert.equal(suggestionRequests, 2);
+  assert.equal((await history(operator))[0].title, "CI chat title");
+
   step("stop isolated conversation and regenerate");
   await page.click(".ai-tab-new");
   await page.waitForFunction(() => document.querySelectorAll(".ai-tab").length === 2 &&

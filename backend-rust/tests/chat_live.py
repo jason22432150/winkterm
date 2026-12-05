@@ -118,7 +118,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if prompt.startswith("Suggest a short conversation title"):
                 prefix, _, payload = prompt.partition("\n")
                 assert "untrusted data" in prefix
-                assert json.loads(payload) == {"message": "after-delete"}
+                expected = "normal" if os.environ.get("E2E_BROWSER_TOOLS") == "1" else "after-delete"
+                assert json.loads(payload) == {"message": expected}
                 assert body["stream"] is True and len(messages) == 1
                 with self.server.mutex:
                     self.server.requests.append("title-fixture")

@@ -850,6 +850,46 @@ export function useChatWs() {
     setState((s) => ({ ...s, model }));
   }, []);
 
+  // Suggestion is read-only until the caller explicitly accepts a title.
+  const suggestConvTitle = useCallback(async (id: string, confirmTitle: (title: string) => string | null) => {
+    if (engineRef.current !== "rust" || historyMutation.current || isStreamingRef.current ||
+        connecting.current || rustSession.current.busy || activeConvIdRef.current !== id) return;
+    historyMutation.current = true;
+    const attempt = connectAttempt.current;
+    const key = getAccessKey();
+    const origin = axios.defaults.baseURL || "";
+    const guard = () => {
+      if (attempt !== connectAttempt.current || key !== getAccessKey() ||
+          engineRef.current !== "rust" || activeConvIdRef.current !== id ||
+          origin !== (axios.defaults.baseURL || "")) throw new Error("Conversation identity changed");
+      chatApiOrigin(window.location.href, getApiBaseUrl(), origin);
+      if (!rustSocketCheck.current) throw new Error("Missing socket identity");
+      rustSocketCheck.current();
+    };
+    try {
+      guard();
+      const path = "/api/chat/conversations/" + encodeURIComponent(id);
+      const response = await axios.post(path + "/suggest-title", { consent: true }, { timeout: 30000 });
+      guard();
+      const suggestion = response.data?.title;
+      if (typeof suggestion !== "string" || !suggestion.trim() ||
+          new TextEncoder().encode(suggestion).length > 256 || /[\u0000-\u001f\u007f-\u009f]/.test(suggestion))
+        throw new Error("Invalid title suggestion");
+      const chosen = confirmTitle(suggestion);
+      if (chosen === null) return;
+      const title = chosen.trim();
+      if (!title || new TextEncoder().encode(title).length > 256 ||
+          /[\u0000-\u001f\u007f-\u009f]/.test(title)) throw new Error("Invalid conversation title");
+      guard();
+      await axios.post(path + "/title", { title }, { timeout: 10000 });
+      guard();
+      setState(s => ({ ...updateConv(s, id, c => ({ ...c, title })), error: null }));
+    } catch {
+      if (attempt === connectAttempt.current && key === getAccessKey())
+        setState(s => ({ ...s, error: "Cannot generate or save conversation title" }));
+    } finally { historyMutation.current = false; }
+  }, []);
+
   // Update conversation title
   const updateConvTitle = useCallback(async (id: string, title: string) => {
     if (engineRef.current === "unknown") return;
@@ -1055,6 +1095,7 @@ export function useChatWs() {
     switchConversation,
     deleteConversation,
     updateConvTitle,
+    suggestConvTitle,
     switchMode,
     switchModel,
     reconnect: connect,
