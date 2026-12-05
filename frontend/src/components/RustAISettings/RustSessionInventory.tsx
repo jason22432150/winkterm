@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useBackendEngine } from "@/lib/backendEngine";
 import { getAccessKey } from "@/lib/auth";
 import { getApiBaseUrl } from "@/lib/config";
@@ -35,6 +35,8 @@ export default function RustSessionInventory() {
   const [sessions, setSessions] = useState<Session[]>([]);
   const scope = useRef<{ origin: string; key: string } | null>(null);
   const pending = useRef<AbortController | null>(null);
+  const [automatic, setAutomatic] = useState(false);
+  const [updatedAt, setUpdatedAt] = useState<number | null>(null);
 
   useEffect(() => {
     scope.current = { origin: backend.origin, key: getAccessKey() };
@@ -43,6 +45,8 @@ export default function RustSessionInventory() {
           event.key !== "winkterm-backend-url") return;
       pending.current?.abort();
       scope.current = null;
+      setAutomatic(false);
+      setUpdatedAt(null);
       setSessions([]);
       setStatus("error");
     };
@@ -55,11 +59,12 @@ export default function RustSessionInventory() {
     };
   }, [backend]);
 
-  async function refresh() {
-    if (pending.current || backend.engine !== "rust") return;
+  const refresh = useCallback(async () => {
+    if (pending.current || backend.engine !== "rust" || !scope.current) return;
     const controller = new AbortController();
     pending.current = controller;
     setSessions([]);
+    setUpdatedAt(null);
     setStatus("loading");
     const timer = window.setTimeout(() => controller.abort(), 10000);
     const captured = scope.current;
@@ -84,6 +89,7 @@ export default function RustSessionInventory() {
       guard();
       if (controller.signal.aborted) throw new Error("Request aborted");
       if (response.status === 401 || response.status === 403) {
+        setAutomatic(false);
         setStatus("denied");
         return;
       }
@@ -92,23 +98,43 @@ export default function RustSessionInventory() {
       guard();
       if (controller.signal.aborted) throw new Error("Request aborted");
       setSessions(rows);
+      setUpdatedAt(Date.now());
       setStatus("ready");
     } catch {
       if (pending.current === controller && scope.current === captured) {
         setSessions([]);
+        setAutomatic(false);
         setStatus("error");
       }
     } finally {
       window.clearTimeout(timer);
       if (pending.current === controller) pending.current = null;
     }
-  }
+  }, [backend]);
+
+  useEffect(() => {
+    if (!automatic) return;
+    const tick = () => {
+      if (document.visibilityState === "visible") void refresh();
+    };
+    tick();
+    const timer = window.setInterval(tick, 5000);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, [automatic, refresh]);
 
   return <section aria-label={tr("Rust session inventory", "Rust 工作階段清單")} data-rust-session-inventory data-status={status}>
     <h3>{tr("Terminal sessions", "終端機工作階段")}</h3>
     <p>{tr("Read-only snapshot of visible live terminals. No reconnect or close action.", "唯讀快照，只顯示可見的存活終端機，不會重新連線或關閉。")}</p>
     <button type="button" className="settings-btn settings-btn-secondary" disabled={status === "loading"}
       onClick={() => void refresh()}>{tr("Refresh terminal sessions", "重新整理終端機工作階段")}</button>
+    <label><input type="checkbox" data-session-auto-refresh checked={automatic}
+      disabled={status === "loading" && !automatic}
+      onChange={event => setAutomatic(event.target.checked)} /> {tr("Auto-refresh every 5 seconds", "每 5 秒自動重新整理")}</label>
+    {updatedAt !== null && <p>{tr("Last refreshed: ", "最後更新：")}{new Date(updatedAt).toLocaleTimeString()}</p>}
     <p role="status">{status === "idle" ? tr("Refresh to view sessions.", "請重新整理以查看工作階段。") :
       status === "loading" ? tr("Loading…", "讀取中…") :
       status === "denied" ? tr("Session access denied.", "沒有工作階段查詢權限。") :

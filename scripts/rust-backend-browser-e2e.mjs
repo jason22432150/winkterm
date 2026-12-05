@@ -158,6 +158,27 @@ try{
   await first.page.click(inventory + " button");
   assert.equal((await refreshed).status(), 200);
   await first.page.waitForSelector(inventory + '[data-status="ready"]');
+  step("session inventory: opt-in automatic refresh");
+  const auto = inventory + " [data-session-auto-refresh]";
+  const autoResponse = () => first.page.waitForResponse(r =>
+    r.url() === rust + "/api/sessions" && r.request().method() === "GET", {timeout:15000});
+  const initialAuto = autoResponse();
+  await first.page.click(auto);
+  assert.equal((await initialAuto).status(), 200);
+  await first.page.waitForSelector(inventory + '[data-status="ready"]');
+  const nextAuto = await autoResponse();
+  assert.equal(nextAuto.status(), 200);
+  await first.page.waitForSelector(inventory + '[data-status="ready"]');
+  await first.page.click(auto);
+  assert.equal(await first.page.$eval(auto, el => el.checked), false);
+  let requestsAfterStop = 0;
+  const countSession = req => {
+    if (req.url() === rust + "/api/sessions" && req.method() === "GET") requestsAfterStop++;
+  };
+  first.page.on("request", countSession);
+  await new Promise(resolve => setTimeout(resolve, 5500));
+  first.page.off("request", countSession);
+  assert.equal(requestsAfterStop, 0, "Disabled polling continued");
   assert.deepEqual(first.legacyCalls, []);
   await first.ctx.close();
   step("Python contract selects legacy UI despite Rust build flags");

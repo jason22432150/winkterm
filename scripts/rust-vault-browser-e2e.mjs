@@ -586,7 +586,30 @@ try {
   const shell = await request(page, "/api/ssh/sessions", "POST",
     () => button(page, "建立 Rust SSH 終端機"), 201);
   assertReference(shell, keyId);
-  assert.ok((await shell.json()).connection_id);
+  const shellData = await shell.json();
+  assert.ok(shellData.connection_id);
+  step("session inventory: operator and viewer role boundaries");
+  const inventory = "[data-rust-session-inventory]";
+  async function refreshInventory(target, expectedStatus, expectedState) {
+    await target.click('.activity-item[title="Settings"]');
+    await target.waitForSelector(inventory, {visible:true});
+    const response = await request(target, "/api/sessions", "GET",
+      () => target.click(inventory + " button"), expectedStatus);
+    await target.waitForSelector(inventory + '[data-status="' + expectedState + '"]');
+    return response;
+  }
+  const operatorInventory = await refreshInventory(page, 200, "ready");
+  const visible = (await operatorInventory.json()).sessions;
+  assert.ok(visible.length > 0, "Operator must see a live SSH session");
+  assert.ok(visible.every(item => item.type === "ssh" && !Object.hasOwn(item, "connection_id")));
+  const rendered = await page.evaluate(selector =>
+    Array.from(document.querySelectorAll(selector + " [data-session-id]"),
+      el => el.getAttribute("data-session-id")).sort(), inventory);
+  assert.deepEqual(rendered, visible.map(item => item.id).sort());
+  const deniedViewer = await openPanel(process.env.E2E_VIEWER_TOKEN, "viewer");
+  await refreshInventory(deniedViewer.page, 403, "denied");
+  assert.equal(await deniedViewer.page.$(inventory + " [data-session-id]"), null);
+  await deniedViewer.context.close();
   await context.close();
   console.log("PASS: browser vault, resumable SFTP interruption/recovery/range download/cleanup, ownership and SSH");
 } catch (error) {
