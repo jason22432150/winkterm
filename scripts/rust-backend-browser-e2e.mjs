@@ -181,17 +181,31 @@ try{
   assert.equal(requestsAfterStop, 0, "Disabled polling continued");
   assert.deepEqual(first.legacyCalls, []);
   step("Rust terminal appearance applies and resets");
+  // The xterm DOM renderer exposes real row font metrics. Wait for the
+  // rendered rows instead of checking only saved preferences.
+  const renderedSize = size => first.page.waitForFunction(expected => {
+    const rows = document.querySelector(".terminal-container .xterm .xterm-rows");
+    return !!rows && parseFloat(getComputedStyle(rows).fontSize) === expected;
+  }, {}, size);
+  await renderedSize(14);
+  const socketCount = first.terminalSockets.length;
   await first.page.select("#rust-terminal-size","20");
   await first.page.select("#rust-terminal-cursor","block");
   await first.page.waitForFunction(()=>{
     const p=JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")||"{}");
     return p.fontSize===20 && p.cursorStyle==="block";
   });
+  await renderedSize(20);
+  assert.equal(first.terminalSockets.length, socketCount, "Appearance edit reopened terminal socket");
   await first.page.click("#rust-terminal-reset");
   await first.page.waitForFunction(()=>{
     const p=JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")||"{}");
     return p.fontSize===null && p.cursorStyle==="bar" && p.cursorBlink===true;
   });
+  await renderedSize(14);
+  assert.equal(first.terminalSockets.length, socketCount, "Appearance reset reopened terminal socket");
+  await first.page.select("#rust-terminal-size","18");
+  await renderedSize(18);
   step("Rust local language and theme preferences persist");
   await first.page.waitForSelector("#rust-pref-language",{visible:true});
   await first.page.select("#rust-pref-language","zh");
@@ -205,6 +219,10 @@ try{
   await first.page.waitForFunction(()=>document.documentElement.getAttribute("data-theme")==="light" &&
     localStorage.getItem("winkterm-language")==="zh");
   assert.deepEqual(first.legacyCalls,[]);
+  step("Rust terminal appearance survives reload");
+  await first.page.waitForSelector(".terminal-container .xterm",{visible:true});
+  await renderedSize(18);
+  assert.equal(await first.page.evaluate(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")).fontSize),18);
   await first.ctx.close();
   step("Python contract selects legacy UI despite Rust build flags");
   const python=await contract("python");
