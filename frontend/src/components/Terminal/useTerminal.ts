@@ -9,6 +9,7 @@ import { xtermDarkTheme, xtermLightTheme } from "@/lib/theme";
 import { useI18n } from "@/lib/i18n";
 import { useToast } from "@/lib/toast";
 import axios from "@/lib/axios";
+import { defaultAppearance, fonts, readAppearance, useRustAppearance } from "@/lib/rustTerminalPreferences";
 
 const DEBUG = process.env.NODE_ENV === "development";
 const SCREEN_SYNC_DELAY = 200; // Debounce delay (ms)
@@ -59,6 +60,7 @@ export function useTerminal(
   const fitAddonRef = useRef<FitAddon | null>(null);
   const serializeAddonRef = useRef<SerializeAddon | null>(null);
   const backend = useBackendEngine();
+  const appearance = useRustAppearance(backend.engine === "rust");
   // The mounted terminal owns its socket; no cross-workspace cache reuse.
   const [socket] = useState(() => new TerminalWebSocket(backend, sessionId, terminalType, sshConnectionId));
   const wsRef = useRef(socket);
@@ -105,14 +107,15 @@ export function useTerminal(
       return;
     }
 
+    const initial = backend.engine === "rust" ? readAppearance() : defaultAppearance;
     const { fontSize, lineHeight } = getTerminalFontSettings(isCompact);
     const term = new Terminal({
       theme: resolvedTheme === "light" ? xtermLightTheme : xtermDarkTheme,
-      fontFamily: "'Cascadia Code', 'Fira Code', 'JetBrains Mono', Consolas, monospace",
-      fontSize,
-      lineHeight,
-      cursorBlink: true,
-      cursorStyle: "bar",
+      fontFamily: fonts[initial.font],
+      fontSize: initial.fontSize ?? fontSize,
+      lineHeight: initial.lineHeight ?? lineHeight,
+      cursorBlink: initial.cursorBlink,
+      cursorStyle: initial.cursorStyle,
       allowProposedApi: true,
       scrollback: 5000,
     });
@@ -241,11 +244,18 @@ export function useTerminal(
     const el = containerRef.current;
     if (!term || !fitAddon || !el) return;
 
-    const { fontSize, lineHeight } = getTerminalFontSettings(isCompact);
-    if (term.options.fontSize === fontSize && term.options.lineHeight === lineHeight) return;
+    const defaults = getTerminalFontSettings(isCompact);
+    const fontSize = appearance.fontSize ?? defaults.fontSize;
+    const lineHeight = appearance.lineHeight ?? defaults.lineHeight;
+    const fontFamily = fonts[appearance.font];
+    if (term.options.cursorStyle !== appearance.cursorStyle) term.options.cursorStyle = appearance.cursorStyle;
+    if (term.options.cursorBlink !== appearance.cursorBlink) term.options.cursorBlink = appearance.cursorBlink;
+    if (term.options.fontSize === fontSize && term.options.lineHeight === lineHeight &&
+        term.options.fontFamily === fontFamily) return;
 
     term.options.fontSize = fontSize;
     term.options.lineHeight = lineHeight;
+    term.options.fontFamily = fontFamily;
 
     if (el.clientWidth < 100 || el.clientHeight < 50) return;
     try {
@@ -257,7 +267,7 @@ export function useTerminal(
     } catch {
       // ignore fit errors during transitions
     }
-  }, [isCompact, containerRef]);
+  }, [isCompact, containerRef, appearance]);
 
   // Update xterm theme when theme changes
   useEffect(() => {

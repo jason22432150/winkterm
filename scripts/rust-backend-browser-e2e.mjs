@@ -180,6 +180,18 @@ try{
   first.page.off("request", countSession);
   assert.equal(requestsAfterStop, 0, "Disabled polling continued");
   assert.deepEqual(first.legacyCalls, []);
+  step("Rust terminal appearance applies and resets");
+  await first.page.select("#rust-terminal-size","20");
+  await first.page.select("#rust-terminal-cursor","block");
+  await first.page.waitForFunction(()=>{
+    const p=JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")||"{}");
+    return p.fontSize===20 && p.cursorStyle==="block";
+  });
+  await first.page.click("#rust-terminal-reset");
+  await first.page.waitForFunction(()=>{
+    const p=JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")||"{}");
+    return p.fontSize===null && p.cursorStyle==="bar" && p.cursorBlink===true;
+  });
   step("Rust local language and theme preferences persist");
   await first.page.waitForSelector("#rust-pref-language",{visible:true});
   await first.page.select("#rust-pref-language","zh");
