@@ -595,6 +595,11 @@ const translations = {
   "toast.sshRestored": { zh: "连接已恢复", en: "Connection restored", fr: "Connexion restaurée" },
   "toast.sshRestoreFailed": { zh: "恢复失败", en: "Failed to restore connection", fr: "Échec de la restauration de la connexion" },
   "toast.importFailed": { zh: "导入失败", en: "Import failed", fr: "Échec de l'importation" },
+  "terminal.confirmMultilinePaste": {
+    zh: "剪貼簿內容包含換行，貼上後可能立即執行指令。確定貼上？",
+    en: "Clipboard text contains line breaks and may execute commands immediately. Paste anyway?",
+    fr: "Le texte contient des sauts de ligne et peut exécuter des commandes immédiatement. Coller quand même ?",
+  },
   "toast.terminalDisconnected": {
     zh: "终端连接已断开且无法恢复，请重新打开该终端",
     en: "Terminal connection lost and could not be recovered. Please reopen the terminal.",

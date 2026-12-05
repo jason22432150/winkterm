@@ -18,9 +18,10 @@ export type Appearance = {
   scrollback: number;
   copyOnSelection: boolean;
   copyShortcut: "selection" | "terminal";
+  confirmMultilinePaste: boolean;
 };
 export const defaultAppearance: Appearance = {
-  font: "default", fontSize: null, lineHeight: null, cursorStyle: "bar", cursorBlink: true, scrollback: 5000, copyOnSelection: false, copyShortcut: "selection",
+  font: "default", fontSize: null, lineHeight: null, cursorStyle: "bar", cursorBlink: true, scrollback: 5000, copyOnSelection: false, copyShortcut: "selection", confirmMultilinePaste: true,
 };
 export function normalizeAppearance(input: unknown): Appearance {
   const p = input && typeof input === "object" ? input as Partial<Appearance> : {};
@@ -32,6 +33,7 @@ export function normalizeAppearance(input: unknown): Appearance {
     cursorBlink: typeof p.cursorBlink === "boolean" ? p.cursorBlink : true,
     copyOnSelection: p.copyOnSelection === true,
     copyShortcut: p.copyShortcut === "terminal" ? "terminal" : "selection",
+    confirmMultilinePaste: p.confirmMultilinePaste !== false,
     scrollback: typeof p.scrollback === "number" && [1000, 5000, 10000, 20000].includes(p.scrollback) ? p.scrollback : 5000,
   };
 }

@@ -80,6 +80,7 @@ async function open(base, key, preferences=true) {
   const terminalRequestIds=new Set();
   let interrupts=0;
   let fixtureInputs=0;
+  let pasteFrames=0;
   const cdp=await page.createCDPSession();
   await cdp.send("Network.enable");
   cdp.on("Network.webSocketCreated",({url,requestId})=>{
@@ -93,6 +94,7 @@ async function open(base, key, preferences=true) {
     if(!terminalRequestIds.has(requestId)||response.opcode!==1)return;
     if(response.payloadData==="\x03")interrupts++;
     if(response.payloadData==="\r")fixtureInputs++;
+    if(!response.payloadData.startsWith("\x1b[?9999;") && response.payloadData.includes("WINKTERM_PASTE_FIXTURE"))pasteFrames++;
   });
   page.on("request",req=>{
     const u=new URL(req.url());
@@ -101,7 +103,7 @@ async function open(base, key, preferences=true) {
   });
   await page.goto(web,{waitUntil:"load"});
   await page.removeScriptToEvaluateOnNewDocument(init.identifier);
-  return {ctx,page,legacyCalls,healthHeaders,terminalSockets,interruptCount:()=>interrupts,inputCount:()=>fixtureInputs};
+  return {ctx,page,legacyCalls,healthHeaders,terminalSockets,interruptCount:()=>interrupts,inputCount:()=>fixtureInputs,pasteCount:()=>pasteFrames};
 }
 async function workspace(page){await page.waitForSelector(".layout-container",{visible:true});}
 async function blocked(page){
@@ -386,10 +388,35 @@ try{
   assert.equal(first.interruptCount(),before+1);
   assert.equal(first.terminalSockets.length,initialSockets);
   await setCopy(false,"terminal");
+  step("paste: default multiline confirmation blocks cancelled clipboard event");
+  const pasteText="# WINKTERM_PASTE_FIXTURE\\n# WINKTERM_PASTE_END\\n".replaceAll("\\n","\n");
+  const dispatchPaste = text => first.page.evaluate((selector,text)=>{
+    const target=document.querySelector(selector);
+    if(!target)throw Error("Missing terminal input");
+    const data=new DataTransfer();
+    data.setData("text/plain",text);
+    return target.dispatchEvent(new ClipboardEvent("paste",{clipboardData:data,bubbles:true,cancelable:true}));
+  },input,text);
+  await first.page.focus(input);
+  const pasteBefore=first.pasteCount();
+  let cancelled=false;
+  first.page.once("dialog",d=>{cancelled=true;void d.dismiss();});
+  await dispatchPaste(pasteText);
+  assert.equal(cancelled,true,"Multiline paste confirmation missing");
+  await new Promise(r=>setTimeout(r,150));
+  assert.equal(first.pasteCount(),pasteBefore,"Cancelled paste reached terminal socket");
+  step("paste: approved clipboard event reaches terminal socket");
+  let approved=false;
+  first.page.once("dialog",d=>{approved=true;void d.accept();});
+  await dispatchPaste(pasteText);
+  assert.equal(approved,true,"Multiline paste confirmation missing");
+  for(let i=0;first.pasteCount()===pasteBefore&&i<50;i++)await new Promise(r=>setTimeout(r,100));
+  assert.ok(first.pasteCount()>pasteBefore,"Approved paste did not reach terminal socket");
   step("clipboard: revoke fixture permission overrides");
   await clipboardSession.send("Browser.resetPermissions",{browserContextId:first.ctx.id});
   await clipboardSession.detach();
   await first.page.click('.activity-item[title="Settings"]');
+  assert.equal(await first.page.$eval("#rust-terminal-confirm-paste",el=>el.checked),true);
   step("Rust local language and theme preferences persist");
   await first.page.waitForSelector("#rust-pref-language",{visible:true});
   await first.page.select("#rust-pref-language","zh");

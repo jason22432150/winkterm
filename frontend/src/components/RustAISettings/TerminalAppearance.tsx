@@ -70,7 +70,12 @@ export default function TerminalAppearance() {
       </select>
       <p>{tr("Cmd+C copies selected text in both modes. Paste uses the browser's native paste action.", "兩種模式皆支援 Cmd+C 複製選取文字。貼上使用瀏覽器原生貼上操作。", "Cmd+C copie la sélection dans les deux modes. Le collage utilise l’action native du navigateur.")}</p>
     </div>
-    <button type="button" className="settings-btn settings-btn-secondary" id="rust-terminal-reset" onClick={()=>save({...defaultAppearance,scrollback:p.scrollback,copyOnSelection:p.copyOnSelection,copyShortcut:p.copyShortcut})}>{tr("Reset appearance", "恢復預設外觀", "Réinitialiser")}</button>
+    <div className="settings-field">
+      <label><input id="rust-terminal-confirm-paste" type="checkbox" checked={p.confirmMultilinePaste}
+        onChange={e=>save({...p,confirmMultilinePaste:e.target.checked})}/> {tr("Confirm paste containing line breaks", "貼上含換行內容前確認", "Confirmer le collage avec sauts de ligne")}</label>
+      <p>{tr("On by default. Pasted line breaks may execute commands immediately. Review clipboard contents before confirming.", "預設開啟。貼上的換行可能立即執行指令，請先檢查剪貼簿內容。", "Activé par défaut. Les sauts de ligne peuvent exécuter des commandes. Vérifiez le presse-papiers avant de confirmer.")}</p>
+    </div>
+    <button type="button" className="settings-btn settings-btn-secondary" id="rust-terminal-reset" onClick={()=>save({...defaultAppearance,scrollback:p.scrollback,copyOnSelection:p.copyOnSelection,copyShortcut:p.copyShortcut,confirmMultilinePaste:p.confirmMultilinePaste})}>{tr("Reset appearance", "恢復預設外觀", "Réinitialiser")}</button>
     {failed && <p role="alert">{tr("Cannot save browser preferences.", "無法儲存瀏覽器偏好。", "Impossible d’enregistrer les préférences.")}</p>}
   </section>;
 }

@@ -69,6 +69,8 @@ export function useTerminal(
   const screenSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // i18n + toast for connection-failure notifications.
   const { t } = useI18n();
+  const translateRef = useRef(t);
+  useEffect(() => { translateRef.current = t; }, [t]);
   const toast = useToast();
   // Store cleanup functions
   const unsubRef = useRef<{ msg?: () => void; status?: () => void; reconnectFailed?: () => void }>({});
@@ -203,10 +205,22 @@ export function useTerminal(
         }
       };
       const cancel = () => { selecting = false; };
+      // Capture before xterm processes the original clipboard event. On
+      // approval leave the event intact, including xterm bracketed paste.
+      const paste = (event: ClipboardEvent) => {
+        if (!readAppearance().confirmMultilinePaste) return;
+        const text = event.clipboardData?.getData("text/plain");
+        if (!text || !/[\r\n]/.test(text)) return;
+        if (window.confirm(translateRef.current("terminal.confirmMultilinePaste"))) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      };
+      element.addEventListener("paste", paste, true);
       element.addEventListener("mousedown", down, true);
       window.addEventListener("mouseup", up);
       window.addEventListener("blur", cancel);
       selectionCleanupRef.current = () => {
+        element.removeEventListener("paste", paste, true);
         element.removeEventListener("mousedown", down, true);
         window.removeEventListener("mouseup", up);
         window.removeEventListener("blur", cancel);
