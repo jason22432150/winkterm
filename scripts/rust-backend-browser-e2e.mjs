@@ -249,7 +249,17 @@ try{
   await first.page.select("#rust-terminal-size","18");
   await renderedSize(18);
   step("Rust real clipboard and terminal interrupt shortcuts");
-  await first.ctx.overridePermissions(origin,["clipboard-read","clipboard-write"]);
+  step("clipboard: grant Chromium fixture permissions");
+  // Use the protocol's permission enums directly: Puppeteer permission-name
+  // support varies by version. Scope the grant to the disposable context.
+  const clipboardSession=await first.page.createCDPSession();
+  try {
+    await clipboardSession.send("Browser.grantPermissions",{
+      origin, browserContextId:first.ctx.id,
+      permissions:["clipboardReadWrite","clipboardSanitizedWrite"],
+    });
+  } finally { await clipboardSession.detach(); }
+  step("clipboard: focus and print fixture");
   const terminal = ".terminal-container .xterm";
   const input = terminal + " .xterm-helper-textarea";
   const key = "winkterm-rust-terminal-appearance";
@@ -285,10 +295,12 @@ try{
     });
     await first.page.mouse.click(point.x,point.y,{clickCount:2});
   };
+  step("clipboard: disabled selection copy");
   await setCopy(false,"terminal");
   await seedClip();
   await selectFixture();
   assert.equal(await clip(),"clipboard-sentinel","Disabled auto-copy changed clipboard");
+  step("clipboard: explicit copy shortcut");
   const before=first.interruptCount();
   await first.page.keyboard.down("Control");
   await first.page.keyboard.down("Shift");
@@ -297,12 +309,14 @@ try{
   await first.page.keyboard.up("Control");
   assert.equal(await clip(),"WINKTERM_COPY_FIXTURE");
   assert.equal(first.interruptCount(),before,"Explicit copy sent interrupt");
+  step("clipboard: Ctrl+C interrupt");
   await first.page.focus(input);
   await first.page.keyboard.down("Control");
   await first.page.keyboard.press("KeyC");
   await first.page.keyboard.up("Control");
   for(let i=0;first.interruptCount()===before&&i<50;i++)await new Promise(r=>setTimeout(r,100));
   assert.equal(first.interruptCount(),before+1);
+  step("clipboard: enabled selection copy");
   await setCopy(true,"terminal");
   await seedClip();
   await first.page.click(terminal);
