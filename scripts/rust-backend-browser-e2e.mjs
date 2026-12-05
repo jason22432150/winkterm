@@ -589,6 +589,75 @@ try{
   await first.page.click('.layout-btn[title="Single"]');
   await visibleSizes(1,18);
   await first.page.click('.activity-item[title="Settings"]');
+  step("terminal preferences: cross-tab storage synchronization");
+  const peer=await first.ctx.newPage();
+  peer.setDefaultTimeout(20000);
+  try {
+    await peer.goto(web,{waitUntil:"load"});
+    await workspace(peer);
+    await peer.click('.activity-item[title="Settings"]');
+    await peer.waitForSelector("#rust-terminal-size",{visible:true});
+    await peer.select("#rust-terminal-size","22");
+    await first.page.waitForFunction(()=>document.querySelector("#rust-terminal-size")?.value==="22");
+    await renderedSize(22);
+    await peer.select("#rust-terminal-size","18");
+    await first.page.waitForFunction(()=>document.querySelector("#rust-terminal-size")?.value==="18");
+    await renderedSize(18);
+  }finally{await peer.close();}
+  await first.page.bringToFront();
+  step("terminal preferences: real PTY scrollback growth");
+  await first.page.click('.activity-item[title="Terminal"]');
+  await visibleSizes(1,18);
+  // Single layout can retain inactive tabs after a split. Locate only
+  // the visible terminal rather than focusing a hidden helper textarea.
+  const activeInput=await first.page.evaluateHandle(()=>{
+    const terminals=[...document.querySelectorAll(".terminal-container .xterm")];
+    return terminals.find(t=>t.getClientRects().length>0)?.querySelector(".xterm-helper-textarea");
+  });
+  const activeElement=activeInput.asElement();
+  assert.ok(activeElement);
+  await activeElement.focus();
+  await activeInput.dispose();
+  await first.page.keyboard.down("Control");
+  await first.page.keyboard.press("KeyC");
+  await first.page.keyboard.up("Control");
+  await first.page.keyboard.type("seq 1 1400; printf 'WINKTERM_SCROLL_DONE\\n'");
+  await first.page.keyboard.press("Enter");
+  await first.page.waitForFunction(()=>{
+    const t=[...document.querySelectorAll(".terminal-container .xterm")].find(t=>t.getClientRects().length>0);
+    return t&&[...t.querySelectorAll(".xterm-rows > div")].some(r=>r.textContent.trim()==="WINKTERM_SCROLL_DONE");
+  });
+  // Convert actual scrollable DOM height to terminal rows; allow a small
+  // rounding tolerance for fractional cell metrics.
+  const scrollRows=async(min,max)=>first.page.waitForFunction((min,max)=>{
+    const t=[...document.querySelectorAll(".terminal-container .xterm")].find(t=>t.getClientRects().length>0);
+    const viewport=t?.querySelector(".xterm-viewport");
+    const row=t?.querySelector(".xterm-rows > div");
+    const height=row?.getBoundingClientRect().height;
+    if(!viewport||!height)return false;
+    const lines=(viewport.scrollHeight-viewport.clientHeight)/height;
+    return lines>=min&&lines<=max;
+  },{},min,max);
+  await scrollRows(1300,10005);
+  step("terminal preferences: reduce scrollback and observe eviction");
+  const scrollSockets=first.terminalSockets.length;
+  await first.page.click('.activity-item[title="Settings"]');
+  first.page.once("dialog",d=>void d.accept());
+  await first.page.select("#rust-terminal-scrollback","1000");
+  await first.page.waitForFunction(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")).scrollback===1000);
+  await first.page.click('.activity-item[title="Terminal"]');
+  await visibleSizes(1,18);
+  await scrollRows(995,1005);
+  assert.equal(first.terminalSockets.length,scrollSockets);
+  step("terminal preferences: increasing capacity does not restore evicted history");
+  await first.page.click('.activity-item[title="Settings"]');
+  await first.page.select("#rust-terminal-scrollback","10000");
+  await first.page.waitForFunction(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")).scrollback===10000);
+  await first.page.click('.activity-item[title="Terminal"]');
+  await visibleSizes(1,18);
+  await scrollRows(995,1005);
+  assert.equal(first.terminalSockets.length,scrollSockets);
+  await first.page.click('.activity-item[title="Settings"]');
   step("Rust local language and theme preferences persist");
   await first.page.waitForSelector("#rust-pref-language",{visible:true});
   await first.page.select("#rust-pref-language","zh");
@@ -606,12 +675,21 @@ try{
   await first.page.waitForSelector(".terminal-container .xterm",{visible:true});
   await renderedSize(18);
   assert.equal(await first.page.evaluate(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")).fontSize),18);
-  assert.equal(await first.page.evaluate(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")).confirmMultilinePaste),true);
+  assert.deepEqual(await first.page.evaluate(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance"))),JSON.parse(savedPrefs));
   await first.ctx.close();
   step("Python contract selects legacy UI despite Rust build flags");
   const python=await contract("python");
   const old=await open(python.base,"fixture-old-token",false);
+  await old.page.evaluate(()=>{
+    localStorage.setItem("winkterm-rust-terminal-appearance",JSON.stringify({fontSize:24,scrollback:1000,copyOnSelection:true,copyShortcut:"terminal",confirmMultilinePaste:false}));
+    window.dispatchEvent(new Event("winkterm-rust-terminal-appearance-changed"));
+  });
+  await old.page.waitForFunction(()=>{
+    const row=document.querySelector(".terminal-container .xterm .xterm-rows");
+    return row&&parseFloat(getComputedStyle(row).fontSize)===14;
+  });
   await assertPython(old.page,python.state);
+  assert.equal(await old.page.$("#rust-terminal-confirm-paste"),null);
   assert.equal(await old.page.evaluate(()=>localStorage.getItem("winkterm-language")),"en");
   assert.ok(python.state.requests.some(x=>x.path==="/api/settings"));
   assert.ok(python.state.requests.filter(x=>x.path==="/health").every(x=>!x.hasKey&&!x.queryKey));
