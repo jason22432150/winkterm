@@ -210,6 +210,20 @@ try {
   await page.reload({ waitUntil: "load" });
   await ready(page);
   await page.waitForFunction(() => document.querySelectorAll(".ai-tab").length === 2);
+  step("local conversation title filter");
+  const search = ".ai-history-search input";
+  await page.waitForSelector(search);
+  await page.type(search, "CI CHAT TITLE");
+  await page.waitForFunction(() => document.querySelectorAll(".ai-tab").length === 1 &&
+    document.querySelector(".ai-tab-title")?.textContent === "CI chat title");
+  await page.click(".ai-history-search button");
+  await page.waitForFunction(() => document.querySelectorAll(".ai-tab").length === 2);
+  await page.type(search, "no-such-title-fixture");
+  await page.waitForSelector(".ai-history-empty");
+  assert.equal(await page.$(".ai-tab"), null);
+  assert.equal((await history(operator)).length, 2);
+  await page.click(".ai-history-search button");
+  await page.waitForFunction(() => document.querySelectorAll(".ai-tab").length === 2);
   const titleTab = await page.waitForFunction(() =>
     [...document.querySelectorAll(".ai-tab")].find(el => el.querySelector(".ai-tab-title")?.textContent === "CI chat title"));
   await titleTab.asElement().click();
@@ -217,6 +231,16 @@ try {
   await answer(page, 2);
   assert.equal(await page.$eval(".ai-panel", el => el.textContent.includes("STALE")), false);
   assert.equal(await page.$(".ai-thinking-content"), null);
+  step("conversation deletion requires confirmation");
+  let deleteRequests = 0;
+  const countDelete = req => { if (req.method() === "DELETE" && req.url() === api + "/api/chat/conversations/" + first.id) deleteRequests++; };
+  page.on("request", countDelete);
+  page.once("dialog", dialog => void dialog.dismiss());
+  await page.click(".ai-tab.active .ai-tab-close");
+  assert.equal((await history(operator)).length, 2);
+  assert.equal(deleteRequests, 0);
+  page.off("request", countDelete);
+  page.once("dialog", dialog => void dialog.accept());
   const deletion = page.waitForResponse(r => r.url() === api + "/api/chat/conversations/" + first.id &&
     r.request().method() === "DELETE", { timeout });
   await page.click(".ai-tab.active .ai-tab-close");

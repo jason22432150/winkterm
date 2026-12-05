@@ -258,7 +258,18 @@ function ConvTabs({
   rustMode?: boolean;
   busy?: boolean;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const [query, setQuery] = useState("");
+  const tr = (en: string, zh: string, fr: string) => locale === "zh" ? zh : locale === "fr" ? fr : en;
+  const searchLabel = tr("Search conversation titles", "搜尋對話標題", "Rechercher les titres");
+  const needle = rustMode ? query.trim().toLowerCase() : "";
+  const visible = conversations.map((conv, i) => ({ conv, title: conv.title || `${t("ai.conversation")} ${i + 1}` }))
+    .filter(({ title }) => !needle || title.toLowerCase().includes(needle));
+  const requestDelete = (id: string) => {
+    if (busy) return;
+    if (rustMode && !window.confirm(tr("Permanently delete this conversation?", "確定永久刪除此對話？", "Supprimer définitivement cette conversation ?"))) return;
+    onDelete(id);
+  };
   const listRef = useRef<HTMLDivElement>(null);
   const [canScrollLeft, setCanScrollLeft] = useState(false);
   const [canScrollRight, setCanScrollRight] = useState(false);
@@ -288,7 +299,7 @@ function ConvTabs({
       el.removeEventListener("wheel", onWheel);
       ro.disconnect();
     };
-  }, [conversations, updateScrollState]);
+  }, [conversations, query, updateScrollState]);
 
   // Scroll active tab into view when active conv changes
   useEffect(() => {
@@ -296,7 +307,7 @@ function ConvTabs({
     if (!el) return;
     const active = el.querySelector(".ai-tab.active") as HTMLElement | null;
     active?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [activeConvId]);
+  }, [activeConvId, query]);
 
   const scroll = (dir: "left" | "right") => {
     listRef.current?.scrollBy({ left: dir === "left" ? -120 : 120, behavior: "smooth" });
@@ -307,10 +318,17 @@ function ConvTabs({
     if (e.button !== 1 || busy || (!rustMode && conversations.length <= 1)) return;
     e.preventDefault();
     e.stopPropagation();
-    onDelete(convId);
+    requestDelete(convId);
   };
 
   return (
+    <>
+    {rustMode && <div className="ai-history-search">
+      <input type="search" aria-label={searchLabel} placeholder={searchLabel} value={query}
+        maxLength={256} onChange={event => setQuery(event.target.value)} />
+      {query && <button type="button" onClick={() => setQuery("")}>{tr("Clear", "清除", "Effacer")}</button>}
+      <span role="status">{visible.length}/{conversations.length} {tr("conversations", "筆對話", "conversations")}</span>
+    </div>}
     <div className="ai-tabs">
       {canScrollLeft && (
         <button className="ai-tabs-scroll-btn" onClick={() => scroll("left")}>
@@ -320,16 +338,17 @@ function ConvTabs({
         </button>
       )}
       <div className="ai-tabs-list" ref={listRef}>
-        {conversations.map((conv, i) => (
+        {needle && visible.length === 0 && <span className="ai-history-empty">{tr("No matching titles", "沒有相符的標題", "Aucun titre correspondant")}</span>}
+        {visible.map(({ conv, title }) => (
           <div
             key={conv.id}
             className={`ai-tab ${conv.id === activeConvId ? "active" : ""}`}
             onClick={() => onSwitch(conv.id)}
             onMouseDown={(e) => handleTabMouseDown(e, conv.id)}
-            title={conv.title || `${t("ai.conversation")} ${i + 1}`}
+            title={title}
           >
             <span className="ai-tab-title">
-              {conv.title || `${t("ai.conversation")} ${i + 1}`}
+              {title}
             </span>
             {conv.messages.length > 0 && (
               <button
@@ -357,10 +376,11 @@ function ConvTabs({
             {(rustMode || conversations.length > 1) && (
               <button
                 className="ai-tab-close"
+                aria-label={rustMode ? tr("Delete conversation", "刪除對話", "Supprimer la conversation") : undefined}
                 disabled={busy}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onDelete(conv.id);
+                  requestDelete(conv.id);
                 }}
               >
                 ×
@@ -376,13 +396,14 @@ function ConvTabs({
           </svg>
         </button>
       )}
-      <button className="ai-tab-new" disabled={busy} onClick={onNew} title={t("ai.newConversation")}>
+      <button className="ai-tab-new" disabled={busy} onClick={() => { if (rustMode) setQuery(""); onNew(); }} title={t("ai.newConversation")}>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" width="12" height="12">
           <line x1="12" y1="5" x2="12" y2="19" />
           <line x1="5" y1="12" x2="19" y2="12" />
         </svg>
       </button>
     </div>
+    </>
   );
 }
 

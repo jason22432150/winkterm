@@ -1386,3 +1386,33 @@
 .rust-reviewer-panel .rust-reviewer-destination { display: block; margin: 6px 0; }
 .rust-reviewer-panel .rust-reviewer-material { min-height: 110px; font-family: var(--font-mono, monospace); }
 .rust-reviewer-panel .rust-reviewer-submit { border-color: var(--accent-light); }
+
+/* Rust-only local title filter; no conversation content is transmitted. */
+.ai-history-search {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--border-default);
+}
+.ai-history-search input {
+  flex: 1 1 140px;
+  min-width: 0;
+  padding: 4px 6px;
+  color: var(--fg-primary);
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-default);
+  border-radius: 4px;
+}
+.ai-history-search button {
+  color: var(--fg-primary);
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-default);
+  padding: 4px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.ai-history-search span, .ai-history-empty { font-size: 11px; color: var(--fg-secondary); }
+.ai-history-empty { padding: 6px 8px; white-space: nowrap; }
