@@ -81,6 +81,7 @@ async function open(base, key, preferences=true) {
   let interrupts=0;
   let fixtureInputs=0;
   let pasteFrames=0;
+  let bracketedPasteFrames=0;
   const cdp=await page.createCDPSession();
   await cdp.send("Network.enable");
   cdp.on("Network.webSocketCreated",({url,requestId})=>{
@@ -94,7 +95,10 @@ async function open(base, key, preferences=true) {
     if(!terminalRequestIds.has(requestId)||response.opcode!==1)return;
     if(response.payloadData==="\x03")interrupts++;
     if(response.payloadData==="\r")fixtureInputs++;
-    if(!response.payloadData.startsWith("\x1b[?9999;") && response.payloadData.includes("WINKTERM_PASTE_FIXTURE"))pasteFrames++;
+    if(!response.payloadData.startsWith("\x1b[?9999;") && response.payloadData.includes("WINKTERM_PASTE_FIXTURE")){
+      pasteFrames++;
+      if(response.payloadData.startsWith("\x1b[200~")&&response.payloadData.endsWith("\x1b[201~"))bracketedPasteFrames++;
+    }
   });
   page.on("request",req=>{
     const u=new URL(req.url());
@@ -103,7 +107,7 @@ async function open(base, key, preferences=true) {
   });
   await page.goto(web,{waitUntil:"load"});
   await page.removeScriptToEvaluateOnNewDocument(init.identifier);
-  return {ctx,page,legacyCalls,healthHeaders,terminalSockets,interruptCount:()=>interrupts,inputCount:()=>fixtureInputs,pasteCount:()=>pasteFrames};
+  return {ctx,page,legacyCalls,healthHeaders,terminalSockets,interruptCount:()=>interrupts,inputCount:()=>fixtureInputs,pasteCount:()=>pasteFrames,bracketedPasteCount:()=>bracketedPasteFrames};
 }
 async function workspace(page){await page.waitForSelector(".layout-container",{visible:true});}
 async function blocked(page){
@@ -412,6 +416,81 @@ try{
   assert.equal(approved,true,"Multiline paste confirmation missing");
   for(let i=0;first.pasteCount()===pasteBefore&&i<50;i++)await new Promise(r=>setTimeout(r,100));
   assert.ok(first.pasteCount()>pasteBefore,"Approved paste did not reach terminal socket");
+  // Use fixed harmless shell comments only; never print clipboard payloads.
+  const waitPaste = async before=>{
+    for(let i=0;first.pasteCount()===before&&i<50;i++)await new Promise(r=>setTimeout(r,100));
+    assert.equal(first.pasteCount(),before+1,"Expected exactly one fixture paste frame");
+  };
+  const withPasteDialog=async(action,accept)=>{
+    let dialogs=0;
+    const handler=d=>{dialogs++;void (accept?d.accept():d.dismiss());};
+    first.page.on("dialog",handler);
+    try { await action(); return dialogs; }
+    finally { first.page.off("dialog",handler); }
+  };
+  const interrupt=async()=>{
+    await first.page.focus(input);
+    await first.page.keyboard.down("Control");
+    await first.page.keyboard.press("KeyC");
+    await first.page.keyboard.up("Control");
+  };
+  const nativePaste=async text=>{
+    await first.page.focus(input);
+    await first.page.evaluate(text=>navigator.clipboard.writeText(text),text);
+    await first.page.keyboard.down("Control");
+    try { await first.page.keyboard.press("KeyV"); }
+    finally { await first.page.keyboard.up("Control"); }
+  };
+  step("paste: single line without newline needs no dialog");
+  await interrupt();
+  let previousPaste=first.pasteCount();
+  assert.equal(await withPasteDialog(()=>dispatchPaste("# WINKTERM_PASTE_FIXTURE"),false),0);
+  await waitPaste(previousPaste);
+  step("paste: native keyboard paste trailing newline cancellation");
+  await interrupt();
+  previousPaste=first.pasteCount();
+  assert.equal(await withPasteDialog(()=>nativePaste("# WINKTERM_PASTE_FIXTURE\n"),false),1);
+  await new Promise(r=>setTimeout(r,150));
+  assert.equal(first.pasteCount(),previousPaste);
+  step("paste: disabled confirmation through settings");
+  await first.page.click('.activity-item[title="Settings"]');
+  await first.page.waitForSelector("#rust-terminal-confirm-paste",{visible:true});
+  await first.page.click("#rust-terminal-confirm-paste");
+  await first.page.waitForFunction(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")).confirmMultilinePaste===false);
+  await first.page.click("#rust-terminal-reset");
+  assert.equal(await first.page.$eval("#rust-terminal-confirm-paste",el=>el.checked),false);
+  await first.page.select("#rust-terminal-size","18");
+  await renderedSize(18);
+  await first.page.click('.activity-item[title="Terminal"]');
+  await first.page.waitForSelector(terminal,{visible:true});
+  await interrupt();
+  previousPaste=first.pasteCount();
+  assert.equal(await withPasteDialog(()=>nativePaste(pasteText),false),0);
+  await waitPaste(previousPaste);
+  step("paste: restore default protection");
+  await first.page.click('.activity-item[title="Settings"]');
+  await first.page.click("#rust-terminal-confirm-paste");
+  await first.page.waitForFunction(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")).confirmMultilinePaste===true);
+  await first.page.click('.activity-item[title="Terminal"]');
+  await first.page.waitForSelector(terminal,{visible:true});
+  await interrupt();
+  step("paste: enable terminal bracketed paste mode");
+  // The foreground sleep keeps the shell from changing terminal mode until
+  // the fixture paste has been observed; it is interrupted after the check.
+  await first.page.keyboard.type("printf '\\033[?2004hWINKTERM_BRACKET_MODE\\n'; sleep 30");
+  await first.page.keyboard.press("Enter");
+  await first.page.waitForFunction(()=>[...document.querySelectorAll(".terminal-container .xterm-rows > div")].some(r=>r.textContent.trim()==="WINKTERM_BRACKET_MODE"));
+  step("paste: approved native keyboard paste retains bracket framing");
+  previousPaste=first.pasteCount();
+  const bracketBefore=first.bracketedPasteCount();
+  assert.equal(await withPasteDialog(()=>nativePaste(pasteText),true),1);
+  await waitPaste(previousPaste);
+  assert.equal(first.bracketedPasteCount(),bracketBefore+1);
+  await interrupt();
+  // Restore normal terminal mode even if the shell did not reset it itself.
+  await first.page.keyboard.type("printf '\\033[?2004l\\n'");
+  await first.page.keyboard.press("Enter");
+  assert.equal(first.terminalSockets.length,initialSockets);
   step("clipboard: revoke fixture permission overrides");
   await clipboardSession.send("Browser.resetPermissions",{browserContextId:first.ctx.id});
   await clipboardSession.detach();
@@ -434,6 +513,7 @@ try{
   await first.page.waitForSelector(".terminal-container .xterm",{visible:true});
   await renderedSize(18);
   assert.equal(await first.page.evaluate(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")).fontSize),18);
+  assert.equal(await first.page.evaluate(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")).confirmMultilinePaste),true);
   await first.ctx.close();
   step("Python contract selects legacy UI despite Rust build flags");
   const python=await contract("python");
