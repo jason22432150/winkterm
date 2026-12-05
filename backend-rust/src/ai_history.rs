@@ -113,6 +113,23 @@ impl ChatHistory {
     }
 }
 
+/// Compact first-prompt label, without another model request.
+pub(crate) fn initial_title(prompt: &str) -> String {
+    let mut title = String::new();
+    for word in prompt.split_whitespace() {
+        let word: String = word.chars().filter(|c| !c.is_control()).collect();
+        if word.is_empty() { continue; }
+        if !title.is_empty() { title.push(' '); }
+        for ch in word.chars() {
+            if title.chars().count() >= 48 || title.len() + ch.len_utf8() > 192 {
+                return title.trim_end().to_owned();
+            }
+            title.push(ch);
+        }
+    }
+    title
+}
+
 #[derive(Serialize)]
 pub(crate) struct ConversationView {
     pub id: String,
@@ -159,6 +176,15 @@ pub(crate) fn validate_messages(messages: &[ModelMessage]) -> Result<(), &'stati
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn initial_title_is_bounded_and_normalized() {
+        assert_eq!(initial_title("  Rust\n SSH\t速度  "), "Rust SSH 速度");
+        assert_eq!(initial_title(&"中".repeat(100)), "中".repeat(48));
+        assert_eq!(initial_title(&"a".repeat(100)), "a".repeat(48));
+        assert_eq!(initial_title("a\0b"), "ab");
+        assert_eq!(initial_title("   "), "");
+    }
 
     #[test]
     fn turns_are_ordered_and_isolated_by_conversation() {

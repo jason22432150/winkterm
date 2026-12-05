@@ -899,12 +899,16 @@ impl Store {
         ).optional()?;
         let Some(encoded) = encoded else { return Ok(false); };
         let mut history = crate::ai_history::ChatHistory::from_json(id, &encoded)?;
+        let initial = if encoded == "[]" && !answer.trim().is_empty() {
+            crate::ai_history::initial_title(&prompt)
+        } else { String::new() };
         history.record(id.to_owned(), prompt, answer);
         let encoded = history.to_json(id)?;
+        let initial = if encoded == "[]" { String::new() } else { initial };
         let next = uuid::Uuid::new_v4().to_string();
         let changed = tx.execute(
-            "UPDATE ai_chat_history SET revision=?1,turns_json=?2,updated_at=unixepoch() WHERE owner_id=?3 AND conversation_id=?4 AND revision=?5",
-            params![next,encoded,owner,id,revision],
+            "UPDATE ai_chat_history SET revision=?1,turns_json=?2,updated_at=unixepoch(),title=CASE WHEN title='' THEN ?6 ELSE title END WHERE owner_id=?3 AND conversation_id=?4 AND revision=?5",
+            params![next,encoded,owner,id,revision,initial],
         )? == 1;
         tx.commit()?;
         Ok(changed)
@@ -1861,6 +1865,9 @@ mod chat_storage_tests {
         assert_eq!(rev, concurrent);
         assert!(store.record_chat(&alice,"same",&rev,"first".into(),"answer".into()).unwrap());
         assert!(!store.record_chat(&alice,"same",&concurrent,"other".into(),"stale".into()).unwrap());
+        assert_eq!(store.list_chat(&alice).unwrap()[0].title, "first");
+        assert!(store.rename_chat(&alice,"same","Manual title").unwrap());
+        assert_eq!(store.list_chat(&alice).unwrap()[0].title, "Manual title");
         let (rev, messages) = store.prepare_chat(&alice,"same","next").unwrap();
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[1].content, "answer");

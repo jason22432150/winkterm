@@ -1075,7 +1075,16 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                 let revision = generation.revision.clone();
                                 let answer = content.clone();
                                 match history_job(&store, move || db.record_chat(&auth, &id, &revision, prompt, answer)).await {
-                                    Ok(true) => event,
+                                    Ok(true) => {
+                                        let db = store.clone();
+                                        let auth = lease.clone();
+                                        let id = generation.conv_id.clone();
+                                        let lookup = id.clone();
+                                        if let Ok(Some(conversation)) = history_job(&store, move || db.read_chat(&auth, &lookup)).await {
+                                            if !send_event(&mut sink, ChatEvent::ConversationTitle { conv_id: id, title: conversation.title }).await { break; }
+                                        }
+                                        event
+                                    },
                                     Ok(false) => Some(ChatEvent::Error { message: "Conversation changed during generation; please retry" }),
                                     Err(message) => Some(ChatEvent::Error { message }),
                                 }

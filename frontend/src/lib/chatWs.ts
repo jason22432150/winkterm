@@ -332,6 +332,7 @@ export function useChatWs() {
     output_tokens?: number;
     max_context?: number;
     conv_id?: string;
+    title?: string;
     approval_id?: string;
   }) => {
     if (engineRef.current === "rust" &&
@@ -533,6 +534,14 @@ export function useChatWs() {
             args: data.args || {},
           };
           setState((s) => ({ ...s, pendingApproval: approval }));
+        }
+        break;
+
+      case "conversation_title":
+        if (engineRef.current === "rust" && typeof data.conv_id === "string" && typeof data.title === "string") {
+          const id = data.conv_id;
+          const title = data.title;
+          setState((s) => updateConv(s, id, (conv) => ({ ...conv, title })));
         }
         break;
 

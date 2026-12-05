@@ -182,6 +182,8 @@ try {
   const conversations = await history(operator);
   assert.equal(conversations.length, 1);
   const first = conversations[0];
+  assert.equal(first.title, "normal");
+  await page.waitForFunction(() => document.querySelector(".ai-tab.active .ai-tab-title")?.textContent === "normal");
   assert.deepEqual(first.messages.map(m => m.content), ["normal", "你好", "followup", "你好"]);
   page.once("dialog", dialog => void dialog.accept("CI chat title"));
   const rename = page.waitForResponse(r => r.url() === api + "/api/chat/conversations/" + first.id + "/title" &&
@@ -204,6 +206,8 @@ try {
   const second = saved.find(c => c.id !== first.id);
   assert.ok(second, "Second conversation missing");
   assert.deepEqual(second.messages.map(m => m.content), ["fresh", "你好"], "Cancelled turn must not be durable");
+  assert.equal(second.title, "fresh");
+  assert.equal(saved.find(c => c.id === first.id).title, "CI chat title");
   assertSocket(record);
 
   step("reload durable history and delete");

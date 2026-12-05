@@ -43,6 +43,7 @@ pub enum ChatEvent {
     Token { content: String },
     Thinking { content: String },
     End { content: String },
+    ConversationTitle { conv_id: String, title: String },
     Stopped,
     Error { message: &'static str },
     ModeChanged { mode: &'static str },
