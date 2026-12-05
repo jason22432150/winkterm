@@ -122,7 +122,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 assert "untrusted data" in prefix
                 expected = "normal" if os.environ.get("E2E_BROWSER_TOOLS") == "1" else "after-delete"
                 material = json.loads(payload)
-                assert material in ({"message": expected}, {"message": "profile-default"})
+                assert material in ({"message": expected}, {"message": "profile-default"}, {"message": "routing-rotated"})
                 assert body["stream"] is True and len(messages) == 1
                 with self.server.mutex:
                     self.server.requests.append("title-fixture")
@@ -131,7 +131,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Connection", "close")
                 self.end_headers()
                 try:
-                    if material == {"message": "profile-default"}:
+                    if material in ({"message": "profile-default"}, {"message": "routing-rotated"}):
                         self.server.title_started.set()
                         assert self.server.release_title.wait(timeout=10), "Title fixture release timed out"
                     self.choice({"content": "Suggested title"})

@@ -8,6 +8,7 @@ import socket
 import sys
 import tempfile
 import threading
+import urllib.error
 
 from ai_vault_live import accounts, backend, key_file, infer, offline, KEY_ID, KEYS
 from chat_live import Provider, api_request, chat_ticket, connect, complete, event, hello, send, expect_http_error
@@ -212,7 +213,35 @@ def exercise_routing(binary, directory, port, env, admin, profile, replace, prov
             old = api_request(port, "/api/ai/models", admin)["reviewer_revision"]
             changed = {**primary, "base_url":f"http://127.0.0.1:{replacement_provider.server_port}/v1",
                        "api_key_vault_id":"33333333-3333-4333-8333-333333333333"}
-            assert replace(6, [changed, secondary]) == {"success":True,"revision":7}
+            # Keep the explicit Chat route unchanged while replacing its profile.
+            assert api_request(port, routes, admin, route, method="PUT")["saved"]
+            conversation_path = "/api/chat/conversations/routing-rotated"
+            before_title = api_request(port, conversation_path, admin)
+            title_result = []
+
+            def delayed_title():
+                try:
+                    api_request(port, conversation_path + "/suggest-title", admin, {"consent": True})
+                    title_result.append("unexpected success")
+                except urllib.error.HTTPError as error:
+                    title_result.append(error.code)
+                except Exception as error:
+                    title_result.append(type(error).__name__)
+
+            title_thread = threading.Thread(target=delayed_title, daemon=True)
+            title_thread.start()
+            try:
+                assert provider.title_started.wait(timeout=5), "Provider did not receive title request"
+                assert replace(6, [changed, secondary]) == {"success":True,"revision":7}
+                assert current_route(admin)["configured"] == route
+                title_thread.join(timeout=6)
+                assert not title_thread.is_alive(), "Registry change did not cancel title inference"
+                assert title_result == [502], title_result
+                assert api_request(port, conversation_path, admin) == before_title
+            finally:
+                provider.release_title.set()
+                title_thread.join(timeout=5)
+            print("PASS: in-flight title rejects changed registry with unchanged Chat route", flush=True)
             assert api_request(port, KEYS + "/" + changed["api_key_vault_id"], admin,
                                {"api_key":replacement_key}, method="PUT") == {"success":True}
             new = api_request(port, "/api/ai/models", admin)["reviewer_revision"]
