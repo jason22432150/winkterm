@@ -252,13 +252,13 @@ try{
   step("clipboard: grant Chromium fixture permissions");
   // Use the protocol's permission enums directly: Puppeteer permission-name
   // support varies by version. Scope the grant to the disposable context.
+  // Chromium BrowserHandler::Disable resets permission overrides when
+  // its DevTools session detaches. Keep this session alive through acceptance.
   const clipboardSession=await first.page.createCDPSession();
-  try {
-    await clipboardSession.send("Browser.grantPermissions",{
-      origin, browserContextId:first.ctx.id,
-      permissions:["clipboardReadWrite","clipboardSanitizedWrite"],
-    });
-  } finally { await clipboardSession.detach(); }
+  await clipboardSession.send("Browser.grantPermissions",{
+    origin, browserContextId:first.ctx.id,
+    permissions:["clipboardReadWrite","clipboardSanitizedWrite"],
+  });
   step("clipboard: focus and print fixture");
   const terminal = ".terminal-container .xterm";
   const input = terminal + " .xterm-helper-textarea";
@@ -340,6 +340,8 @@ try{
   });
   console.log("Clipboard fixture permission states: "+JSON.stringify(permission));
   assert.ok(permission.focused,"Clipboard page not focused");
+  assert.equal(permission.read,"granted","Clipboard read permission not granted");
+  assert.equal(permission.write,"granted","Clipboard write permission not granted");
   step("clipboard: seed sentinel");
   await seedClip();
   step("clipboard: read seeded sentinel");
@@ -374,6 +376,9 @@ try{
   assert.equal(first.interruptCount(),before+1);
   assert.equal(first.terminalSockets.length,initialSockets);
   await setCopy(false,"terminal");
+  step("clipboard: revoke fixture permission overrides");
+  await clipboardSession.send("Browser.resetPermissions",{browserContextId:first.ctx.id});
+  await clipboardSession.detach();
   await first.page.click('.activity-item[title="Settings"]');
   step("Rust local language and theme preferences persist");
   await first.page.waitForSelector("#rust-pref-language",{visible:true});
