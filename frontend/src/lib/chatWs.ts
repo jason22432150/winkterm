@@ -851,7 +851,7 @@ export function useChatWs() {
   }, []);
 
   // Suggestion is read-only until the caller explicitly accepts a title.
-  const suggestConvTitle = useCallback(async (id: string, confirmTitle: (title: string) => string | null) => {
+  const suggestConvTitle = useCallback(async (id: string, expectedTitle: string, confirmTitle: (title: string) => string | null) => {
     if (engineRef.current !== "rust" || historyMutation.current || isStreamingRef.current ||
         connecting.current || rustSession.current.busy || activeConvIdRef.current !== id) return;
     historyMutation.current = true;
@@ -881,7 +881,7 @@ export function useChatWs() {
       if (!title || new TextEncoder().encode(title).length > 256 ||
           /[\u0000-\u001f\u007f-\u009f]/.test(title)) throw new Error("Invalid conversation title");
       guard();
-      await axios.post(path + "/title", { title }, { timeout: 10000 });
+      await axios.post(path + "/title", { title, expected_title: expectedTitle }, { timeout: 10000 });
       guard();
       setState(s => ({ ...updateConv(s, id, c => ({ ...c, title })), error: null }));
     } catch {
@@ -891,7 +891,7 @@ export function useChatWs() {
   }, []);
 
   // Update conversation title
-  const updateConvTitle = useCallback(async (id: string, title: string) => {
+  const updateConvTitle = useCallback(async (id: string, title: string, expectedTitle?: string) => {
     if (engineRef.current === "unknown") return;
     if (engineRef.current === "rust") {
       if (historyMutation.current || isStreamingRef.current || connecting.current || rustSession.current.busy) return;
@@ -905,7 +905,8 @@ export function useChatWs() {
       const key = getAccessKey();
       try {
         chatApiOrigin(window.location.href, getApiBaseUrl(), axios.defaults.baseURL || "");
-        await axios.post("/api/chat/conversations/" + encodeURIComponent(id) + "/title", { title });
+        if (expectedTitle === undefined) throw new Error("Missing original title");
+        await axios.post("/api/chat/conversations/" + encodeURIComponent(id) + "/title", { title, expected_title: expectedTitle });
         if (attempt === connectAttempt.current && key === getAccessKey()) {
           setState((s) => updateConv(s, id, (c) => ({ ...c, title: title.trim() })));
         }

@@ -964,7 +964,7 @@ impl Store {
         Ok(result)
     }
 
-    pub(crate) fn rename_chat(&self, lease: &ApiLease, id: &str, title: &str) -> Result<bool> {
+    pub(crate) fn rename_chat(&self, lease: &ApiLease, id: &str, expected_title: &str, title: &str) -> Result<Option<bool>> {
         if title.len() > 256 || title.chars().any(char::is_control) {
             bail!("Invalid conversation title");
         }
@@ -974,10 +974,20 @@ impl Store {
         Self::check_storage_lease(&tx, Some(lease), has_vault)?;
         // A title-only edit does not invalidate the inference context revision.
         // Never create a conversation merely by renaming an unknown ID.
-        let changed = tx.execute("UPDATE ai_chat_history SET title=?1,updated_at=unixepoch()
-            WHERE owner_id=?2 AND conversation_id=?3", params![title,lease.owner_id(),id])? == 1;
+        let current: Option<String> = tx.query_row(
+            "SELECT title FROM ai_chat_history WHERE owner_id=?1 AND conversation_id=?2",
+            params![lease.owner_id(),id], |row| row.get(0)).optional()?;
+        let result = match current {
+            None => None,
+            Some(current) if current != expected_title => Some(false),
+            Some(_) => {
+                tx.execute("UPDATE ai_chat_history SET title=?1,updated_at=unixepoch()
+                    WHERE owner_id=?2 AND conversation_id=?3", params![title,lease.owner_id(),id])?;
+                Some(true)
+            }
+        };
         tx.commit()?;
-        Ok(changed)
+        Ok(result)
     }
 
     pub(crate) fn managed_profiles(&self) -> Result<(i64, Vec<crate::ai_profiles::ManagedProfile>)> {
@@ -1866,7 +1876,9 @@ mod chat_storage_tests {
         assert!(store.record_chat(&alice,"same",&rev,"first".into(),"answer".into()).unwrap());
         assert!(!store.record_chat(&alice,"same",&concurrent,"other".into(),"stale".into()).unwrap());
         assert_eq!(store.list_chat(&alice).unwrap()[0].title, "first");
-        assert!(store.rename_chat(&alice,"same","Manual title").unwrap());
+        assert_eq!(store.rename_chat(&alice,"same","first","Manual title").unwrap(), Some(true));
+        assert_eq!(store.rename_chat(&alice,"same","first","Stale title").unwrap(), Some(false));
+        assert_eq!(store.rename_chat(&bob,"same","first","Foreign title").unwrap(), None);
         assert_eq!(store.list_chat(&alice).unwrap()[0].title, "Manual title");
         let (rev, messages) = store.prepare_chat(&alice,"same","next").unwrap();
         assert_eq!(messages.len(), 3);

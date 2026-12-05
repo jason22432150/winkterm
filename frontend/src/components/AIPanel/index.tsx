@@ -510,7 +510,7 @@ export default function AIPanel({ onClose, toolTargets = [] }: { onClose?: () =>
     if (engine === "rust") {
       if (isStreaming || rustToolBusy || !isConnected) return;
       const title = window.prompt("Conversation title", conv.title);
-      if (title !== null) updateConvTitle(convId, title);
+      if (title !== null) updateConvTitle(convId, title, conv.title);
       return;
     }
     if (engine !== "python") return;
@@ -536,7 +536,7 @@ export default function AIPanel({ onClose, toolTargets = [] }: { onClose?: () =>
     titlePending.current = true;
     setTitleBusy(true);
     try {
-      await chat.suggestConvTitle(activeConvId, suggestion => window.prompt(local(
+      await chat.suggestConvTitle(activeConvId, conversations.find(c => c.id === activeConvId)!.title, suggestion => window.prompt(local(
         "Review or edit the suggested title. OK saves it; Cancel keeps the current title.",
         "確認或修改建議標題。按確定儲存，取消則保留原標題。",
         "Vérifiez ou modifiez le titre proposé. OK enregistre, Annuler conserve le titre actuel."), suggestion));

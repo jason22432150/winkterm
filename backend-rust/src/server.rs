@@ -1804,7 +1804,7 @@ async fn read_chat_conversation(State(state): State<AppState>, headers: HeaderMa
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ChatTitle { title: String }
+struct ChatTitle { title: String, expected_title: String }
 
 async fn rename_chat_conversation(State(state): State<AppState>, headers: HeaderMap,
     Path(id): Path<String>, Json(body): Json<ChatTitle>) -> Response
@@ -1813,13 +1813,15 @@ async fn rename_chat_conversation(State(state): State<AppState>, headers: Header
         Ok(value) => value, Err(response) => return chat_response(response),
     };
     if !crate::ai_chat::valid_conversation_id(&id) || body.title.len() > 256
-        || body.title.chars().any(char::is_control) {
+        || body.title.chars().any(char::is_control) || body.expected_title.len() > 256
+        || body.expected_title.chars().any(char::is_control) {
         return chat_response(StatusCode::BAD_REQUEST.into_response());
     }
     chat_response(storage_job(state.store.clone(), move || {
-        match state.store.rename_chat(&lease, &id, body.title.trim()) {
-            Ok(true) => Json(json!({"success":true})).into_response(),
-            Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        match state.store.rename_chat(&lease, &id, &body.expected_title, body.title.trim()) {
+            Ok(Some(true)) => Json(json!({"success":true})).into_response(),
+            Ok(Some(false)) => StatusCode::CONFLICT.into_response(),
+            Ok(None) => StatusCode::NOT_FOUND.into_response(),
             Err(err) => chat_storage_error(err),
         }
     }).await.unwrap_or_else(|response| response))

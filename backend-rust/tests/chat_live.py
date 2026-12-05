@@ -292,9 +292,10 @@ def exercise(port, provider, admin, operator, viewer):
         expect_http_error(403, lambda: api_request(port, base, viewer))
         assert api_request(port, base, admin)["conversations"] == []
         expect_http_error(404, lambda: api_request(port, base + "/one", admin))
-        expect_http_error(404, lambda: api_request(port, base + "/one/title", admin, {"title": "wrong"}))
-        assert api_request(port, base + "/one/title", operator, {"title": "測試歷史"})["success"]
-        expect_http_error(400, lambda: api_request(port, base + "/one/title", operator, {"title": "x" * 257}))
+        expect_http_error(404, lambda: api_request(port, base + "/one/title", admin, {"title": "wrong", "expected_title": "after-delete"}))
+        assert api_request(port, base + "/one/title", operator, {"title": "測試歷史", "expected_title": "after-delete"})["success"]
+        expect_http_error(409, lambda: api_request(port, base + "/one/title", operator, {"title": "stale", "expected_title": "after-delete"}))
+        expect_http_error(400, lambda: api_request(port, base + "/one/title", operator, {"title": "x" * 257, "expected_title": "測試歷史"}))
         conversation = api_request(port, base + "/one", operator)["conversation"]
         assert conversation["title"] == "測試歷史"
         suggestion = base + "/one/suggest-title"
@@ -338,7 +339,7 @@ def exercise(port, provider, admin, operator, viewer):
     with contextlib.closing(sock):
         hello(sock)
         complete(sock, "one", "after-revoke")
-    assert api_request(port, "/api/chat/conversations/one/title", admin, {"title": "restart fixture"})["success"]
+    assert api_request(port, "/api/chat/conversations/one/title", admin, {"title": "restart fixture", "expected_title": "after-revoke"})["success"]
     with provider.mutex:
         assert provider.requests == ["normal", "followup", "isolated", "after-delete", "broken", "after-broken", "reject", "slow-stop", "fresh", "reconnect", "title-fixture", "slow-revoke", "after-revoke"]
 
