@@ -8,6 +8,7 @@ export interface TabState {
   title: string;
   type: "local" | "ssh" | "vnc";      // Connection type
   sshConnectionId?: string;           // SSH connection ID
+  rustVncCredentialId?: string;        // memory-only Rust VNC tab marker
   vncPort?: number;                   // VNC port
   vncPassword?: string;               // VNC password
   color?: string;                     // Tab color

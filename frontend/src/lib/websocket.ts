@@ -1,5 +1,7 @@
-import { getWsBaseUrl } from "./config";
+import { getApiBaseUrl, getWsBaseUrl } from "./config";
 import { getAccessKey } from "./auth";
+import { chatApiOrigin, chatEngine } from "./chatTransport";
+import { terminalSocketBase, terminalSocketUrl, type TerminalBackend } from "./terminalTransport";
 
 type MessageHandler = (data: string) => void;
 type StatusHandler = (connected: boolean) => void;
@@ -21,12 +23,6 @@ const log = {
     console.error(`[WS] ${new Date().toISOString()} ${msg}`, ...args),
 };
 
-// Truncate and escape control characters for logging
-const truncate = (data: string, maxLen = 80): string => {
-  const escaped = JSON.stringify(data);
-  return escaped.length > maxLen ? escaped.slice(0, maxLen) + '..."' : escaped;
-};
-
 /**
  * WebSocket client: plain text passthrough.
  *
@@ -41,9 +37,14 @@ export class TerminalWebSocket {
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private intentionallyClosed = false;
+  private connecting = false;
   private sessionId: string;
   private terminalType: "local" | "ssh";
   private sshConnectionId?: string;
+  private readonly backend: TerminalBackend;
+  private readonly accessKey: string;
+  private generation = 0;
+  private pending: AbortController | null = null;
   // Debug counters
   private _connectTime = 0;
   private _msgCount = 0;
@@ -51,37 +52,34 @@ export class TerminalWebSocket {
   private _bytesSent = 0;
 
   constructor(
+    backend: TerminalBackend,
     sessionId: string = "default",
     terminalType: "local" | "ssh" = "local",
     sshConnectionId?: string
   ) {
+    this.backend = backend;
+    this.accessKey = getAccessKey();
     this.sessionId = sessionId;
     this.terminalType = terminalType;
     this.sshConnectionId = sshConnectionId;
   }
 
-  private getWsUrl(): string {
-    // Resolve the base lazily (not at module load) so desktop runtime
-    // detection and same-origin resolution are accurate at connect time.
-    const baseUrl = `${getWsBaseUrl()}/${this.sessionId}`;
-    const params = new URLSearchParams();
-
-    if (this.terminalType === "ssh" && this.sshConnectionId) {
-      params.set("type", "ssh");
-      params.set("connection_id", this.sshConnectionId);
-    }
-
-    const accessKey = getAccessKey();
-    if (accessKey) {
-      params.set("key", accessKey);
-    }
-
-    return params.toString() ? `${baseUrl}?${params}` : baseUrl;
+  private scopeCurrent(): boolean {
+    try {
+      return getAccessKey() === this.accessKey &&
+        chatApiOrigin(window.location.href, getApiBaseUrl(), this.backend.origin) === this.backend.origin &&
+        !!terminalSocketBase(this.backend.origin, getWsBaseUrl());
+    } catch { return false; }
   }
 
   connect(): void {
+    if (!this.scopeCurrent()) {
+      this.disconnect();
+      this._notifyReconnectFailed();
+      return;
+    }
     this.intentionallyClosed = false;
-    if (this.ws?.readyState === WebSocket.OPEN) {
+    if (this.connecting || this.ws?.readyState === WebSocket.OPEN) {
       log.info("[connect] 已连接，跳过");
       return;
     }
@@ -92,9 +90,53 @@ export class TerminalWebSocket {
       log.info("[connect] 正在连接中，跳过");
       return;
     }
-    const wsUrl = this.getWsUrl();
-    log.info(`[connect] 开始连接: ${wsUrl}`);
-    this._connect(wsUrl);
+    this.connecting = true;
+    const generation = ++this.generation;
+    const abort = new AbortController();
+    this.pending = abort;
+    void this._connectWithTicket(generation, abort).finally(() => {
+      if (this.generation === generation) {
+        this.connecting = false;
+        this.pending = null;
+      }
+    });
+  }
+
+  private async _connectWithTicket(generation: number, abort: AbortController): Promise<void> {
+    const current = () => generation === this.generation && !this.intentionallyClosed && this.scopeCurrent();
+    const timer = setTimeout(() => abort.abort(), 10000);
+    try {
+      const origin = this.backend.origin;
+      const health = await fetch(new URL("/health", origin), {
+        signal:abort.signal, credentials:"omit", redirect:"error", cache:"no-store",
+      });
+      if (!health.ok || chatEngine(await health.json()) !== this.backend.engine || !current())
+        throw new Error("Terminal backend changed or unavailable");
+      let ticket: unknown;
+      if (this.backend.engine === "rust") {
+        if (!this.accessKey) throw new Error("Terminal access key required");
+        const response = await fetch(new URL("/api/auth/ws-ticket", origin), {
+          method:"POST", signal:abort.signal, credentials:"omit", redirect:"error", cache:"no-store",
+          headers:{"X-Access-Key":this.accessKey,"Content-Type":"application/json"},
+          body:JSON.stringify({session_id:this.sessionId,terminal_type:this.terminalType,
+            connection_id:this.terminalType==="ssh"?this.sshConnectionId:null}),
+        });
+        if (!response.ok) throw new Error("Terminal ticket rejected");
+        const data = await response.json() as {ticket?:unknown;expires_in_seconds?:unknown};
+        if (data.expires_in_seconds !== 30) throw new Error("Unexpected ticket lifetime");
+        ticket = data.ticket;
+      }
+      if (abort.signal.aborted || !current()) return;
+      // The Rust branch never falls back to a permanent query key, including
+      // 404/405. Python is selected only by a positive health response.
+      this._connect(terminalSocketUrl(this.backend, getWsBaseUrl(), this.sessionId,
+        this.terminalType, this.sshConnectionId, this.accessKey, ticket));
+    } catch {
+      if (generation !== this.generation || this.intentionallyClosed) return;
+      log.error("[connect] WebSocket authorization failed");
+      if (this.scopeCurrent()) this._scheduleReconnect();
+      else { this.disconnect(); this._notifyReconnectFailed(); }
+    } finally { clearTimeout(timer); }
   }
 
   private _connect(wsUrl: string): void {
@@ -112,13 +154,14 @@ export class TerminalWebSocket {
     try {
       ws = new WebSocket(wsUrl);
       log.info("[_connect] WebSocket 实例已创建");
-    } catch (err) {
-      log.error("[_connect] 创建失败:", err);
+    } catch {
+      log.error("[_connect] 创建失败");
       this._notifyStatus(false);
       return;
     }
 
     ws.onopen = () => {
+      if (this.ws !== ws || !this.scopeCurrent()) { this.disconnect(); return; }
       const duration = Date.now() - this._connectTime;
       log.info(`[onopen] 连接成功 (耗时 ${duration}ms)`);
       this.reconnectAttempts = 0;
@@ -126,6 +169,7 @@ export class TerminalWebSocket {
     };
 
     ws.onmessage = (event: MessageEvent<string>) => {
+      if (this.ws !== ws || !this.scopeCurrent()) { this.disconnect(); return; }
       this._msgCount++;
       this._bytesReceived += event.data.length;
       // Log stats every 100 messages
@@ -134,17 +178,14 @@ export class TerminalWebSocket {
           `[onmessage] 统计: msgs=${this._msgCount}, rx=${this._bytesReceived}B, tx=${this._bytesSent}B`
         );
       }
-      // Log first few messages in detail
-      if (this._msgCount <= 3) {
-        log.info(`[onmessage] #${this._msgCount} len=${event.data.length} data=${truncate(event.data)}`);
-      }
       this._notifyMessage(event.data);
     };
 
     ws.onclose = (event: CloseEvent) => {
+      if (this.ws !== ws) return;
       const duration = (Date.now() - this._connectTime) / 1000;
       log.info(
-        `[onclose] code=${event.code} reason=${event.reason || "(无)"} ` +
+        `[onclose] code=${event.code} ` +
           `clean=${event.wasClean} duration=${duration.toFixed(1)}s ` +
           `stats: msgs=${this._msgCount} rx=${this._bytesReceived}B tx=${this._bytesSent}B`
       );
@@ -163,6 +204,8 @@ export class TerminalWebSocket {
   }
 
   private _scheduleReconnect(): void {
+    if (this.intentionallyClosed || this.reconnectTimer) return;
+    if (!this.scopeCurrent()) { this.disconnect(); this._notifyReconnectFailed(); return; }
     if (this.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
       log.warn("[_scheduleReconnect] 达到最大重连次数，停止重连");
       this._notifyReconnectFailed();
@@ -173,7 +216,10 @@ export class TerminalWebSocket {
       `[_scheduleReconnect] ${this.reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS} ` +
         `延迟 ${RECONNECT_DELAY_MS}ms 后重连`
     );
-    this.reconnectTimer = setTimeout(() => this.connect(), RECONNECT_DELAY_MS);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.intentionallyClosed) this.connect();
+    }, RECONNECT_DELAY_MS);
   }
 
   private _cleanupWs(): void {
@@ -191,8 +237,8 @@ export class TerminalWebSocket {
       this.ws.onerror = null;
       try {
         this.ws.close();
-      } catch (e) {
-        log.warn("[_cleanupWs] close 异常:", e);
+      } catch {
+        log.warn("[_cleanupWs] close 异常");
       }
       this.ws = null;
     }
@@ -201,6 +247,10 @@ export class TerminalWebSocket {
   disconnect(): void {
     log.info("[disconnect] 主动断开连接");
     this.intentionallyClosed = true;
+    this.generation++;
+    this.pending?.abort();
+    this.pending = null;
+    this.connecting = false;
     this._cleanupWs();
     this._notifyStatus(false);
   }
@@ -215,12 +265,9 @@ export class TerminalWebSocket {
    * Send text to the WebSocket (direct passthrough).
    */
   send(data: string): void {
+    if (!this.scopeCurrent()) { this.disconnect(); return; }
     if (this.ws?.readyState === WebSocket.OPEN) {
       this._bytesSent += data.length;
-      // Log first few messages in detail
-      if (this._bytesSent <= 200) {
-        log.info(`[send] len=${data.length} data=${truncate(data)}`);
-      }
       this.ws.send(data);
     } else {
       const state = this.ws ? ["CONNECTING", "OPEN", "CLOSING", "CLOSED"][this.ws.readyState] : "null";
@@ -288,17 +335,16 @@ export class TerminalWebSocket {
 const _instances: Map<string, TerminalWebSocket> = new Map();
 
 export function getWebSocket(
+  backend: TerminalBackend,
   sessionId: string = "default",
   terminalType: "local" | "ssh" = "local",
   sshConnectionId?: string
 ): TerminalWebSocket {
   // For SSH connections, use a distinct cache key (includes connection_id)
-  const cacheKey = terminalType === "ssh" && sshConnectionId
-    ? `${sessionId}:ssh:${sshConnectionId}`
-    : sessionId;
+  const cacheKey = JSON.stringify([sessionId, backend.origin, backend.engine, terminalType, sshConnectionId]);
 
   if (!_instances.has(cacheKey)) {
-    _instances.set(cacheKey, new TerminalWebSocket(sessionId, terminalType, sshConnectionId));
+    _instances.set(cacheKey, new TerminalWebSocket(backend, sessionId, terminalType, sshConnectionId));
   }
   return _instances.get(cacheKey)!;
 }
@@ -306,7 +352,7 @@ export function getWebSocket(
 export function closeWebSocket(sessionId: string): void {
   // Find and close all instances whose key starts with this sessionId
   for (const [key, instance] of _instances.entries()) {
-    if (key === sessionId || key.startsWith(`${sessionId}:`)) {
+    if (JSON.parse(key)[0] === sessionId) {
       instance.disconnect();
       _instances.delete(key);
     }

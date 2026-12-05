@@ -1,0 +1,613 @@
+name: Rust backend CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+    paths: ["backend-rust/**", "frontend/**", ".github/workflows/rust-ci.yml", "Dockerfile.rust", "docker-compose.rust.yml", "scripts/rust-vault-browser-e2e.mjs", "scripts/rust-chat-browser-e2e.mjs", "scripts/rust-vnc-browser-e2e.mjs", "scripts/rust-backend-browser-e2e.mjs", "scripts/rust-vnc-rfb-fixture.py", "scripts/rust-vnc-desktop-fixture.py", "scripts/rust-vnc-desktop-e2e.sh", "scripts/package*.json", ".github/scripts/setup-sshd-test.sh", ".github/scripts/check-rust-advisories.py"]
+  workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: "macOS 15 architecture (use ARM64 for milestone/release validation)"
+        type: choice
+        required: true
+        default: macos-15-intel
+        options:
+          - macos-15-intel
+          - macos-15
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Compile and test (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: backend-rust
+      - name: Check Rust backend
+        working-directory: backend-rust
+        run: cargo check --locked --all-targets
+      - name: Run backend tests
+        working-directory: backend-rust
+        run: cargo test --locked --all-targets
+      - name: Clippy warnings
+        working-directory: backend-rust
+        run: cargo clippy --locked --all-targets
+      - name: Rust locked dependency advisory report
+        continue-on-error: true
+        timeout-minutes: 3
+        run: python3 .github/scripts/check-rust-advisories.py
+      - name: Real WebSocket capacity and heartbeat
+        working-directory: backend-rust
+        run: |
+          cargo build --locked
+          timeout 120s python3 tests/ws_live.py target/debug/winkterm-rust
+      - name: Native Linux VNC route admission
+        working-directory: backend-rust
+        run: timeout 60s python3 tests/vnc_native_smoke.py target/debug/winkterm-rust
+      - name: Real AI chat WebSocket and mock provider
+        working-directory: backend-rust
+        run: |
+          # Import the fixture first to catch module shadowing and class-definition errors.
+          PYTHONPATH=tests python3 -c 'import chat_live; assert issubclass(chat_live.Provider, chat_live.http.server.ThreadingHTTPServer)'
+          timeout 90s python3 tests/chat_live.py target/debug/winkterm-rust
+      - name: Real mixed AI and SSH vault maintenance lifecycle
+        working-directory: backend-rust
+        run: timeout 120s python3 tests/ai_vault_live.py target/debug/winkterm-rust
+      - name: Real managed model registry lifecycle
+        working-directory: backend-rust
+        run: timeout 150s python3 tests/ai_managed_live.py target/debug/winkterm-rust
+      - name: Real Craft and Ask tool preview routing
+        working-directory: backend-rust
+        run: timeout 150s python3 tests/ai_preview_live.py target/debug/winkterm-rust
+      - name: Real WebSocket slow-reader backpressure
+        working-directory: backend-rust
+        run: timeout 60s python3 tests/ws_live.py target/debug/winkterm-rust --backpressure
+      - name: Linux PTY and WebSocket resource baseline (Debug)
+        working-directory: backend-rust
+        run: timeout 120s python3 tests/ws_live.py target/debug/winkterm-rust --metrics "$RUNNER_TEMP/winkterm-resource-baseline.json" --profile debug
+      - name: Build optimized Rust backend
+        working-directory: backend-rust
+        run: cargo build --locked --release
+      - name: Linux PTY and WebSocket resource baseline (Release)
+        working-directory: backend-rust
+        run: timeout 120s python3 tests/ws_live.py target/release/winkterm-rust --metrics "$RUNNER_TEMP/winkterm-resource-release.json" --profile release
+      - name: Compare Debug and Release resource baselines
+        working-directory: backend-rust
+        run: |
+          python3 tests/ws_compare_metrics.py "$RUNNER_TEMP/winkterm-resource-baseline.json" "$RUNNER_TEMP/winkterm-resource-release.json" "$RUNNER_TEMP/winkterm-resource-comparison.json"
+      - name: Upload paired resource baselines
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: winkterm-linux-resource-baseline
+          path: |
+            ${{ runner.temp }}/winkterm-resource-baseline.json
+            ${{ runner.temp }}/winkterm-resource-release.json
+            ${{ runner.temp }}/winkterm-resource-comparison.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Start isolated loopback OpenSSH fixture
+        run: bash .github/scripts/setup-sshd-test.sh
+      - name: Test real SSH trust, shell, resize, shutdown and SFTP
+        working-directory: backend-rust
+        env:
+          WINKTERM_SSH_E2E: "1"
+          WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
+        run: cargo test --locked --test ssh_live -- --nocapture
+      - name: Real verified SSH VNC direct-tcpip fixture
+        working-directory: backend-rust
+        env:
+          WINKTERM_SSH_E2E: "1"
+          WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
+        run: timeout 90s cargo test --locked --lib vnc_tunnel::tests::real_verified_vnc_direct_tcpip_round_trip -- --exact --nocapture
+      - name: Real VNC actor binary relay and credential revocation
+        working-directory: backend-rust
+        env:
+          WINKTERM_SSH_E2E: "1"
+          WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
+        run: timeout 90s cargo test --locked --lib vnc_tunnel::tests::real_vnc_actor_binary_round_trip_and_credential_revocation -- --exact --nocapture
+      - name: Real VNC actor stalled-output teardown
+        working-directory: backend-rust
+        env:
+          WINKTERM_SSH_E2E: "1"
+          WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
+        run: timeout 90s cargo test --locked --lib vnc_tunnel::tests::real_vnc_actor_stalled_output_reclaims_capacity -- --exact --nocapture
+      - name: Real experimental VNC WebSocket relay
+        working-directory: backend-rust
+        env:
+          WINKTERM_SSH_E2E: "1"
+          WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
+        run: timeout 120s python3 tests/vnc_ws_live.py target/debug/winkterm-rust
+      - name: Real independent SSH actor exec
+        working-directory: backend-rust
+        env:
+          WINKTERM_SSH_E2E: "1"
+          WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
+        run: timeout 90s cargo test --locked --lib ai_ssh_actor_tests::verified_actor_exec_preserves_pty_or_closes_on_error -- --exact --nocapture
+      - name: Real approved SSH WebSocket lifecycle
+        working-directory: backend-rust
+        env:
+          WINKTERM_SSH_E2E: "1"
+          WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
+        run: timeout 120s python3 tests/ai_ssh_live.py target/debug/winkterm-rust
+      - name: Real explicit command result analysis WebSocket
+        working-directory: backend-rust
+        env:
+          WINKTERM_SSH_E2E: "1"
+          WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
+        run: timeout 120s python3 tests/ai_analysis_live.py target/debug/winkterm-rust
+      - name: SFTP terminal intent SIGKILL recovery
+        working-directory: backend-rust
+        env:
+          WINKTERM_SSH_E2E: "1"
+          WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
+        run: timeout 150s cargo test --locked --lib sftp_chunk::terminal_crash_tests::real_terminal_crash_recovery -- --exact --nocapture
+      - name: SFTP stage replacement regression
+        working-directory: backend-rust
+        env:
+          WINKTERM_SSH_E2E: "1"
+          WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
+        run: timeout 90s cargo test --locked --lib sftp_chunk::terminal_crash_tests::real_terminal_stage_replacement_is_rejected -- --exact --nocapture
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            scripts/package-lock.json
+      - name: Install browser test dependencies
+        run: |
+          npm --prefix frontend ci --no-audit --no-fund
+          npm --prefix scripts ci --no-audit --no-fund
+      - name: Install disposable X11 VNC fixture dependencies
+        timeout-minutes: 5
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth x11vnc python3-tk iproute2
+      - name: Browser credential vault and VNC E2E (real Rust and OpenSSH)
+        env:
+          NEXT_PUBLIC_EXPERIMENTAL_RUST_SSH: "1"
+          NEXT_PUBLIC_EXPERIMENTAL_RUST_VNC: "1"
+          NEXT_PUBLIC_API_URL: "http://127.0.0.1:8001"
+          NEXT_PUBLIC_WS_URL: "ws://127.0.0.1:8001/ws/terminal"
+          WINKTERM_BIND: "127.0.0.1:8001"
+          WINKTERM_ALLOWED_ORIGINS: "http://127.0.0.1:3000"
+          WINKTERM_VNC_EXPERIMENTAL: "1"
+          WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
+        run: |
+          set -euo pipefail
+          umask 077
+          fixture="$(mktemp -d "$RUNNER_TEMP/winkterm-browser.XXXXXX")"
+          rust_pid=""
+          web_pid=""
+          rfb_pid=""
+          cleanup() {
+            if [ -n "$rfb_pid" ]; then kill "$rfb_pid" 2>/dev/null || true; wait "$rfb_pid" 2>/dev/null || true; fi
+            if [ -n "$web_pid" ]; then kill "$web_pid" 2>/dev/null || true; wait "$web_pid" 2>/dev/null || true; fi
+            if [ -n "$rust_pid" ]; then kill "$rust_pid" 2>/dev/null || true; wait "$rust_pid" 2>/dev/null || true; fi
+            rm -rf "$fixture"
+          }
+          trap cleanup EXIT
+          export WINKTERM_DB_PATH="$fixture/browser-vault.sqlite3"
+          export WINKTERM_VAULT_KEY_FILE="$fixture/browser-vault.key"
+          openssl rand -out "$WINKTERM_VAULT_KEY_FILE" 32
+          export E2E_ADMIN_TOKEN="$(openssl rand -hex 32)"
+          export E2E_OPERATOR_TOKEN="$(openssl rand -hex 32)"
+          export E2E_VIEWER_TOKEN="$(openssl rand -hex 32)"
+          echo "::add-mask::$E2E_ADMIN_TOKEN"
+          echo "::add-mask::$E2E_OPERATOR_TOKEN"
+          echo "::add-mask::$E2E_VIEWER_TOKEN"
+          export WINKTERM_RBAC_USERS_JSON="$(node -e 'console.log(JSON.stringify([{id:"admin",role:"admin",token:process.env.E2E_ADMIN_TOKEN},{id:"operator",role:"operator",token:process.env.E2E_OPERATOR_TOKEN},{id:"viewer",role:"viewer",token:process.env.E2E_VIEWER_TOKEN}]))')"
+          # Exercise the deployed static export, not Next development mode:
+          # on-demand compilation/HMR can destroy a Puppeteer execution context.
+          npm --prefix frontend run build
+          test -f frontend/out/index.html
+          cargo build --locked --manifest-path backend-rust/Cargo.toml
+          backend-rust/target/debug/winkterm-rust > "$fixture/rust.log" 2>&1 &
+          rust_pid=$!
+          python3 -m http.server 3000 --bind 127.0.0.1 --directory frontend/out > "$fixture/web.log" 2>&1 &
+          web_pid=$!
+          for url in http://127.0.0.1:8001/health http://127.0.0.1:3000/; do
+            ready=0
+            for attempt in $(seq 1 90); do
+              if curl -fsS --max-time 10 "$url" >/dev/null 2>&1; then ready=1; break; fi
+              sleep 2
+            done
+            if [ "$ready" != 1 ]; then
+              echo "::error::Browser fixture readiness failed for $url"
+              exit 1
+            fi
+          done
+          kill -0 "$rust_pid" "$web_pid"
+          export CHROME_PATH="$(command -v google-chrome || command -v chromium)"
+          node scripts/rust-vault-browser-e2e.mjs
+          # Serve an inert same-origin peer page for genuine cross-tab storage
+          # events; avoid Chromium request interception in this fixture.
+          printf '%s\n' '<!doctype html><title>Storage fixture</title>' > frontend/out/backend-storage-fixture.html
+          timeout 180s node scripts/rust-backend-browser-e2e.mjs
+          rm -f frontend/out/backend-storage-fixture.html
+          export E2E_VNC_FIXTURE="$fixture"
+          python3 -u scripts/rust-vnc-rfb-fixture.py "$fixture" > "$fixture/rfb.log" 2>&1 &
+          rfb_pid=$!
+          for attempt in $(seq 1 50); do
+            if [ -s "$fixture/rfb.port" ]; then break; fi
+            kill -0 "$rfb_pid"
+            sleep 0.2
+          done
+          export E2E_VNC_PORT="$(cat "$fixture/rfb.port")"
+          [[ "$E2E_VNC_PORT" =~ ^59[0-9][0-9]$ ]]
+          timeout 180s node scripts/rust-vnc-browser-e2e.mjs
+          kill "$rfb_pid" 2>/dev/null || true
+          wait "$rfb_pid" 2>/dev/null || true
+          rfb_pid=""
+          xvfb-run -a -s "-screen 0 320x240x24 -nolisten tcp" bash scripts/rust-vnc-desktop-e2e.sh "$fixture"
+      - name: Browser AI chat E2E (real Rust, OpenSSH and mock model)
+        timeout-minutes: 8
+        env:
+          WINKTERM_BIND: "127.0.0.1:8001"
+          WINKTERM_ALLOWED_ORIGINS: "http://127.0.0.1:3000"
+          WINKTERM_AI_SSH_EXEC: "1"
+          WINKTERM_SSH_E2E_PASSWORD: "winkterm-ci-password"
+        run: |
+          set -euo pipefail
+          umask 077
+          fixture="$(mktemp -d "$RUNNER_TEMP/winkterm-chat-browser.XXXXXX")"
+          provider_pid=""
+          rust_pid=""
+          web_pid=""
+          cleanup() {
+            for pid in "$web_pid" "$rust_pid" "$provider_pid"; do
+              if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+            done
+            rm -rf "$fixture"
+          }
+          trap cleanup EXIT
+          export WINKTERM_DB_PATH="$fixture/chat.sqlite3"
+          export WINKTERM_AI_LOCAL_EXEC_CWD="$fixture"
+          export E2E_BROWSER_TOOLS=1
+          export E2E_ADMIN_TOKEN="$(openssl rand -hex 32)"
+          export E2E_OPERATOR_TOKEN="$(openssl rand -hex 32)"
+          export E2E_VIEWER_TOKEN="$(openssl rand -hex 32)"
+          export E2E_PROVIDER_KEY="$(openssl rand -hex 32)"
+          for key in "$E2E_ADMIN_TOKEN" "$E2E_OPERATOR_TOKEN" "$E2E_VIEWER_TOKEN" "$E2E_PROVIDER_KEY"; do echo "::add-mask::$key"; done
+          export WINKTERM_RBAC_USERS_JSON="$(node -e 'console.log(JSON.stringify([{id:"admin",role:"admin",token:process.env.E2E_ADMIN_TOKEN},{id:"operator",role:"operator",token:process.env.E2E_OPERATOR_TOKEN},{id:"viewer",role:"viewer",token:process.env.E2E_VIEWER_TOKEN}]))')"
+          export WINKTERM_VAULT_KEY_FILE="$fixture/master.key"
+          openssl rand -out "$WINKTERM_VAULT_KEY_FILE" 32
+          PYTHONPATH=backend-rust/tests python3 -u -c 'import os; from chat_live import Provider; server=Provider(os.environ["E2E_PROVIDER_KEY"]); print(server.server_port, flush=True); server.serve_forever()' > "$fixture/provider.port" 2> "$fixture/provider.log" &
+          provider_pid=$!
+          for attempt in $(seq 1 50); do
+            if [ -s "$fixture/provider.port" ]; then break; fi
+            kill -0 "$provider_pid"
+            sleep 0.2
+          done
+          port="$(head -n 1 "$fixture/provider.port")"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          export WINKTERM_AI_MANAGED=1
+          export E2E_PROVIDER_BASE="http://127.0.0.1:$port/v1"
+          test -f frontend/out/index.html
+          backend-rust/target/debug/winkterm-rust > "$fixture/rust.log" 2>&1 &
+          rust_pid=$!
+          python3 -m http.server 3000 --bind 127.0.0.1 --directory frontend/out > "$fixture/web.log" 2>&1 &
+          web_pid=$!
+          for url in http://127.0.0.1:8001/health http://127.0.0.1:3000/; do
+            ready=0
+            for attempt in $(seq 1 30); do
+              if curl -fsS --max-time 2 "$url" >/dev/null 2>&1; then ready=1; break; fi
+              sleep 1
+            done
+            test "$ready" = 1
+          done
+          kill -0 "$provider_pid" "$rust_pid" "$web_pid"
+          export CHROME_PATH="$(command -v google-chrome || command -v chromium)"
+          node -e 'fetch("http://127.0.0.1:8001/api/ai/profiles",{method:"PUT",headers:{"Content-Type":"application/json","X-Access-Key":process.env.E2E_ADMIN_TOKEN},body:JSON.stringify({revision:0,profiles:[{provider:"openai",model:"fixture",base_url:process.env.E2E_PROVIDER_BASE,default:true,api_key_vault_id:"11111111-1111-4111-8111-111111111111"}]})}).then(r=>{if(!r.ok)throw Error("Fixture registry seed failed")})'
+          node -e 'fetch("http://127.0.0.1:8001/api/ai/keys/11111111-1111-4111-8111-111111111111",{method:"PUT",headers:{"Content-Type":"application/json","X-Access-Key":process.env.E2E_ADMIN_TOKEN},body:JSON.stringify({api_key:process.env.E2E_PROVIDER_KEY})}).then(r=>{if(!r.ok)throw Error("Fixture key seed failed")})'
+          node scripts/rust-chat-browser-e2e.mjs
+  container:
+    name: Build experimental container
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build and cache without publishing
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile.rust
+          push: false
+          tags: winkterm-rust:ci
+          load: true
+          cache-from: type=gha,scope=winkterm-rust
+          cache-to: type=gha,mode=max,scope=winkterm-rust
+      - name: Smoke test actual container startup and local PTY
+        shell: bash
+        run: |
+          set -euo pipefail
+          token="$(openssl rand -hex 32)"
+          echo "::add-mask::$token"
+          export WINKTERM_WEB_ACCESS_KEY="$token"
+          container="$(docker run -d --read-only --tmpfs /tmp \
+            --security-opt no-new-privileges -e WINKTERM_WEB_ACCESS_KEY \
+            -v /data -p 127.0.0.1::8000 winkterm-rust:ci)"
+          cleanup() {
+            code=$?
+            if [ "$code" -ne 0 ]; then docker logs --tail 80 "$container" >&2 || true; fi
+            docker rm -fv "$container" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          port="$(docker port "$container" 8000/tcp | awk -F: '{print $NF}')"
+          export SMOKE_PORT="$port"
+          PYTHONPATH=backend-rust/tests python3 - <<'PY'
+          import os, time, urllib.error
+          from ws_live import http, exercise_smoke
+          port = int(os.environ["SMOKE_PORT"])
+          deadline = time.monotonic() + 20
+          while True:
+              try:
+                  assert http(port, "/health")["engine"] == "rust"
+                  break
+              except (OSError, urllib.error.URLError):
+                  if time.monotonic() >= deadline:
+                      raise
+                  time.sleep(0.2)
+          exercise_smoke(port, os.environ["WINKTERM_WEB_ACCESS_KEY"])
+          PY
+  frontend:
+    name: Shared React UI typecheck and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Frontend dependency advisory report
+        continue-on-error: true
+        timeout-minutes: 3
+        run: npm audit --omit=dev --audit-level=high
+      - name: Test Rust SSH credential request boundaries
+        run: node --experimental-strip-types --test tests/rust-credential-auth.test.mjs
+      - name: Test SFTP navigation and listing helpers
+        working-directory: frontend
+        run: node --experimental-strip-types --test tests/sftp-navigation.test.mjs
+      - name: Test terminal transport boundaries
+        working-directory: frontend
+        run: node --experimental-strip-types --test tests/terminal-transport.test.mjs
+      - name: Test Rust VNC transport boundaries
+        run: node --experimental-strip-types --test tests/rust-vnc-transport.test.mjs
+      - name: Test AI chat transport boundaries
+        run: node --experimental-strip-types --test tests/chat-transport.test.mjs
+      - name: Check TypeScript
+        run: npx tsc --noEmit
+      - name: Build static frontend
+        run: npm run build
+
+  macos-keychain:
+    # Keep the check name and job ID stable. Intel is the daily default;
+    # opt into native ARM64 using the PR label or a manual dispatch.
+    # Neither architecture may silently skip the native tests.
+    name: macOS Keychain vault source
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.macos_runner) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos-arm64') && 'macos-15') || 'macos-15-intel' }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: backend-rust
+      - name: Report native macOS runner
+        shell: bash
+        env:
+          RUNNER_ARCHITECTURE: ${{ runner.arch }}
+          EXPECTED_RUNNER: ${{ (github.event_name == 'workflow_dispatch' && inputs.macos_runner) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos-arm64') && 'macos-15') || 'macos-15-intel' }}
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          rustc -vV
+          echo "Requested runner: $EXPECTED_RUNNER; architecture: $RUNNER_ARCHITECTURE"
+          case "$EXPECTED_RUNNER:$RUNNER_ARCHITECTURE:$(uname -m)" in
+            macos-15-intel:X64:x86_64|macos-15:ARM64:arm64) ;;
+            *) echo "::error::Unexpected macOS runner architecture"; exit 1 ;;
+          esac
+          [[ "$(sw_vers -productVersion)" == 15.* ]]
+      - name: Test isolated Keychain and vault startup validation
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          keychain="$RUNNER_TEMP/winkterm-ci.keychain-db"
+          fixture_password="$(openssl rand -hex 24)"
+          echo "::add-mask::$fixture_password"
+          trap '/usr/bin/security delete-keychain "$keychain" >/dev/null 2>&1 || true' EXIT
+          /usr/bin/security create-keychain -p "$fixture_password" "$keychain"
+          /usr/bin/security unlock-keychain -p "$fixture_password" "$keychain"
+          /usr/bin/security set-keychain-settings -lut 1800 "$keychain"
+          fixture_hex="$(printf 'ab%.0s' {1..32})"
+          /usr/bin/security add-generic-password -s org.winkterm.vault.master-key.v1 -a ci-good -w "$fixture_hex" -T /usr/bin/security "$keychain"
+          /usr/bin/security add-generic-password -s org.winkterm.vault.master-key.v1 -a ci-malformed -w invalid -T /usr/bin/security "$keychain"
+          export WINKTERM_CI_KEYCHAIN_PATH="$keychain"
+          export OPENSSL_DIR="$(brew --prefix openssl@3)"
+          cargo test --locked --manifest-path backend-rust/Cargo.toml --lib vault
+          cargo test --locked --manifest-path backend-rust/Cargo.toml --test vault_cli
+      - name: Test independent local execution policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          export OPENSSL_DIR="$(brew --prefix openssl@3)"
+          cargo test --locked --manifest-path backend-rust/Cargo.toml --lib ai_local_policy
+      - name: Test independent local command executor
+        shell: bash
+        working-directory: backend-rust
+        run: |
+          set -euo pipefail
+          export OPENSSL_DIR="$(brew --prefix openssl@3)"
+          cargo test --locked --lib ai_local_exec::tests
+      - name: Test offline Codex process and JSONL fixtures
+        shell: bash
+        working-directory: backend-rust
+        run: |
+          set -euo pipefail
+          export OPENSSL_DIR="$(brew --prefix openssl@3)"
+          cargo test --locked --lib ai_codex
+      - name: Test native macOS VNC admission and actor units
+        shell: bash
+        working-directory: backend-rust
+        run: |
+          set -euo pipefail
+          export OPENSSL_DIR="$(brew --prefix openssl@3)"
+          # The real_* tests are Linux OpenSSH fixtures, not native E2E.
+          cargo test --locked --lib vnc -- --skip real_
+      - name: Smoke test native macOS PTY
+        shell: bash
+        working-directory: backend-rust
+        run: |
+          set -euo pipefail
+          export OPENSSL_DIR="$(brew --prefix openssl@3)"
+          cargo build --locked
+          python3 tests/ws_live.py target/debug/winkterm-rust --smoke
+          python3 tests/vnc_native_smoke.py target/debug/winkterm-rust
+
+  linux-secret-service:
+    name: Linux Secret Service vault source
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: backend-rust
+      - name: Install isolated Secret Service fixture dependencies
+        run: |
+          set -euo pipefail
+          # Keep normal signature verification and repository configuration.
+          # Temporary mirror failures must not silently skip native tests.
+          for attempt in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update -qq &&
+               sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y --no-install-recommends dbus gnome-keyring libsecret-tools; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Secret Service fixture dependencies unavailable after three attempts"
+              exit 1
+            fi
+            sleep "$((attempt * 10))"
+          done
+      - name: Test isolated Secret Service and vault startup validation
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          fixture="$(mktemp -d "$RUNNER_TEMP/winkterm-secret-service.XXXXXX")"
+          trap 'rm -rf "$fixture"' EXIT
+          export HOME="$fixture/home"
+          export XDG_CONFIG_HOME="$HOME/.config"
+          export XDG_DATA_HOME="$HOME/.local/share"
+          export XDG_CACHE_HOME="$HOME/.cache"
+          export XDG_RUNTIME_DIR="$fixture/runtime"
+          mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR"
+          unset GNOME_KEYRING_CONTROL SSH_AUTH_SOCK DBUS_SESSION_BUS_ADDRESS
+          dbus-run-session -- bash -euo pipefail -c '
+            fixture_password="$(openssl rand -hex 24)"
+            printf "%s" "$fixture_password" | gnome-keyring-daemon --daemonize --replace --unlock --components=secrets >/dev/null
+            printf "cd%.0s" {1..32} | timeout 20s /usr/bin/secret-tool store --label="WinkTerm CI only" service org.winkterm.vault.master-key.v1 account ci-good
+            printf "%s" invalid | timeout 20s /usr/bin/secret-tool store --label="WinkTerm malformed CI only" service org.winkterm.vault.master-key.v1 account ci-malformed
+            export WINKTERM_CI_SECRET_SERVICE=1
+            cargo test --locked --manifest-path backend-rust/Cargo.toml --lib vault
+          '
+
+  windows-credential-manager:
+    name: Windows Credential Manager vault source
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: backend-rust
+      - name: Verify Windows OpenSSL build prerequisites
+        shell: pwsh
+        run: |
+          Get-Command perl -ErrorAction Stop
+          perl -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo tree --locked --manifest-path backend-rust/Cargo.toml -e features -i openssl-sys
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check Windows Rust backend
+        run: cargo check --locked --manifest-path backend-rust/Cargo.toml --all-targets
+      - name: Test disposable Windows credentials and vault startup validation
+        env:
+          WINKTERM_CI_WINDOWS_CREDENTIALS: "1"
+        run: cargo test --locked --manifest-path backend-rust/Cargo.toml --lib vault
+      - name: Exercise real offline maintenance CLI
+        run: cargo test --locked --manifest-path backend-rust/Cargo.toml --test vault_cli
+      - name: Test Windows job object lifecycle
+        run: cargo test --locked --manifest-path backend-rust/Cargo.toml --lib ai_windows_job
+      - name: Test independent local execution policy
+        run: cargo test --locked --manifest-path backend-rust/Cargo.toml --lib ai_local_policy
+      - name: Test independent Windows local command executor
+        run: cargo test --locked --manifest-path backend-rust/Cargo.toml --lib ai_windows_exec
+      - name: Test native offline Codex process and JSONL fixtures
+        shell: pwsh
+        working-directory: backend-rust
+        run: |
+          New-Item -ItemType Directory -Force target | Out-Null
+          rustc --edition=2021 tests/fixtures/codex_windows_fixture.rs -o target/codex-windows-fixture.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --lib ai_codex
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test native Windows VNC admission and actor units
+        working-directory: backend-rust
+        run: cargo test --locked --lib vnc -- --skip real_
+      - name: Smoke test native Windows PTY
+        shell: pwsh
+        working-directory: backend-rust
+        run: |
+          cargo build --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/ws_live.py target/debug/winkterm-rust.exe --smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/vnc_native_smoke.py target/debug/winkterm-rust.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

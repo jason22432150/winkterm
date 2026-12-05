@@ -1,0 +1,146 @@
+"""Pinned upstream binary smoke test: version and empty-root login status.
+
+No sign-in, installation into PATH, model invocation, or user secrets.
+Run on disposable CI workers, not on a production host.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import platform
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import urllib.request
+
+VERSION = "0.173.0"
+TAG = "rust-v" + VERSION
+ASSETS = {
+    "x86_64-unknown-linux-musl": (
+        "codex-x86_64-unknown-linux-musl.tar.gz",
+        "9f2e6e3cc1979d74c262aab702db9c1140d3c7480594e7bc02955544ccd24619",
+        119950327,
+        "Linux",
+    ),
+    "x86_64-apple-darwin": (
+        "codex-x86_64-apple-darwin.tar.gz",
+        "3e12f3da9e9fadfabaf1985b27dc7fd6f320a015f5f807670d71cdc4d033f3db",
+        125124562,
+        "Darwin",
+    ),
+    "aarch64-apple-darwin": (
+        "codex-aarch64-apple-darwin.tar.gz",
+        "b86f5558ea21fbbbbd17bab6144484ef22988cc9cefb3e58e2d438b463ad949e",
+        115316842,
+        "Darwin",
+    ),
+    "x86_64-pc-windows-msvc": (
+        "codex-x86_64-pc-windows-msvc.exe.tar.gz",
+        "cab5be1737a9a030b0455953ba36a1fd779fed9869d726a32f2a9d3247d65540",
+        132913148,
+        "Windows",
+    ),
+}
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+def download(path, name, expected_hash, expected_size):
+    url = f"https://github.com/openai/codex/releases/download/{TAG}/{name}"
+    request = urllib.request.Request(url, headers={"User-Agent": "WinkTerm-Codex-Compat"})
+    digest = hashlib.sha256()
+    size = 0
+    with urllib.request.urlopen(request, timeout=60) as response, path.open("xb") as out:
+        while chunk := response.read(1024 * 1024):
+            size += len(chunk)
+            require(size <= expected_size, "Upstream archive size exceeded")
+            digest.update(chunk)
+            out.write(chunk)
+    require(size == expected_size and digest.hexdigest() == expected_hash,
+            "Upstream archive size or digest mismatch")
+
+def extract_binary(archive, binary, asset):
+    # Copy exactly one expected regular file; never extract archive paths,
+    # symlinks, permissions, or unrelated bundled executables.
+    names = {binary.name, asset.removesuffix(".tar.gz")}
+    found = False
+    with tarfile.open(archive, "r:gz") as package:
+        for member in package:
+            if PurePosixPath(member.name).name not in names:
+                continue
+            require(not found and member.isfile() and 0 < member.size <= 512 * 1024 * 1024,
+                    "Invalid or ambiguous Codex executable in archive")
+            with package.extractfile(member) as source, binary.open("xb") as destination:
+                shutil.copyfileobj(source, destination)
+            found = True
+    require(found, "Expected Codex executable not present")
+    if os.name != "nt":
+        binary.chmod(0o700)
+
+def main():
+    target = os.environ["CODEX_COMPAT_TARGET"]
+    asset, digest, size, system = ASSETS[target]
+    machines = ("arm64", "aarch64") if target.startswith("aarch64-") else ("amd64", "x86_64")
+    require(platform.system() == system and platform.machine().lower() in machines,
+            "Unexpected runner OS or architecture")
+    suffix = ".exe" if os.name == "nt" else ""
+    winkterm = (Path(__file__).resolve().parents[2] / "backend-rust" / "target"
+                / "debug" / ("winkterm-rust" + suffix))
+    require(winkterm.is_file(), "WinkTerm diagnostic executable missing")
+    with tempfile.TemporaryDirectory(prefix="winkterm-codex-real-") as temp:
+        root = Path(temp).resolve()
+        archive = root / "codex.tar.gz"
+        binary = root / ("codex" + suffix)
+        download(archive, asset, digest, size)
+        extract_binary(archive, binary, asset)
+        # The actual diagnostic must create this root, not the test.
+        result = subprocess.run(
+            [str(winkterm), "codex-check", "--binary", str(binary),
+             "--offline-root", str(root / "diagnostic")],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=90, check=False,
+        )
+        require(result.returncode == 0, "Real Codex version-only diagnostic failed")
+        require(len(result.stdout) <= 8192 and not result.stderr,
+                "Unexpected diagnostic output")
+        expected = {"cli_version": VERSION, "credentials_checked": False,
+                    "inference_verified": False}
+        require(json.loads(result.stdout) == expected, "Unexpected diagnostic result")
+        print(json.dumps({"target": target, "verified_archive": True, **expected}, sort_keys=True))
+
+        # A newly created private diagnostic root is intentionally unauthenticated.
+        # Pin file-mode auth for this disposable test to avoid OS keyring lookup.
+        # Never create auth.json, use synthetic tokens, or sign in to an account.
+        diagnostic = root / "diagnostic"
+        codex_home = diagnostic / "codex"
+        # Real Codex --version may initialize its home. The root was newly
+        # created by WinkTerm, so those entries are not pre-existing account
+        # data. Do not delete them or assume the entire home remains empty.
+        # Reject any auth file (including a dangling symlink) and any existing
+        # config; the exclusive config creation below also rejects collisions.
+        require(not os.path.lexists(codex_home / "auth.json"),
+                "Unexpected auth file before login diagnostic")
+        require(not os.path.lexists(codex_home / "config.toml"),
+                "Unexpected existing Codex configuration")
+        require(not any((diagnostic / "work").iterdir()), "Unexpected work directory contents")
+        with (codex_home / "config.toml").open("x", encoding="utf-8") as config:
+            config.write('cli_auth_credentials_store = "file"\ncheck_for_update_on_startup = false\n')
+        result = subprocess.run(
+            [str(winkterm), "codex-check", "--binary", str(binary),
+             "--login-root", str(diagnostic)],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=90, check=False,
+        )
+        require(result.returncode == 0, "Real Codex empty-root login diagnostic failed")
+        require(len(result.stdout) <= 8192 and not result.stderr,
+                "Unexpected login diagnostic output")
+        expected = {"cli_version": VERSION, "credentials_checked": True,
+                    "credentials_present": None, "inference_verified": False}
+        # Codex exit 1 means either absent credentials or an error. The
+        # adapter must preserve that ambiguity; this is not proof of logout.
+        require(json.loads(result.stdout) == expected, "Unexpected empty-root login result")
+        require(not os.path.lexists(codex_home / "auth.json"), "Unexpected auth file created")
+        print(json.dumps({"target": target, "empty_root_login_probe": True, **expected}, sort_keys=True))
+
+if __name__ == "__main__":
+    main()
