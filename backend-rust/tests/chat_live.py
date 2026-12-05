@@ -67,12 +67,14 @@ def start(sock, conv, prompt):
     assert event(sock) == {"type": "start", "conv_id": conv}
 
 
-def complete(sock, conv, prompt):
+def complete(sock, conv, prompt, title=None):
     start(sock, conv, prompt)
     assert event(sock) == {"type": "thinking", "content": "思考"}
     assert event(sock) == {"type": "token", "content": "你好"}
     assert event(sock) == {"type": "usage", "conv_id": conv,
                           "input_tokens": 2, "output_tokens": 3}
+    assert event(sock) == {"type": "conversation_title", "conv_id": conv,
+                           "title": prompt if title is None else title}
     assert event(sock) == {"type": "end", "content": "你好"}
 
 
@@ -229,7 +231,7 @@ def exercise(port, provider, admin, operator, viewer):
         assert connect(port, ticket)[0] == 401
         hello(sock)
         complete(sock, "one", "normal")
-        complete(sock, "one", "followup")
+        complete(sock, "one", "followup", title="normal")
         complete(sock, "other", "isolated")
         send(sock, type="delete_conv", conv_id="one")
         complete(sock, "one", "after-delete")
@@ -257,7 +259,7 @@ def exercise(port, provider, admin, operator, viewer):
         assert status == 101
         with contextlib.closing(second):
             hello(second)
-            complete(second, "one", "reconnect")
+            complete(second, "one", "reconnect", title="after-delete")
         print("PASS: persisted context restored on another socket", flush=True)
         base = "/api/chat/conversations"
         expect_http_error(401, lambda: api_request(port, base))
@@ -452,6 +454,7 @@ def verify_profiles(binary, env, port, admin, operator, viewer, provider, provid
                     assert event(sock) == {"type":"thinking","content":"思考"}
                     assert event(sock) == {"type":"token","content":"你好"}
                     assert event(sock) == {"type":"usage","conv_id":"alt","input_tokens":2,"output_tokens":3}
+                    assert event(sock) == {"type":"conversation_title","conv_id":"alt","title":"profile-alt"}
                     assert event(sock) == {"type":"end","content":"你好"}
                     expect_http_error(403, lambda: api_request(port, key_path, operator, method="DELETE"))
                     assert api_request(port, key_path, admin, method="DELETE") == {"success":True}
@@ -467,6 +470,7 @@ def verify_profiles(binary, env, port, admin, operator, viewer, provider, provid
                     assert event(sock)["type"] == "thinking"
                     assert event(sock)["type"] == "token"
                     assert event(sock)["type"] == "usage"
+                    assert event(sock) == {"type":"conversation_title","conv_id":"again","title":"profile-again"}
                     assert event(sock)["type"] == "end"
                 with provider.mutex:
                     assert provider.requests[-2:] == ["profile-default", "profile-again"]

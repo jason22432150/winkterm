@@ -103,6 +103,7 @@ def exercise_routing(binary, directory, port, env, admin, profile, replace, prov
         assert event(sock) == {"type": "token", "content": "你好"}
         assert event(sock) == {"type": "usage", "conv_id": prompt,
                               "input_tokens": 2, "output_tokens": 3}
+        assert event(sock) == {"type": "conversation_title", "conv_id": prompt, "title": prompt}
         assert event(sock) == {"type": "end", "content": "你好"}
 
     def current_route(token):
