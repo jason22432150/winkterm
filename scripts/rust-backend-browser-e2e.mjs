@@ -529,6 +529,66 @@ try{
   await clipboardSession.detach();
   await first.page.click('.activity-item[title="Settings"]');
   assert.equal(await first.page.$eval("#rust-terminal-confirm-paste",el=>el.checked),true);
+  step("terminal preferences: invalid and missing storage fail to safe defaults");
+  const savedPrefs=await first.page.evaluate(key=>localStorage.getItem(key),key);
+  const writeRaw=raw=>first.page.evaluate((key,raw)=>{
+    if(raw===null)localStorage.removeItem(key);else localStorage.setItem(key,raw);
+    window.dispatchEvent(new Event("winkterm-rust-terminal-appearance-changed"));
+  },key,raw);
+  const assertDefaults=async()=>{
+    await first.page.waitForFunction(()=>{
+      const v=id=>document.querySelector("#rust-terminal-"+id)?.value;
+      const c=id=>document.querySelector("#rust-terminal-"+id)?.checked;
+      return v("font")==="default"&&v("size")==="auto"&&v("line-height")==="auto"&&
+        v("cursor")==="bar"&&c("blink")===true&&v("scrollback")==="5000"&&
+        c("copy-selection")===false&&v("copy-shortcut")==="selection"&&c("confirm-paste")===true;
+    });
+    await renderedSize(14);
+  };
+  for(const raw of [null,"{invalid",JSON.stringify({
+    font:"__proto__",fontSize:999,lineHeight:0,cursorStyle:"invalid",cursorBlink:1,
+    scrollback:999999999,copyOnSelection:"true",copyShortcut:"invalid",confirmMultilinePaste:0
+  })]){
+    await writeRaw(raw);
+    await assertDefaults();
+  }
+  step("terminal preferences: restore saved values and open split");
+  await writeRaw(savedPrefs);
+  await renderedSize(18);
+  await first.page.click('.activity-item[title="Terminal"]');
+  await first.page.waitForSelector(terminal,{visible:true});
+  await first.page.click('.layout-btn[title="Side by Side"]');
+  const visibleSizes=async (count,size)=>first.page.waitForFunction((count,size)=>{
+    const rows=[...document.querySelectorAll(".terminal-container .xterm .xterm-rows")].filter(r=>r.getClientRects().length>0);
+    return rows.length===count&&rows.every(r=>parseFloat(getComputedStyle(r).fontSize)===size);
+  },{},count,size);
+  await visibleSizes(2,18);
+  const splitSockets=first.terminalSockets.length;
+  assert.ok(splitSockets>=2);
+  step("terminal preferences: live updates across both mounted terminals");
+  await first.page.click('.activity-item[title="Settings"]');
+  await first.page.select("#rust-terminal-size","20");
+  await first.page.click('.activity-item[title="Terminal"]');
+  await visibleSizes(2,20);
+  assert.equal(first.terminalSockets.length,splitSockets,"Preference update recreated split terminal sockets");
+  step("terminal preferences: reset appearance keeps behavior settings");
+  await first.page.click('.activity-item[title="Settings"]');
+  await first.page.click("#rust-terminal-reset");
+  await first.page.waitForFunction(()=>{
+    const p=JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance"));
+    return p.fontSize===null&&p.scrollback===10000&&p.copyOnSelection===false&&
+      p.copyShortcut==="terminal"&&p.confirmMultilinePaste===true;
+  });
+  await first.page.click('.activity-item[title="Terminal"]');
+  await visibleSizes(2,14);
+  assert.equal(first.terminalSockets.length,splitSockets);
+  await first.page.click('.activity-item[title="Settings"]');
+  await first.page.select("#rust-terminal-size","18");
+  await first.page.click('.activity-item[title="Terminal"]');
+  await visibleSizes(2,18);
+  await first.page.click('.layout-btn[title="Single"]');
+  await visibleSizes(1,18);
+  await first.page.click('.activity-item[title="Settings"]');
   step("Rust local language and theme preferences persist");
   await first.page.waitForSelector("#rust-pref-language",{visible:true});
   await first.page.select("#rust-pref-language","zh");
