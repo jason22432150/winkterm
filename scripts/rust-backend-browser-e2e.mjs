@@ -273,9 +273,17 @@ try{
       window.dispatchEvent(new Event("winkterm-rust-terminal-appearance-changed"));
     },key,copyOnSelection,copyShortcut);
   };
+  // Settings hides the mounted terminal layer on desktop. Return to the
+  // terminal activity before using real pointer/keyboard input.
+  step("clipboard: reveal terminal activity");
   await first.page.bringToFront();
+  await first.page.click('.activity-item[title="Terminal"]');
+  await first.page.waitForSelector(terminal,{visible:true});
+  step("clipboard: focus visible terminal");
   await first.page.click(terminal);
   await first.page.focus(input);
+  await first.page.waitForFunction(sel=>document.activeElement===document.querySelector(sel),{},input);
+  step("clipboard: print fixture");
   const inputBefore=first.inputCount();
   await first.page.keyboard.type("printf 'WINKTERM_COPY_FIXTURE\\n'");
   await first.page.keyboard.press("Enter");
@@ -326,6 +334,7 @@ try{
   assert.equal(first.interruptCount(),before+1);
   assert.equal(first.terminalSockets.length,initialSockets);
   await setCopy(false,"terminal");
+  await first.page.click('.activity-item[title="Settings"]');
   step("Rust local language and theme preferences persist");
   await first.page.waitForSelector("#rust-pref-language",{visible:true});
   await first.page.select("#rust-pref-language","zh");
