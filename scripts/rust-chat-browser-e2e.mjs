@@ -260,6 +260,62 @@ try {
     diagnosticRecord = record;
   }
 
+  step("AI title preview cannot overwrite a concurrent browser edit");
+  const previewPeer = await openPage(operator, "operator");
+  try {
+    await ready(previewPeer.page);
+    await previewPeer.page.waitForFunction(() => document.querySelector(".ai-tab.active .ai-tab-title")?.textContent === "CI chat title");
+    // Commit the peer edit after the suggestion has been requested and before
+    // accepting its preview. A separate context remains independently usable.
+    const titlePath = api + "/api/chat/conversations/" + first.id + "/title";
+    const before = (await history(operator)).find(c => c.id === first.id);
+    let previewDialog;
+    let consent = false;
+    const onDialog = async dialog => {
+      if (!consent) { consent = true; await dialog.accept(); }
+      else previewDialog = dialog;
+    };
+    page.on("dialog", onDialog);
+    try {
+      const suggestedAgain = page.waitForResponse(r => r.url() === suggestionPath && r.request().method() === "POST", { timeout });
+      // The click may remain pending while the native preview dialog is open.
+      const clicked = page.click("[data-ai-suggest-title]");
+      assert.equal((await suggestedAgain).status(), 200);
+      const deadline = Date.now() + 10000;
+      while (!previewDialog && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+      assert.ok(previewDialog, "AI title preview did not open");
+      const peerSaved = previewPeer.page.waitForResponse(r => r.url() === titlePath && r.request().method() === "POST", { timeout });
+      previewPeer.page.once("dialog", d => void d.accept("AI preview concurrent winner"));
+      await previewPeer.page.click(".ai-tab.active .ai-tab-regen");
+      assert.equal((await peerSaved).status(), 200);
+      const rejected = page.waitForResponse(r => r.url() === titlePath && r.request().method() === "POST", { timeout });
+      const refreshed = page.waitForResponse(r => r.url() === titlePath.slice(0, -6) && r.request().method() === "GET", { timeout });
+      await previewDialog.accept("Stale AI preview");
+      previewDialog = undefined;
+      await clicked;
+      assert.equal((await rejected).status(), 409);
+      assert.equal((await refreshed).status(), 200);
+      await page.waitForFunction(() => document.querySelector(".ai-tab.active .ai-tab-title")?.textContent === "AI preview concurrent winner" &&
+        document.querySelector(".ai-error")?.textContent.includes("Your edit was not saved.") &&
+        !document.querySelector("[data-ai-suggest-title]")?.disabled);
+      const after = (await history(operator)).find(c => c.id === first.id);
+      assert.equal(after.title, "AI preview concurrent winner");
+      assert.deepEqual(after.messages, before.messages);
+    } finally {
+      page.off("dialog", onDialog);
+      if (previewDialog) await previewDialog.dismiss().catch(() => {});
+    }
+    const restored = page.waitForResponse(r => r.url() === titlePath && r.request().method() === "POST", { timeout });
+    page.once("dialog", d => void d.accept("CI chat title"));
+    await page.click(".ai-tab.active .ai-tab-regen");
+    assert.equal((await restored).status(), 200);
+    await page.waitForFunction(() => document.querySelector(".ai-tab.active .ai-tab-title")?.textContent === "CI chat title" &&
+      !document.querySelector(".ai-error"));
+  } finally {
+    await previewPeer.context.close();
+    diagnosticRecord = record;
+  }
+
   step("stop isolated conversation and regenerate");
   await page.click(".ai-tab-new");
   await page.waitForFunction(() => document.querySelectorAll(".ai-tab").length === 2 &&
