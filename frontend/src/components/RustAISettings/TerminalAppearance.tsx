@@ -56,7 +56,12 @@ export default function TerminalAppearance() {
       </select>
       <p>{tr("Larger buffers use more memory. This is local display history, not a server log or shell history.", "較大的緩衝區會使用更多記憶體。這是本機顯示歷史，不是伺服器日誌或 Shell 指令歷史。", "Un tampon plus grand utilise plus de mémoire. Il ne s’agit pas d’un journal serveur.")}</p>
     </div>
-    <button type="button" className="settings-btn settings-btn-secondary" id="rust-terminal-reset" onClick={()=>save({...defaultAppearance,scrollback:p.scrollback})}>{tr("Reset appearance", "恢復預設外觀", "Réinitialiser")}</button>
+    <div className="settings-field">
+      <label><input id="rust-terminal-copy-selection" type="checkbox" checked={p.copyOnSelection}
+        onChange={e=>save({...p,copyOnSelection:e.target.checked})}/> {tr("Copy selected text on mouse release", "滑鼠選取文字後自動複製", "Copier la sélection au relâchement de la souris")}</label>
+      <p>{tr("Off by default. Selected terminal text may contain secrets and replaces the system clipboard. Clipboard access depends on browser permissions.", "預設關閉。選取的終端機文字可能包含機密，並會取代系統剪貼簿內容。是否能複製取決於瀏覽器權限。", "Désactivé par défaut. La sélection peut contenir des secrets et remplace le presse-papiers selon les permissions du navigateur.")}</p>
+    </div>
+    <button type="button" className="settings-btn settings-btn-secondary" id="rust-terminal-reset" onClick={()=>save({...defaultAppearance,scrollback:p.scrollback,copyOnSelection:p.copyOnSelection})}>{tr("Reset appearance", "恢復預設外觀", "Réinitialiser")}</button>
     {failed && <p role="alert">{tr("Cannot save browser preferences.", "無法儲存瀏覽器偏好。", "Impossible d’enregistrer les préférences.")}</p>}
   </section>;
 }

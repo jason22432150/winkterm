@@ -65,6 +65,7 @@ export function useTerminal(
   const [socket] = useState(() => new TerminalWebSocket(backend, sessionId, terminalType, sshConnectionId));
   const wsRef = useRef(socket);
   const initRef = useRef(false);
+  const selectionCleanupRef = useRef<(() => void) | null>(null);
   const screenSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // i18n + toast for connection-failure notifications.
   const { t } = useI18n();
@@ -156,6 +157,46 @@ export function useTerminal(
       }
       return false;
     });
+
+    // Copy only a completed, trusted mouse selection, never output-driven
+    // or programmatic selection events. Read the preference at gesture time.
+    if (backend.engine === "rust") {
+      const element = term.element!;
+      let selecting = false;
+      let previous = "";
+      const down = (event: MouseEvent) => {
+        selecting = event.isTrusted && event.button === 0 && readAppearance().copyOnSelection;
+        previous = selecting ? term.getSelection() : "";
+      };
+      const up = (event: MouseEvent) => {
+        const armed = selecting;
+        selecting = false;
+        if (!armed || !event.isTrusted || event.button !== 0 ||
+            !element.contains(event.target as Node) || !readAppearance().copyOnSelection ||
+            !element.isConnected || !document.hasFocus()) return;
+        const text = term.getSelection();
+        if (!text || text === previous) return;
+        // Preserve terminal focus and never forward selected text to the server.
+        if (navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(text).catch(() => {});
+        } else {
+          try {
+            const focused = document.activeElement;
+            syncCopyText(text);
+            if (focused instanceof HTMLElement && element.contains(focused)) focused.focus({preventScroll:true});
+          } catch { /* Clipboard unavailable. */ }
+        }
+      };
+      const cancel = () => { selecting = false; };
+      element.addEventListener("mousedown", down, true);
+      window.addEventListener("mouseup", up);
+      window.addEventListener("blur", cancel);
+      selectionCleanupRef.current = () => {
+        element.removeEventListener("mousedown", down, true);
+        window.removeEventListener("mouseup", up);
+        window.removeEventListener("blur", cancel);
+      };
+    }
 
     termRef.current = term;
     fitAddonRef.current = fitAddon;
@@ -325,6 +366,8 @@ export function useTerminal(
       if (unsubRef.current.msg) unsubRef.current.msg();
       if (unsubRef.current.status) unsubRef.current.status();
       if (unsubRef.current.reconnectFailed) unsubRef.current.reconnectFailed();
+      selectionCleanupRef.current?.();
+      selectionCleanupRef.current = null;
       wsRef.current.disconnect();
     };
   }, []);

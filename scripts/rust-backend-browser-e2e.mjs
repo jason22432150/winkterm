@@ -221,6 +221,16 @@ try{
   assert.equal(await first.page.evaluate(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")).scrollback),10000);
   await first.page.select("#rust-terminal-size","18");
   await renderedSize(18);
+  step("Rust copy-on-selection preference defaults off and persists");
+  assert.equal(await first.page.$eval("#rust-terminal-copy-selection",el=>el.checked),false);
+  await first.page.click("#rust-terminal-copy-selection");
+  await first.page.waitForFunction(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")).copyOnSelection===true);
+  await first.page.click("#rust-terminal-reset");
+  assert.equal(await first.page.$eval("#rust-terminal-copy-selection",el=>el.checked),true);
+  await first.page.select("#rust-terminal-size","18");
+  await renderedSize(18);
+  await first.page.click("#rust-terminal-copy-selection");
+  await first.page.waitForFunction(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")).copyOnSelection===false);
   step("Rust local language and theme preferences persist");
   await first.page.waitForSelector("#rust-pref-language",{visible:true});
   await first.page.select("#rust-pref-language","zh");

@@ -16,9 +16,10 @@ export type Appearance = {
   cursorStyle: "bar" | "block" | "underline";
   cursorBlink: boolean;
   scrollback: number;
+  copyOnSelection: boolean;
 };
 export const defaultAppearance: Appearance = {
-  font: "default", fontSize: null, lineHeight: null, cursorStyle: "bar", cursorBlink: true, scrollback: 5000,
+  font: "default", fontSize: null, lineHeight: null, cursorStyle: "bar", cursorBlink: true, scrollback: 5000, copyOnSelection: false,
 };
 export function normalizeAppearance(input: unknown): Appearance {
   const p = input && typeof input === "object" ? input as Partial<Appearance> : {};
@@ -28,6 +29,7 @@ export function normalizeAppearance(input: unknown): Appearance {
     lineHeight: typeof p.lineHeight === "number" && Number.isFinite(p.lineHeight) && p.lineHeight >= 1 && p.lineHeight <= 1.8 ? p.lineHeight : null,
     cursorStyle: p.cursorStyle === "block" || p.cursorStyle === "underline" ? p.cursorStyle : "bar",
     cursorBlink: typeof p.cursorBlink === "boolean" ? p.cursorBlink : true,
+    copyOnSelection: p.copyOnSelection === true,
     scrollback: typeof p.scrollback === "number" && [1000, 5000, 10000, 20000].includes(p.scrollback) ? p.scrollback : 5000,
   };
 }
