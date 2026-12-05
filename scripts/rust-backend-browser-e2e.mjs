@@ -421,12 +421,22 @@ try{
     for(let i=0;first.pasteCount()===before&&i<50;i++)await new Promise(r=>setTimeout(r,100));
     assert.equal(first.pasteCount(),before+1,"Expected exactly one fixture paste frame");
   };
-  const withPasteDialog=async(action,accept)=>{
+  const withPasteDialog=async(action,accept,expected)=>{
     let dialogs=0;
+    const before=first.pasteCount();
     const handler=d=>{dialogs++;void (accept?d.accept():d.dismiss());};
     first.page.on("dialog",handler);
-    try { await action(); return dialogs; }
-    finally { first.page.off("dialog",handler); }
+    try {
+      await action();
+      // Native clipboard dispatch may complete after keyup. Retain the
+      // handler until a dialog or terminal frame actually arrives.
+      for(let i=0;dialogs===0&&first.pasteCount()===before&&i<50;i++)
+        await new Promise(r=>setTimeout(r,100));
+      if(expected===0||accept)await waitPaste(before);
+      else await new Promise(r=>setTimeout(r,150));
+      assert.equal(dialogs,expected,"Unexpected paste dialog count");
+      return dialogs;
+    } finally { first.page.off("dialog",handler); }
   };
   const interrupt=async()=>{
     await first.page.focus(input);
@@ -434,22 +444,45 @@ try{
     await first.page.keyboard.press("KeyC");
     await first.page.keyboard.up("Control");
   };
+  // Capture only event counts, never clipboard contents. The browser's
+  // trusted native paste event must actually reach the terminal input.
+  await first.page.evaluate(selector=>{
+    window.__winktermTrustedPasteCount=0;
+    document.addEventListener("paste",event=>{
+      if(event.isTrusted&&event.target instanceof Element&&event.target.matches(selector))
+        window.__winktermTrustedPasteCount++;
+    },true);
+  },input);
   const nativePaste=async text=>{
     await first.page.focus(input);
-    await first.page.evaluate(text=>navigator.clipboard.writeText(text),text);
+    await first.page.waitForFunction(selector=>document.activeElement===document.querySelector(selector),{},input);
+    const before=await first.page.evaluate(async text=>{
+      await navigator.clipboard.writeText(text);
+      if(await navigator.clipboard.readText()!==text)throw Error("Fixture clipboard roundtrip failed");
+      return window.__winktermTrustedPasteCount;
+    },text);
+    // Linux xterm reserves unshifted Ctrl+V for terminal input (^V).
+    // Ask Chromium to execute its native editing command on Ctrl+Shift+V;
+    // unlike dispatchPaste, this uses the actual browser clipboard.
     await first.page.keyboard.down("Control");
-    try { await first.page.keyboard.press("KeyV"); }
-    finally { await first.page.keyboard.up("Control"); }
+    await first.page.keyboard.down("Shift");
+    try { await first.page.keyboard.press("KeyV",{commands:["Paste"]}); }
+    finally {
+      await first.page.keyboard.up("Shift");
+      await first.page.keyboard.up("Control");
+    }
+    await first.page.waitForFunction(before=>window.__winktermTrustedPasteCount>before,{timeout:5000},before);
+    assert.equal(await first.page.evaluate(()=>window.__winktermTrustedPasteCount),before+1);
   };
   step("paste: single line without newline needs no dialog");
   await interrupt();
   let previousPaste=first.pasteCount();
-  assert.equal(await withPasteDialog(()=>dispatchPaste("# WINKTERM_PASTE_FIXTURE"),false),0);
+  assert.equal(await withPasteDialog(()=>dispatchPaste("# WINKTERM_PASTE_FIXTURE"),false,0),0);
   await waitPaste(previousPaste);
   step("paste: native keyboard paste trailing newline cancellation");
   await interrupt();
   previousPaste=first.pasteCount();
-  assert.equal(await withPasteDialog(()=>nativePaste("# WINKTERM_PASTE_FIXTURE\n"),false),1);
+  assert.equal(await withPasteDialog(()=>nativePaste("# WINKTERM_PASTE_FIXTURE\n"),false,1),1);
   await new Promise(r=>setTimeout(r,150));
   assert.equal(first.pasteCount(),previousPaste);
   step("paste: disabled confirmation through settings");
@@ -465,7 +498,7 @@ try{
   await first.page.waitForSelector(terminal,{visible:true});
   await interrupt();
   previousPaste=first.pasteCount();
-  assert.equal(await withPasteDialog(()=>nativePaste(pasteText),false),0);
+  assert.equal(await withPasteDialog(()=>nativePaste(pasteText),false,0),0);
   await waitPaste(previousPaste);
   step("paste: restore default protection");
   await first.page.click('.activity-item[title="Settings"]');
@@ -483,7 +516,7 @@ try{
   step("paste: approved native keyboard paste retains bracket framing");
   previousPaste=first.pasteCount();
   const bracketBefore=first.bracketedPasteCount();
-  assert.equal(await withPasteDialog(()=>nativePaste(pasteText),true),1);
+  assert.equal(await withPasteDialog(()=>nativePaste(pasteText),true,1),1);
   await waitPaste(previousPaste);
   assert.equal(first.bracketedPasteCount(),bracketBefore+1);
   await interrupt();
