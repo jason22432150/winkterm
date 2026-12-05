@@ -180,6 +180,19 @@ try{
   first.page.off("request", countSession);
   assert.equal(requestsAfterStop, 0, "Disabled polling continued");
   assert.deepEqual(first.legacyCalls, []);
+  step("Rust local language and theme preferences persist");
+  await first.page.waitForSelector("#rust-pref-language",{visible:true});
+  await first.page.select("#rust-pref-language","zh");
+  await first.page.waitForFunction(()=>localStorage.getItem("winkterm-language")==="zh" &&
+    document.querySelector("[data-rust-general-preferences] h3")?.textContent==="一般偏好設定");
+  await first.page.select("#rust-pref-theme","light");
+  await first.page.waitForFunction(()=>localStorage.getItem("winkterm-theme")==="light" &&
+    document.documentElement.getAttribute("data-theme")==="light");
+  await first.page.reload({waitUntil:"load"});
+  await workspace(first.page);
+  await first.page.waitForFunction(()=>document.documentElement.getAttribute("data-theme")==="light" &&
+    localStorage.getItem("winkterm-language")==="zh");
+  assert.deepEqual(first.legacyCalls,[]);
   await first.ctx.close();
   step("Python contract selects legacy UI despite Rust build flags");
   const python=await contract("python");

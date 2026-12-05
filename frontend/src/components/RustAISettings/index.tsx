@@ -10,6 +10,7 @@ import { chatApiOrigin } from "@/lib/chatTransport";
 import "@/components/SettingsPanel/SettingsPanel.css";
 import "./RustAISettings.css";
 import RustSessionInventory from "./RustSessionInventory";
+import GeneralPreferences from "./GeneralPreferences";
 import ManagedProfilesEditor, { type ManagedRegistry, type ManagedProfile } from "./ManagedProfilesEditor";
 
 type Model = { provider: string; model: string; is_default: boolean };
@@ -200,6 +201,7 @@ export default function RustAISettings() {
   return <section className="settings-panel rust-ai-settings" aria-busy={busy}>
     <div className="settings-header"><span className="settings-header-title">{tr("Rust AI settings", "Rust AI 設定")}</span></div>
     <div className="rust-ai-content">
+      <GeneralPreferences />
       <RustSessionInventory />
       {message && <p role="status" data-rust-ai-message>{message}</p>}
       {inventory && <>
