@@ -590,20 +590,20 @@ try{
   await visibleSizes(1,18);
   await first.page.click('.activity-item[title="Settings"]');
   step("terminal preferences: cross-tab storage synchronization");
-  const peer=await first.ctx.newPage();
-  peer.setDefaultTimeout(20000);
+  const prefsPeer=await first.ctx.newPage();
+  prefsPeer.setDefaultTimeout(20000);
   try {
-    await peer.goto(web,{waitUntil:"load"});
-    await workspace(peer);
-    await peer.click('.activity-item[title="Settings"]');
-    await peer.waitForSelector("#rust-terminal-size",{visible:true});
-    await peer.select("#rust-terminal-size","22");
+    await prefsPeer.goto(web,{waitUntil:"load"});
+    await workspace(prefsPeer);
+    await prefsPeer.click('.activity-item[title="Settings"]');
+    await prefsPeer.waitForSelector("#rust-terminal-size",{visible:true});
+    await prefsPeer.select("#rust-terminal-size","22");
     await first.page.waitForFunction(()=>document.querySelector("#rust-terminal-size")?.value==="22");
     await renderedSize(22);
-    await peer.select("#rust-terminal-size","18");
+    await prefsPeer.select("#rust-terminal-size","18");
     await first.page.waitForFunction(()=>document.querySelector("#rust-terminal-size")?.value==="18");
     await renderedSize(18);
-  }finally{await peer.close();}
+  }finally{await prefsPeer.close();}
   await first.page.bringToFront();
   step("terminal preferences: real PTY scrollback growth");
   await first.page.click('.activity-item[title="Terminal"]');
