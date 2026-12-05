@@ -158,7 +158,16 @@ export function useTerminal(
       }
 
       event.preventDefault();
-      if (!syncCopyText(selection) && navigator.clipboard?.writeText) {
+      if (rust && navigator.clipboard?.writeText) {
+        // Avoid moving focus to a temporary textarea during xterm selection.
+        void navigator.clipboard.writeText(selection).catch(() => {});
+      } else if (rust) {
+        try {
+          const focused = document.activeElement;
+          syncCopyText(selection);
+          if (focused instanceof HTMLElement && term.element?.contains(focused)) focused.focus({preventScroll:true});
+        } catch { /* Clipboard unavailable. */ }
+      } else if (!syncCopyText(selection) && navigator.clipboard?.writeText) {
         void navigator.clipboard.writeText(selection).catch(() => {});
       }
       return false;
