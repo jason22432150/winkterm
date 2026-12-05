@@ -144,6 +144,7 @@ pub fn router_with_chat_and_vnc(state: AppState, chat: Option<Arc<crate::ai_ws::
         .route("/api/chat/conversations", get(list_chat_conversations))
         .route("/api/chat/conversations/{id}", get(read_chat_conversation).delete(delete_chat_conversation))
         .route("/api/chat/conversations/{id}/title", post(rename_chat_conversation))
+        .route("/api/chat/conversations/{id}/suggest-title", post(suggest_chat_title).layer(DefaultBodyLimit::max(1024)))
         .route("/api/ssh/host-key/probe", post(probe_ssh_host))
         .route("/api/ssh/host-key/trust", post(trust_ssh_host))
         .route("/api/ssh/sessions", post(start_ssh_session))
@@ -1822,6 +1823,39 @@ async fn rename_chat_conversation(State(state): State<AppState>, headers: Header
             Err(err) => chat_storage_error(err),
         }
     }).await.unwrap_or_else(|response| response))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatTitleConsent { consent: bool }
+
+async fn suggest_chat_title(State(state): State<AppState>,
+    Extension(chat): Extension<Option<Arc<crate::ai_ws::ChatRuntime>>>, headers: HeaderMap,
+    Path(id): Path<String>, body: Result<Json<ChatTitleConsent>, axum::extract::rejection::JsonRejection>
+) -> Response {
+    let (_, lease) = match require_transfer_lease(&headers, &state).await {
+        Ok(value) => value, Err(response) => return chat_response(response),
+    };
+    if !crate::ai_chat::valid_conversation_id(&id) || !matches!(body, Ok(Json(ChatTitleConsent { consent: true }))) {
+        return chat_response(StatusCode::BAD_REQUEST.into_response());
+    }
+    let db = state.store.clone();
+    let auth = lease.clone();
+    let lookup = id.clone();
+    let snapshot = match storage_job(state.store.clone(), move || db.read_chat(&auth, &lookup)).await {
+        Ok(Ok(Some(value))) => value,
+        Ok(Ok(None)) => return chat_response(StatusCode::NOT_FOUND.into_response()),
+        Ok(Err(err)) => return chat_response(chat_storage_error(err)),
+        Err(response) => return chat_response(response),
+    };
+    if snapshot.messages.is_empty() { return chat_response(StatusCode::CONFLICT.into_response()); }
+    let Some(runtime) = chat else { return chat_response(StatusCode::SERVICE_UNAVAILABLE.into_response()); };
+    let result = runtime.suggest_title(state.store.clone(), lease.clone(), snapshot).await;
+    if lease.check_async().await.is_err() { return chat_response(unauthorized()); }
+    chat_response(match result {
+        Ok(title) => Json(json!({"title":title})).into_response(),
+        Err(_) => (StatusCode::BAD_GATEWAY, Json(json!({"detail":"Title suggestion unavailable"}))).into_response(),
+    })
 }
 
 async fn delete_chat_conversation(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {

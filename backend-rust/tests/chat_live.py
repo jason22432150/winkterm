@@ -115,6 +115,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
             assert body["model"] == self.server.model
             messages = body["messages"]
             prompt = messages[-1]["content"]
+            if prompt.startswith("Suggest a short conversation title"):
+                prefix, _, payload = prompt.partition("\n")
+                assert "untrusted data" in prefix
+                assert json.loads(payload) == {"message": "after-delete"}
+                assert body["stream"] is True and len(messages) == 1
+                with self.server.mutex:
+                    self.server.requests.append("title-fixture")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.choice({"content": "Suggested title"})
+                self.choice({}, "stop")
+                self.wfile.write(b"data: [DONE]\r\n\r\n")
+                self.wfile.flush()
+                return
             if prompt.startswith("Review the provided material"):
                 prefix, _, payload = prompt.partition("\n")
                 assert "untrusted data" in prefix
@@ -271,6 +287,13 @@ def exercise(port, provider, admin, operator, viewer):
         expect_http_error(400, lambda: api_request(port, base + "/one/title", operator, {"title": "x" * 257}))
         conversation = api_request(port, base + "/one", operator)["conversation"]
         assert conversation["title"] == "測試歷史"
+        suggestion = base + "/one/suggest-title"
+        expect_http_error(401, lambda: api_request(port, suggestion, None, {"consent": True}))
+        expect_http_error(403, lambda: api_request(port, suggestion, viewer, {"consent": True}))
+        expect_http_error(404, lambda: api_request(port, suggestion, admin, {"consent": True}))
+        expect_http_error(400, lambda: api_request(port, suggestion, operator, {"consent": False}))
+        assert api_request(port, suggestion, operator, {"consent": True}) == {"title": "Suggested title"}
+        assert api_request(port, base + "/one", operator)["conversation"] == conversation
         assert [m["content"] for m in conversation["messages"]] == ["after-delete", "你好", "reconnect", "你好"]
         assert api_request(port, base + "/one", admin, method="DELETE")["success"]
         assert api_request(port, base + "/one", operator)["conversation"] == conversation
@@ -307,7 +330,7 @@ def exercise(port, provider, admin, operator, viewer):
         complete(sock, "one", "after-revoke")
     assert api_request(port, "/api/chat/conversations/one/title", admin, {"title": "restart fixture"})["success"]
     with provider.mutex:
-        assert provider.requests == ["normal", "followup", "isolated", "after-delete", "broken", "after-broken", "reject", "slow-stop", "fresh", "reconnect", "slow-revoke", "after-revoke"]
+        assert provider.requests == ["normal", "followup", "isolated", "after-delete", "broken", "after-broken", "reject", "slow-stop", "fresh", "reconnect", "title-fixture", "slow-revoke", "after-revoke"]
 
 
 def verify_restart(binary, env, port, admin, operator):
