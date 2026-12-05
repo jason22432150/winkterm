@@ -141,15 +141,21 @@ export function useTerminal(
     // When selection exists, Ctrl/Cmd+C copies to clipboard instead of sending SIGINT (\x03)
     term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
       if (event.type !== "keydown") return true;
-      const isCopyKey =
-        (event.ctrlKey || event.metaKey) &&
-        !event.shiftKey &&
-        !event.altKey &&
-        (event.key === "c" || event.key === "C" || event.code === "KeyC");
+      const isC = event.key === "c" || event.key === "C" || event.code === "KeyC";
+      if (!isC || event.altKey) return true;
+      const rust = backend.engine === "rust";
+      const terminalMode = rust && readAppearance().copyShortcut === "terminal";
+      const explicitCopy = rust && event.ctrlKey && event.shiftKey && !event.metaKey;
+      const isCopyKey = explicitCopy || (!event.shiftKey &&
+        (event.metaKey || (event.ctrlKey && !terminalMode)));
       if (!isCopyKey) return true;
 
       const selection = term.getSelection();
-      if (!selection) return true;
+      if (!selection) {
+        // An explicit copy shortcut with no selection must not send SIGINT.
+        if (explicitCopy) { event.preventDefault(); return false; }
+        return true;
+      }
 
       event.preventDefault();
       if (!syncCopyText(selection) && navigator.clipboard?.writeText) {

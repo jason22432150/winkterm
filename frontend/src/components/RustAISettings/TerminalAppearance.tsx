@@ -61,7 +61,16 @@ export default function TerminalAppearance() {
         onChange={e=>save({...p,copyOnSelection:e.target.checked})}/> {tr("Copy selected text on mouse release", "滑鼠選取文字後自動複製", "Copier la sélection au relâchement de la souris")}</label>
       <p>{tr("Off by default. Selected terminal text may contain secrets and replaces the system clipboard. Clipboard access depends on browser permissions.", "預設關閉。選取的終端機文字可能包含機密，並會取代系統剪貼簿內容。是否能複製取決於瀏覽器權限。", "Désactivé par défaut. La sélection peut contenir des secrets et remplace le presse-papiers selon les permissions du navigateur.")}</p>
     </div>
-    <button type="button" className="settings-btn settings-btn-secondary" id="rust-terminal-reset" onClick={()=>save({...defaultAppearance,scrollback:p.scrollback,copyOnSelection:p.copyOnSelection})}>{tr("Reset appearance", "恢復預設外觀", "Réinitialiser")}</button>
+    <div className="settings-field">
+      <label className="settings-label" htmlFor="rust-terminal-copy-shortcut">{tr("Copy shortcut mode", "複製快捷鍵模式", "Mode de raccourci de copie")}</label>
+      <select className="settings-select" id="rust-terminal-copy-shortcut" value={p.copyShortcut}
+        onChange={e=>save({...p,copyShortcut:e.target.value as Appearance["copyShortcut"]})}>
+        <option value="selection">{tr("Copy with Ctrl+C when selected (default)", "選取時 Ctrl+C 複製（預設）", "Ctrl+C copie la sélection (défaut)")}</option>
+        <option value="terminal">{tr("Ctrl+C interrupts; Ctrl+Shift+C copies", "Ctrl+C 中斷；Ctrl+Shift+C 複製", "Ctrl+C interrompt ; Ctrl+Maj+C copie")}</option>
+      </select>
+      <p>{tr("Cmd+C copies selected text in both modes. Paste uses the browser's native paste action.", "兩種模式皆支援 Cmd+C 複製選取文字。貼上使用瀏覽器原生貼上操作。", "Cmd+C copie la sélection dans les deux modes. Le collage utilise l’action native du navigateur.")}</p>
+    </div>
+    <button type="button" className="settings-btn settings-btn-secondary" id="rust-terminal-reset" onClick={()=>save({...defaultAppearance,scrollback:p.scrollback,copyOnSelection:p.copyOnSelection,copyShortcut:p.copyShortcut})}>{tr("Reset appearance", "恢復預設外觀", "Réinitialiser")}</button>
     {failed && <p role="alert">{tr("Cannot save browser preferences.", "無法儲存瀏覽器偏好。", "Impossible d’enregistrer les préférences.")}</p>}
   </section>;
 }

@@ -231,6 +231,14 @@ try{
   await renderedSize(18);
   await first.page.click("#rust-terminal-copy-selection");
   await first.page.waitForFunction(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")).copyOnSelection===false);
+  step("Rust terminal copy shortcut preference");
+  assert.equal(await first.page.$eval("#rust-terminal-copy-shortcut",el=>el.value),"selection");
+  await first.page.select("#rust-terminal-copy-shortcut","terminal");
+  await first.page.waitForFunction(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")).copyShortcut==="terminal");
+  await first.page.click("#rust-terminal-reset");
+  assert.equal(await first.page.$eval("#rust-terminal-copy-shortcut",el=>el.value),"terminal");
+  await first.page.select("#rust-terminal-size","18");
+  await renderedSize(18);
   step("Rust local language and theme preferences persist");
   await first.page.waitForSelector("#rust-pref-language",{visible:true});
   await first.page.select("#rust-pref-language","zh");
