@@ -85,6 +85,8 @@ class Provider(http.server.ThreadingHTTPServer):
         self.key = key
         self.model = model
         self.release_slow = threading.Event()
+        self.title_started = threading.Event()
+        self.release_title = threading.Event()
         self.requests = []
         self.mutex = threading.Lock()
         super().__init__(("127.0.0.1", 0), Handler)
@@ -119,7 +121,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 prefix, _, payload = prompt.partition("\n")
                 assert "untrusted data" in prefix
                 expected = "normal" if os.environ.get("E2E_BROWSER_TOOLS") == "1" else "after-delete"
-                assert json.loads(payload) == {"message": expected}
+                material = json.loads(payload)
+                assert material in ({"message": expected}, {"message": "profile-default"})
                 assert body["stream"] is True and len(messages) == 1
                 with self.server.mutex:
                     self.server.requests.append("title-fixture")
@@ -127,10 +130,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Connection", "close")
                 self.end_headers()
-                self.choice({"content": "Suggested title"})
-                self.choice({}, "stop")
-                self.wfile.write(b"data: [DONE]\r\n\r\n")
-                self.wfile.flush()
+                try:
+                    if material == {"message": "profile-default"}:
+                        self.server.title_started.set()
+                        assert self.server.release_title.wait(timeout=10), "Title fixture release timed out"
+                    self.choice({"content": "Suggested title"})
+                    self.choice({}, "stop")
+                    self.wfile.write(b"data: [DONE]\r\n\r\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
                 return
             if prompt.startswith("Review the provided material"):
                 prefix, _, payload = prompt.partition("\n")
@@ -440,7 +449,30 @@ def verify_profiles(binary, env, port, admin, operator, viewer, provider, provid
                     complete(sock, "default", "profile-default")
                     path = "/api/ai/routes/chat"
                     route = {"mode":"chat","provider":"openai","model":"missing","approval":"deny"}
-                    assert api_request(port, path, admin, route, method="PUT")["saved"]
+                    conversation_path = "/api/chat/conversations/default"
+                    before_title = api_request(port, conversation_path, admin)
+                    title_result = []
+                    def request_delayed_title():
+                        try:
+                            api_request(port, conversation_path + "/suggest-title", admin, {"consent": True})
+                            title_result.append("unexpected success")
+                        except urllib.error.HTTPError as error:
+                            title_result.append(error.code)
+                        except Exception as error:
+                            title_result.append(type(error).__name__)
+                    title_thread = threading.Thread(target=request_delayed_title, daemon=True)
+                    title_thread.start()
+                    try:
+                        assert provider.title_started.wait(timeout=5), "Provider did not receive title request"
+                        assert api_request(port, path, admin, route, method="PUT")["saved"]
+                        title_thread.join(timeout=6)
+                        assert not title_thread.is_alive(), "Route change did not cancel title inference"
+                        assert title_result == [502], title_result
+                        assert api_request(port, conversation_path, admin) == before_title
+                    finally:
+                        provider.release_title.set()
+                        title_thread.join(timeout=5)
+                    print("PASS: in-flight title inference rejects changed Chat route", flush=True)
                     assert chat_route()["status"] == "unavailable"
                     assert chat_route()["effective"] is None
                     send(sock, type="chat", conv_id="missing", content="must-not-send")
@@ -497,7 +529,7 @@ def verify_profiles(binary, env, port, admin, operator, viewer, provider, provid
                     assert event(sock) == {"type":"conversation_title","conv_id":"again","title":"profile-again"}
                     assert event(sock)["type"] == "end"
                 with provider.mutex:
-                    assert provider.requests[-2:] == ["profile-default", "profile-again"]
+                    assert provider.requests[-3:] == ["profile-default", "title-fixture", "profile-again"]
                     assert "must-not-send" not in provider.requests
                 with alternate.mutex:
                     assert alternate.requests == ["review-fixture", "profile-alt"]
