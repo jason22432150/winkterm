@@ -45,7 +45,18 @@ export default function TerminalAppearance() {
       </select>
     </div>
     <label><input id="rust-terminal-blink" type="checkbox" checked={p.cursorBlink} onChange={e=>save({...p,cursorBlink:e.target.checked})}/> {tr("Blink cursor", "游標閃爍", "Curseur clignotant")}</label>
-    <button type="button" className="settings-btn settings-btn-secondary" id="rust-terminal-reset" onClick={()=>save(defaultAppearance)}>{tr("Reset appearance", "恢復預設外觀", "Réinitialiser")}</button>
+    <div className="settings-field">
+      <label className="settings-label" htmlFor="rust-terminal-scrollback">{tr("Scrollback lines", "歷史緩衝區行數", "Lignes d’historique")}</label>
+      <select className="settings-select" id="rust-terminal-scrollback" value={p.scrollback} onChange={e=>{
+        const scrollback = Number(e.target.value);
+        if (scrollback < p.scrollback && !window.confirm(tr("Reducing scrollback may permanently discard older terminal output. Continue?", "減少歷史緩衝區可能永久清除較早的終端機輸出，確定繼續？", "Réduire l’historique peut supprimer définitivement les anciennes sorties. Continuer ?"))) return;
+        save({...p,scrollback});
+      }}>
+        {[1000,5000,10000,20000].map(lines=><option key={lines} value={lines}>{lines}</option>)}
+      </select>
+      <p>{tr("Larger buffers use more memory. This is local display history, not a server log or shell history.", "較大的緩衝區會使用更多記憶體。這是本機顯示歷史，不是伺服器日誌或 Shell 指令歷史。", "Un tampon plus grand utilise plus de mémoire. Il ne s’agit pas d’un journal serveur.")}</p>
+    </div>
+    <button type="button" className="settings-btn settings-btn-secondary" id="rust-terminal-reset" onClick={()=>save({...defaultAppearance,scrollback:p.scrollback})}>{tr("Reset appearance", "恢復預設外觀", "Réinitialiser")}</button>
     {failed && <p role="alert">{tr("Cannot save browser preferences.", "無法儲存瀏覽器偏好。", "Impossible d’enregistrer les préférences.")}</p>}
   </section>;
 }

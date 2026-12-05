@@ -117,7 +117,7 @@ export function useTerminal(
       cursorBlink: initial.cursorBlink,
       cursorStyle: initial.cursorStyle,
       allowProposedApi: true,
-      scrollback: 5000,
+      scrollback: initial.scrollback,
     });
 
     const fitAddon = new FitAddon();
@@ -248,6 +248,7 @@ export function useTerminal(
     const fontSize = appearance.fontSize ?? defaults.fontSize;
     const lineHeight = appearance.lineHeight ?? defaults.lineHeight;
     const fontFamily = fonts[appearance.font];
+    if (term.options.scrollback !== appearance.scrollback) term.options.scrollback = appearance.scrollback;
     if (term.options.cursorStyle !== appearance.cursorStyle) term.options.cursorStyle = appearance.cursorStyle;
     if (term.options.cursorBlink !== appearance.cursorBlink) term.options.cursorBlink = appearance.cursorBlink;
     if (term.options.fontSize === fontSize && term.options.lineHeight === lineHeight &&
