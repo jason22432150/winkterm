@@ -1,6 +1,6 @@
 //! Controller-owned Worker lifecycle model.
-//! This module does not spawn processes. Runtime launch remains gated on a
-//! verified native sandbox provider and complete process-tree supervision.
+//! This module does not spawn processes. Runtime launch remains gated on
+//! verified same-user process/IPC lifecycle support and native acceptance.
 
 use std::fmt;
 
@@ -73,7 +73,7 @@ impl WorkerRun {
         self.transition(RunState::Admitted)
     }
 
-    /// Called only after the platform launcher reports a contained process.
+    /// Called only after the platform launcher reports a configured process group/job.
     pub fn mark_starting(&mut self) -> Result<(), LifecycleError> {
         self.transition(RunState::Starting)
     }
