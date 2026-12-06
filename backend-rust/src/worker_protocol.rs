@@ -7,6 +7,7 @@
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Number, Value};
+use std::collections::HashSet;
 use std::fmt;
 
 pub const PROTOCOL_NAME: &str = "winkterm.agent-worker";
@@ -35,6 +36,12 @@ pub enum ProtocolError {
     UnexpectedWorkerCommand,
     TruncatedFrame,
     StreamClosed,
+    UnexpectedHandshakeState,
+    DuplicateMessageId,
+    DuplicateRequestId,
+    UnknownRequestId,
+    CorrelationLimit,
+    InvalidCorrelationLimits,
 }
 
 impl fmt::Display for ProtocolError {
@@ -56,6 +63,12 @@ impl fmt::Display for ProtocolError {
             Self::UnexpectedWorkerCommand => write!(f, "worker sent a controller-only command"),
             Self::TruncatedFrame => write!(f, "EOF inside protocol frame"),
             Self::StreamClosed => write!(f, "protocol stream is closed"),
+            Self::UnexpectedHandshakeState => write!(f, "unexpected protocol handshake state"),
+            Self::DuplicateMessageId => write!(f, "duplicate worker message identifier"),
+            Self::DuplicateRequestId => write!(f, "duplicate request identifier"),
+            Self::UnknownRequestId => write!(f, "no matching outstanding request"),
+            Self::CorrelationLimit => write!(f, "run correlation capacity exhausted"),
+            Self::InvalidCorrelationLimits => write!(f, "invalid correlation limits"),
         }
     }
 }
@@ -349,6 +362,271 @@ impl SequenceGuard {
     }
 }
 
+/// Provisional hard ceilings, not measured production settings. IDs are
+/// retained for the whole run; never evict a completed ID and allow replay.
+pub const MAX_TRACKED_MESSAGES: usize = 4096;
+pub const MAX_TRACKED_REQUESTS_PER_DIRECTION: usize = 1024;
+pub const MAX_PENDING_REQUESTS_PER_DIRECTION: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CorrelationLimits {
+    pub messages: usize,
+    pub requests_per_direction: usize,
+    pub pending_per_direction: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboundState {
+    AwaitingReady,
+    ReadyObserved,
+    Active,
+    Closed,
+}
+
+#[derive(Default)]
+struct RequestIds {
+    seen: HashSet<String>,
+    pending: HashSet<String>,
+}
+
+impl RequestIds {
+    fn register(&mut self, id: &str, limits: CorrelationLimits) -> Result<(), ProtocolError> {
+        if !valid_identifier(id) {
+            return Err(ProtocolError::InvalidIdentifier);
+        }
+        if self.seen.contains(id) {
+            return Err(ProtocolError::DuplicateRequestId);
+        }
+        if self.seen.len() >= limits.requests_per_direction
+            || self.pending.len() >= limits.pending_per_direction
+        {
+            return Err(ProtocolError::CorrelationLimit);
+        }
+        self.seen.insert(id.to_owned());
+        self.pending.insert(id.to_owned());
+        Ok(())
+    }
+
+    fn resolve(&mut self, id: &str) -> Result<(), ProtocolError> {
+        if !valid_identifier(id) {
+            return Err(ProtocolError::InvalidIdentifier);
+        }
+        if !self.pending.remove(id) {
+            return Err(ProtocolError::UnknownRequestId);
+        }
+        Ok(())
+    }
+}
+
+/// Controller-owned inbound protocol bookkeeping for exactly one run.
+/// This is not a transport, authorization decision, or proof of task effects.
+/// A fault seals this guard; pending IDs remain available for reconciliation.
+/// The controller must stop admission/transport on framing, I/O, or guard
+/// failure. Never create a replacement guard for the same live run.
+pub struct InboundGuard {
+    run_id: String,
+    limits: CorrelationLimits,
+    sequence: SequenceGuard,
+    seen_messages: HashSet<String>,
+    controller_requests: RequestIds,
+    worker_requests: RequestIds,
+    state: InboundState,
+    fault: Option<ProtocolError>,
+}
+
+impl InboundGuard {
+    pub fn new(run_id: &str, limits: CorrelationLimits) -> Result<Self, ProtocolError> {
+        if !valid_identifier(run_id) {
+            return Err(ProtocolError::InvalidIdentifier);
+        }
+        if limits.messages == 0
+            || limits.messages > MAX_TRACKED_MESSAGES
+            || limits.requests_per_direction == 0
+            || limits.requests_per_direction > MAX_TRACKED_REQUESTS_PER_DIRECTION
+            || limits.pending_per_direction == 0
+            || limits.pending_per_direction > MAX_PENDING_REQUESTS_PER_DIRECTION
+            || limits.pending_per_direction > limits.requests_per_direction
+        {
+            return Err(ProtocolError::InvalidCorrelationLimits);
+        }
+        Ok(Self {
+            run_id: run_id.to_owned(),
+            limits,
+            sequence: SequenceGuard::new(),
+            seen_messages: HashSet::new(),
+            controller_requests: RequestIds::default(),
+            worker_requests: RequestIds::default(),
+            state: InboundState::AwaitingReady,
+            fault: None,
+        })
+    }
+
+    pub fn state(&self) -> InboundState {
+        self.state
+    }
+
+    pub fn close(&mut self) {
+        self.state = InboundState::Closed;
+    }
+
+    /// Unresolved identifiers are not evidence of failure or cancellation.
+    pub fn unresolved_controller_requests(&self) -> impl Iterator<Item = &str> {
+        self.controller_requests.pending.iter().map(String::as_str)
+    }
+
+    pub fn unresolved_worker_requests(&self) -> impl Iterator<Item = &str> {
+        self.worker_requests.pending.iter().map(String::as_str)
+    }
+
+    fn ensure_open(&self) -> Result<(), ProtocolError> {
+        if let Some(fault) = &self.fault {
+            return Err(fault.clone());
+        }
+        if self.state == InboundState::Closed {
+            return Err(ProtocolError::StreamClosed);
+        }
+        Ok(())
+    }
+
+    fn ensure_active(&self) -> Result<(), ProtocolError> {
+        self.ensure_open()?;
+        if self.state != InboundState::Active {
+            return Err(ProtocolError::UnexpectedHandshakeState);
+        }
+        Ok(())
+    }
+
+    fn finish_check<T>(&mut self, result: Result<T, ProtocolError>) -> Result<T, ProtocolError> {
+        if let Err(fault) = &result {
+            if self.fault.is_none() && self.state != InboundState::Closed {
+                self.fault = Some(fault.clone());
+                self.close();
+            }
+        }
+        result
+    }
+
+    /// Called by the controller only after independently validating the
+    /// observed version/capabilities against its configured expectations.
+    /// ReadyObserved alone grants no permission to dispatch tools.
+    pub fn confirm_ready(&mut self) -> Result<(), ProtocolError> {
+        self.ensure_open()?;
+        let result = if self.state == InboundState::ReadyObserved {
+            self.state = InboundState::Active;
+            Ok(())
+        } else {
+            Err(ProtocolError::UnexpectedHandshakeState)
+        };
+        self.finish_check(result)
+    }
+
+    /// Reserve a controller-generated command ID immediately before sending.
+    /// On uncertain delivery close the run, keep pending IDs, and do not retry.
+    pub fn register_controller_request(&mut self, id: &str) -> Result<(), ProtocolError> {
+        let result = self.ensure_active()
+            .and_then(|_| self.controller_requests.register(id, self.limits));
+        self.finish_check(result)
+    }
+
+    /// Mark a Worker proposal's protocol response resolved only after the
+    /// controller sends its actual response. This does not authorize a tool.
+    pub fn resolve_worker_request(&mut self, id: &str) -> Result<(), ProtocolError> {
+        let result = self.ensure_active().and_then(|_| self.worker_requests.resolve(id));
+        self.finish_check(result)
+    }
+
+    /// Parse bytes internally, so callers cannot bypass envelope validation
+    /// by constructing or modifying an Envelope before admission.
+    pub fn accept(&mut self, json: &[u8]) -> Result<Envelope, ProtocolError> {
+        self.ensure_open()?;
+        let result = self.accept_inner(json);
+        self.finish_check(result)
+    }
+
+    fn accept_inner(&mut self, json: &[u8]) -> Result<Envelope, ProtocolError> {
+        let message = parse_envelope(json, &self.run_id)?;
+        validate_worker_message(&message)?;
+        self.sequence.accept(message.sequence)?;
+        if self.seen_messages.contains(&message.message_id) {
+            return Err(ProtocolError::DuplicateMessageId);
+        }
+        if self.seen_messages.len() >= self.limits.messages {
+            return Err(ProtocolError::CorrelationLimit);
+        }
+        let event = message.payload.get("event").and_then(Value::as_str);
+        match self.state {
+            InboundState::AwaitingReady => {
+                if message.kind != MessageKind::Event
+                    || event != Some("worker.ready")
+                    || message.request_id.is_some()
+                {
+                    return Err(ProtocolError::UnexpectedHandshakeState);
+                }
+                validate_ready_observation(&message.payload)?;
+                self.state = InboundState::ReadyObserved;
+            }
+            InboundState::ReadyObserved | InboundState::Closed => {
+                return Err(ProtocolError::UnexpectedHandshakeState);
+            }
+            InboundState::Active => match message.kind {
+                MessageKind::Result | MessageKind::Fault => {
+                    let id = message.request_id.as_deref()
+                        .ok_or(ProtocolError::UnknownRequestId)?;
+                    self.controller_requests.resolve(id)?;
+                }
+                MessageKind::Event => {
+                    if event == Some("worker.ready") {
+                        return Err(ProtocolError::UnexpectedHandshakeState);
+                    }
+                    // Events use message_id; a Worker Tool proposal carries its
+                    // own request_id in payload, not a controller response ID.
+                    if message.request_id.is_some() {
+                        return Err(ProtocolError::InvalidEnvelope("event has response request_id"));
+                    }
+                    if event == Some("tool.requested") {
+                        let id = message.payload.get("request_id").and_then(Value::as_str)
+                            .ok_or(ProtocolError::UnknownRequestId)?;
+                        self.worker_requests.register(id, self.limits)?;
+                    }
+                }
+                MessageKind::Command => return Err(ProtocolError::UnexpectedWorkerCommand),
+            },
+        }
+        self.seen_messages.insert(message.message_id.clone());
+        Ok(message)
+    }
+}
+
+fn validate_ready_observation(payload: &Value) -> Result<(), ProtocolError> {
+    const MAX_CAPABILITIES: usize = 64;
+    let fields = payload.as_object()
+        .ok_or(ProtocolError::InvalidEnvelope("ready payload must be an object"))?;
+    if fields.len() != 3 {
+        return Err(ProtocolError::InvalidEnvelope("unexpected ready fields"));
+    }
+    let version = payload.get("worker_version").and_then(Value::as_str)
+        .ok_or(ProtocolError::InvalidEnvelope("missing worker version"))?;
+    if version.is_empty() || version.len() > MAX_IDENTIFIER_BYTES
+        || !version.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err(ProtocolError::InvalidEnvelope("invalid worker version"));
+    }
+    let capabilities = payload.get("capabilities").and_then(Value::as_array)
+        .ok_or(ProtocolError::InvalidEnvelope("missing capabilities"))?;
+    if capabilities.len() > MAX_CAPABILITIES {
+        return Err(ProtocolError::InvalidEnvelope("too many capabilities"));
+    }
+    let mut seen = HashSet::new();
+    for capability in capabilities {
+        let id = capability.as_str().filter(|id| valid_identifier(id))
+            .ok_or(ProtocolError::InvalidEnvelope("invalid capability identifier"))?;
+        if !seen.insert(id) {
+            return Err(ProtocolError::InvalidEnvelope("duplicate capability identifier"));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -552,5 +830,184 @@ mod tests {
     fn rejects_excessive_json_nesting() {
         let payload = format!(r#"{{"nested":{}null{}}}"#, "[".repeat(150), "]".repeat(150));
         assert_eq!(parse_envelope(&envelope("event", &payload, 1), "r1").unwrap_err(), ProtocolError::InvalidJson);
+    }
+
+    fn guarded_message(kind: &str, id: &str, sequence: u64, request: Option<&str>, payload: Value) -> Vec<u8> {
+        let mut message = serde_json::json!({
+            "protocol": PROTOCOL_NAME, "version": 1, "kind": kind,
+            "message_id": id, "run_id": "r1", "sequence": sequence,
+            "sent_at": "2026-12-06T00:00:00Z", "payload": payload
+        });
+        if let Some(request) = request {
+            message["request_id"] = Value::String(request.to_owned());
+        }
+        serde_json::to_vec(&message).unwrap()
+    }
+
+    fn ready_message(id: &str, sequence: u64) -> Vec<u8> {
+        guarded_message("event", id, sequence, None,
+            serde_json::json!({"event":"worker.ready","worker_version":"1.0","capabilities":[]}))
+    }
+
+    fn guard_limits() -> CorrelationLimits {
+        CorrelationLimits { messages: 16, requests_per_direction: 4, pending_per_direction: 2 }
+    }
+
+    fn active_guard() -> InboundGuard {
+        let mut guard = InboundGuard::new("r1", guard_limits()).unwrap();
+        guard.accept(&ready_message("ready", 1)).unwrap();
+        assert_eq!(guard.state(), InboundState::ReadyObserved);
+        guard.confirm_ready().unwrap();
+        guard
+    }
+
+    fn result_message(id: &str, sequence: u64, request: &str) -> Vec<u8> {
+        guarded_message("result", id, sequence, Some(request), serde_json::json!({}))
+    }
+
+    fn tool_message(id: &str, sequence: u64, request: &str) -> Vec<u8> {
+        guarded_message("event", id, sequence, None,
+            serde_json::json!({"event":"tool.requested","request_id":request}))
+    }
+
+    #[test]
+    fn guard_requires_ready_and_explicit_controller_confirmation() {
+        let mut guard = InboundGuard::new("r1", guard_limits()).unwrap();
+        guard.accept(&ready_message("ready", 1)).unwrap();
+        assert_eq!(guard.state(), InboundState::ReadyObserved);
+        assert_eq!(guard.accept(&tool_message("tool", 2, "req")).unwrap_err(),
+            ProtocolError::UnexpectedHandshakeState);
+        assert_eq!(guard.state(), InboundState::Closed);
+        assert_eq!(guard.confirm_ready(), Err(ProtocolError::UnexpectedHandshakeState));
+        let mut guard = InboundGuard::new("r1", guard_limits()).unwrap();
+        assert_eq!(guard.confirm_ready(), Err(ProtocolError::UnexpectedHandshakeState));
+        let mut guard = InboundGuard::new("r1", guard_limits()).unwrap();
+        assert_eq!(guard.accept(&tool_message("tool", 1, "req")).unwrap_err(),
+            ProtocolError::UnexpectedHandshakeState);
+    }
+
+    #[test]
+    fn guard_rejects_invalid_ready_and_second_ready() {
+        let mut guard = InboundGuard::new("r1", guard_limits()).unwrap();
+        let invalid = guarded_message("event", "m1", 1, None, serde_json::json!({
+            "event":"worker.ready","worker_version":"1.0","capabilities":["tool","tool"]
+        }));
+        assert!(matches!(guard.accept(&invalid), Err(ProtocolError::InvalidEnvelope(_))));
+        let mut guard = active_guard();
+        assert_eq!(guard.accept(&ready_message("again", 2)).unwrap_err(),
+            ProtocolError::UnexpectedHandshakeState);
+    }
+
+    #[test]
+    fn guard_correlates_out_of_order_results_and_faults_once() {
+        let mut guard = active_guard();
+        guard.register_controller_request("q1").unwrap();
+        guard.register_controller_request("q2").unwrap();
+        guard.accept(&result_message("m2", 2, "q2")).unwrap();
+        let fault = guarded_message("fault", "m3", 3, Some("q1"), serde_json::json!({}));
+        guard.accept(&fault).unwrap();
+        assert_eq!(guard.unresolved_controller_requests().count(), 0);
+        assert_eq!(guard.accept(&result_message("m4", 4, "q2")).unwrap_err(),
+            ProtocolError::UnknownRequestId);
+    }
+
+    #[test]
+    fn guard_rejects_unsolicited_response_and_keeps_pending_ids() {
+        let mut guard = active_guard();
+        guard.register_controller_request("real").unwrap();
+        assert_eq!(guard.accept(&result_message("m2", 2, "unsolicited")).unwrap_err(),
+            ProtocolError::UnknownRequestId);
+        assert_eq!(guard.unresolved_controller_requests().collect::<Vec<_>>(), vec!["real"]);
+        assert_eq!(guard.accept(&result_message("m2", 2, "real")).unwrap_err(),
+            ProtocolError::UnknownRequestId);
+    }
+
+    #[test]
+    fn guard_rejects_message_replay_with_fresh_sequence() {
+        let mut guard = active_guard();
+        guard.register_controller_request("q1").unwrap();
+        assert_eq!(guard.accept(&result_message("ready", 2, "q1")).unwrap_err(),
+            ProtocolError::DuplicateMessageId);
+        assert_eq!(guard.unresolved_controller_requests().count(), 1);
+    }
+
+    #[test]
+    fn guard_tracks_both_request_directions_independently() {
+        let mut guard = active_guard();
+        guard.register_controller_request("same").unwrap();
+        guard.accept(&tool_message("tool", 2, "same")).unwrap();
+        guard.resolve_worker_request("same").unwrap();
+        assert_eq!(guard.unresolved_controller_requests().count(), 1);
+        guard.accept(&result_message("result", 3, "same")).unwrap();
+        assert_eq!(guard.unresolved_controller_requests().count(), 0);
+        assert_eq!(guard.unresolved_worker_requests().count(), 0);
+        assert_eq!(guard.accept(&tool_message("tool2", 4, "same")).unwrap_err(),
+            ProtocolError::DuplicateRequestId);
+    }
+
+    #[test]
+    fn guard_rejects_reused_controller_id_after_completion() {
+        let mut guard = active_guard();
+        guard.register_controller_request("q").unwrap();
+        guard.accept(&result_message("result", 2, "q")).unwrap();
+        assert_eq!(guard.register_controller_request("q"), Err(ProtocolError::DuplicateRequestId));
+        assert_eq!(guard.state(), InboundState::Closed);
+    }
+
+    #[test]
+    fn guard_caps_pending_and_lifetime_requests_without_eviction() {
+        let mut guard = active_guard();
+        guard.register_controller_request("q1").unwrap();
+        guard.register_controller_request("q2").unwrap();
+        assert_eq!(guard.register_controller_request("q3"), Err(ProtocolError::CorrelationLimit));
+        let mut guard = active_guard();
+        for sequence in 2..=5 {
+            let id = format!("q{sequence}");
+            guard.register_controller_request(&id).unwrap();
+            guard.accept(&result_message(&format!("m{sequence}"), sequence, &id)).unwrap();
+        }
+        assert_eq!(guard.register_controller_request("q6"), Err(ProtocolError::CorrelationLimit));
+    }
+
+    #[test]
+    fn guard_caps_inbound_messages_and_worker_proposals() {
+        let mut guard = InboundGuard::new("r1", CorrelationLimits {
+            messages: 2, ..guard_limits()
+        }).unwrap();
+        guard.accept(&ready_message("ready", 1)).unwrap();
+        guard.confirm_ready().unwrap();
+        guard.accept(&tool_message("m2", 2, "q1")).unwrap();
+        guard.resolve_worker_request("q1").unwrap();
+        assert_eq!(guard.accept(&tool_message("m3", 3, "q2")).unwrap_err(),
+            ProtocolError::CorrelationLimit);
+        let mut guard = active_guard();
+        guard.accept(&tool_message("m2", 2, "q1")).unwrap();
+        guard.accept(&tool_message("m3", 3, "q2")).unwrap();
+        assert_eq!(guard.accept(&tool_message("m4", 4, "q3")).unwrap_err(),
+            ProtocolError::CorrelationLimit);
+    }
+
+    #[test]
+    fn guard_close_retains_unknown_outcomes_and_never_reopens() {
+        let mut guard = active_guard();
+        guard.register_controller_request("q1").unwrap();
+        guard.accept(&tool_message("m2", 2, "q2")).unwrap();
+        guard.close();
+        assert_eq!(guard.unresolved_controller_requests().count(), 1);
+        assert_eq!(guard.unresolved_worker_requests().count(), 1);
+        assert_eq!(guard.accept(&result_message("m3", 3, "q1")).unwrap_err(), ProtocolError::StreamClosed);
+        assert_eq!(guard.resolve_worker_request("q2"), Err(ProtocolError::StreamClosed));
+    }
+
+    #[test]
+    fn guard_enforces_limits_run_binding_and_terminal_sequence_faults() {
+        assert!(matches!(InboundGuard::new("r1", CorrelationLimits {
+            messages: MAX_TRACKED_MESSAGES + 1, ..guard_limits()
+        }), Err(ProtocolError::InvalidCorrelationLimits)));
+        let mut guard = active_guard();
+        assert!(matches!(guard.accept(&tool_message("m3", 3, "q")), Err(ProtocolError::SequenceMismatch { .. })));
+        assert!(matches!(guard.accept(&tool_message("m2", 2, "q")), Err(ProtocolError::SequenceMismatch { .. })));
+        let mut guard = InboundGuard::new("other", guard_limits()).unwrap();
+        assert_eq!(guard.accept(&ready_message("ready", 1)).unwrap_err(), ProtocolError::InvalidIdentifier);
     }
 }

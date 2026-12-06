@@ -49,7 +49,7 @@ Controller-owned context IDs are opaque and server-generated. Each sender genera
 | `host_id` | Existing managed SSH host/target identity; no raw secret |
 | `task_id` | One user-approved unit of Agent work |
 | `controller_id` | Authenticated WinkTerm controller instance |
-| `event_id` | Unique event identifier within a run |
+| `message_id` | Unique per sender/run; v1 event identity is its envelope message_id, no extra event_id field |
 | `request_id` | Correlation ID for a command and its result |
 
 The Rust controller derives the principal, role, owner and credential
@@ -113,8 +113,7 @@ Rules:
 - Unknown major versions and unknown message kinds are rejected. Unknown
   optional fields may be ignored only where the schema explicitly allows it.
 - Timestamps are diagnostic metadata, not authorization or ordering proof.
-- Commands and results are correlated by `request_id`; events are
-  append-only observations and do not imply successful completion.
+- Controller commands reserve a request_id before sending; Worker results and faults must match an outstanding controller request exactly once. A run-wide error uses worker.error event; fault is a correlated response in v1. Worker tool.requested uses payload.request_id in its own direction namespace. Events do not carry an envelope request_id and are observations, not proof of successful completion. Completed identifiers remain reserved until run end. On capacity exhaustion or protocol fault, close admission without replay; retain pending IDs for reconciliation.
 - Protocol errors use stable machine-readable codes and sanitized messages;
   never include secret values, raw environment, arbitrary paths or child
   stderr by default.
@@ -164,7 +163,7 @@ Worker-originated events are observations, not grants of authority:
 
 | Event | Required payload | Meaning |
 |---|---|---|
-| `worker.ready` | protocol capabilities, worker version | Worker observation; controller validates handshake before setting ready |
+| `worker.ready` | capabilities (unique bounded identifier array), worker_version (printable ASCII) | Worker observation; controller validates handshake before setting ready |
 | `task.started` | task_id, bounded summary | Worker reports task activity |
 | `task.progress` | task_id, bounded progress/message | Non-authoritative progress |
 | `task.completed` | task_id, outcome summary | Worker reports completion; controller validates outstanding requests |
