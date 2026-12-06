@@ -137,3 +137,6 @@ contain Python/PyInstaller wrappers; `Dockerfile.rust` and
 tags, replace the default Python deployment, or claim native installers
 based on these files. Preserve macOS 15 build compatibility and require
 isolated real-device checks.
+## Clarification of approved process boundary (M3.2d.4d-R02)
+
+Decisions #039/#040/#070 define independent process and local IPC for fault isolation, not mandatory OS sandboxing or an extra IPC token. #008 permits authorized work to continue after GUI detach; missing interactive approval means immediate denial for the affected operation. #010 defaults to Git Worktree with shared directory option, not OS confinement. Managed tools do not control ambient same-user OS access or external CLI native tools. Known secret masking is best effort, not a guarantee about arbitrary output; raw PTY is excluded. See [corrected process supervision contract](rust-agent-worker-sandbox.md).

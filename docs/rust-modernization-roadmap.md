@@ -1476,12 +1476,12 @@ M3.2d.4c verified on commit c516df112df8a68c7d4a71c3d19b366fbbf6b2be: Rust backe
 - [x] Keep this milestone documentation-only; no runtime endpoint, dependency, process launch, credential or Python behavior changes.
 M3.2d.4d verified on commit 41883e0660e2bb98ae937f84574427e5586e3fe3: Rust backend CI #330 (Run ID 47612728757, Attempt 1) and Codex native CLI compatibility CI #80 (Run ID 47612728751, Attempt 1) both succeeded for the exact pull_request commit.
 
-### M3.2d.4d — Worker Launch Sandbox design
+### M3.2d.4d — Worker process supervision design (R01 historical checklist; R02 reopened)
 - [x] Define executable resolution, argument handling, Workspace filesystem grants and race-resistant path boundaries.
 - [x] Define environment/handle allowlist and run-scoped secret delivery; keep WinkTerm vault credentials inside Managed Tools.
-- [x] Define Linux Landlock/seccomp/namespaces/cgroup v2, macOS 15 App Sandbox constraints, and Windows Job Object + AppContainer containment requirements.
+- [ ] R01 mandatory OS sandbox proposal superseded by #039; reconcile provider with separate-process/IPC baseline, optional hardening only after separate approval.
 - [x] Define explicit network profiles, resource accounting, graceful/forced process-tree shutdown and reaping semantics.
-- [x] Require fail-closed admission and prohibit silent downgrade to restricted/unsandboxed execution.
+- [ ] Verify baseline process/IPC lifecycle and managed authorization admission; never silently downgrade an explicitly selected stronger profile.
 - [x] Keep this milestone documentation-only; no runtime launcher, dependencies, permissions, credentials or Python behavior changed.
 ### M3.2d.4e — Managed Tool Registry and Policy Engine design
 - [x] Define immutable versioned Tool registrations, strict input/output schemas, effects, limits and availability gates.
@@ -1495,7 +1495,7 @@ M3.2d.4d verified on commit 41883e0660e2bb98ae937f84574427e5586e3fe3: Rust backe
 - [x] Add incremental decoder with fragmentation/coalescing support and strict EOF truncation detection.
 - [x] Add strict v1 envelope parsing, run binding, message-kind validation, direction-specific Worker event allowlist and controller-event forgery rejection.
 - [x] Add monotonic sequence guard rejecting duplicates, gaps and replay/out-of-order messages; Default starts at sequence 1.
-- [x] Require request correlation on Worker results/faults and a valid request_id on tool.requested events.
+- [ ] Complete logical request correlation and replay protection. Existing parser only verifies request_id presence and syntax.
 - [x] Add adversarial unit tests for malformed/oversized/empty/truncated frames, unknown fields/version, run mismatch, forged events and sequence violations.
 - [ ] Run formatting, Rust unit tests, workspace checks and CI; protocol module is not connected to a process launcher or network route.
 ### M3.2d.4g — Platform Provider contract and Fixture Worker
@@ -1509,7 +1509,7 @@ M3.2d.4d verified on commit 41883e0660e2bb98ae937f84574427e5586e3fe3: Rust backe
 - [x] Require process exit, descendant reaping, pipe closure and temporary-data cleanup evidence before terminal completion.
 - [x] Distinguish stop requested from cancellation completed; retain stopping state when termination is unconfirmed.
 - [x] Add eight lifecycle unit tests for invalid transitions, idempotent stop, incomplete reaping and cleanup failures.
-- [ ] Implement OS-specific process containment and bounded pipe supervision; do not enable production launch until native sandbox acceptance passes.
+- [ ] Complete native process lifecycle and bounded IPC supervision after protocol/provider corrections; keep production launch disabled until native lifecycle and managed authorization acceptance passes.
 
 M3.2d.4h-R01 verified on b87fd37066488d0ece1b026452af401674854d0a: Rust CI #336 (47617466961), attempt 1, six/six; Codex CI #86 (47617466956), attempt 1, four/four. Linux job 145980766153 passed 261 library tests, including Worker protocol/provider/supervisor tests. This validates the lifecycle model, not native containment. M3.2d.4h-R02 fixes a review finding: failure could be recorded before temporary-data cleanup. Share the complete evidence guard across Exited/Failed/Cancelled; add two regressions covering each incomplete evidence flag, forced termination, preserved state and later confirmed completion. No process launch or network/permission changes. CI pending. Next M3.2d.4h follow-up: bounded pipe supervision and native containment; keep actual launch disabled until sandbox acceptance.
 
@@ -1532,3 +1532,7 @@ R05 verified on 2c7d9cfe04c40d74a414fae0c9abbda3d889817d: Rust CI #340 (47631773
 ## M3.2d.4h-R07 — Terminal appearance reset race repair
 
 R06 92e9315371eab117d0cf91ab4382466b9a75e624 passed Codex #91 (47634692345), Rust #341 (47634692195) five of six jobs; Linux job 146035004612 passed all seven direct-child fixture tests, compile, Clippy, advisory report, release build and preceding live tests. Browser credential vault and VNC E2E failed at reset appearance keeps behavior settings (20-second timeout); subsequent AI browser E2E skipped. The stage covered both persistence and rendering, so the exact timed-out predicate was not recorded. Code review confirmed a stale-render overwrite risk: reset used behavior fields from React's render snapshot instead of latest persisted preferences. R07 reads current normalized storage at reset time, adds a deterministic stale-render regression (unnotified fixture storage write, asserts previous UI state, reset must preserve all four newer behavior values), and splits split-terminal reset acceptance into mounted-control precondition, persisted settings, updated controls and both actual rendered font sizes. Diagnostics contain only preference booleans/numbers and visible font sizes. No weakened checks, longer timeout, disabled security tests, new dependencies, Worker runtime or Python changes. The stale-render issue is confirmed by inspection; its causal relation to CI #341 remains unproven pending repeat validation. Other field edits retain their existing snapshot semantics; review separately if necessary. Next R08: reconcile mandatory OS sandbox design/provider with accepted independent process/IPC architecture, only after current required CIs pass. CI pending.
+
+## M3.2d.4d-R02 — Restore accepted architecture
+
+R07 verified on 727f1aa04221d99106cd13ed1c20116875f58bd0: Rust CI #342 (47635548628) and Codex CI #92 (47635548623), attempt 1, all ten jobs succeeded. The earlier SandboxRequired design was an unapproved expansion of decisions #039/#040/#070. [Corrected process supervision contract](rust-agent-worker-sandbox.md) restores separate same-user processes and local IPC, no extra IPC token, Worktree/shared workspace, managed Policy and GUI-detach semantics; optional OS hardening needs a separate decision. Reopen 4d design verification, 4e contract review, 4f full parser/state-machine/correlation and 4g provider contract/native fixture acceptance. 4h fixture-only progress retained, not full lifecycle completion. Next after R02 CI: M3.2d.4f-R03 parser review/implementation; then M3.2d.4g-R02 provider alignment and M3.2d.4h-R08 native lifecycle integration. Existing production launch remains disabled. This is a documentation correction, not a relaxation of existing runtime checks. CI pending.

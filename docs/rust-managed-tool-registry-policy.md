@@ -3,7 +3,7 @@
 **Status:** design contract; documentation only  
 **Revision:** R01  
 **Date:** 2026-12-06  
-**Depends on:** Agent Worker Protocol v1 and Worker Launch Sandbox design
+**Depends on:** Agent Worker Protocol v1 and [Worker process supervision design](rust-agent-worker-sandbox.md)
 
 This document defines how WinkTerm exposes its managed capabilities to
 Agent Workers through a versioned Tool Registry and a central Policy Engine.
@@ -38,15 +38,12 @@ Managed Tools are the only path for Agent access to WinkTerm-managed
 Terminal, SSH, SFTP/filesystem, Git and Docker capabilities. MCP is an
 adapter over this same registry; it must never call arbitrary backend routes
 or bypass Policy. External CLI native tools that do not pass through WinkTerm
-remain outside WinkTerm's authorization and audit boundary.
+remain outside WinkTerm's authorization and audit boundary. Same-user Worker ambient filesystem, network and process access is likewise outside Managed Tool enforcement. A Worktree and IPC are not a sandbox.
 
 ## 2. Registry model and versioning
 
 Each Tool registration is immutable for a given (tool_id, schema_version).
-A breaking input/output or security-semantics change requires a new major
-schema version and a new registration version. Compatible optional additions
-may use a minor revision only when the schema explicitly permits unknown
-optional fields. A run pins the exact registry revision and schema version
+For v1, schema_version is an exact integer; a schema or security-semantics change requires a new version and registration. Unknown additional properties are rejected. No implicit minor-version compatibility. A run pins the exact registry revision and schema version
 for every admitted request; a changed or removed registration invalidates
 new requests, not an already-dispatched operation.
 
@@ -231,7 +228,7 @@ safety invariant. A lower scope may narrow an allowed action, reduce limits
 or require stronger approval. Conflicting limits resolve to the strictest
 value (minimum byte/time/concurrency limit and narrowest path/target set).
 
-Default policy:
+Initial proposed policy defaults (review concrete grants and risk classes during implementation; not additional confirmed user architecture decisions):
 - no capability is granted merely by registering a Tool;
 - read capabilities require an explicit scoped grant;
 - write, execute, destructive, credential-sensitive and network operations
@@ -253,7 +250,7 @@ Approval is an authorization decision for one exact operation, not a general
 permission grant.
 
 The approval record binds:
-- approval_id and one-time nonce;
+- approval_id and controller-internal single-use record/nonce (not an IPC credential);
 - authenticated owner/principal and controller_id;
 - agent_id, worker_id, run_id and task_id;
 - tool_id and schema_version;
@@ -272,8 +269,7 @@ Rules:
 - approval is single-use and atomically consumed at dispatch;
 - modified parameters, target, Task, Worker, lease, Policy or schema require
   a new approval;
-- expiry, denial, controller disconnect, owner change or missing approval
-  UI denies the operation;
+- expiry, denial, approval-context disconnect, owner change or missing approval UI denies pending approval; GUI detach alone does not terminate already-authorized work;
 - an Agent cannot approve its own request or submit approval tokens;
 - replay and concurrent double-consumption are rejected;
 - approval is not transferable to another Worker/run or another operation;
@@ -286,8 +282,7 @@ separately; do not infer cancellation from a UI action.
 
 ## 8. Input Coordinator and concurrency
 
-All terminal writes are serialized per Session by the existing Input
-Coordinator design. Human input has priority over Agent input. A Tool call
+The target Input Coordinator must serialize managed terminal writes per Session; the general coordinator is not yet implemented. Human input has priority over Agent input. A Tool call
 must acquire a bounded admission slot, re-check Session ownership/lease and
 must not interleave terminal control sequences or bytes with another writer.
 
@@ -310,7 +305,7 @@ revision, decision, timestamps, duration, result status and sanitized error
 code. Record parameter digests and bounded safe summaries, not raw secret
 values or unrestricted file/terminal content.
 
-Redact before persistence, logging, rendering, forwarding or export.
+Redact known sensitive fields and values before managed persistence, logging, rendering, forwarding or export. Arbitrary untrusted text cannot be guaranteed secret-free; raw PTY is outside this redaction guarantee.
 Never log credentials, private key material, access tokens, approval nonce,
 raw environment, full sensitive paths or unbounded command output. Tool
 results are also untrusted content and must be marked as such in AI context.
@@ -332,8 +327,7 @@ Use stable error codes including:
 - ADAPTER_UNAVAILABLE / ADAPTER_FAILED / OUTCOME_UNKNOWN;
 - OPERATION_CANCELLED / TERMINATION_UNCONFIRMED.
 
-Every mutation declares idempotency behavior. Read operations are
-idempotent unless documented otherwise. Mutations are not automatically
+Every adapter declares effects and idempotency explicitly. Reads can have side effects or network activity; do not assume idempotency merely from a read label. Mutations are not automatically
 retried. An idempotency key, where supported, is scoped to owner, run,
 Tool/schema, canonical parameters and a bounded retention window; it is not
 a substitute for outcome reconciliation.
@@ -368,10 +362,8 @@ Before the Registry/Policy milestone is considered implementation-ready:
    with changed parameters or context.
 8. No GUI approval surface causes immediate denial.
 9. Terminal Agent writes are serialized and human input has priority.
-10. SFTP/Git/Docker adapters cannot escape their bound target; unimplemented
-    adapters are not discoverable.
-11. Secrets and untrusted content are redacted/typed across results, logs,
-    UI, AI context and exports.
+10. SFTP/Git/Docker adapters enforce their declared managed target binding; advertise only verified scopes and document remote path/race limitations. Unimplemented adapters are not discoverable.
+11. Known secret canaries are masked/excluded across managed results, logs, UI, AI context and exports; untrusted content remains typed as untrusted. Raw PTY and arbitrary ambient output are not guaranteed redacted.
 12. Timeout after dispatch is outcome_unknown and no mutation is retried.
 13. MCP and any future API use exactly the same Registry/Policy pipeline.
 14. Existing Python deployment and current Rust terminal/SSH/SFTP/AI behavior
@@ -381,10 +373,8 @@ Before the Registry/Policy milestone is considered implementation-ready:
 
 - **M3.2d.4f:** protocol parser/state machine and adversarial protocol tests.
 - **M3.2d.4g:** platform provider interfaces and a minimal fixture Worker;
-  start with the platform whose required controls can be proven end-to-end.
-- **M3.2d.4h:** local Worker supervisor, process-tree lifecycle, resource
-  enforcement and native sandbox tests; launch remains disabled until
-  containment is verified.
+  reconcile the existing provider with the accepted process/IPC baseline.
+- **M3.2d.4h:** local Worker supervisor, process lifecycle, bounded resources and native acceptance; launch remains disabled until required lifecycle, protocol and authorization controls are verified, not until a mandatory OS sandbox exists.
 - **M3.2d.4i:** MCP stdio adapter over the accepted Registry/Policy pipeline.
 
 No runtime Tool, route, Policy store, approval UI, dependency, credential,

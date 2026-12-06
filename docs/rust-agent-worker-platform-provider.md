@@ -24,3 +24,7 @@ Seven provider tests cover full admission and rejection of restricted
 isolation, missing process-tree containment, missing memory limit, unknown
 network mode, unverified executable identity and unavailable controls.
 Native OS sandbox acceptance remains M3.2d.4h.
+
+## R02 architecture correction — superseding admission requirements
+
+The above describes historical experimental code, not the accepted production contract. Mandatory SandboxRequired admission is inconsistent with decision #039. The current provider does not implement native enforcement and must not be used to enable Worker launch. Reopen M3.2d.4g to distinguish same-user process/IPC lifecycle controls from optional OS hardening and observed exit evidence from pre-launch capability inspection. Keep fail-closed managed authorization and native lifecycle gates. No additional IPC token. See [corrected contract](rust-agent-worker-sandbox.md).

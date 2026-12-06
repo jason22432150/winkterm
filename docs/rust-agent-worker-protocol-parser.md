@@ -45,3 +45,7 @@ length, truncated EOF, oversized read chunks, strict envelope parsing,
 unsupported version, run mismatch, duplicate/gapped sequence, forged
 controller events and Worker command rejection. Native process, OS sandbox,
 MCP and remote transport acceptance remain future work.
+
+## R02 architecture review — open acceptance items
+
+The current parser checks framing, envelope fields, event names and contiguous sequence numbers, and presence of request identifiers. It does not establish outstanding request correlation, logical ID replay protection, strict nested JSON duplicate-key handling, full payload schemas, handshake state or terminal stream-fault handling. Reopen M3.2d.4f for those tests and implementation before production launch. The initial byte bounds are provisional. Native process/IPC acceptance remains future work; OS sandbox is optional only by separate decision. See [process supervision](rust-agent-worker-sandbox.md).

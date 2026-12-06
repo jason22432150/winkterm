@@ -37,9 +37,7 @@ Non-goals:
 
 ## 2. Identity model
 
-All IDs are opaque, server-generated identifiers. UUIDv4 or an equivalent
-cryptographically random identifier is acceptable. Clients may echo IDs but
-cannot choose or assert ownership with them.
+Controller-owned context IDs are opaque and server-generated. Each sender generates its own message/event IDs and request correlation IDs within the bound run; a Worker cannot choose ownership or controller context. Validate uniqueness and outstanding request correlation independently of sequence numbers.
 
 | Identity | Lifetime and meaning |
 |---|---|
@@ -60,19 +58,14 @@ role, permission, credential, policy or approval fields are rejected.
 Possession of an ID, pipe name, socket path or event payload is never
 sufficient authorization.
 
-A Worker receives only a short-lived, run-scoped capability through its
-private launch channel. The capability is not a reusable account token,
-must not be placed in command-line arguments, inherited by unrelated child
-processes, logs, crash reports or environment dumps, and is revoked when the
-run ends or its authorization lease expires. The concrete OS secret-delivery
-mechanism is platform-specific and remains an implementation prerequisite.
+The controller binds the inherited private transport to a fresh run record and current authorization lease. This is controller-side authority, not a transmitted IPC credential or bearer token. No extra IPC token is used (#070). Revoke run authority when the run ends or its lease expires. Separate explicitly scoped provider secrets from IPC identity.
 
 ## 3. Process and transport boundary
 
 The Rust service owns lifecycle, identity, policy, tool dispatch, event
 validation and audit metadata. A Worker is a separate child process with
 bounded stdin/stdout/stderr pipes and an explicit process supervisor. The
-GUI is a controller/view, not the authority that grants tool permissions.
+GUI is a controller/view, not the authority that grants tool permissions. This is fault isolation under the same OS account, not an OS sandbox. See [corrected process supervision contract](rust-agent-worker-sandbox.md).
 
 Initial transport target:
 
@@ -82,8 +75,7 @@ Initial transport target:
 - A future platform IPC transport must provide peer identity verification,
   restrictive filesystem/OS ACLs, bounded frames and equivalent revocation.
 - Worker stdout is protocol-only; stderr is diagnostic-only and treated as
-  untrusted text. Neither stream may carry credentials or be blindly shown
-  as trusted instructions.
+  untrusted text. Avoid transmitting managed credentials; never treat output as trusted instructions. Known-secret masking is best effort, not proof that arbitrary output contains no secret.
 
 The v1 implementation uses a 4-byte unsigned big-endian length
 prefix followed by exactly that many UTF-8 JSON payload bytes. The length
@@ -145,12 +137,12 @@ created -> admitted -> starting -> ready -> running
 - `created`: request recorded; no process exists.
 - `admitted`: authenticated principal, current Policy and resource limits
   permit a start.
-- `starting`: process spawned in the restricted Worker context.
+- `starting`: separate supervised process spawned with its configured context; no OS sandbox is implied.
 - `ready`: protocol handshake and capability negotiation succeeded.
 - `running`: one or more Task operations are active.
 - `stopping`: graceful shutdown requested; no new Task/Tool admission.
 - `exited`: process exit observed and resources reaped.
-- `failed`: startup, protocol or runtime failure; reason is sanitized.
+- `failed`: terminal startup/protocol/runtime failure with sanitized reason and confirmed required cleanup. If termination is unconfirmed, remain stopping and report it separately.
 - `cancelled`: controller cancellation completed; report separately from
   a requested cancellation that has not yet terminated the process.
 
@@ -172,12 +164,12 @@ Worker-originated events are observations, not grants of authority:
 
 | Event | Required payload | Meaning |
 |---|---|---|
-| `worker.ready` | protocol capabilities, worker version | Handshake complete; controller validates against allowlist |
+| `worker.ready` | protocol capabilities, worker version | Worker observation; controller validates handshake before setting ready |
 | `task.started` | task_id, bounded summary | Worker reports task activity |
 | `task.progress` | task_id, bounded progress/message | Non-authoritative progress |
 | `task.completed` | task_id, outcome summary | Worker reports completion; controller validates outstanding requests |
 | `task.failed` | task_id, stable error code | Task failure |
-| `tool.requested` | request_id, tool name, schema-version, parameters | Proposal only; must pass registry and Policy |
+| `tool.requested` | request_id, task_id, tool name, schema-version, parameters | Proposal only; must pass registry and Policy |
 | `tool.started` | request_id | Controller confirmation after admission |
 | `tool.completed` | request_id, bounded result metadata | Controller-issued only after actual completion |
 | `tool.failed` | request_id, stable error code | Controller-issued sanitized failure |
@@ -231,7 +223,7 @@ Tool result payloads are bounded, typed and redacted. A timeout or lost
 transport after dispatch is an unknown outcome, not proof of failure or
 success; surface it for reconciliation and never replay automatically.
 
-## 8. Terminal Session IPC boundary
+## 8. Existing browser terminal transport and future local Session IPC
 
 The existing browser terminal is a separate protocol and remains unchanged:
 
@@ -243,9 +235,7 @@ The existing browser terminal is a separate protocol and remains unchanged:
 - Browser terminal input is text: raw terminal data or the existing
   `resize` JSON control. Server output is terminal text; heartbeat and
   bounded output queues are transport concerns.
-- Local PTY currently requires Admin; SSH terminal requires Operator.
-  Session ownership, connection ID, credential generation, lease checks,
-  bounded queues and session cleanup remain authoritative.
+- Local PTY currently requires Admin; SSH terminal requires Operator. The existing local registry is not the target per-owner Session Host model. Existing SSH owner/connection and lease checks remain authoritative.
 
 Agent Worker Protocol MUST NOT:
 
@@ -255,10 +245,12 @@ Agent Worker Protocol MUST NOT:
 - write directly to a PTY or SSH actor outside the Input Coordinator;
 - interleave Agent input with user input or another Agent's input.
 
-When an Agent needs terminal interaction, it requests a Managed Tool such
+The target desktop Terminal Service uses separate per-Session PTY Hosts and local OS-ACL IPC (Named Pipe/Unix Socket, no extra token). Target operations include CreateSession, ListSessions, Attach, Detach, WriteInput, Resize, ReadOutput/SubscribeOutput, CloseSession and GetHealth. Detach is not close. Control and data streams remain separate; Session stream gaps require explicit resync. This target is not the current HTTP/WebSocket implementation.
+
+When a managed Agent needs terminal interaction, it requests a Managed Tool such
 as `terminal.read` or `terminal.write`. The controller validates Session
-ownership and current lease, applies per-Session input arbitration (user
-input has priority), then calls the same bounded terminal/SSH actor methods
+ownership and current lease, applies the target per-Session Input Coordinator (user
+input has priority; this general coordinator is not implemented yet), then calls the same bounded terminal/SSH actor methods
 used by the existing server. The exact Tool schemas and read/write
 semantics are a separate implementation task. The Worker protocol itself
 never exposes a raw PTY handle.
@@ -274,8 +266,7 @@ never exposes a raw PTY handle.
 - Apply backpressure. A full command queue rejects admission; it never
   grows without bound. Output overflow produces a visible protocol fault
   or explicit truncation marker, never silent corruption.
-- On disconnect, stop admitting new commands, revoke run capabilities and
-  request graceful shutdown followed by bounded forced termination.
+- On Worker transport failure, stop admission, revoke run authority and request supervised shutdown. GUI detach alone may leave authorized work running under the accepted lifecycle; requests needing interactive approval are immediately denied if no approval surface exists.
 - Reap child processes and close all pipes on every exit path. Report
   whether a child or detached remote command may still be running.
 - Do not let a stalled Worker block the HTTP server, GUI, unrelated sessions
@@ -283,8 +274,8 @@ never exposes a raw PTY handle.
 
 ## 10. Security and observability
 
-- Default deny; least privilege; no ambient shell or inherited secret access.
-- No secret in argv, protocol payloads, output, diagnostics or audit events.
+- Managed Policy defaults deny sensitive operations. Launch without shell interpolation and avoid inherited unrelated secrets; same-user ambient authority is not confined by IPC.
+- Exclude known managed secrets from argv, diagnostics and audit metadata; mask known sensitive values. Authorized scoped provider secrets are separate. Arbitrary output and raw PTY data cannot be guaranteed secret-free.
 - Worker executable path and version must be explicitly resolved and
   validated; no automatic download/install or shell-based command building.
 - Treat Worker output and all Agent content as untrusted.
@@ -306,11 +297,9 @@ Before a Worker can be enabled, tests must prove:
 4. Policy Deny wins; approval is exact-context, single-use and expires.
 5. User input wins Session arbitration; Agent writes are not interleaved.
 6. Queue, frame, output and process limits remain bounded under flood/stall.
-7. Startup failure, crash, disconnect, cancellation and forced kill reap
-   the child and release permits.
+7. Startup failure, crash, Worker transport loss, cancellation and forced termination confirm direct-child exit and report tracked descendant/cleanup evidence; GUI detach is tested separately.
 8. Unknown mutating outcome is never automatically retried.
-9. Secrets do not appear in argv, environment dumps, logs, protocol output,
-   errors or exported diagnostics.
+9. Known secret canaries are not unintentionally inherited or exposed in managed diagnostics and exports; raw PTY output is outside this redaction guarantee.
 10. Existing browser terminal local/SSH behavior and its WebSocket ticket
     contract remain unchanged.
 11. Linux, Windows and macOS 15 platform-specific process/IPC tests pass;
@@ -318,17 +307,16 @@ Before a Worker can be enabled, tests must prove:
 
 ## 12. Follow-up tasks
 
-- **M3.2d.4d:** define Worker launch sandbox, executable resolution,
+- **M3.2d.4d:** define Worker process supervision (not mandatory OS sandbox), executable resolution,
   environment allowlist, OS-specific process containment, secret delivery,
   graceful/forced shutdown and resource limits.
 - **M3.2d.4e:** define Managed Tool Registry schema and Policy/approval
   adapter, including Session Input Coordinator integration.
 - **M3.2d.4f:** implement protocol parser/state machine and adversarial tests
   without launching real external Agents.
-- **M3.2d.4g:** implement local Worker supervisor and one minimal fixture
-  Worker; keep feature disabled by default.
-- **M3.2d.4h:** implement MCP stdio adapter over the same Managed Tool
-  Registry after its contract is accepted.
+- **M3.2d.4g:** reconcile platform provider interface and fixture Worker.
+- **M3.2d.4h:** implement local Worker supervisor and native lifecycle tests; keep production launch disabled pending acceptance.
+- **M3.2d.4i:** implement MCP stdio adapter over the accepted Managed Tool Registry.
 
 No runtime implementation, route, dependency, permission, credential,
 deployment configuration or Python behavior is changed by M3.2d.4c.
