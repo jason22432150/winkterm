@@ -664,29 +664,62 @@ try{
   await waitForBufferMetrics({scrollback:JSON.parse(savedPrefs).scrollback,minBaseY:1300,maxBaseY:20000});
   const beforeShrink=await readBufferMetrics();
   assert.ok(beforeShrink&&beforeShrink.baseY>=1300,"PTY output did not populate the xterm scrollback buffer");
-  step("terminal preferences: reduce scrollback and observe eviction");
+  // Changing preferences from a peer keeps the measured terminal's layout
+  // mounted and avoids hide/show fit/reflow altering its viewport dimensions.
+  // The same-tab reduction consent was exercised earlier in this fixture.
+  step("terminal preferences: open scrollback settings peer");
+  const scrollPeer=await first.ctx.newPage();
+  scrollPeer.setDefaultTimeout(20000);
   const scrollSockets=first.terminalSockets.length;
-  await first.page.click('.activity-item[title="Settings"]');
-  first.page.once("dialog",d=>void d.accept());
-  await first.page.select("#rust-terminal-scrollback","1000");
-  await first.page.waitForFunction(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")).scrollback===1000);
-  await first.page.click('.activity-item[title="Terminal"]');
-  await visibleSizes(1,18);
-  await waitForBufferMetrics({scrollback:1000,minBaseY:995,maxBaseY:1000});
-  const reducedBuffer=await readBufferMetrics();
-  assert.equal(reducedBuffer.baseY,1000,"xterm active buffer did not trim to the configured 1000-line scrollback");
-  assert.equal(first.terminalSockets.length,scrollSockets);
-  step("terminal preferences: increasing capacity does not restore evicted history");
-  await first.page.click('.activity-item[title="Settings"]');
-  await first.page.select("#rust-terminal-scrollback","10000");
-  await first.page.waitForFunction(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")).scrollback===10000);
-  await first.page.click('.activity-item[title="Terminal"]');
-  await visibleSizes(1,18);
-  await waitForBufferMetrics({scrollback:10000,minBaseY:995,maxBaseY:1000});
-  const increasedBuffer=await readBufferMetrics();
-  assert.equal(increasedBuffer.baseY,reducedBuffer.baseY,"Increasing scrollback restored evicted history");
-  assert.equal(increasedBuffer.length,reducedBuffer.length,"Increasing scrollback changed retained buffer length");
-  assert.equal(first.terminalSockets.length,scrollSockets);
+  try {
+    await scrollPeer.goto(web,{waitUntil:"load"});
+    await workspace(scrollPeer);
+    await scrollPeer.click('.activity-item[title="Settings"]');
+    await scrollPeer.waitForSelector("#rust-terminal-scrollback",{visible:true});
+    assert.equal(await scrollPeer.$eval("#rust-terminal-scrollback",el=>el.value),"10000");
+    step("terminal preferences: reduce scrollback with explicit consent");
+    let reductionDialogs=0;
+    const approveReduction=async dialog=>{
+      reductionDialogs++;
+      await dialog.accept();
+    };
+    scrollPeer.on("dialog",approveReduction);
+    try {
+      await scrollPeer.select("#rust-terminal-scrollback","1000");
+      await scrollPeer.waitForFunction(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")).scrollback===1000);
+      assert.equal(reductionDialogs,1,"Scrollback reduction must request explicit consent");
+    }finally{scrollPeer.off("dialog",approveReduction);}
+    await first.page.bringToFront();
+    step("terminal preferences: observe live buffer eviction without layout changes");
+    try {
+      await waitForBufferMetrics({scrollback:1000,minBaseY:1000,maxBaseY:1000});
+    }catch(error){
+      console.log("Scrollback numeric diagnostics:",JSON.stringify({before:beforeShrink,after:await readBufferMetrics()}));
+      throw error;
+    }
+    const reducedBuffer=await readBufferMetrics();
+    assert.equal(reducedBuffer.baseY,1000,"xterm active buffer did not trim to the configured 1000-line scrollback");
+    assert.ok(reducedBuffer.length<beforeShrink.length,"Reducing capacity did not discard retained buffer rows");
+    assert.equal(first.terminalSockets.length,scrollSockets);
+    step("terminal preferences: increasing capacity does not restore evicted history");
+    await scrollPeer.bringToFront();
+    await scrollPeer.select("#rust-terminal-scrollback","10000");
+    await scrollPeer.waitForFunction(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")).scrollback===10000);
+    await first.page.bringToFront();
+    try {
+      await waitForBufferMetrics({scrollback:10000,minBaseY:1000,maxBaseY:1000});
+    }catch(error){
+      console.log("Scrollback numeric diagnostics:",JSON.stringify({reduced:reducedBuffer,after:await readBufferMetrics()}));
+      throw error;
+    }
+    const increasedBuffer=await readBufferMetrics();
+    assert.equal(increasedBuffer.baseY,reducedBuffer.baseY,"Increasing scrollback restored evicted history");
+    assert.equal(increasedBuffer.length,reducedBuffer.length,"Increasing scrollback changed retained buffer length");
+    assert.equal(first.terminalSockets.length,scrollSockets);
+  }finally{
+    await scrollPeer.close();
+    await first.page.bringToFront();
+  }
   await first.page.click('.activity-item[title="Settings"]');
   step("Rust local language and theme preferences persist");
   await first.page.waitForSelector("#rust-pref-language",{visible:true});
