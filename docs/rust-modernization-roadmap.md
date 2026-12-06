@@ -1494,7 +1494,8 @@ M3.2d.4d verified on commit 41883e0660e2bb98ae937f84574427e5586e3fe3: Rust backe
 - [x] Choose one wire framing format: 4-byte big-endian length-prefixed UTF-8 JSON; enforce 1 MiB frame and 64 KiB read-chunk bounds.
 - [x] Add incremental decoder with fragmentation/coalescing support and strict EOF truncation detection.
 - [x] Add strict v1 envelope parsing, run binding, message-kind validation, direction-specific Worker event allowlist and controller-event forgery rejection.
-- [x] Add monotonic sequence guard rejecting duplicates, gaps and replay/out-of-order messages.
+- [x] Add monotonic sequence guard rejecting duplicates, gaps and replay/out-of-order messages; Default starts at sequence 1.
+- [x] Require request correlation on Worker results/faults and a valid request_id on tool.requested events.
 - [x] Add adversarial unit tests for malformed/oversized/empty/truncated frames, unknown fields/version, run mismatch, forged events and sequence violations.
 - [ ] Run formatting, Rust unit tests, workspace checks and CI; protocol module is not connected to a process launcher or network route.
 - [ ] M3.2d.4g: implement platform provider interfaces and a minimal fixture Worker.

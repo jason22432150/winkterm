@@ -157,6 +157,7 @@ fn valid_identifier(value: &str) -> bool {
 }
 
 pub fn parse_envelope(json: &[u8], expected_run_id: &str) -> Result<Envelope, ProtocolError> {
+    if !valid_identifier(expected_run_id) { return Err(ProtocolError::InvalidIdentifier); }
     let envelope: Envelope = serde_json::from_slice(json).map_err(|_| ProtocolError::InvalidJson)?;
     if envelope.protocol != PROTOCOL_NAME { return Err(ProtocolError::UnsupportedProtocol); }
     if envelope.version != PROTOCOL_VERSION { return Err(ProtocolError::UnsupportedVersion(envelope.version)); }
@@ -186,21 +187,36 @@ pub fn validate_worker_message(envelope: &Envelope) -> Result<(), ProtocolError>
                 | "approval.required" | "approval.resolved"
                 | "worker.stopping" | "worker.exited" => return Err(ProtocolError::ControllerOnlyEvent),
                 "worker.ready" | "task.started" | "task.progress" | "task.completed"
-                | "task.failed" | "tool.requested" | "subagent.started"
-                | "subagent.finished" | "output.delta" | "worker.error" => {}
+                | "task.failed" | "subagent.started" | "subagent.finished"
+                | "output.delta" | "worker.error" => {}
+                "tool.requested" => {
+                    let request_id = envelope.payload.get("request_id").and_then(Value::as_str)
+                        .ok_or(ProtocolError::InvalidEnvelope("tool.requested requires request_id"))?;
+                    if !valid_identifier(request_id) {
+                        return Err(ProtocolError::InvalidEnvelope("tool.requested request_id is invalid"));
+                    }
+                }
                 _ => return Err(ProtocolError::UnsupportedWorkerEvent),
             }
         }
-        MessageKind::Result | MessageKind::Fault => {}
+        MessageKind::Result | MessageKind::Fault => {
+            if envelope.request_id.as_deref().map_or(true, |id| !valid_identifier(id)) {
+                return Err(ProtocolError::InvalidEnvelope("result/fault requires request_id"));
+            }
+        }
     }
     Ok(())
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SequenceGuard { next: u64 }
 
+impl Default for SequenceGuard {
+    fn default() -> Self { Self { next: 1 } }
+}
+
 impl SequenceGuard {
-    pub fn new() -> Self { Self { next: 1 } }
+    pub fn new() -> Self { Self::default() }
 
     pub fn accept(&mut self, sequence: u64) -> Result<(), ProtocolError> {
         if sequence != self.next {
@@ -289,8 +305,23 @@ mod tests {
     }
 
     #[test]
+    fn default_sequence_guard_starts_at_one() {
+        let mut guard = SequenceGuard::default();
+        assert_eq!(guard.accept(1), Ok(()));
+    }
+
+    #[test]
+    fn rejects_result_without_request_correlation() {
+        let result = parse_envelope(&envelope("result", "{}", 1), "r1").unwrap();
+        assert_eq!(
+            validate_worker_message(&result),
+            Err(ProtocolError::InvalidEnvelope("result/fault requires request_id"))
+        );
+    }
+
+    #[test]
     fn rejects_forged_controller_events() {
-        let worker = parse_envelope(&envelope("event", r#"{"event":"tool.requested"}"#, 1), "r1").unwrap();
+        let worker = parse_envelope(&envelope("event", r#"{"event":"tool.requested","request_id":"q1"}"#, 1), "r1").unwrap();
         assert_eq!(validate_worker_message(&worker), Ok(()));
         let forged = parse_envelope(&envelope("event", r#"{"event":"tool.completed"}"#, 2), "r1").unwrap();
         assert_eq!(validate_worker_message(&forged), Err(ProtocolError::ControllerOnlyEvent));

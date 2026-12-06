@@ -85,11 +85,12 @@ Initial transport target:
   untrusted text. Neither stream may carry credentials or be blindly shown
   as trusted instructions.
 
-Use newline-delimited UTF-8 JSON only if the implementation enforces a
-maximum line length and rejects partial/invalid frames at EOF. A length-
-prefixed framing format is also acceptable; choose one implementation-wide
-format before coding and test fragmentation, coalescing and malformed input.
-Do not mix framing formats in a single connection.
+The v1 implementation uses a 4-byte unsigned big-endian length
+prefix followed by exactly that many UTF-8 JSON payload bytes. The length
+excludes the header. Newline-delimited JSON is not accepted on this stream.
+The initial parser enforces a 1 MiB maximum frame and a 64 KiB maximum read
+chunk, supports fragmented and coalesced frames, and rejects partial frames
+at EOF. Do not mix framing formats in a single connection.
 
 ## 4. Envelope and compatibility
 
