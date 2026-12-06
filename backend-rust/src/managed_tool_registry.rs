@@ -140,7 +140,7 @@ impl PayloadSchema {
     }
 
     fn is_object_root(&self) -> bool {
-        matches!(self.root, ValueSchema::Object { .. })
+        matches!(&self.root, ValueSchema::Object { .. })
     }
 }
 
