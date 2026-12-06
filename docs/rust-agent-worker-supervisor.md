@@ -21,3 +21,19 @@ cleanup failure and terminal-state handling.
 Remaining work: native process-group/Job Object containment, bounded stdout
 and stderr draining, deadlines, resource enforcement, crash recovery and
 native OS acceptance. No platform is marked sandbox-enforced by this change.
+
+## R02 — Consistent cleanup evidence
+
+R01 passed Rust CI #336 (47617466961, attempt 1) and Codex CI #86
+(47617466956, attempt 1) on b87fd37066488d0ece1b026452af401674854d0a;
+Linux job 145980766153 passed 261 library tests, including all eight
+supervisor, seven provider and twelve protocol tests. Review found that
+record_failure did not require temporary-data cleanup despite the stated
+invariant. All three terminal outcomes now share one complete-evidence
+predicate. Two additional tests cover all missing evidence flags, forced
+termination without cleanup, retry with complete evidence and startup/
+ready/running failure. Incomplete evidence leaves state and previously
+recorded data unchanged. No process launch, OS isolation, resource enforcement
+or external API is enabled. Evidence remains a controller-supplied model,
+not independent OS proof; native providers must supply verified observations.
+R02 CI pending.

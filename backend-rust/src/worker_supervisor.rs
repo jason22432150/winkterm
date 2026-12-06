@@ -26,6 +26,16 @@ pub struct ExitEvidence {
     pub forced_termination: bool,
 }
 
+impl ExitEvidence {
+    // Forced termination is descriptive, not a substitute for cleanup.
+    fn is_complete(&self) -> bool {
+        self.main_process_exited
+            && self.descendants_reaped
+            && self.pipes_closed
+            && self.temporary_data_cleaned
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LifecycleError {
     InvalidTransition { from: RunState, to: RunState },
@@ -95,10 +105,7 @@ impl WorkerRun {
         if self.state != RunState::Stopping {
             return Err(LifecycleError::InvalidTransition { from: self.state, to: RunState::Exited });
         }
-        if !evidence.main_process_exited || !evidence.descendants_reaped || !evidence.pipes_closed {
-            return Err(LifecycleError::TerminationUnconfirmed);
-        }
-        if !evidence.temporary_data_cleaned {
+        if !evidence.is_complete() {
             return Err(LifecycleError::TerminationUnconfirmed);
         }
         self.exit_evidence = Some(evidence);
@@ -110,7 +117,7 @@ impl WorkerRun {
         if !matches!(self.state, RunState::Starting | RunState::Ready | RunState::Running | RunState::Stopping) {
             return Err(LifecycleError::InvalidTransition { from: self.state, to: RunState::Failed });
         }
-        if !evidence.main_process_exited || !evidence.descendants_reaped || !evidence.pipes_closed {
+        if !evidence.is_complete() {
             return Err(LifecycleError::TerminationUnconfirmed);
         }
         self.exit_evidence = Some(evidence);
@@ -122,7 +129,7 @@ impl WorkerRun {
         if self.state != RunState::Stopping {
             return Err(LifecycleError::InvalidTransition { from: self.state, to: RunState::Cancelled });
         }
-        if !evidence.main_process_exited || !evidence.descendants_reaped || !evidence.pipes_closed || !evidence.temporary_data_cleaned {
+        if !evidence.is_complete() {
             return Err(LifecycleError::TerminationUnconfirmed);
         }
         self.exit_evidence = Some(evidence);
@@ -199,6 +206,54 @@ mod tests {
         let mut partial=evidence(); partial.temporary_data_cleaned=false;
         assert_eq!(run.record_exit(partial),Err(LifecycleError::TerminationUnconfirmed));
     }
+    #[test]
+    fn every_terminal_outcome_requires_all_cleanup_evidence() {
+        let complete = evidence();
+        let incomplete = [
+            ExitEvidence { main_process_exited: false, ..complete },
+            ExitEvidence { descendants_reaped: false, ..complete },
+            ExitEvidence { pipes_closed: false, ..complete },
+            ExitEvidence { temporary_data_cleaned: false, ..complete },
+            ExitEvidence { temporary_data_cleaned: false, forced_termination: true, ..complete },
+        ];
+        for (record, expected) in [
+            (WorkerRun::record_exit as fn(&mut WorkerRun, ExitEvidence) -> Result<(), LifecycleError>, RunState::Exited),
+            (WorkerRun::record_failure, RunState::Failed),
+            (WorkerRun::record_cancelled, RunState::Cancelled),
+        ] {
+            let mut run = running();
+            run.request_stop(StopReason::ControllerShutdown).unwrap();
+            for partial in incomplete {
+                assert_eq!(record(&mut run, partial), Err(LifecycleError::TerminationUnconfirmed));
+                assert_eq!(run.state(), RunState::Stopping);
+                assert_eq!(run.exit_evidence(), None);
+                assert_eq!(run.stop_reason(), Some(StopReason::ControllerShutdown));
+            }
+            record(&mut run, complete).unwrap();
+            assert_eq!(run.state(), expected);
+            assert_eq!(run.exit_evidence(), Some(complete));
+        }
+    }
+
+    #[test]
+    fn failure_cleanup_is_required_during_startup_ready_and_running() {
+        let mut startup = WorkerRun::new();
+        startup.admit().unwrap();
+        startup.mark_starting().unwrap();
+        let mut ready = startup.clone();
+        ready.mark_ready().unwrap();
+        for mut run in [startup, ready, running()] {
+            let previous = run.state();
+            let partial = ExitEvidence { temporary_data_cleaned: false, ..evidence() };
+            assert_eq!(run.record_failure(partial), Err(LifecycleError::TerminationUnconfirmed));
+            assert_eq!(run.state(), previous);
+            assert_eq!(run.exit_evidence(), None);
+            run.request_stop(StopReason::StartupFailure).unwrap();
+            run.record_failure(evidence()).unwrap();
+            assert_eq!(run.state(), RunState::Failed);
+        }
+    }
+
     #[test] fn terminal_state_rejects_new_stop() {
         let mut run=running(); run.request_stop(StopReason::UserRequested).unwrap();
         run.record_exit(evidence()).unwrap();
