@@ -627,28 +627,49 @@ try{
     await renderedSize(18);
   }finally{await prefsPeer.close();}
   await first.page.bringToFront();
-  step("terminal preferences: real PTY scrollback growth");
+  step("terminal preferences: reveal and focus scrollback PTY");
   await first.page.click('.activity-item[title="Terminal"]');
   await visibleSizes(1,18);
-  // Single layout can retain inactive tabs after a split. Locate only
-  // the visible terminal rather than focusing a hidden helper textarea.
-  const activeInput=await first.page.evaluateHandle(()=>{
-    const terminals=[...document.querySelectorAll(".terminal-container .xterm")];
-    return terminals.find(t=>t.getClientRects().length>0)?.querySelector(".xterm-helper-textarea");
-  });
-  const activeElement=activeInput.asElement();
-  assert.ok(activeElement);
-  await activeElement.focus();
-  await activeInput.dispose();
+  const visibleTerminal = ".terminal-container .xterm";
+  const focusVisibleTerminal = async () => {
+    const handle=await first.page.evaluateHandle(selector=>{
+      const terminals=[...document.querySelectorAll(selector)];
+      return terminals.find(t=>t.getClientRects().length>0)?.querySelector(".xterm-helper-textarea");
+    },visibleTerminal);
+    try {
+      const element=handle.asElement();
+      assert.ok(element,"Visible terminal input is missing");
+      await element.focus();
+      await first.page.waitForFunction(selector=>{
+        const t=[...document.querySelectorAll(selector)].find(e=>e.getClientRects().length>0);
+        return !!t&&document.hasFocus()&&document.activeElement===t.querySelector(".xterm-helper-textarea");
+      },{},visibleTerminal);
+    }finally{await handle.dispose();}
+  };
+  const waitForFixtureRow=marker=>first.page.waitForFunction((selector,marker)=>{
+    const t=[...document.querySelectorAll(selector)].find(e=>e.getClientRects().length>0);
+    return !!t&&[...t.querySelectorAll(".xterm-rows > div")].some(r=>r.textContent.trim()===marker);
+  },{},visibleTerminal,marker);
+  // Do not infer shell readiness from a rendered terminal or from the
+  // completion of the keyboard API. Prove an actual PTY roundtrip first.
+  await focusVisibleTerminal();
   await first.page.keyboard.down("Control");
   await first.page.keyboard.press("KeyC");
   await first.page.keyboard.up("Control");
-  await first.page.keyboard.type("seq 1 1400; printf 'WINKTERM_SCROLL_DONE\\n'");
-  await first.page.keyboard.press("Enter");
-  await first.page.waitForFunction(()=>{
-    const t=[...document.querySelectorAll(".terminal-container .xterm")].find(t=>t.getClientRects().length>0);
-    return t&&[...t.querySelectorAll(".xterm-rows > div")].some(r=>r.textContent.trim()==="WINKTERM_SCROLL_DONE");
-  });
+  step("terminal preferences: prove scrollback PTY accepts shell input");
+  const sendFixtureCommand=async command=>{
+    await focusVisibleTerminal();
+    const before=first.inputCount();
+    await first.page.keyboard.type(command);
+    await first.page.keyboard.press("Enter");
+    for(let i=0;first.inputCount()===before&&i<100;i++)
+      await new Promise(resolve=>setTimeout(resolve,50));
+    assert.equal(first.inputCount(),before+1,"Expected one actual terminal Enter frame");
+  };
+  // Split the marker in the shell format string arguments, so the echoed
+  // command itself cannot satisfy the rendered output assertion.
+  await sendFixtureCommand("printf '%s%s\\n' WINKTERM_SCROLL_ READY");
+  await waitForFixtureRow("WINKTERM_SCROLL_READY");
   // Read xterm's public active-buffer metrics, not a DOM scrollbar-height
   // approximation. Diagnostics are compiled only into the dedicated E2E build.
   const readBufferMetrics=()=>first.page.evaluate(()=>{
@@ -673,7 +694,21 @@ try{
       return actualScrollback===expected.scrollback&&Number.isFinite(length)&&
         Number.isFinite(baseY)&&baseY>=expected.minBaseY&&baseY<=expected.maxBaseY&&length>baseY;
     },{}, {scrollback,minBaseY,maxBaseY});
-  await waitForBufferMetrics({scrollback:JSON.parse(savedPrefs).scrollback,minBaseY:1300,maxBaseY:20000});
+  step("terminal preferences: send real PTY scrollback command");
+  const beforeGrowth=await readBufferMetrics();
+  try {
+    await sendFixtureCommand("seq 1 1400; printf '%s%s\\n' WINKTERM_SCROLL_ DONE");
+    step("terminal preferences: wait for real PTY completion marker");
+    await waitForFixtureRow("WINKTERM_SCROLL_DONE");
+    step("terminal preferences: verify actual xterm scrollback growth");
+    await waitForBufferMetrics({scrollback:JSON.parse(savedPrefs).scrollback,minBaseY:1300,maxBaseY:20000});
+  }catch(error){
+    console.log("Scrollback growth numeric diagnostics:",JSON.stringify({
+      before:beforeGrowth,after:await readBufferMetrics(),
+      enterFrames:first.inputCount(),socketCount:first.terminalSockets.length
+    }));
+    throw error;
+  }
   const beforeShrink=await readBufferMetrics();
   assert.ok(beforeShrink&&beforeShrink.baseY>=1300,"PTY output did not populate the xterm scrollback buffer");
   // Changing preferences from a peer keeps the measured terminal's layout
