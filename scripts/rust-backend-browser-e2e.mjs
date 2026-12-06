@@ -552,19 +552,29 @@ try{
     await writeRaw(raw);
     await assertDefaults();
   }
-  step("terminal preferences: restore saved values and open split");
+  step("terminal preferences: restore saved values");
+  assert.equal(JSON.parse(savedPrefs).fontSize,18,"Saved fixture font size was not 18");
   await writeRaw(savedPrefs);
+  await first.page.waitForFunction(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")).fontSize===18);
+  step("terminal preferences: verify restored font rendering");
   await renderedSize(18);
+  step("terminal preferences: reveal terminal activity");
   await first.page.click('.activity-item[title="Terminal"]');
   await first.page.waitForSelector(terminal,{visible:true});
-  await first.page.click('.layout-btn[title="Side by Side"]');
   const visibleSizes=async (count,size)=>first.page.waitForFunction((count,size)=>{
     const rows=[...document.querySelectorAll(".terminal-container .xterm .xterm-rows")].filter(r=>r.getClientRects().length>0);
     return rows.length===count&&rows.every(r=>parseFloat(getComputedStyle(r).fontSize)===size);
   },{},count,size);
+  const beforeSplitSockets=first.terminalSockets.length;
+  step("terminal preferences: activate side-by-side layout");
+  await first.page.click('.layout-btn[title="Side by Side"]');
+  step("terminal preferences: wait for both split terminals to render");
   await visibleSizes(2,18);
+  step("terminal preferences: wait for second terminal WebSocket");
+  for(let i=0;first.terminalSockets.length<beforeSplitSockets+1&&i<100;i++)
+    await new Promise(r=>setTimeout(r,100));
   const splitSockets=first.terminalSockets.length;
-  assert.ok(splitSockets>=2);
+  assert.ok(splitSockets>=beforeSplitSockets+1,"Second split terminal WebSocket was not created");
   step("terminal preferences: live updates across both mounted terminals");
   await first.page.click('.activity-item[title="Settings"]');
   await first.page.select("#rust-terminal-size","20");
