@@ -1498,4 +1498,10 @@ M3.2d.4d verified on commit 41883e0660e2bb98ae937f84574427e5586e3fe3: Rust backe
 - [x] Require request correlation on Worker results/faults and a valid request_id on tool.requested events.
 - [x] Add adversarial unit tests for malformed/oversized/empty/truncated frames, unknown fields/version, run mismatch, forged events and sequence violations.
 - [ ] Run formatting, Rust unit tests, workspace checks and CI; protocol module is not connected to a process launcher or network route.
-- [ ] M3.2d.4g: implement platform provider interfaces and a minimal fixture Worker.
+### M3.2d.4g — Platform Provider contract and Fixture Worker
+- [x] Add a platform-neutral provider trait and structured capability report; no OS sandbox is claimed or implemented yet.
+- [x] Add fail-closed admission validation for filesystem, process-tree, resource, network and executable identity controls.
+- [x] Add a protocol-only fixture Worker that emits one bounded worker.ready frame and drains bounded stdin without executing commands or tools.
+- [x] Add seven unit tests for complete capability admission and fail-closed rejection.
+- [ ] Verify fixture binary protocol behavior and run native Rust checks/CI on Linux, Windows and macOS 15.
+- [ ] M3.2d.4h: implement local Worker supervisor, process-tree lifecycle, resource enforcement and native sandbox tests.

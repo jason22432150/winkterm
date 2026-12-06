@@ -85,3 +85,5 @@ mod vnc_actor;
 mod vnc_limit;
 
 pub mod worker_protocol;
+
+pub mod worker_platform;
