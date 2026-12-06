@@ -1464,4 +1464,12 @@ M3.2d.3c.5b.4 verified on 2c6627fb767f822faee5dcc0f99c624fc57f1f72: Rust CI #326
 - [x] Confirm external Agent integration is required by previously accepted architecture decisions #73 and #77; implement through Rust Agent Worker Protocol + Managed Tool Registry/Policy + MCP Adapter, not a clone of legacy Python /api/agent or /ws/agent.
 - [x] Record transport, identity, permission, approval, secret-scope and compatibility boundaries in [rust-external-agent-scope.md](rust-external-agent-scope.md).
 - [x] Keep this milestone documentation-only; no new execution endpoint or public network exposure.
-- [ ] M3.2d.4c: define versioned Agent/Worker identity, lifecycle and structured event contract, including the boundary with Terminal Session IPC.
+- [x] Rust backend CI #328 (Run ID 47609041327, Attempt 1) and Codex compatibility CI #78 (Run ID 47609041325, Attempt 1) succeeded for commit 8d31a6961539e85c43795952891818c0cebdf997.
+
+### M3.2d.4c — Agent Worker Protocol v1 design
+- [x] Define server-generated Agent/Worker/Run/Workspace/Session/Host/Task/Controller identities and trust boundaries.
+- [x] Define versioned command/result/event/fault envelope, sequencing, lifecycle state machine and direction-specific event ownership.
+- [x] Define Worker stdio process boundary and explicitly separate it from browser Terminal WebSocket/Session IPC.
+- [x] Define Tool request, Policy/approval binding, redaction, resource/backpressure and failure semantics.
+- [x] Keep this milestone documentation-only; no runtime endpoint, dependency, process launch, credential or Python behavior changes.
+- [ ] M3.2d.4d: define Worker launch sandbox, executable resolution, environment allowlist, OS-specific process containment, secret delivery, shutdown and resource limits.
