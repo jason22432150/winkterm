@@ -1504,4 +1504,9 @@ M3.2d.4d verified on commit 41883e0660e2bb98ae937f84574427e5586e3fe3: Rust backe
 - [x] Add a protocol-only fixture Worker that emits one bounded worker.ready frame and drains bounded stdin without executing commands or tools.
 - [x] Add seven unit tests for complete capability admission and fail-closed rejection.
 - [ ] Verify fixture binary protocol behavior and run native Rust checks/CI on Linux, Windows and macOS 15.
-- [ ] M3.2d.4h: implement local Worker supervisor, process-tree lifecycle, resource enforcement and native sandbox tests.
+### M3.2d.4h — Local Worker Supervisor
+- [x] Add controller-owned run lifecycle state machine with explicit legal transitions.
+- [x] Require process exit, descendant reaping, pipe closure and temporary-data cleanup evidence before terminal completion.
+- [x] Distinguish stop requested from cancellation completed; retain stopping state when termination is unconfirmed.
+- [x] Add eight lifecycle unit tests for invalid transitions, idempotent stop, incomplete reaping and cleanup failures.
+- [ ] Implement OS-specific process containment and bounded pipe supervision; do not enable production launch until native sandbox acceptance passes.
