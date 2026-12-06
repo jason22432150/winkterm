@@ -364,7 +364,7 @@ pub struct ToolDescriptor {
 
 impl ToolDescriptor {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub fn new(
         tool_name: impl Into<String>,
         schema_version: u32,
         description: impl Into<String>,
@@ -735,7 +735,8 @@ mod tests {
 
     #[test]
     fn parameter_validation_accepts_only_the_declared_shape() {
-        let descriptor = registry().resolve("filesystem.read_text", 1).unwrap();
+        let registry = registry();
+        let descriptor = registry.resolve("filesystem.read_text", 1).unwrap();
         let valid = json!({"path":"README.md","encoding":"utf-8"});
         assert!(descriptor.validate_parameters(&valid).is_ok());
         assert!(descriptor.validate_parameters(&json!({"path":"README.md"})).is_ok());
@@ -759,7 +760,8 @@ mod tests {
 
     #[test]
     fn result_validation_is_separate_and_strict() {
-        let descriptor = registry().resolve("filesystem.read_text", 1).unwrap();
+        let registry = registry();
+        let descriptor = registry.resolve("filesystem.read_text", 1).unwrap();
         assert!(descriptor.validate_result(&json!({"content":"hello","bytes":5})).is_ok());
         assert!(descriptor.validate_result(&json!({"content":"hello","bytes":9000})).is_err());
         assert!(descriptor.validate_result(&json!({"content":"hello"})).is_err());
