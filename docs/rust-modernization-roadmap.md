@@ -1466,10 +1466,16 @@ M3.2d.3c.5b.4 verified on 2c6627fb767f822faee5dcc0f99c624fc57f1f72: Rust CI #326
 - [x] Keep this milestone documentation-only; no new execution endpoint or public network exposure.
 - [x] Rust backend CI #328 (Run ID 47609041327, Attempt 1) and Codex compatibility CI #78 (Run ID 47609041325, Attempt 1) succeeded for commit 8d31a6961539e85c43795952891818c0cebdf997.
 
-### M3.2d.4c — Agent Worker Protocol v1 design
-- [x] Define server-generated Agent/Worker/Run/Workspace/Session/Host/Task/Controller identities and trust boundaries.
+M3.2d.4c verified on commit c516df112df8a68c7d4a71c3d19b366fbbf6b2be: Rust backend CI #329 (Run ID 47610348253, Attempt 1) and Codex native CLI compatibility CI #79 (Run ID 47610348260, Attempt 1) both succeeded for the exact pull_request commit.\n\n### M3.2d.4c — Agent Worker Protocol v1 design\n- [x] Define server-generated Agent/Worker/Run/Workspace/Session/Host/Task/Controller identities and trust boundaries.
 - [x] Define versioned command/result/event/fault envelope, sequencing, lifecycle state machine and direction-specific event ownership.
 - [x] Define Worker stdio process boundary and explicitly separate it from browser Terminal WebSocket/Session IPC.
 - [x] Define Tool request, Policy/approval binding, redaction, resource/backpressure and failure semantics.
 - [x] Keep this milestone documentation-only; no runtime endpoint, dependency, process launch, credential or Python behavior changes.
-- [ ] M3.2d.4d: define Worker launch sandbox, executable resolution, environment allowlist, OS-specific process containment, secret delivery, shutdown and resource limits.
+### M3.2d.4d — Worker Launch Sandbox design
+- [x] Define executable resolution, argument handling, Workspace filesystem grants and race-resistant path boundaries.
+- [x] Define environment/handle allowlist and run-scoped secret delivery; keep WinkTerm vault credentials inside Managed Tools.
+- [x] Define Linux Landlock/seccomp/namespaces/cgroup v2, macOS 15 App Sandbox constraints, and Windows Job Object + AppContainer containment requirements.
+- [x] Define explicit network profiles, resource accounting, graceful/forced process-tree shutdown and reaping semantics.
+- [x] Require fail-closed admission and prohibit silent downgrade to restricted/unsandboxed execution.
+- [x] Keep this milestone documentation-only; no runtime launcher, dependencies, permissions, credentials or Python behavior changed.
+- [ ] M3.2d.4e: define Managed Tool Registry schemas, capability/risk classes, Policy evaluation and exact-context single-use approval.
