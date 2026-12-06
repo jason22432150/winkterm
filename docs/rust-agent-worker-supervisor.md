@@ -37,3 +37,7 @@ recorded data unchanged. No process launch, OS isolation, resource enforcement
 or external API is enabled. Evidence remains a controller-supplied model,
 not independent OS proof; native providers must supply verified observations.
 R02 CI pending.
+
+## R03 — Output accounting and monotonic deadlines
+
+R02 passed Rust CI #337 (47621507456) and Codex CI #87 (47621507414) on 65d27b8e83a172975299f5f935d3dd7236818c96. R03 adds worker_budget.rs with cumulative stdout/stderr and combined byte limits, sticky output faults, monotonic startup/idle/absolute run deadlines, and eight deterministic tests. Validated activity only refreshes idle after readiness; duplicate readiness does not reset idle. Limits are caller supplied, not production defaults. No actual pipe reader, rate limiter, OS resource enforcement or launcher is connected. Native containment and bounded pipe integration remain open.

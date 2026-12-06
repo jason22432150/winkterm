@@ -89,3 +89,5 @@ pub mod worker_protocol;
 pub mod worker_platform;
 
 pub mod worker_supervisor;
+
+pub mod worker_budget;
