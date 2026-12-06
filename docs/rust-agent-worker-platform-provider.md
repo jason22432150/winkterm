@@ -34,3 +34,31 @@ The provider trait's `inspect()` is observational: it must not launch a Worker o
 No native provider implementation, process launch, IPC listener, Job Object/process-group setup, executable resolver, file/network confinement, resource quota, runtime route, or Python behavior is added. The existing worker-fixture and bounded pipe reader remain test fixtures, not production launch infrastructure. No extra IPC token is introduced.
 
 Next: M3.2d.4h-R08 must integrate actual platform-specific spawn/termination and distinguish direct-child exit, tracked descendants, pipe closure and temporary-data cleanup; run native acceptance separately on Linux, Windows and macOS 15. Production Worker launch remains disabled until the full acceptance checklist passes.
+
+
+## R08 native fixture lifecycle integration
+
+backend-rust/src/worker_native.rs adds a code-backed NativePlatformProvider
+and a fixed-mode fixture launcher. Linux/macOS use the existing owned Tokio
+child handle with process_group(0); Windows uses the existing Win32 launcher
+and creation-time PROC_THREAD_ATTRIBUTE_JOB_LIST. All platforms use private
+stdin/stdout/stderr pipes, a cleared/fixed environment, explicit working
+directory and no shell. The provider is inspected and the baseline validated
+before the fixture is started.
+
+The fixture adds a descendant-only regression mode. It starts itself as a
+same-group/job child with null stdio, waits for a release marker, and attempts
+a delayed file write. The parent exits normally; the supervisor must terminate
+the remaining group/job before returning. Linux process-group cleanup now
+keeps the leader unreaped and requires two /proc observations that no other
+PID remains in the group. macOS retains the corresponding proc_listpids
+check; Windows waits for Job Object active-process count to reach zero.
+
+This is native fixture acceptance, not production Worker launch. It does not
+add managed command dispatch, Task authorization, graceful Worker protocol
+commands, a production executable resolver, or any OS sandbox claim. The
+existing process supervisor enforces a hard fixture deadline and bounded
+capture; the protocol reader then validates the captured frames and output
+budget. Startup/idle deadline enforcement during live production IPC and
+per-run controller evidence integration remain open. CI acceptance is required
+on Linux, macOS 15 and Windows before this increment can be marked complete.

@@ -34,10 +34,11 @@ Source: WinkTerm_AI_Implementation_Handoff_v1.md (2026-11-13), a summary of
   Any optional addition requires a separate reviewed decision and measured
   platform evidence; never silently claim it is enabled.
 
-The previous provider interface and fixture code are experimental and remain
-unconnected to production launch. Existing safety checks must not be removed
-merely to enable launch. Replace the incompatible admission contract before
-implementing a native provider. No public execution endpoint is authorized.
+The previous mandatory-sandbox provider is superseded. The R08 native provider
+and process launcher are connected only to the fixed, non-privileged fixture
+binary for cross-platform acceptance; they are not connected to production
+Worker launch. Existing safety checks must not be removed merely to enable
+launch. No public execution endpoint is authorized.
 
 ## 2. Launch and executable identity
 
@@ -77,8 +78,12 @@ from an environment or managed Tool policy.
 ## 4. Native process lifecycle
 
 Linux/macOS: use owned child handles and a dedicated process group or
-equivalent supervised mechanism. Windows: evaluate Job Objects with
-assignment before descendants can start and kill-on-close where applicable.
+equivalent supervised mechanism. The fixture path now uses process groups and
+verifies Linux /proc or macOS proc_listpids group emptiness while the leader
+remains unreaped. Windows: use Job Objects assigned at process creation before
+descendants can start, with kill-on-close and active-process accounting. The
+fixture path now exercises the native Job Object launcher. These are lifecycle
+controls, not filesystem or network sandboxes.
 These are lifecycle controls, not filesystem or network sandboxes. Keep
 macOS 15 build baseline; no privileged installation or mandatory separate UID.
 
@@ -147,8 +152,31 @@ M3.2d.4f: complete parser/state-machine and logical request correlation.
 M3.2d.4g: replace experimental mandatory-sandbox provider contract with
 honest process/IPC lifecycle evidence and keep fixture coverage.
 M3.2d.4h: integrate bounded pipes and native supervision only after the
-earlier contracts are reconciled; production launch remains disabled
-pending acceptance. M3.2d.4i: MCP stdio adapter over accepted Registry.
+earlier contracts are reconciled; R08 adds a fixed-fixture native process-group/
+Job Object harness and descendant cleanup regression. Production launch remains
+disabled pending acceptance. M3.2d.4i: MCP stdio adapter over accepted Registry.
 
 This correction changes documentation only. No permission, dependency,
 route, process launch, Python behavior or existing CI requirement changes.
+
+
+## M3.2d.4h-R08 — Native fixture process lifecycle
+
+The fixed Worker fixture now launches through the code-backed native provider:
+POSIX process groups on Linux/macOS and a creation-time Windows Job Object.
+The fixture uses explicit executable path, fixed argv mode, cleared environment,
+private stdio pipes and a dedicated temporary working directory; no shell or
+remote-provided executable/command is accepted. A descendant fixture verifies
+that a same-group/job child cannot perform a delayed write after the parent
+exits and native cleanup returns. Linux cleanup now verifies group emptiness
+using /proc while the leader is unreaped; macOS retains its proc_listpids
+verification; Windows requires Job Object active-process count to reach zero.
+
+The integration tests cover normal ready/exit, exit-before-ready, nonzero exit
+after ready, truncated frame, stderr budget overflow, hard deadline, cancellation
+and descendant cleanup. Rust CI runs the integration test on Linux, macOS 15
+and Windows. This is not production Worker launch: no graceful-stop protocol,
+controller authorization/Task dispatch, production executable resolver,
+production run evidence wiring, or OS sandbox is implemented. The overall
+4h gate remains open until full managed authorization, native acceptance and
+controller-loss behavior pass. CI pending.

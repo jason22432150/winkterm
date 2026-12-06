@@ -193,20 +193,71 @@ async fn wait_unreaped(pid: libc::pid_t) -> Result<(), &'static str> {
     }
 }
 
+/// Linux /proc observation while the unreaped group leader pins the PGID.
+/// Require that no other process-table entry remains in the group. This is
+/// lifecycle evidence only; it does not claim filesystem/network isolation.
+#[cfg(target_os = "linux")]
+fn linux_only_exited_leader(pgid: libc::pid_t) -> bool {
+    if pgid <= 1 || !matches!(poll_unreaped(pgid), Ok(true)) {
+        return false;
+    }
+    let entries = match std::fs::read_dir("/proc") {
+        Ok(entries) => entries,
+        Err(_) => return false,
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => return false,
+        };
+        let pid = match entry.file_name().to_string_lossy().parse::<libc::pid_t>() {
+            Ok(pid) if pid > 0 => pid,
+            _ => continue,
+        };
+        if pid == pgid {
+            continue;
+        }
+        let stat = match std::fs::read_to_string(entry.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        };
+        // comm is parenthesized and may itself contain spaces or ')'.
+        let Some((_, fields)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        let fields: Vec<_> = fields.split_whitespace().collect();
+        // After comm: state, ppid, pgrp.
+        if fields.len() < 3 {
+            return false;
+        }
+        let process_group = match fields[2].parse::<libc::pid_t>() {
+            Ok(group) => group,
+            Err(_) => return false,
+        };
+        if process_group == pgid {
+            return false;
+        }
+    }
+    matches!(poll_unreaped(pgid), Ok(true))
+}
+
 #[cfg(unix)]
 async fn cleanup_group(group: &GroupChild) -> Result<(), &'static str> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        // Darwin group signaling may race a fork or exit. A successful
-        // signal is not proof that every member is gone. Keep the leader
-        // unreaped, repeat the group signal and require two observations
-        // of the exited leader alone before allowing the supervisor to reap.
-        // Bounded verification fails closed; never signal a recycled PGID.
+        // Keep the leader unreaped so its PID/PGID cannot be recycled while
+        // checking the group. Repeatedly kill and require two observations
+        // that only the exited leader remains. Linux requires readable /proc;
+        // macOS uses proc_listpids. Unknown states fail closed.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         let mut alone = false;
         loop {
             let signalled = group.signal_group().is_ok();
+            #[cfg(target_os = "macos")]
             let observed = signalled && darwin_only_exited_leader(group.pgid);
+            #[cfg(target_os = "linux")]
+            let observed = signalled && linux_only_exited_leader(group.pgid);
             if observed && alone { return Ok(()); }
             alone = observed;
             if tokio::time::Instant::now() >= deadline {
@@ -215,7 +266,7 @@ async fn cleanup_group(group: &GroupChild) -> Result<(), &'static str> {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     group.signal_group()
 }
 

@@ -1,20 +1,24 @@
-//! Lifecycle acceptance for the Cargo-built protocol fixture only.
-//! This does not grant production launch or prove descendant containment.
-use std::future::{pending, Future};
-use std::io;
-use std::process::{ExitStatus, Stdio};
-use std::time::{Duration, Instant};
-use tokio::process::{Child, Command};
+//! Native lifecycle acceptance for the protocol-only Worker fixture.
+//! The fixture launcher is test-only in purpose; no production route is enabled.
+use std::{
+    future::Future,
+    io,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+use tokio::time::sleep;
 use winkterm_rust::worker_budget::{BudgetFault, OutputBudget, RunDeadlines};
+use winkterm_rust::worker_native::{start_fixture, FixtureMode};
 use winkterm_rust::worker_pipe::{read_fixture_pipes, FixturePipeSummary, PipeFault};
 use winkterm_rust::worker_protocol::ProtocolError;
 
-const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+const NORMAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 enum Outcome {
     PipesClosed(FixturePipeSummary),
     PipeFailed(PipeFault),
+    SupervisorFailed(&'static str),
     CancelRequested,
     ExitDeadline,
 }
@@ -22,100 +26,93 @@ enum Outcome {
 #[derive(Debug)]
 struct Observation {
     outcome: Outcome,
-    status: ExitStatus,
+    exit_code: Option<i32>,
     kill_requested: bool,
 }
 
-/// Explicitly wait for the direct child. An unsuccessful cleanup is an error,
-/// not a fabricated exit observation. kill_on_drop is only a last resort.
-async fn terminate_and_wait(child: &mut Child) -> io::Result<(ExitStatus, bool)> {
-    if let Some(status) = child.try_wait()? {
-        return Ok((status, false));
+fn temp_root(label: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("winkterm-worker-{label}-{}", uuid::Uuid::new_v4()))
+}
+
+async fn wait_for(path: &Path, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "fixture marker did not appear: {}", path.display());
+        sleep(Duration::from_millis(10)).await;
     }
-    if let Err(error) = child.start_kill() {
-        // A process may exit between try_wait and start_kill.
-        if let Some(status) = child.try_wait()? {
-            return Ok((status, false));
-        }
-        return Err(error);
-    }
-    let status = tokio::time::timeout(CLEANUP_TIMEOUT, child.wait())
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "fixture reaping unconfirmed"))??;
-    Ok((status, true))
 }
 
 async fn run_fixture(
-    mode: &str,
-    idle: Duration,
+    mode: FixtureMode,
+    supervisor_deadline: Duration,
     cancel: impl Future<Output = ()>,
 ) -> io::Result<Observation> {
-    // No caller-supplied executable or inherited credential environment.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_worker-fixture"))
-        .arg(mode)
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-    let budget = OutputBudget::new(4096, 4096, 8192).expect("valid fixture budget");
-    let deadlines = RunDeadlines::new(
-        Instant::now(),
-        Duration::from_secs(10),
-        idle,
-        Duration::from_secs(20),
-    ).expect("valid fixture deadlines");
-
-    // The read future owns both pipes. Cancellation drops that future and
-    // closes its handles before the direct child is explicitly reaped.
+    let root = temp_root("run");
+    std::fs::create_dir(&root)?;
+    let executable = PathBuf::from(env!("CARGO_BIN_EXE_worker-fixture"));
+    let process = start_fixture(&executable, &root, mode, supervisor_deadline)
+        .map_err(io::Error::other)?;
+    let mut receiver = process.result;
+    let mut supervisor = process.supervisor;
     tokio::pin!(cancel);
-    let outcome = tokio::select! {
+
+    let mut raw_result = None;
+    let cancelled = tokio::select! {
         biased;
-        _ = &mut cancel => Outcome::CancelRequested,
-        result = read_fixture_pipes(stdout, stderr, budget, deadlines) => match result {
-            Ok(summary) => Outcome::PipesClosed(summary),
-            Err(fault) => Outcome::PipeFailed(fault),
+        _ = &mut cancel => true,
+        result = &mut receiver => {
+            raw_result = Some(result);
+            false
+        }
+    };
+
+    if cancelled {
+        drop(receiver);
+        tokio::time::timeout(Duration::from_secs(5), &mut supervisor)
+            .await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "native cleanup timeout"))?
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let _ = std::fs::remove_dir_all(&root);
+        return Ok(Observation { outcome: Outcome::CancelRequested, exit_code: None, kill_requested: true });
+    }
+
+    supervisor.await.map_err(|error| io::Error::other(error.to_string()))?;
+    let result = raw_result.expect("selected result branch");
+    let observed = match result {
+        Ok(output) => {
+            let deadlines = RunDeadlines::new(
+                Instant::now(), Duration::from_secs(10), Duration::from_secs(10), Duration::from_secs(20),
+            ).expect("valid parser deadlines");
+            let parsed = read_fixture_pipes(
+                output.stdout.as_slice(),
+                output.stderr.as_slice(),
+                OutputBudget::new(4096, 4096, 8192).expect("valid output budget"),
+                deadlines,
+            ).await;
+            let outcome = match parsed {
+                Ok(summary) => Outcome::PipesClosed(summary),
+                Err(fault) => Outcome::PipeFailed(fault),
+            };
+            Observation { outcome, exit_code: output.exit_code, kill_requested: false }
+        }
+        Err("Local command timed out") => Observation {
+            outcome: Outcome::ExitDeadline, exit_code: None, kill_requested: true,
+        },
+        Err("Local command cancelled") => Observation {
+            outcome: Outcome::CancelRequested, exit_code: None, kill_requested: true,
+        },
+        Err(_) => Observation {
+            outcome: Outcome::SupervisorFailed("native process cleanup or pipe supervision failed"),
+            exit_code: None, kill_requested: false,
         },
     };
-
-    // EOF alone is not process exit. A separate bounded wait checks status.
-    // Keep cancellation active even after both pipe handles close.
-    let outcome = match outcome {
-        Outcome::PipesClosed(summary) => {
-            tokio::select! {
-                biased;
-                _ = &mut cancel => Outcome::CancelRequested,
-                result = tokio::time::timeout(CLEANUP_TIMEOUT, child.wait()) => {
-                    match result {
-                        Ok(Ok(status)) => return Ok(Observation {
-                            outcome: Outcome::PipesClosed(summary),
-                            status,
-                            kill_requested: false,
-                        }),
-                        Ok(Err(error)) => {
-                            terminate_and_wait(&mut child).await?;
-                            return Err(error);
-                        }
-                        Err(_) => Outcome::ExitDeadline,
-                    }
-                }
-            }
-        }
-        other => other,
-    };
-    let (status, kill_requested) = terminate_and_wait(&mut child).await?;
-    Ok(Observation { outcome, status, kill_requested })
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(observed)
 }
 
-const NORMAL_IDLE: Duration = Duration::from_secs(10);
-
 #[tokio::test]
-async fn actual_fixture_stdout_and_stderr_close() {
-    let observed = run_fixture("normal", NORMAL_IDLE, pending()).await.unwrap();
-    assert!(observed.status.success());
+async fn native_fixture_stdout_stderr_and_direct_exit_are_observed() {
+    let observed = run_fixture(FixtureMode::Normal, NORMAL_TIMEOUT, std::future::pending()).await.unwrap();
+    assert_eq!(observed.exit_code, Some(0));
     assert!(!observed.kill_requested);
     match observed.outcome {
         Outcome::PipesClosed(summary) => {
@@ -128,46 +125,64 @@ async fn actual_fixture_stdout_and_stderr_close() {
 
 #[tokio::test]
 async fn early_exit_without_ready_is_reaped() {
-    let observed = run_fixture("exit-before-ready", NORMAL_IDLE, pending()).await.unwrap();
+    let observed = run_fixture(FixtureMode::ExitBeforeReady, NORMAL_TIMEOUT, std::future::pending()).await.unwrap();
     assert!(matches!(observed.outcome, Outcome::PipeFailed(PipeFault::MissingReady)));
-    assert!(!observed.status.success());
+    assert_eq!(observed.exit_code, Some(7));
 }
 
 #[tokio::test]
 async fn successful_pipe_read_does_not_hide_nonzero_exit() {
-    let observed = run_fixture("exit-after-ready", NORMAL_IDLE, pending()).await.unwrap();
+    let observed = run_fixture(FixtureMode::ExitAfterReady, NORMAL_TIMEOUT, std::future::pending()).await.unwrap();
     assert!(matches!(observed.outcome, Outcome::PipesClosed(_)));
-    assert_eq!(observed.status.code(), Some(7));
+    assert_eq!(observed.exit_code, Some(7));
     assert!(!observed.kill_requested);
 }
 
 #[tokio::test]
 async fn malformed_frame_is_reaped() {
-    let observed = run_fixture("truncated-frame", NORMAL_IDLE, pending()).await.unwrap();
+    let observed = run_fixture(FixtureMode::TruncatedFrame, NORMAL_TIMEOUT, std::future::pending()).await.unwrap();
     assert!(matches!(observed.outcome, Outcome::PipeFailed(PipeFault::Protocol(ProtocolError::TruncatedFrame))));
-    // A normal exit may race with cleanup. The returned status, not the
-    // kill flag, is the direct-child exit observation.
-    assert!(observed.status.success() || observed.kill_requested);
+    assert_eq!(observed.exit_code, Some(0));
 }
 
 #[tokio::test]
 async fn stderr_overflow_is_reaped() {
-    let observed = run_fixture("stderr-overflow", NORMAL_IDLE, pending()).await.unwrap();
+    let observed = run_fixture(FixtureMode::StderrOverflow, NORMAL_TIMEOUT, std::future::pending()).await.unwrap();
     assert!(matches!(observed.outcome, Outcome::PipeFailed(PipeFault::Budget(BudgetFault::OutputLimit))));
 }
 
 #[tokio::test]
 async fn stalled_fixture_is_terminated_and_reaped() {
-    let observed = run_fixture("stall-after-ready", Duration::from_millis(500), pending()).await.unwrap();
-    assert!(matches!(observed.outcome, Outcome::PipeFailed(PipeFault::Budget(BudgetFault::IdleDeadline))));
+    let observed = run_fixture(FixtureMode::StallAfterReady, Duration::from_millis(500), std::future::pending()).await.unwrap();
+    assert!(matches!(observed.outcome, Outcome::ExitDeadline));
     assert!(observed.kill_requested);
-    assert!(!observed.status.success());
 }
 
 #[tokio::test]
-async fn cancellation_terminates_and_reaps_fixture() {
-    let observed = run_fixture("stall-after-ready", NORMAL_IDLE, async {}).await.unwrap();
-    assert!(matches!(observed.outcome, Outcome::CancelRequested));
-    assert!(observed.kill_requested);
-    assert!(!observed.status.success());
+async fn cancellation_terminates_native_fixture() {
+    let root = temp_root("cancel");
+    std::fs::create_dir(&root).unwrap();
+    let executable = PathBuf::from(env!("CARGO_BIN_EXE_worker-fixture"));
+    let process = start_fixture(&executable, &root, FixtureMode::StallAfterReady, NORMAL_TIMEOUT).unwrap();
+    wait_for(&root.join("ready"), Duration::from_secs(3)).await;
+    drop(process.result);
+    tokio::time::timeout(Duration::from_secs(5), process.supervisor)
+        .await.unwrap().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn native_group_or_job_terminates_descendant_after_parent_exit() {
+    let root = temp_root("descendant");
+    std::fs::create_dir(&root).unwrap();
+    let executable = PathBuf::from(env!("CARGO_BIN_EXE_worker-fixture"));
+    let process = start_fixture(&executable, &root, FixtureMode::SpawnDescendant, NORMAL_TIMEOUT).unwrap();
+    let output = process.result.await.unwrap().unwrap();
+    process.supervisor.await.unwrap();
+    assert_eq!(output.exit_code, Some(0));
+    assert!(root.join("descendant-ready").is_file());
+    std::fs::write(root.join("release"), b"release").unwrap();
+    sleep(Duration::from_millis(500)).await;
+    assert!(!root.join("marker").exists(), "descendant ran after native cleanup completed");
+    std::fs::remove_dir_all(root).unwrap();
 }

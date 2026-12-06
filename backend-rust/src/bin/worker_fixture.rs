@@ -1,5 +1,11 @@
-//! Protocol-only fixture Worker. No tools, descendants or network activity.
-use std::io::{self, Read, Write};
+//! Protocol-only fixture Worker. No tools or network activity.
+//! The spawn-descendant mode exists solely to test native process-group/job cleanup.
+use std::{
+    io::{self, Read, Write},
+    path::Path,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
 use winkterm_rust::worker_protocol::{encode_frame, FrameDecoder, MAX_READ_CHUNK_BYTES};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -9,6 +15,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.next().is_some() {
         return Err("unexpected fixture argument".into());
     }
+
+    if mode == "descendant" {
+        std::fs::write("descendant-ready", b"ready")?;
+        loop {
+            if Path::new("release").exists() {
+                std::fs::write("marker", b"late")?;
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     match mode {
         "exit-before-ready" => std::process::exit(7),
         "truncated-frame" => {
@@ -17,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             stdout.flush()?;
             return Ok(());
         }
-        "normal" | "exit-after-ready" | "stderr-overflow" | "stall-after-ready" => {}
+        "normal" | "exit-after-ready" | "stderr-overflow" | "stall-after-ready" | "spawn-descendant" => {}
         _ => return Err("unknown fixture mode".into()),
     }
 
@@ -50,10 +68,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             stderr.flush()?;
         }
         "stall-after-ready" => {
+            std::fs::write("ready", b"ready")?;
             // Deterministic failure fixture. No child processes are created.
             loop {
                 std::thread::park();
             }
+        }
+        "spawn-descendant" => {
+            let executable = std::env::current_exe()?;
+            let mut child = Command::new(executable)
+                .arg("descendant")
+                .current_dir(std::env::current_dir()?)
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !Path::new("descendant-ready").exists() {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    return Err("descendant fixture did not become ready".into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Dropping Child deliberately leaves it under the parent group/job.
+            drop(child);
         }
         _ => {}
     }

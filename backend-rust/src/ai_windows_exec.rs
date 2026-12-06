@@ -408,6 +408,31 @@ pub(crate) fn spawn_codex_fixture(binary: &Path, root: &Path, mode: &str) -> io:
     spawn_native(wide(binary)?,wide(&work)?,env,line,Some(b"Reply with the word OK only."))
 }
 
+/// Launch the fixed Worker protocol fixture directly in a private Job Object.
+/// This path accepts no shell, user command, inherited environment or extra argv.
+pub(crate) fn spawn_worker_fixture(binary: &Path, cwd: &Path, mode: &str) -> io::Result<WindowsChild> {
+    if !binary.is_absolute()
+        || !binary.is_file()
+        || !binary.extension().and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+        || !cwd.is_absolute()
+        || !matches!(cwd.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)))
+        || !matches!(mode, "normal" | "exit-before-ready" | "exit-after-ready"
+            | "truncated-frame" | "stderr-overflow" | "stall-after-ready" | "spawn-descendant")
+    {
+        return Err(io::Error::other("Invalid Worker fixture launch"));
+    }
+    let system = system_directory(false)?;
+    let windows = system_directory(true)?;
+    let shell = system.join("cmd.exe");
+    let env = environment(&system, &windows, &shell);
+    let line: Vec<u16> = format!("worker-fixture {mode}").encode_utf16().chain(Some(0)).collect();
+    // spawn_native applies PROC_THREAD_ATTRIBUTE_JOB_LIST during CreateProcessW,
+    // so the first instruction and all descendants inherit the Job Object.
+    spawn_native(wide(binary)?, wide(cwd)?, env, line, None)
+}
+
 pub(crate) fn spawn(command: &str, cwd: &Path) -> Result<WindowsChild, &'static str> {
     spawn_inner(command, cwd).map_err(|_| "Cannot start independent Windows command")
 }
