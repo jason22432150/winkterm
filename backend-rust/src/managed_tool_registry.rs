@@ -889,3 +889,268 @@ mod tests {
         ).is_err());
     }
 }
+
+
+/// M3.2d.4e-R03: pure, fail-closed policy evaluation. A decision is
+/// evidence only; it is not an approval, capability grant or dispatch token.
+pub mod policy {
+    use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum PolicyMode {
+        Deny,
+        ReadOnly,
+        Ask,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PolicyDecision {
+        Denied,
+        ReadOnlyEligible,
+        ApprovalRequired,
+    }
+
+    /// Effective inputs for one policy key, resolved by the Controller.
+    /// Missing global policy fails closed; missing narrower overrides inherit.
+    /// Only the administrator-controlled global policy may enable sensitive
+    /// tools. These inputs must never be taken from Worker payloads.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct PolicySnapshot {
+        policy_key: String,
+        global: Option<PolicyMode>,
+        workspace: Option<PolicyMode>,
+        agent: Option<PolicyMode>,
+        sensitive_enabled: bool,
+        generation: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct PolicyRevision([u8; 32]);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct PolicyEvaluation {
+        registry_revision: RegistryRevision,
+        policy_revision: PolicyRevision,
+        decision: PolicyDecision,
+    }
+
+    impl PolicyEvaluation {
+        pub fn decision(&self) -> PolicyDecision {
+            self.decision
+        }
+
+        pub fn registry_revision(&self) -> RegistryRevision {
+            self.registry_revision
+        }
+
+        pub fn policy_revision(&self) -> PolicyRevision {
+            self.policy_revision
+        }
+    }
+
+    impl PolicySnapshot {
+        /// The generation must change on every committed policy update,
+        /// including an update that restores the previous rule values.
+        /// No persistence or generation allocator is provided in R03.
+        pub fn new(
+            policy_key: &str,
+            global: Option<PolicyMode>,
+            workspace: Option<PolicyMode>,
+            agent: Option<PolicyMode>,
+            sensitive_enabled: bool,
+            generation: u64,
+        ) -> Option<Self> {
+            if !valid_tool_name(policy_key) || generation == 0 {
+                return None;
+            }
+            Some(Self {
+                policy_key: policy_key.to_owned(),
+                global,
+                workspace,
+                agent,
+                sensitive_enabled,
+                generation,
+            })
+        }
+
+        pub fn revision(&self) -> PolicyRevision {
+            let mut digest = Sha256::new();
+            digest.update(b"winkterm-managed-tool-policy-v1\0");
+            digest.update(
+                serde_json::to_vec(self).expect("policy snapshot is serializable"),
+            );
+            PolicyRevision(digest.finalize().into())
+        }
+
+        /// Resolve exact registered descriptor; never trust Worker risk,
+        /// policy key or schema metadata. A narrower rule cannot broaden
+        /// the global rule, and an explicit deny at any scope wins.
+        pub fn evaluate(
+            &self,
+            registry: &ManagedToolRegistry,
+            tool_name: &str,
+            schema_version: u32,
+        ) -> PolicyEvaluation {
+            let decision = match registry.resolve(tool_name, schema_version) {
+                Ok(descriptor) if descriptor.policy_key() == self.policy_key => {
+                    self.evaluate_risk(descriptor.risk_class())
+                }
+                _ => PolicyDecision::Denied,
+            };
+            PolicyEvaluation {
+                registry_revision: registry.revision(),
+                policy_revision: self.revision(),
+                decision,
+            }
+        }
+
+        fn evaluate_risk(&self, risk: ToolRiskClass) -> PolicyDecision {
+            let Some(global) = self.global else {
+                return PolicyDecision::Denied;
+            };
+            let modes = [Some(global), self.workspace, self.agent];
+            if modes.contains(&Some(PolicyMode::Deny)) {
+                return PolicyDecision::Denied;
+            }
+            if risk == ToolRiskClass::ReadOnly {
+                return PolicyDecision::ReadOnlyEligible;
+            }
+            if modes.contains(&Some(PolicyMode::ReadOnly)) {
+                return PolicyDecision::Denied;
+            }
+            if risk == ToolRiskClass::Sensitive && !self.sensitive_enabled {
+                return PolicyDecision::Denied;
+            }
+            PolicyDecision::ApprovalRequired
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn registry(risk: ToolRiskClass, version: u32) -> ManagedToolRegistry {
+            let schema = PayloadSchema::new(
+                ValueSchema::Object {
+                    fields: BTreeMap::new(),
+                },
+                64,
+                1,
+            )
+            .unwrap();
+            let descriptor = ToolDescriptor::new(
+                "fixture.operation",
+                version,
+                "Policy fixture only",
+                risk,
+                ToolTargetKind::None,
+                BTreeSet::new(),
+                "tools.fixture.operation",
+                "fixture.operation",
+                schema.clone(),
+                schema,
+            )
+            .unwrap();
+            ManagedToolRegistry::from_builtins([descriptor]).unwrap()
+        }
+
+        fn snapshot(
+            global: Option<PolicyMode>,
+            workspace: Option<PolicyMode>,
+            agent: Option<PolicyMode>,
+            sensitive: bool,
+            generation: u64,
+        ) -> PolicySnapshot {
+            PolicySnapshot::new(
+                "tools.fixture.operation",
+                global,
+                workspace,
+                agent,
+                sensitive,
+                generation,
+            )
+            .unwrap()
+        }
+
+        #[test]
+        fn complete_scope_and_risk_matrix() {
+            use PolicyDecision::*;
+            use PolicyMode::*;
+            use ToolRiskClass::{Mutating, Sensitive};
+            let modes = [None, Some(Deny), Some(ReadOnly), Some(Ask)];
+            for global in modes {
+                for workspace in modes {
+                    for agent in modes {
+                        for sensitive in [false, true] {
+                            for risk in [ToolRiskClass::ReadOnly, Mutating, Sensitive] {
+                                let policy = snapshot(global, workspace, agent, sensitive, 1);
+                                let rules = [global, workspace, agent];
+                                let expected = if global.is_none()
+                                    || rules.contains(&Some(Deny))
+                                {
+                                    Denied
+                                } else {
+                                    match risk {
+                                        ToolRiskClass::ReadOnly => ReadOnlyEligible,
+                                        Mutating if !rules.contains(&Some(PolicyMode::ReadOnly)) => {
+                                            ApprovalRequired
+                                        }
+                                        Sensitive
+                                            if sensitive
+                                                && !rules.contains(&Some(PolicyMode::ReadOnly)) =>
+                                        {
+                                            ApprovalRequired
+                                        }
+                                        _ => Denied,
+                                    }
+                                };
+                                assert_eq!(
+                                    policy.evaluate(&registry(risk, 1), "fixture.operation", 1).decision(),
+                                    expected,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn unknown_version_key_and_empty_registry_are_denied() {
+            let policy = snapshot(Some(PolicyMode::Ask), None, None, true, 1);
+            let registry = registry(ToolRiskClass::ReadOnly, 1);
+            for (name, version) in [("fixture.unknown", 1), ("fixture.operation", 2)] {
+                assert_eq!(policy.evaluate(&registry, name, version).decision(), PolicyDecision::Denied);
+            }
+            let wrong_key = PolicySnapshot::new(
+                "tools.fixture.other", Some(PolicyMode::Ask), None, None, true, 1,
+            ).unwrap();
+            assert_eq!(wrong_key.evaluate(&registry, "fixture.operation", 1).decision(), PolicyDecision::Denied);
+            assert_eq!(policy.evaluate(&ManagedToolRegistry::builtins(), "fixture.operation", 1).decision(), PolicyDecision::Denied);
+        }
+
+        #[test]
+        fn revisions_change_on_rule_generation_and_registry_changes() {
+            let first = snapshot(Some(PolicyMode::Ask), None, None, false, 1);
+            let changed = snapshot(Some(PolicyMode::Ask), Some(PolicyMode::Deny), None, false, 2);
+            let restored = snapshot(Some(PolicyMode::Ask), None, None, false, 3);
+            let enabled = snapshot(Some(PolicyMode::Ask), None, None, true, 1);
+            assert_eq!(first.revision(), first.clone().revision());
+            assert_ne!(first.revision(), changed.revision());
+            assert_ne!(first.revision(), restored.revision());
+            assert_ne!(first.revision(), enabled.revision());
+            let a = first.evaluate(&registry(ToolRiskClass::ReadOnly, 1), "fixture.operation", 1);
+            let b = first.evaluate(&registry(ToolRiskClass::ReadOnly, 2), "fixture.operation", 2);
+            assert_eq!(a.policy_revision(), b.policy_revision());
+            assert_ne!(a.registry_revision(), b.registry_revision());
+            assert_eq!(a.policy_revision(), first.revision());
+        }
+
+        #[test]
+        fn invalid_policy_key_or_generation_is_rejected() {
+            assert!(PolicySnapshot::new("invalid", None, None, None, false, 1).is_none());
+            assert!(PolicySnapshot::new("tools.fixture.operation", None, None, None, false, 0).is_none());
+        }
+    }
+}
