@@ -18,7 +18,7 @@ const NORMAL_TIMEOUT: Duration = Duration::from_secs(10);
 enum Outcome {
     PipesClosed(FixturePipeSummary),
     PipeFailed(PipeFault),
-    SupervisorFailed(&'static str),
+    SupervisorFailed,
     CancelRequested,
     ExitDeadline,
 }
@@ -32,6 +32,25 @@ struct Observation {
 
 fn temp_root(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!("winkterm-worker-{label}-{}", uuid::Uuid::new_v4()))
+}
+
+async fn remove_root(path: &Path) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if cfg!(windows)
+                    && matches!(error.raw_os_error(), Some(32) | Some(33))
+                    && Instant::now() < deadline =>
+            {
+                // A terminated Windows process can release its current-directory
+                // handle just after the process/job exit observation.
+                sleep(Duration::from_millis(25)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 async fn wait_for(path: &Path, timeout: Duration) {
@@ -71,7 +90,7 @@ async fn run_fixture(
         tokio::time::timeout(Duration::from_secs(5), &mut supervisor)
             .await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "native cleanup timeout"))?
             .map_err(|error| io::Error::other(error.to_string()))?;
-        let _ = std::fs::remove_dir_all(&root);
+        remove_root(&root).await?;
         return Ok(Observation { outcome: Outcome::CancelRequested, exit_code: None, kill_requested: true });
     }
 
@@ -101,11 +120,11 @@ async fn run_fixture(
             outcome: Outcome::CancelRequested, exit_code: None, kill_requested: true,
         },
         Ok(Err(_)) => Observation {
-            outcome: Outcome::SupervisorFailed("native process cleanup or pipe supervision failed"),
+            outcome: Outcome::SupervisorFailed,
             exit_code: None, kill_requested: false,
         },
         Err(_) => Observation {
-            outcome: Outcome::SupervisorFailed("native supervisor result unavailable"),
+            outcome: Outcome::SupervisorFailed,
             exit_code: None, kill_requested: false,
         },
     };
@@ -172,7 +191,7 @@ async fn cancellation_terminates_native_fixture() {
     drop(process.result);
     tokio::time::timeout(Duration::from_secs(5), process.supervisor)
         .await.unwrap().unwrap();
-    std::fs::remove_dir_all(root).unwrap();
+    remove_root(&root).await.unwrap();
 }
 
 #[tokio::test]

@@ -180,3 +180,14 @@ controller authorization/Task dispatch, production executable resolver,
 production run evidence wiring, or OS sandbox is implemented. The overall
 4h gate remains open until full managed authorization, native acceptance and
 controller-loss behavior pass. CI pending.
+
+
+## R10 — Confirm Windows direct-child exit separately
+
+The Windows Worker fixture supervisor now waits for both Job Object ActiveProcesses
+to reach zero and the owned direct-child process handle to become signaled.
+These are separate observations; neither substitutes for the other. The
+cancellation integration test also performs bounded retries only for transient
+Windows sharing/lock violations when removing its disposable working directory.
+A persistent lock still fails the test. No production launch or sandbox claim
+is added.

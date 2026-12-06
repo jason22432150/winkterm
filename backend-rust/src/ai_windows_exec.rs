@@ -161,6 +161,21 @@ impl WindowsChild {
         }
         Ok(())
     }
+
+    /// Job accounting and direct-child process signaling are separate
+    /// observations. Confirm the owned process handle is signaled as well.
+    async fn wait_for_direct_exit(&self) -> Result<(), &'static str> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if self.exit_code()?.is_some() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("Local direct process exit unconfirmed");
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
 }
 
 fn spawn_inner(command: &str, cwd: &Path) -> io::Result<WindowsChild> {
@@ -475,6 +490,8 @@ pub(crate) async fn supervise(mut child: WindowsChild, deadline: Duration,
         while child.job.active_processes().map_err(|_| "Local job accounting failed")? != 0 {
             tokio::time::sleep(POLL).await;
         }
+        // Do not infer direct-child exit solely from a zero job member count.
+        child.wait_for_direct_exit().await?;
         Ok::<(), &'static str>(())
     }.await;
     // Closing the last job handle also kills members on error/runtime drop.
