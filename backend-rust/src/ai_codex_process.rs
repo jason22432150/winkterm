@@ -15,7 +15,7 @@ fn private_dir(path: &Path) -> std::io::Result<()> {
 
 /// A private, empty fixture root supplied by the test harness. Not a security
 /// sandbox; HOME and cwd do not restrict what the OS account can read.
-fn prepare(binary: &Path, root: &Path) -> anyhow::Result<tokio::process::Command> {
+fn prepare(binary: &Path, root: &Path) -> anyhow::Result<PreparedFixture> {
     let binary = executable(binary)?;
     anyhow::ensure!(root.is_absolute(), "Absolute fixture root required");
     let metadata = std::fs::symlink_metadata(root)?;
@@ -28,18 +28,60 @@ fn prepare(binary: &Path, root: &Path) -> anyhow::Result<tokio::process::Command
     let work = root.join("work");
     let temp = root.join("tmp");
     for path in [&home,&codex_home,&work,&temp] { private_dir(path)?; }
-    let mut command = tokio::process::Command::new(binary);
-    command.args(ARGS).current_dir(work)
-        .env_clear().env("PATH","/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("HOME",home).env("CODEX_HOME",codex_home).env("TMPDIR",temp)
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    Ok(command)
+    Ok(PreparedFixture { binary, root })
 }
 
-fn start(command: tokio::process::Command, timeout: Duration)
-    -> Result<(oneshot::Receiver<Result<LocalOutput, &'static str>>, tokio::task::JoinHandle<()>), &'static str>
+/// Rebuild only the fixed offline fixture command, using the same verified
+/// paths and isolated environment. The real production executor is unchanged.
+struct PreparedFixture {
+    binary: PathBuf,
+    root: PathBuf,
+}
+
+impl PreparedFixture {
+    fn command(&self) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(&self.binary);
+        command.args(ARGS).current_dir(self.root.join("work"))
+            .env_clear().env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", self.root.join("home"))
+            .env("CODEX_HOME", self.root.join("codex"))
+            .env("TMPDIR", self.root.join("tmp"))
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        command
+    }
+}
+
+const MAX_TEXT_BUSY_RETRIES: usize = 10;
+const TEXT_BUSY_DELAY: Duration = Duration::from_millis(20);
+
+/// A freshly written fixture executable can transiently be text-busy if
+/// another concurrent fork still holds a writable file descriptor. This
+/// is a hypothesis for CI #356, whose original error hid errno. Only
+/// retry ETXTBSY before any child was successfully started; all other
+/// failures and exhausted retries preserve the actual OS error.
+fn retry_text_busy<T>(
+    mut launch: impl FnMut() -> std::io::Result<T>,
+    mut pause: impl FnMut(),
+) -> std::io::Result<T> {
+    for _ in 0..MAX_TEXT_BUSY_RETRIES {
+        match launch() {
+            Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) => pause(),
+            result => return result,
+        }
+    }
+    launch()
+}
+
+fn start(prepared: PreparedFixture, timeout: Duration)
+    -> std::io::Result<(oneshot::Receiver<Result<LocalOutput, &'static str>>, tokio::task::JoinHandle<()>)>
 {
-    let group = spawn_group(command).map_err(|_| "Cannot start independent local command")?;
+    let group = retry_text_busy(
+        || spawn_group(prepared.command()),
+        || {
+            eprintln!("Offline fixture spawn returned ETXTBSY; retrying before execution");
+            std::thread::sleep(TEXT_BUSY_DELAY);
+        },
+    )?;
     let (tx,rx) = oneshot::channel();
     let worker = tokio::spawn(supervise_group(group,timeout,tx,Some(FIXTURE_PROMPT.as_bytes().to_vec())));
     Ok((rx,worker))
@@ -63,7 +105,7 @@ impl Fixture {
         std::fs::set_permissions(&binary,std::fs::Permissions::from_mode(0o700)).unwrap();
         Self {root,binary}
     }
-    fn command(&self) -> tokio::process::Command {
+    fn command(&self) -> PreparedFixture {
         let run = self.root.join("run");
         private_dir(&run).unwrap();
         prepare(&self.binary,&run).unwrap()
@@ -143,4 +185,47 @@ fn rejects_nonempty_or_public_root() {
     private_dir(&run).unwrap();
     std::fs::set_permissions(&run,std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(prepare(&fixture.binary,&run).is_err());
+}
+
+
+#[test]
+fn text_busy_retry_is_narrow_and_bounded() {
+    let mut attempts = 0;
+    let mut pauses = 0;
+    let value = retry_text_busy(
+        || {
+            attempts += 1;
+            if attempts == 1 {
+                Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+            } else {
+                Ok(7)
+            }
+        },
+        || pauses += 1,
+    ).unwrap();
+    assert_eq!((value, attempts, pauses), (7, 2, 1));
+
+    let mut attempts = 0;
+    let error = retry_text_busy(
+        || {
+            attempts += 1;
+            Err::<(), _>(std::io::Error::from_raw_os_error(libc::EACCES))
+        },
+        || panic!("Non-ETXTBSY errors must not be retried"),
+    ).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+    assert_eq!(attempts, 1);
+
+    let mut attempts = 0;
+    let mut pauses = 0;
+    let error = retry_text_busy(
+        || {
+            attempts += 1;
+            Err::<(), _>(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+        },
+        || pauses += 1,
+    ).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::ETXTBSY));
+    assert_eq!(attempts, MAX_TEXT_BUSY_RETRIES + 1);
+    assert_eq!(pauses, MAX_TEXT_BUSY_RETRIES);
 }
