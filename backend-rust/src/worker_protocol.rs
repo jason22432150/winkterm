@@ -7,7 +7,7 @@
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Number, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 pub const PROTOCOL_NAME: &str = "winkterm.agent-worker";
@@ -42,6 +42,10 @@ pub enum ProtocolError {
     UnknownRequestId,
     CorrelationLimit,
     InvalidCorrelationLimits,
+    UnknownTaskId,
+    DuplicateTaskId,
+    TaskMismatch,
+    TaskHasPendingRequests,
 }
 
 impl fmt::Display for ProtocolError {
@@ -69,6 +73,10 @@ impl fmt::Display for ProtocolError {
             Self::UnknownRequestId => write!(f, "no matching outstanding request"),
             Self::CorrelationLimit => write!(f, "run correlation capacity exhausted"),
             Self::InvalidCorrelationLimits => write!(f, "invalid correlation limits"),
+            Self::UnknownTaskId => write!(f, "unknown or inactive task"),
+            Self::DuplicateTaskId => write!(f, "task identifier already used"),
+            Self::TaskMismatch => write!(f, "response task does not match request"),
+            Self::TaskHasPendingRequests => write!(f, "task has unresolved requests"),
         }
     }
 }
@@ -362,6 +370,144 @@ impl SequenceGuard {
     }
 }
 
+// Initial managed inbound schemas, not Tool-specific authorization schemas.
+// Free text remains untrusted. Do not derive Debug on raw payloads.
+const MAX_SUMMARY_BYTES: usize = 4096;
+const MAX_OUTPUT_DELTA_BYTES: usize = 16384;
+pub const MAX_TRACKED_TASKS: usize = 256;
+
+#[derive(Deserialize)]
+#[serde(tag = "event", deny_unknown_fields)]
+enum WorkerEvent {
+    #[serde(rename = "worker.ready")]
+    Ready { worker_version: String, capabilities: Vec<String> },
+    #[serde(rename = "task.started")]
+    TaskStarted { task_id: String, summary: String },
+    #[serde(rename = "task.progress")]
+    TaskProgress { task_id: String, message: String },
+    #[serde(rename = "task.completed")]
+    TaskCompleted { task_id: String, summary: String },
+    #[serde(rename = "task.failed")]
+    TaskFailed { task_id: String, code: String },
+    #[serde(rename = "tool.requested")]
+    ToolRequested { task_id: String, request_id: String, tool_name: String, schema_version: u32, parameters: Map<String, Value> },
+    #[serde(rename = "subagent.started")]
+    SubagentStarted { task_id: String, subagent_id: String, label: String },
+    #[serde(rename = "subagent.finished")]
+    SubagentFinished { task_id: String, subagent_id: String, outcome: String },
+    #[serde(rename = "output.delta")]
+    OutputDelta { task_id: String, channel: String, text: String },
+    #[serde(rename = "worker.error")]
+    WorkerError { code: String, retryable: bool },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerResult { task_id: String, summary: String }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerFault { task_id: String, code: String, retryable: bool }
+
+fn checked_id(id: &str) -> Result<(), ProtocolError> {
+    if valid_identifier(id) { Ok(()) } else { Err(ProtocolError::InvalidIdentifier) }
+}
+
+fn checked_text(text: &str, max: usize) -> Result<(), ProtocolError> {
+    if text.len() <= max { Ok(()) } else {
+        Err(ProtocolError::InvalidEnvelope("payload text exceeds limit"))
+    }
+}
+
+impl WorkerEvent {
+    fn task_id(&self) -> Option<&str> {
+        match self {
+            Self::Ready { .. } | Self::WorkerError { .. } => None,
+            Self::TaskStarted { task_id, .. } | Self::TaskProgress { task_id, .. }
+            | Self::TaskCompleted { task_id, .. } | Self::TaskFailed { task_id, .. }
+            | Self::ToolRequested { task_id, .. } | Self::SubagentStarted { task_id, .. }
+            | Self::SubagentFinished { task_id, .. } | Self::OutputDelta { task_id, .. } => Some(task_id),
+        }
+    }
+
+    fn validate(&self) -> Result<(), ProtocolError> {
+        if let Some(task) = self.task_id() { checked_id(task)?; }
+        match self {
+            Self::Ready { worker_version, capabilities } => {
+                if worker_version.is_empty() || worker_version.len() > MAX_IDENTIFIER_BYTES
+                    || !worker_version.bytes().all(|b| b.is_ascii_graphic()) || capabilities.len() > 64
+                {
+                    return Err(ProtocolError::InvalidEnvelope("invalid ready observation"));
+                }
+                let mut seen = HashSet::new();
+                for id in capabilities {
+                    checked_id(id)?;
+                    if !seen.insert(id) {
+                        return Err(ProtocolError::InvalidEnvelope("duplicate capability identifier"));
+                    }
+                }
+                Ok(())
+            }
+            Self::TaskStarted { summary, .. } | Self::TaskCompleted { summary, .. } =>
+                checked_text(summary, MAX_SUMMARY_BYTES),
+            Self::TaskProgress { message, .. } => checked_text(message, MAX_SUMMARY_BYTES),
+            Self::TaskFailed { code, .. } => checked_id(code),
+            Self::WorkerError { code, retryable } => {
+                let _ = retryable; // advisory only
+                checked_id(code)
+            }
+            Self::ToolRequested { request_id, tool_name, schema_version, parameters, .. } => {
+                checked_id(request_id)?;
+                checked_id(tool_name)?;
+                if *schema_version == 0 || parameters.len() > 128 {
+                    return Err(ProtocolError::InvalidEnvelope("invalid tool proposal schema"));
+                }
+                Ok(())
+            }
+            Self::SubagentStarted { subagent_id, label, .. } => {
+                checked_id(subagent_id)?;
+                checked_text(label, MAX_SUMMARY_BYTES)
+            }
+            Self::SubagentFinished { subagent_id, outcome, .. } => {
+                checked_id(subagent_id)?;
+                checked_text(outcome, MAX_SUMMARY_BYTES)
+            }
+            Self::OutputDelta { channel, text, .. } => {
+                checked_id(channel)?;
+                checked_text(text, MAX_OUTPUT_DELTA_BYTES)
+            }
+        }
+    }
+}
+
+fn typed_event(payload: &Value) -> Result<WorkerEvent, ProtocolError> {
+    let event: WorkerEvent = serde_json::from_value(payload.clone())
+        .map_err(|_| ProtocolError::InvalidEnvelope("invalid worker event schema"))?;
+    event.validate()?;
+    Ok(event)
+}
+
+fn response_task(message: &Envelope) -> Result<String, ProtocolError> {
+    match message.kind {
+        MessageKind::Result => {
+            let result: WorkerResult = serde_json::from_value(message.payload.clone())
+                .map_err(|_| ProtocolError::InvalidEnvelope("invalid worker result schema"))?;
+            checked_id(&result.task_id)?;
+            checked_text(&result.summary, MAX_SUMMARY_BYTES)?;
+            Ok(result.task_id)
+        }
+        MessageKind::Fault => {
+            let fault: WorkerFault = serde_json::from_value(message.payload.clone())
+                .map_err(|_| ProtocolError::InvalidEnvelope("invalid worker fault schema"))?;
+            checked_id(&fault.task_id)?;
+            checked_id(&fault.code)?;
+            let _ = fault.retryable; // advisory only
+            Ok(fault.task_id)
+        }
+        _ => Err(ProtocolError::InvalidEnvelope("not a response")),
+    }
+}
+
 /// Provisional hard ceilings, not measured production settings. IDs are
 /// retained for the whole run; never evict a completed ID and allow replay.
 pub const MAX_TRACKED_MESSAGES: usize = 4096;
@@ -386,11 +532,11 @@ pub enum InboundState {
 #[derive(Default)]
 struct RequestIds {
     seen: HashSet<String>,
-    pending: HashSet<String>,
+    pending: HashMap<String, String>,
 }
 
 impl RequestIds {
-    fn register(&mut self, id: &str, limits: CorrelationLimits) -> Result<(), ProtocolError> {
+    fn register(&mut self, id: &str, task_id: &str, limits: CorrelationLimits) -> Result<(), ProtocolError> {
         if !valid_identifier(id) {
             return Err(ProtocolError::InvalidIdentifier);
         }
@@ -403,7 +549,7 @@ impl RequestIds {
             return Err(ProtocolError::CorrelationLimit);
         }
         self.seen.insert(id.to_owned());
-        self.pending.insert(id.to_owned());
+        self.pending.insert(id.to_owned(), task_id.to_owned());
         Ok(())
     }
 
@@ -411,7 +557,7 @@ impl RequestIds {
         if !valid_identifier(id) {
             return Err(ProtocolError::InvalidIdentifier);
         }
-        if !self.pending.remove(id) {
+        if self.pending.remove(id).is_none() {
             return Err(ProtocolError::UnknownRequestId);
         }
         Ok(())
@@ -430,6 +576,8 @@ pub struct InboundGuard {
     seen_messages: HashSet<String>,
     controller_requests: RequestIds,
     worker_requests: RequestIds,
+    seen_tasks: HashSet<String>,
+    active_tasks: HashSet<String>,
     state: InboundState,
     fault: Option<ProtocolError>,
 }
@@ -456,6 +604,8 @@ impl InboundGuard {
             seen_messages: HashSet::new(),
             controller_requests: RequestIds::default(),
             worker_requests: RequestIds::default(),
+            seen_tasks: HashSet::new(),
+            active_tasks: HashSet::new(),
             state: InboundState::AwaitingReady,
             fault: None,
         })
@@ -471,11 +621,11 @@ impl InboundGuard {
 
     /// Unresolved identifiers are not evidence of failure or cancellation.
     pub fn unresolved_controller_requests(&self) -> impl Iterator<Item = &str> {
-        self.controller_requests.pending.iter().map(String::as_str)
+        self.controller_requests.pending.keys().map(String::as_str)
     }
 
     pub fn unresolved_worker_requests(&self) -> impl Iterator<Item = &str> {
-        self.worker_requests.pending.iter().map(String::as_str)
+        self.worker_requests.pending.keys().map(String::as_str)
     }
 
     fn ensure_open(&self) -> Result<(), ProtocolError> {
@@ -520,11 +670,51 @@ impl InboundGuard {
         self.finish_check(result)
     }
 
-    /// Reserve a controller-generated command ID immediately before sending.
-    /// On uncertain delivery close the run, keep pending IDs, and do not retry.
-    pub fn register_controller_request(&mut self, id: &str) -> Result<(), ProtocolError> {
-        let result = self.ensure_active()
-            .and_then(|_| self.controller_requests.register(id, self.limits));
+    fn require_task(&self, task_id: &str) -> Result<(), ProtocolError> {
+        checked_id(task_id)?;
+        if self.active_tasks.contains(task_id) { Ok(()) } else { Err(ProtocolError::UnknownTaskId) }
+    }
+
+    /// Controller registers an admitted Task, not a policy/approval decision.
+    /// Worker observations cannot create Tasks.
+    pub fn register_task(&mut self, task_id: &str) -> Result<(), ProtocolError> {
+        let result = (|| {
+            self.ensure_active()?;
+            checked_id(task_id)?;
+            if self.seen_tasks.contains(task_id) { return Err(ProtocolError::DuplicateTaskId); }
+            if self.seen_tasks.len() >= MAX_TRACKED_TASKS { return Err(ProtocolError::CorrelationLimit); }
+            self.seen_tasks.insert(task_id.to_owned());
+            self.active_tasks.insert(task_id.to_owned());
+            Ok(())
+        })();
+        self.finish_check(result)
+    }
+
+    /// Controller owns retirement, not a task.completed observation.
+    /// Keep outstanding requests for reconciliation.
+    pub fn retire_task(&mut self, task_id: &str) -> Result<(), ProtocolError> {
+        let result = (|| {
+            self.ensure_active()?;
+            self.require_task(task_id)?;
+            if self.controller_requests.pending.values().chain(self.worker_requests.pending.values())
+                .any(|task| task == task_id)
+            {
+                return Err(ProtocolError::TaskHasPendingRequests);
+            }
+            self.active_tasks.remove(task_id);
+            Ok(())
+        })();
+        self.finish_check(result)
+    }
+
+    /// Reserve a Task-bound controller command before sending.
+    /// On uncertain delivery close the run, retain pending IDs, do not retry.
+    pub fn register_controller_request(&mut self, id: &str, task_id: &str) -> Result<(), ProtocolError> {
+        let result = (|| {
+            self.ensure_active()?;
+            self.require_task(task_id)?;
+            self.controller_requests.register(id, task_id, self.limits)
+        })();
         self.finish_check(result)
     }
 
@@ -562,7 +752,7 @@ impl InboundGuard {
                 {
                     return Err(ProtocolError::UnexpectedHandshakeState);
                 }
-                validate_ready_observation(&message.payload)?;
+                typed_event(&message.payload)?;
                 self.state = InboundState::ReadyObserved;
             }
             InboundState::ReadyObserved | InboundState::Closed => {
@@ -572,6 +762,11 @@ impl InboundGuard {
                 MessageKind::Result | MessageKind::Fault => {
                     let id = message.request_id.as_deref()
                         .ok_or(ProtocolError::UnknownRequestId)?;
+                    let task_id = response_task(&message)?;
+                    let expected = self.controller_requests.pending.get(id)
+                        .ok_or(ProtocolError::UnknownRequestId)?;
+                    if expected != &task_id { return Err(ProtocolError::TaskMismatch); }
+                    self.require_task(&task_id)?;
                     self.controller_requests.resolve(id)?;
                 }
                 MessageKind::Event => {
@@ -583,10 +778,10 @@ impl InboundGuard {
                     if message.request_id.is_some() {
                         return Err(ProtocolError::InvalidEnvelope("event has response request_id"));
                     }
-                    if event == Some("tool.requested") {
-                        let id = message.payload.get("request_id").and_then(Value::as_str)
-                            .ok_or(ProtocolError::UnknownRequestId)?;
-                        self.worker_requests.register(id, self.limits)?;
+                    let typed = typed_event(&message.payload)?;
+                    if let Some(task) = typed.task_id() { self.require_task(task)?; }
+                    if let WorkerEvent::ToolRequested { request_id, task_id, .. } = typed {
+                        self.worker_requests.register(&request_id, &task_id, self.limits)?;
                     }
                 }
                 MessageKind::Command => return Err(ProtocolError::UnexpectedWorkerCommand),
@@ -595,36 +790,6 @@ impl InboundGuard {
         self.seen_messages.insert(message.message_id.clone());
         Ok(message)
     }
-}
-
-fn validate_ready_observation(payload: &Value) -> Result<(), ProtocolError> {
-    const MAX_CAPABILITIES: usize = 64;
-    let fields = payload.as_object()
-        .ok_or(ProtocolError::InvalidEnvelope("ready payload must be an object"))?;
-    if fields.len() != 3 {
-        return Err(ProtocolError::InvalidEnvelope("unexpected ready fields"));
-    }
-    let version = payload.get("worker_version").and_then(Value::as_str)
-        .ok_or(ProtocolError::InvalidEnvelope("missing worker version"))?;
-    if version.is_empty() || version.len() > MAX_IDENTIFIER_BYTES
-        || !version.bytes().all(|byte| byte.is_ascii_graphic())
-    {
-        return Err(ProtocolError::InvalidEnvelope("invalid worker version"));
-    }
-    let capabilities = payload.get("capabilities").and_then(Value::as_array)
-        .ok_or(ProtocolError::InvalidEnvelope("missing capabilities"))?;
-    if capabilities.len() > MAX_CAPABILITIES {
-        return Err(ProtocolError::InvalidEnvelope("too many capabilities"));
-    }
-    let mut seen = HashSet::new();
-    for capability in capabilities {
-        let id = capability.as_str().filter(|id| valid_identifier(id))
-            .ok_or(ProtocolError::InvalidEnvelope("invalid capability identifier"))?;
-        if !seen.insert(id) {
-            return Err(ProtocolError::InvalidEnvelope("duplicate capability identifier"));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -858,16 +1023,17 @@ mod tests {
         guard.accept(&ready_message("ready", 1)).unwrap();
         assert_eq!(guard.state(), InboundState::ReadyObserved);
         guard.confirm_ready().unwrap();
+        guard.register_task("t1").unwrap();
         guard
     }
 
     fn result_message(id: &str, sequence: u64, request: &str) -> Vec<u8> {
-        guarded_message("result", id, sequence, Some(request), serde_json::json!({}))
+        guarded_message("result", id, sequence, Some(request), serde_json::json!({"task_id":"t1","summary":"ok"}))
     }
 
     fn tool_message(id: &str, sequence: u64, request: &str) -> Vec<u8> {
         guarded_message("event", id, sequence, None,
-            serde_json::json!({"event":"tool.requested","request_id":request}))
+            serde_json::json!({"event":"tool.requested","request_id":request,"task_id":"t1","tool_name":"terminal.read","schema_version":1,"parameters":{}}))
     }
 
     #[test]
@@ -901,10 +1067,10 @@ mod tests {
     #[test]
     fn guard_correlates_out_of_order_results_and_faults_once() {
         let mut guard = active_guard();
-        guard.register_controller_request("q1").unwrap();
-        guard.register_controller_request("q2").unwrap();
+        guard.register_controller_request("q1", "t1").unwrap();
+        guard.register_controller_request("q2", "t1").unwrap();
         guard.accept(&result_message("m2", 2, "q2")).unwrap();
-        let fault = guarded_message("fault", "m3", 3, Some("q1"), serde_json::json!({}));
+        let fault = guarded_message("fault", "m3", 3, Some("q1"), serde_json::json!({"task_id":"t1","code":"FAILED","retryable":false}));
         guard.accept(&fault).unwrap();
         assert_eq!(guard.unresolved_controller_requests().count(), 0);
         assert_eq!(guard.accept(&result_message("m4", 4, "q2")).unwrap_err(),
@@ -914,7 +1080,7 @@ mod tests {
     #[test]
     fn guard_rejects_unsolicited_response_and_keeps_pending_ids() {
         let mut guard = active_guard();
-        guard.register_controller_request("real").unwrap();
+        guard.register_controller_request("real", "t1").unwrap();
         assert_eq!(guard.accept(&result_message("m2", 2, "unsolicited")).unwrap_err(),
             ProtocolError::UnknownRequestId);
         assert_eq!(guard.unresolved_controller_requests().collect::<Vec<_>>(), vec!["real"]);
@@ -925,7 +1091,7 @@ mod tests {
     #[test]
     fn guard_rejects_message_replay_with_fresh_sequence() {
         let mut guard = active_guard();
-        guard.register_controller_request("q1").unwrap();
+        guard.register_controller_request("q1", "t1").unwrap();
         assert_eq!(guard.accept(&result_message("ready", 2, "q1")).unwrap_err(),
             ProtocolError::DuplicateMessageId);
         assert_eq!(guard.unresolved_controller_requests().count(), 1);
@@ -934,7 +1100,7 @@ mod tests {
     #[test]
     fn guard_tracks_both_request_directions_independently() {
         let mut guard = active_guard();
-        guard.register_controller_request("same").unwrap();
+        guard.register_controller_request("same", "t1").unwrap();
         guard.accept(&tool_message("tool", 2, "same")).unwrap();
         guard.resolve_worker_request("same").unwrap();
         assert_eq!(guard.unresolved_controller_requests().count(), 1);
@@ -948,25 +1114,25 @@ mod tests {
     #[test]
     fn guard_rejects_reused_controller_id_after_completion() {
         let mut guard = active_guard();
-        guard.register_controller_request("q").unwrap();
+        guard.register_controller_request("q", "t1").unwrap();
         guard.accept(&result_message("result", 2, "q")).unwrap();
-        assert_eq!(guard.register_controller_request("q"), Err(ProtocolError::DuplicateRequestId));
+        assert_eq!(guard.register_controller_request("q", "t1"), Err(ProtocolError::DuplicateRequestId));
         assert_eq!(guard.state(), InboundState::Closed);
     }
 
     #[test]
     fn guard_caps_pending_and_lifetime_requests_without_eviction() {
         let mut guard = active_guard();
-        guard.register_controller_request("q1").unwrap();
-        guard.register_controller_request("q2").unwrap();
-        assert_eq!(guard.register_controller_request("q3"), Err(ProtocolError::CorrelationLimit));
+        guard.register_controller_request("q1", "t1").unwrap();
+        guard.register_controller_request("q2", "t1").unwrap();
+        assert_eq!(guard.register_controller_request("q3", "t1"), Err(ProtocolError::CorrelationLimit));
         let mut guard = active_guard();
         for sequence in 2..=5 {
             let id = format!("q{sequence}");
-            guard.register_controller_request(&id).unwrap();
+            guard.register_controller_request(&id, "t1").unwrap();
             guard.accept(&result_message(&format!("m{sequence}"), sequence, &id)).unwrap();
         }
-        assert_eq!(guard.register_controller_request("q6"), Err(ProtocolError::CorrelationLimit));
+        assert_eq!(guard.register_controller_request("q6", "t1"), Err(ProtocolError::CorrelationLimit));
     }
 
     #[test]
@@ -976,6 +1142,7 @@ mod tests {
         }).unwrap();
         guard.accept(&ready_message("ready", 1)).unwrap();
         guard.confirm_ready().unwrap();
+        guard.register_task("t1").unwrap();
         guard.accept(&tool_message("m2", 2, "q1")).unwrap();
         guard.resolve_worker_request("q1").unwrap();
         assert_eq!(guard.accept(&tool_message("m3", 3, "q2")).unwrap_err(),
@@ -990,7 +1157,7 @@ mod tests {
     #[test]
     fn guard_close_retains_unknown_outcomes_and_never_reopens() {
         let mut guard = active_guard();
-        guard.register_controller_request("q1").unwrap();
+        guard.register_controller_request("q1", "t1").unwrap();
         guard.accept(&tool_message("m2", 2, "q2")).unwrap();
         guard.close();
         assert_eq!(guard.unresolved_controller_requests().count(), 1);
@@ -1009,5 +1176,96 @@ mod tests {
         assert!(matches!(guard.accept(&tool_message("m2", 2, "q")), Err(ProtocolError::SequenceMismatch { .. })));
         let mut guard = InboundGuard::new("other", guard_limits()).unwrap();
         assert_eq!(guard.accept(&ready_message("ready", 1)).unwrap_err(), ProtocolError::InvalidIdentifier);
+    }
+
+    #[test]
+    fn rejects_unknown_task_and_worker_created_task() {
+        for payload in [
+            serde_json::json!({"event":"task.started","task_id":"forged","summary":"start"}),
+            serde_json::json!({"event":"tool.requested","request_id":"q","task_id":"forged","tool_name":"terminal.read","schema_version":1,"parameters":{}}),
+        ] {
+            let mut guard = active_guard();
+            assert_eq!(guard.accept(&guarded_message("event","m2",2,None,payload)).unwrap_err(), ProtocolError::UnknownTaskId);
+            assert_eq!(guard.unresolved_worker_requests().count(), 0);
+        }
+    }
+
+    #[test]
+    fn rejects_wrong_response_task_without_consuming_request() {
+        let mut guard = active_guard();
+        guard.register_task("t2").unwrap();
+        guard.register_controller_request("q", "t1").unwrap();
+        let result = guarded_message("result","m2",2,Some("q"),serde_json::json!({"task_id":"t2","summary":"wrong"}));
+        assert_eq!(guard.accept(&result).unwrap_err(), ProtocolError::TaskMismatch);
+        assert_eq!(guard.unresolved_controller_requests().collect::<Vec<_>>(), vec!["q"]);
+    }
+
+    #[test]
+    fn rejects_unknown_fields_and_missing_or_invalid_proposal_schema() {
+        for payload in [
+            serde_json::json!({"event":"task.progress","task_id":"t1","message":"ok","owner":"fake"}),
+            serde_json::json!({"event":"tool.requested","request_id":"q","task_id":"t1","tool_name":"terminal.read","schema_version":1,"parameters":[]}),
+            serde_json::json!({"event":"tool.requested","request_id":"q","task_id":"t1","tool_name":"terminal.read","schema_version":0,"parameters":{}}),
+            serde_json::json!({"event":"tool.requested","request_id":"q","task_id":"t1"}),
+        ] {
+            let mut guard = active_guard();
+            assert!(matches!(guard.accept(&guarded_message("event","m2",2,None,payload)), Err(ProtocolError::InvalidEnvelope(_))));
+            assert_eq!(guard.unresolved_worker_requests().count(), 0);
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_response_without_consuming_request() {
+        let mut guard = active_guard();
+        guard.register_controller_request("q", "t1").unwrap();
+        let result = guarded_message("result","m2",2,Some("q"),serde_json::json!({"task_id":"t1","summary":"ok","approved":true}));
+        assert!(matches!(guard.accept(&result), Err(ProtocolError::InvalidEnvelope(_))));
+        assert_eq!(guard.unresolved_controller_requests().count(), 1);
+    }
+
+    #[test]
+    fn validates_all_observation_shapes_and_bounds() {
+        let mut guard = active_guard();
+        for (index, payload) in [
+            serde_json::json!({"event":"task.started","task_id":"t1","summary":"start"}),
+            serde_json::json!({"event":"task.progress","task_id":"t1","message":"working"}),
+            serde_json::json!({"event":"subagent.started","task_id":"t1","subagent_id":"s1","label":"child"}),
+            serde_json::json!({"event":"output.delta","task_id":"t1","channel":"text","text":"output"}),
+            serde_json::json!({"event":"subagent.finished","task_id":"t1","subagent_id":"s1","outcome":"done"}),
+            serde_json::json!({"event":"task.completed","task_id":"t1","summary":"reported"}),
+            serde_json::json!({"event":"task.failed","task_id":"t1","code":"FAILED"}),
+            serde_json::json!({"event":"worker.error","code":"ERROR","retryable":false}),
+        ].into_iter().enumerate() {
+            guard.accept(&guarded_message("event",&format!("m{index}"),index as u64+2,None,payload)).unwrap();
+        }
+        let payload = serde_json::json!({"event":"output.delta","task_id":"t1","channel":"text","text":"x".repeat(MAX_OUTPUT_DELTA_BYTES+1)});
+        assert!(matches!(guard.accept(&guarded_message("event","overflow",10,None,payload)), Err(ProtocolError::InvalidEnvelope(_))));
+    }
+
+    #[test]
+    fn task_retirement_needs_controller_and_no_pending_requests() {
+        let mut guard = active_guard();
+        guard.accept(&tool_message("tool",2,"q")).unwrap();
+        let done = guarded_message("event","done",3,None,serde_json::json!({"event":"task.completed","task_id":"t1","summary":"done"}));
+        guard.accept(&done).unwrap();
+        assert_eq!(guard.retire_task("t1"), Err(ProtocolError::TaskHasPendingRequests));
+        assert_eq!(guard.unresolved_worker_requests().count(), 1);
+        let mut guard = active_guard();
+        guard.retire_task("t1").unwrap();
+        assert_eq!(guard.accept(&tool_message("tool",2,"q")).unwrap_err(), ProtocolError::UnknownTaskId);
+        let mut guard = active_guard();
+        guard.retire_task("t1").unwrap();
+        assert_eq!(guard.register_task("t1"), Err(ProtocolError::DuplicateTaskId));
+    }
+
+    #[test]
+    fn caps_task_ids_without_reuse() {
+        let mut guard = active_guard();
+        for index in 1..MAX_TRACKED_TASKS {
+            let id = format!("task-{index}");
+            guard.register_task(&id).unwrap();
+            guard.retire_task(&id).unwrap();
+        }
+        assert_eq!(guard.register_task("extra"), Err(ProtocolError::CorrelationLimit));
     }
 }
