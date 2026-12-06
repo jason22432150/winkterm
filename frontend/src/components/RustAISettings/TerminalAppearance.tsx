@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { useI18n } from "@/lib/i18n";
-import { defaultAppearance, fonts, saveAppearance, useRustAppearance, type Appearance } from "@/lib/rustTerminalPreferences";
+import { defaultAppearance, fonts, readAppearance, saveAppearance, useRustAppearance, type Appearance } from "@/lib/rustTerminalPreferences";
 
 export default function TerminalAppearance() {
   const { locale } = useI18n();
@@ -12,6 +12,18 @@ export default function TerminalAppearance() {
   const save = (value: Appearance) => {
     try { saveAppearance(value); setFailed(false); }
     catch { setFailed(true); }
+  };
+  const resetAppearance = () => {
+    // Storage can be newer than this render (a pending React update or an
+    // event from another tab). Preserve the latest persisted behavior.
+    const current = readAppearance();
+    save({
+      ...defaultAppearance,
+      scrollback: current.scrollback,
+      copyOnSelection: current.copyOnSelection,
+      copyShortcut: current.copyShortcut,
+      confirmMultilinePaste: current.confirmMultilinePaste,
+    });
   };
   return <section data-rust-terminal-appearance>
     <h3>{tr("Terminal appearance", "終端機外觀", "Apparence du terminal")}</h3>
@@ -75,7 +87,7 @@ export default function TerminalAppearance() {
         onChange={e=>save({...p,confirmMultilinePaste:e.target.checked})}/> {tr("Confirm paste containing line breaks", "貼上含換行內容前確認", "Confirmer le collage avec sauts de ligne")}</label>
       <p>{tr("On by default. Pasted line breaks may execute commands immediately. Review clipboard contents before confirming.", "預設開啟。貼上的換行可能立即執行指令，請先檢查剪貼簿內容。", "Activé par défaut. Les sauts de ligne peuvent exécuter des commandes. Vérifiez le presse-papiers avant de confirmer.")}</p>
     </div>
-    <button type="button" className="settings-btn settings-btn-secondary" id="rust-terminal-reset" onClick={()=>save({...defaultAppearance,scrollback:p.scrollback,copyOnSelection:p.copyOnSelection,copyShortcut:p.copyShortcut,confirmMultilinePaste:p.confirmMultilinePaste})}>{tr("Reset appearance", "恢復預設外觀", "Réinitialiser")}</button>
+    <button type="button" className="settings-btn settings-btn-secondary" id="rust-terminal-reset" onClick={resetAppearance}>{tr("Reset appearance", "恢復預設外觀", "Réinitialiser")}</button>
     {failed && <p role="alert">{tr("Cannot save browser preferences.", "無法儲存瀏覽器偏好。", "Impossible d’enregistrer les préférences.")}</p>}
   </section>;
 }

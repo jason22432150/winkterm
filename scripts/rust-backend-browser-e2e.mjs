@@ -564,6 +564,31 @@ try{
     await writeRaw(raw);
     await assertDefaults();
   }
+  step("terminal preferences: reset preserves newer persisted behavior before notification");
+  // Emulate a storage write whose notification has not reached this mounted
+  // settings component yet. Deliberately do not dispatch the refresh event.
+  await first.page.evaluate(key=>{
+    localStorage.setItem(key,JSON.stringify({
+      font:"monospace",fontSize:20,lineHeight:1.4,cursorStyle:"block",cursorBlink:false,
+      scrollback:20000,copyOnSelection:true,copyShortcut:"terminal",confirmMultilinePaste:false
+    }));
+  },key);
+  // The UI still shows the previous defaults: verify that this actually
+  // exercises the stale-render case, not an already refreshed component.
+  assert.equal(await first.page.$eval("#rust-terminal-scrollback",el=>el.value),"5000");
+  await first.page.click("#rust-terminal-reset");
+  await first.page.waitForFunction(key=>{
+    const p=JSON.parse(localStorage.getItem(key)||"null");
+    return !!p&&p.font==="default"&&p.fontSize===null&&p.lineHeight===null&&
+      p.cursorStyle==="bar"&&p.cursorBlink===true&&p.scrollback===20000&&
+      p.copyOnSelection===true&&p.copyShortcut==="terminal"&&p.confirmMultilinePaste===false;
+  },{},key);
+  await first.page.waitForFunction(()=>{
+    const v=id=>document.querySelector("#rust-terminal-"+id)?.value;
+    const c=id=>document.querySelector("#rust-terminal-"+id)?.checked;
+    return v("size")==="auto"&&v("scrollback")==="20000"&&
+      c("copy-selection")===true&&v("copy-shortcut")==="terminal"&&c("confirm-paste")===false;
+  });
   step("terminal preferences: restore saved values");
   assert.equal(JSON.parse(savedPrefs).fontSize,18,"Saved fixture font size was not 18");
   await writeRaw(savedPrefs);
@@ -593,17 +618,57 @@ try{
   await first.page.click('.activity-item[title="Terminal"]');
   await visibleSizes(2,20);
   assert.equal(first.terminalSockets.length,splitSockets,"Preference update recreated split terminal sockets");
-  step("terminal preferences: reset appearance keeps behavior settings");
-  await first.page.click('.activity-item[title="Settings"]');
-  await first.page.click("#rust-terminal-reset");
-  await first.page.waitForFunction(()=>{
-    const p=JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance"));
-    return p.fontSize===null&&p.scrollback===10000&&p.copyOnSelection===false&&
-      p.copyShortcut==="terminal"&&p.confirmMultilinePaste===true;
+  const splitAppearanceSnapshot=()=>first.page.evaluate(()=>{
+    const p=JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")||"{}");
+    return {
+      persistedSize:typeof p.fontSize==="number"?p.fontSize:null,
+      persistedScrollback:typeof p.scrollback==="number"?p.scrollback:null,
+      persistedCopySelection:p.copyOnSelection===true,
+      persistedTerminalShortcut:p.copyShortcut==="terminal",
+      persistedConfirmPaste:p.confirmMultilinePaste===true,
+      settingsMounted:!!document.querySelector("[data-rust-terminal-appearance]"),
+      visibleSizes:[...document.querySelectorAll(".terminal-container .xterm .xterm-rows")]
+        .filter(r=>r.getClientRects().length>0).map(r=>parseFloat(getComputedStyle(r).fontSize))
+    };
   });
-  await first.page.click('.activity-item[title="Terminal"]');
-  await visibleSizes(2,14);
-  assert.equal(first.terminalSockets.length,splitSockets);
+  try {
+    step("terminal preferences: reset precondition and mounted settings");
+    await first.page.click('.activity-item[title="Settings"]');
+    await first.page.waitForSelector("#rust-terminal-reset",{visible:true});
+    await first.page.waitForFunction(()=>{
+      const v=id=>document.querySelector("#rust-terminal-"+id)?.value;
+      const c=id=>document.querySelector("#rust-terminal-"+id)?.checked;
+      return v("size")==="20"&&v("scrollback")==="10000"&&
+        c("copy-selection")===false&&v("copy-shortcut")==="terminal"&&c("confirm-paste")===true;
+    });
+    const before=await splitAppearanceSnapshot();
+    assert.equal(before.persistedSize,20);
+    assert.equal(before.persistedScrollback,10000);
+    assert.equal(before.persistedCopySelection,false);
+    assert.equal(before.persistedTerminalShortcut,true);
+    assert.equal(before.persistedConfirmPaste,true);
+    step("terminal preferences: reset appearance persists behavior settings");
+    await first.page.click("#rust-terminal-reset");
+    await first.page.waitForFunction(()=>{
+      const p=JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")||"null");
+      return !!p&&p.fontSize===null&&p.scrollback===10000&&p.copyOnSelection===false&&
+        p.copyShortcut==="terminal"&&p.confirmMultilinePaste===true;
+    });
+    step("terminal preferences: reset settings controls reflect persisted defaults");
+    await first.page.waitForFunction(()=>{
+      const v=id=>document.querySelector("#rust-terminal-"+id)?.value;
+      const c=id=>document.querySelector("#rust-terminal-"+id)?.checked;
+      return v("size")==="auto"&&v("scrollback")==="10000"&&
+        c("copy-selection")===false&&v("copy-shortcut")==="terminal"&&c("confirm-paste")===true;
+    });
+    step("terminal preferences: reset renders both split terminals at default size");
+    await first.page.click('.activity-item[title="Terminal"]');
+    await visibleSizes(2,14);
+    assert.equal(first.terminalSockets.length,splitSockets);
+  }catch(error){
+    console.log("Split reset diagnostics:",JSON.stringify(await splitAppearanceSnapshot()));
+    throw error;
+  }
   await first.page.click('.activity-item[title="Settings"]');
   await first.page.select("#rust-terminal-size","18");
   await first.page.click('.activity-item[title="Terminal"]');
