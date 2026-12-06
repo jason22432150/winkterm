@@ -1456,7 +1456,12 @@ M3.2d.3c.5b.3 CI on fded122: Rust CI #325 (47595030481), attempt 1, five/six job
 M3.2d.3c.5b.4 verified on 2c6627fb767f822faee5dcc0f99c624fc57f1f72: Rust CI #326 (47597932824) attempt 1 six/six and Codex CI #76 (47597932802) attempt 1 four/four, both pull_request on PR #1. Linux job 145919207304 confirms real PTY growth, explicit reduction consent, exact 1000 baseY, retained row eviction, no restoration on capacity increase, socket continuity, reload and subsequent VNC/AI browser acceptance. Earlier layout-interference hypothesis is consistent with this result but not independently proven. Automated terminal preference milestone complete; native device acceptance remains separate.
 
 ### M3.2d.4a — External agent compatibility boundary
-- [x] Inspect actual legacy agent HTTP routes, CLI/MCP documentation, skill install guide and Rust route registration; record scope and proposed minimum in [rust-external-agent-scope.md](rust-external-agent-scope.md).
-- [x] Add live Rust HTTP negative checks for representative legacy onboarding, terminal, SSH, event and agent WS paths, both anonymously and with disposable administrator web access key. Require 404 and no redirects; expand shared browser legacy request detection to cover /api/agent. GET /ws/agent is only a route absence check, not a full WS upgrade test. CI pending.
-- [ ] M3.2d.4b: decide whether a separate external agent API is required for personal use, and its minimum permission model; no new execution endpoint until scope approved. If deferred, proceed to native packaging inventory and isolated install/rollback validation. No production changes or legacy token compatibility shim.
+- [x] Inspect actual legacy agent HTTP routes, CLI/MCP documentation, skill install guide and Rust route registration; record findings in [rust-external-agent-scope.md](rust-external-agent-scope.md).
+- [x] Add live Rust HTTP negative checks for representative legacy onboarding, terminal, SSH, event and agent WS paths, both anonymously and with disposable administrator web access key. Require 404 and no redirects; expand shared browser legacy request detection to cover /api/agent. GET /ws/agent is only a route absence check, not a full WS upgrade test.
+- [x] Verified on commit 0ff90f574e91f1b7da47877d57f4ea096d763004: Rust backend CI #327 (Run ID 47605997472, Attempt 1) and Codex native CLI compatibility CI #77 (Run ID 47605997538, Attempt 1) succeeded.
 
+### M3.2d.4b — External Agent integration scope decision
+- [x] Confirm external Agent integration is required by previously accepted architecture decisions #73 and #77; implement through Rust Agent Worker Protocol + Managed Tool Registry/Policy + MCP Adapter, not a clone of legacy Python /api/agent or /ws/agent.
+- [x] Record transport, identity, permission, approval, secret-scope and compatibility boundaries in [rust-external-agent-scope.md](rust-external-agent-scope.md).
+- [x] Keep this milestone documentation-only; no new execution endpoint or public network exposure.
+- [ ] M3.2d.4c: define versioned Agent/Worker identity, lifecycle and structured event contract, including the boundary with Terminal Session IPC.
