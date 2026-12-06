@@ -627,18 +627,33 @@ try{
     const t=[...document.querySelectorAll(".terminal-container .xterm")].find(t=>t.getClientRects().length>0);
     return t&&[...t.querySelectorAll(".xterm-rows > div")].some(r=>r.textContent.trim()==="WINKTERM_SCROLL_DONE");
   });
-  // Convert actual scrollable DOM height to terminal rows; allow a small
-  // rounding tolerance for fractional cell metrics.
-  const scrollRows=async(min,max)=>first.page.waitForFunction((min,max)=>{
-    const t=[...document.querySelectorAll(".terminal-container .xterm")].find(t=>t.getClientRects().length>0);
-    const viewport=t?.querySelector(".xterm-viewport");
-    const row=t?.querySelector(".xterm-rows > div");
-    const height=row?.getBoundingClientRect().height;
-    if(!viewport||!height)return false;
-    const lines=(viewport.scrollHeight-viewport.clientHeight)/height;
-    return lines>=min&&lines<=max;
-  },{},min,max);
-  await scrollRows(1300,10005);
+  // Read xterm's public active-buffer metrics, not a DOM scrollbar-height
+  // approximation. Diagnostics are compiled only into the dedicated E2E build.
+  const readBufferMetrics=()=>first.page.evaluate(()=>{
+    const terminal=[...document.querySelectorAll(".terminal-container .xterm")]
+      .find(element=>element.getClientRects().length>0);
+    if(!terminal)return null;
+    return {
+      scrollback:Number(terminal.dataset.winktermScrollback),
+      length:Number(terminal.dataset.winktermBufferLength),
+      baseY:Number(terminal.dataset.winktermBufferBaseY),
+    };
+  });
+  const waitForBufferMetrics=({scrollback,minBaseY,maxBaseY})=>first.page.waitForFunction(
+    expected=>{
+      const terminal=[...document.querySelectorAll(".terminal-container .xterm")]
+        .find(element=>element.getClientRects().length>0);
+      if(!terminal)return false;
+      const {winktermScrollback,winktermBufferLength,winktermBufferBaseY}=terminal.dataset;
+      const actualScrollback=Number(winktermScrollback);
+      const length=Number(winktermBufferLength);
+      const baseY=Number(winktermBufferBaseY);
+      return actualScrollback===expected.scrollback&&Number.isFinite(length)&&
+        Number.isFinite(baseY)&&baseY>=expected.minBaseY&&baseY<=expected.maxBaseY&&length>baseY;
+    },{}, {scrollback,minBaseY,maxBaseY});
+  await waitForBufferMetrics({scrollback:JSON.parse(savedPrefs).scrollback,minBaseY:1300,maxBaseY:20000});
+  const beforeShrink=await readBufferMetrics();
+  assert.ok(beforeShrink&&beforeShrink.baseY>=1300,"PTY output did not populate the xterm scrollback buffer");
   step("terminal preferences: reduce scrollback and observe eviction");
   const scrollSockets=first.terminalSockets.length;
   await first.page.click('.activity-item[title="Settings"]');
@@ -647,7 +662,9 @@ try{
   await first.page.waitForFunction(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")).scrollback===1000);
   await first.page.click('.activity-item[title="Terminal"]');
   await visibleSizes(1,18);
-  await scrollRows(995,1005);
+  await waitForBufferMetrics({scrollback:1000,minBaseY:995,maxBaseY:1000});
+  const reducedBuffer=await readBufferMetrics();
+  assert.equal(reducedBuffer.baseY,1000,"xterm active buffer did not trim to the configured 1000-line scrollback");
   assert.equal(first.terminalSockets.length,scrollSockets);
   step("terminal preferences: increasing capacity does not restore evicted history");
   await first.page.click('.activity-item[title="Settings"]');
@@ -655,7 +672,10 @@ try{
   await first.page.waitForFunction(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")).scrollback===10000);
   await first.page.click('.activity-item[title="Terminal"]');
   await visibleSizes(1,18);
-  await scrollRows(995,1005);
+  await waitForBufferMetrics({scrollback:10000,minBaseY:995,maxBaseY:1000});
+  const increasedBuffer=await readBufferMetrics();
+  assert.equal(increasedBuffer.baseY,reducedBuffer.baseY,"Increasing scrollback restored evicted history");
+  assert.equal(increasedBuffer.length,reducedBuffer.length,"Increasing scrollback changed retained buffer length");
   assert.equal(first.terminalSockets.length,scrollSockets);
   await first.page.click('.activity-item[title="Settings"]');
   step("Rust local language and theme preferences persist");

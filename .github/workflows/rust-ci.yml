@@ -170,6 +170,8 @@ jobs:
           cache-dependency-path: |
             frontend/package-lock.json
             scripts/package-lock.json
+      - name: Syntax-check Rust browser E2E scripts
+        run: node --check scripts/rust-backend-browser-e2e.mjs
       - name: Install browser test dependencies
         run: |
           npm --prefix frontend ci --no-audit --no-fund
@@ -181,6 +183,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends xvfb xauth x11vnc python3-tk iproute2
       - name: Browser credential vault and VNC E2E (real Rust and OpenSSH)
         env:
+          NEXT_PUBLIC_WINKTERM_E2E: "1"
           NEXT_PUBLIC_EXPERIMENTAL_RUST_SSH: "1"
           NEXT_PUBLIC_EXPERIMENTAL_RUST_VNC: "1"
           NEXT_PUBLIC_API_URL: "http://127.0.0.1:8001"

@@ -29,6 +29,16 @@ function getTerminalFontSettings(isCompact: boolean) {
   };
 }
 
+// Expose only numeric xterm buffer diagnostics in the dedicated browser E2E
+// build. Never expose terminal text, commands, or clipboard contents.
+function syncE2ETerminalDiagnostics(term: Terminal) {
+  if (process.env.NEXT_PUBLIC_WINKTERM_E2E !== "1" || !term.element) return;
+  const buffer = term.buffer.active;
+  term.element.dataset.winktermScrollback = String(term.options.scrollback);
+  term.element.dataset.winktermBufferLength = String(buffer.length);
+  term.element.dataset.winktermBufferBaseY = String(buffer.baseY);
+}
+
 /** Sync write to clipboard within user gesture (keydown); async clipboard API failures are silently caught */
 function syncCopyText(text: string): boolean {
   const el = document.createElement("textarea");
@@ -138,6 +148,10 @@ export function useTerminal(
       }
     }));
     term.open(containerRef.current);
+    if (process.env.NEXT_PUBLIC_WINKTERM_E2E === "1") {
+      syncE2ETerminalDiagnostics(term);
+      term.onWriteParsed(() => syncE2ETerminalDiagnostics(term));
+    }
     fitAddon.fit();
 
     // When selection exists, Ctrl/Cmd+C copies to clipboard instead of sending SIGINT (\x03)
@@ -318,7 +332,10 @@ export function useTerminal(
     const fontSize = appearance.fontSize ?? defaults.fontSize;
     const lineHeight = appearance.lineHeight ?? defaults.lineHeight;
     const fontFamily = fonts[appearance.font];
-    if (term.options.scrollback !== appearance.scrollback) term.options.scrollback = appearance.scrollback;
+    if (term.options.scrollback !== appearance.scrollback) {
+      term.options.scrollback = appearance.scrollback;
+      syncE2ETerminalDiagnostics(term);
+    }
     if (term.options.cursorStyle !== appearance.cursorStyle) term.options.cursorStyle = appearance.cursorStyle;
     if (term.options.cursorBlink !== appearance.cursorBlink) term.options.cursorBlink = appearance.cursorBlink;
     if (term.options.fontSize === fontSize && term.options.lineHeight === lineHeight &&
