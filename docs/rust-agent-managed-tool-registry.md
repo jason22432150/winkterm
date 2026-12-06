@@ -150,8 +150,8 @@ Linux, Windows and macOS 15 must each pass applicable native Session/IPC accepta
 ## 9. Implementation sequence
 
 - **R01 — Contract review (this commit):** inventory existing modules, record gaps and establish the Registry/Policy/approval/Session arbitration contract. Documentation only.
-- **R02 — Registry types:** add immutable built-in descriptors, typed parameter/result validators and schema/version tests. No dispatch.
-- **R03 — Policy evaluator:** implement deny/read-only/ask precedence, risk-class checks and registry/policy revision snapshots. No dispatch.
+- **R02 — Registry types (implemented):** immutable built-in descriptors, exact schema/version lookup, bounded closed-world parameter/result validation and adversarial schema tests. No dispatch; the built-in registry remains empty until a reviewed adapter is approved.
+- **R03 — Policy evaluator: implement deny/read-only/ask precedence, risk-class checks and registry/policy revision snapshots. No dispatch.
 - **R04 — Worker approval broker:** bind approvals to canonical request and controller-resolved run/Task/target context; expiry, invalidation and one-shot consumption tests. No dispatch.
 - **R05 — Session Input Coordinator:** unify user/Agent operation ordering with user priority and bounded queues; preserve current terminal behavior.
 - **R06 — Adapter boundary:** create typed adapters that accept only authorized calls; do not connect Worker transport yet.
@@ -161,3 +161,18 @@ Linux, Windows and macOS 15 must each pass applicable native Session/IPC accepta
 ## 10. Explicit non-goals
 
 This increment does not add a public Worker route, arbitrary shell RPC, dynamic plugin installation, new credential transport, OS sandbox, automatic retry, enterprise authorization service or new dependency. It does not modify the legacy Python backend or existing browser terminal protocol.
+
+
+## 11. R02 implementation record
+
+R02 adds `backend-rust/src/managed_tool_registry.rs` and exports the module from the Rust crate. The Registry has no public registration or mutation method; only crate-owned reviewed built-ins can populate a snapshot. The current built-in snapshot is intentionally empty, so this change does not make any Worker Tool executable.
+
+Each immutable descriptor carries a namespaced Tool name, exact positive schema version, description, risk class, target kind, required capability identifiers, Policy key, adapter identifier, parameter schema and result schema. Lookup distinguishes an unknown Tool from an unsupported schema version. Duplicate name/version pairs and registry capacity overflow fail closed. A deterministic SHA-256 RegistryRevision is calculated from the sorted descriptor snapshot.
+
+The recursive closed-world schema supports null, boolean, bounded strings and enumerated strings, bounded integers/numbers, bounded arrays and nested objects with required/optional fields. Unknown object properties, missing required fields, wrong types, invalid ranges, excessive nesting and oversized serialized payloads are rejected. Parameters must have an object root; results have an independent schema and validator. The existing Worker envelope parser already rejects duplicate JSON object keys before constructing the JSON value.
+
+The `adapter_id` is descriptor metadata only in R02; adapter existence, Policy evaluation, approval and dispatch are not implemented here and remain later milestones. The Registry is not yet connected to `worker_protocol::ToolRequested`, and it does not replace the Chat/Craft/Ask terminal proposal flow.
+
+Nine unit tests cover empty built-ins, exact lookup/version handling, duplicate/capacity rejection, deterministic revisions, strict parameters, strict results, nested array and byte limits, invalid schema definitions, and descriptor metadata validation. No dependency, route, Worker process, Python backend or existing terminal execution behavior changes.
+
+Next R03: implement the separate deny/read-only/ask Policy evaluator and risk-class precedence. Keep the Worker dispatch path disabled.

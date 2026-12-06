@@ -1,0 +1,889 @@
+//! Immutable, controller-owned descriptors and strict JSON validation for Agent Worker Tools.
+//!
+//! This module deliberately has no dispatch, approval, or process-launch API.
+//! A Worker proposal is untrusted input; the Controller must resolve a
+//! descriptor and validate both parameters and results before later policy
+//! and approval stages are allowed to act on it.
+
+use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+pub const MAX_REGISTERED_TOOLS: usize = 128;
+pub const MAX_TOOL_PAYLOAD_BYTES: usize = 256 * 1024;
+pub const MAX_SCHEMA_NESTING: usize = 16;
+pub const MAX_SCHEMA_FIELDS: usize = 128;
+pub const MAX_SCHEMA_ARRAY_ITEMS: usize = 4096;
+const MAX_TOOL_NAME_BYTES: usize = 128;
+const MAX_DESCRIPTION_BYTES: usize = 512;
+const MAX_IDENTIFIER_BYTES: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolRiskClass {
+    ReadOnly,
+    Mutating,
+    Sensitive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolTargetKind {
+    None,
+    Workspace,
+    LocalSession,
+    SshSession,
+    Host,
+}
+
+/// Recursive, closed-world JSON schema. Object properties not listed here
+/// are rejected; there is intentionally no Any or additionalProperties mode.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ValueSchema {
+    Null,
+    Boolean,
+    String {
+        min_bytes: usize,
+        max_bytes: usize,
+        allowed_values: Option<BTreeSet<String>>,
+    },
+    Integer {
+        min: i64,
+        max: i64,
+    },
+    Number {
+        min: f64,
+        max: f64,
+    },
+    Array {
+        items: Box<ValueSchema>,
+        min_items: usize,
+        max_items: usize,
+    },
+    Object {
+        fields: BTreeMap<String, FieldSchema>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FieldSchema {
+    required: bool,
+    schema: ValueSchema,
+}
+
+impl FieldSchema {
+    pub fn required(schema: ValueSchema) -> Self {
+        Self { required: true, schema }
+    }
+
+    pub fn optional(schema: ValueSchema) -> Self {
+        Self { required: false, schema }
+    }
+
+    pub fn is_required(&self) -> bool {
+        self.required
+    }
+
+    pub fn schema(&self) -> &ValueSchema {
+        &self.schema
+    }
+}
+
+/// A bounded schema for one complete parameter or result JSON value.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PayloadSchema {
+    root: ValueSchema,
+    max_bytes: usize,
+    max_depth: usize,
+}
+
+impl PayloadSchema {
+    pub fn new(
+        root: ValueSchema,
+        max_bytes: usize,
+        max_depth: usize,
+    ) -> Result<Self, SchemaDefinitionError> {
+        if max_bytes == 0 || max_bytes > MAX_TOOL_PAYLOAD_BYTES
+            || max_depth == 0 || max_depth > MAX_SCHEMA_NESTING
+        {
+            return Err(SchemaDefinitionError::InvalidLimits);
+        }
+        let required_depth = root.validate_definition(0)?;
+        if required_depth > max_depth {
+            return Err(SchemaDefinitionError::SchemaTooDeep);
+        }
+        Ok(Self { root, max_bytes, max_depth })
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    pub fn max_depth(&self) -> usize {
+        self.max_depth
+    }
+
+    pub fn root(&self) -> &ValueSchema {
+        &self.root
+    }
+
+    pub fn validate(&self, value: &Value) -> Result<(), ValueValidationError> {
+        let encoded = serde_json::to_vec(value)
+            .map_err(|_| ValueValidationError::SerializationFailure)?;
+        if encoded.len() > self.max_bytes {
+            return Err(ValueValidationError::PayloadTooLarge);
+        }
+        validate_value(&self.root, value, "$", 0, self.max_depth)
+    }
+
+    fn is_object_root(&self) -> bool {
+        matches!(self.root, ValueSchema::Object { .. })
+    }
+}
+
+impl ValueSchema {
+    fn validate_definition(&self, depth: usize) -> Result<usize, SchemaDefinitionError> {
+        if depth > MAX_SCHEMA_NESTING {
+            return Err(SchemaDefinitionError::SchemaTooDeep);
+        }
+        match self {
+            Self::Null | Self::Boolean => Ok(depth),
+            Self::String { min_bytes, max_bytes, allowed_values } => {
+                if *max_bytes == 0 || min_bytes > max_bytes {
+                    return Err(SchemaDefinitionError::InvalidValueDefinition);
+                }
+                if let Some(values) = allowed_values {
+                    if values.is_empty() || values.iter().any(|value| {
+                        value.len() < *min_bytes || value.len() > *max_bytes
+                    }) {
+                        return Err(SchemaDefinitionError::InvalidValueDefinition);
+                    }
+                }
+                Ok(depth)
+            }
+            Self::Integer { min, max } => {
+                if min > max {
+                    return Err(SchemaDefinitionError::InvalidValueDefinition);
+                }
+                Ok(depth)
+            }
+            Self::Number { min, max } => {
+                if !min.is_finite() || !max.is_finite() || min > max {
+                    return Err(SchemaDefinitionError::InvalidValueDefinition);
+                }
+                Ok(depth)
+            }
+            Self::Array { items, min_items, max_items } => {
+                if min_items > max_items || *max_items > MAX_SCHEMA_ARRAY_ITEMS {
+                    return Err(SchemaDefinitionError::InvalidValueDefinition);
+                }
+                items.validate_definition(depth + 1)
+            }
+            Self::Object { fields } => {
+                if fields.len() > MAX_SCHEMA_FIELDS
+                    || fields.keys().any(|name| !valid_field_name(name))
+                {
+                    return Err(SchemaDefinitionError::InvalidValueDefinition);
+                }
+                let mut maximum = depth;
+                for field in fields.values() {
+                    maximum = maximum.max(field.schema.validate_definition(depth + 1)?);
+                }
+                Ok(maximum)
+            }
+        }
+    }
+}
+
+fn validate_value(
+    schema: &ValueSchema,
+    value: &Value,
+    path: &str,
+    depth: usize,
+    max_depth: usize,
+) -> Result<(), ValueValidationError> {
+    if depth > max_depth {
+        return Err(ValueValidationError::TooDeep { path: path.to_owned() });
+    }
+
+    match (schema, value) {
+        (ValueSchema::Null, Value::Null) | (ValueSchema::Boolean, Value::Bool(_)) => Ok(()),
+        (ValueSchema::String { min_bytes, max_bytes, allowed_values }, Value::String(text)) => {
+            if text.len() < *min_bytes || text.len() > *max_bytes {
+                return Err(ValueValidationError::InvalidValue {
+                    path: path.to_owned(),
+                    reason: "string byte length is outside the allowed range",
+                });
+            }
+            if allowed_values.as_ref().is_some_and(|values| !values.contains(text)) {
+                return Err(ValueValidationError::InvalidValue {
+                    path: path.to_owned(),
+                    reason: "string is not an allowed value",
+                });
+            }
+            Ok(())
+        }
+        (ValueSchema::Integer { min, max }, Value::Number(number)) => {
+            match number.as_i64() {
+                Some(number) if number >= *min && number <= *max => Ok(()),
+                _ => Err(ValueValidationError::InvalidValue {
+                    path: path.to_owned(),
+                    reason: "expected an integer within the allowed range",
+                }),
+            }
+        }
+        (ValueSchema::Number { min, max }, Value::Number(number)) => {
+            match number.as_f64() {
+                Some(number) if number.is_finite() && number >= *min && number <= *max => Ok(()),
+                _ => Err(ValueValidationError::InvalidValue {
+                    path: path.to_owned(),
+                    reason: "expected a number within the allowed range",
+                }),
+            }
+        }
+        (ValueSchema::Array { items, min_items, max_items }, Value::Array(values)) => {
+            if values.len() < *min_items || values.len() > *max_items {
+                return Err(ValueValidationError::InvalidValue {
+                    path: path.to_owned(),
+                    reason: "array length is outside the allowed range",
+                });
+            }
+            for (index, item) in values.iter().enumerate() {
+                validate_value(items, item, &format!("{path}[{index}]"), depth + 1, max_depth)?;
+            }
+            Ok(())
+        }
+        (ValueSchema::Object { fields }, Value::Object(values)) => {
+            for key in values.keys() {
+                if !fields.contains_key(key) {
+                    return Err(ValueValidationError::UnknownField {
+                        path: format!("{path}.{key}"),
+                    });
+                }
+            }
+            for (key, field) in fields {
+                let field_path = format!("{path}.{key}");
+                match values.get(key) {
+                    Some(field_value) => validate_value(
+                        &field.schema, field_value, &field_path, depth + 1, max_depth,
+                    )?,
+                    None if field.required => {
+                        return Err(ValueValidationError::MissingField { path: field_path });
+                    }
+                    None => {}
+                }
+            }
+            Ok(())
+        }
+        (ValueSchema::Null, _) => Err(ValueValidationError::WrongType {
+            path: path.to_owned(), expected: "null",
+        }),
+        (ValueSchema::Boolean, _) => Err(ValueValidationError::WrongType {
+            path: path.to_owned(), expected: "boolean",
+        }),
+        (ValueSchema::String { .. }, _) => Err(ValueValidationError::WrongType {
+            path: path.to_owned(), expected: "string",
+        }),
+        (ValueSchema::Integer { .. }, _) => Err(ValueValidationError::WrongType {
+            path: path.to_owned(), expected: "integer",
+        }),
+        (ValueSchema::Number { .. }, _) => Err(ValueValidationError::WrongType {
+            path: path.to_owned(), expected: "number",
+        }),
+        (ValueSchema::Array { .. }, _) => Err(ValueValidationError::WrongType {
+            path: path.to_owned(), expected: "array",
+        }),
+        (ValueSchema::Object { .. }, _) => Err(ValueValidationError::WrongType {
+            path: path.to_owned(), expected: "object",
+        }),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SchemaDefinitionError {
+    InvalidLimits,
+    InvalidValueDefinition,
+    SchemaTooDeep,
+}
+
+impl fmt::Display for SchemaDefinitionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidLimits => write!(f, "invalid schema payload or depth limits"),
+            Self::InvalidValueDefinition => write!(f, "invalid value schema definition"),
+            Self::SchemaTooDeep => write!(f, "schema exceeds the maximum nesting depth"),
+        }
+    }
+}
+
+impl std::error::Error for SchemaDefinitionError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValueValidationError {
+    PayloadTooLarge,
+    TooDeep { path: String },
+    MissingField { path: String },
+    UnknownField { path: String },
+    WrongType { path: String, expected: &'static str },
+    InvalidValue { path: String, reason: &'static str },
+    SerializationFailure,
+}
+
+impl fmt::Display for ValueValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PayloadTooLarge => write!(f, "tool payload exceeds its byte limit"),
+            Self::TooDeep { path } => write!(f, "value at {path} exceeds the nesting limit"),
+            Self::MissingField { path } => write!(f, "required field {path} is missing"),
+            Self::UnknownField { path } => write!(f, "unknown field {path}"),
+            Self::WrongType { path, expected } => write!(f, "value at {path} must be {expected}"),
+            Self::InvalidValue { path, reason } => write!(f, "invalid value at {path}: {reason}"),
+            Self::SerializationFailure => write!(f, "tool payload could not be serialized"),
+        }
+    }
+}
+
+impl std::error::Error for ValueValidationError {}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ToolDescriptor {
+    tool_name: String,
+    schema_version: u32,
+    description: String,
+    risk_class: ToolRiskClass,
+    target_kind: ToolTargetKind,
+    required_capabilities: BTreeSet<String>,
+    policy_key: String,
+    adapter_id: String,
+    parameters: PayloadSchema,
+    result: PayloadSchema,
+}
+
+impl ToolDescriptor {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        tool_name: impl Into<String>,
+        schema_version: u32,
+        description: impl Into<String>,
+        risk_class: ToolRiskClass,
+        target_kind: ToolTargetKind,
+        required_capabilities: BTreeSet<String>,
+        policy_key: impl Into<String>,
+        adapter_id: impl Into<String>,
+        parameters: PayloadSchema,
+        result: PayloadSchema,
+    ) -> Result<Self, DescriptorError> {
+        let tool_name = tool_name.into();
+        let description = description.into();
+        let policy_key = policy_key.into();
+        let adapter_id = adapter_id.into();
+
+        if !valid_tool_name(&tool_name) {
+            return Err(DescriptorError::InvalidToolName);
+        }
+        if schema_version == 0 {
+            return Err(DescriptorError::InvalidSchemaVersion);
+        }
+        if description.trim().is_empty() || description.len() > MAX_DESCRIPTION_BYTES
+            || description.chars().any(char::is_control)
+        {
+            return Err(DescriptorError::InvalidDescription);
+        }
+        if !valid_tool_name(&policy_key) {
+            return Err(DescriptorError::InvalidPolicyKey);
+        }
+        if !valid_tool_name(&adapter_id) {
+            return Err(DescriptorError::InvalidAdapterId);
+        }
+        if required_capabilities.len() > 64
+            || required_capabilities.iter().any(|capability| !valid_identifier(capability))
+        {
+            return Err(DescriptorError::InvalidCapability);
+        }
+        if !parameters.is_object_root() {
+            return Err(DescriptorError::ParametersMustBeObject);
+        }
+
+        Ok(Self {
+            tool_name,
+            schema_version,
+            description,
+            risk_class,
+            target_kind,
+            required_capabilities,
+            policy_key,
+            adapter_id,
+            parameters,
+            result,
+        })
+    }
+
+    pub fn tool_name(&self) -> &str { &self.tool_name }
+    pub fn schema_version(&self) -> u32 { self.schema_version }
+    pub fn description(&self) -> &str { &self.description }
+    pub fn risk_class(&self) -> ToolRiskClass { self.risk_class }
+    pub fn target_kind(&self) -> ToolTargetKind { self.target_kind }
+    pub fn required_capabilities(&self) -> &BTreeSet<String> { &self.required_capabilities }
+    pub fn policy_key(&self) -> &str { &self.policy_key }
+    pub fn adapter_id(&self) -> &str { &self.adapter_id }
+    pub fn parameter_schema(&self) -> &PayloadSchema { &self.parameters }
+    pub fn result_schema(&self) -> &PayloadSchema { &self.result }
+
+    pub fn validate_parameters(&self, parameters: &Value) -> Result<(), ValueValidationError> {
+        self.parameters.validate(parameters)
+    }
+
+    pub fn validate_result(&self, result: &Value) -> Result<(), ValueValidationError> {
+        self.result.validate(result)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DescriptorError {
+    InvalidToolName,
+    InvalidSchemaVersion,
+    InvalidDescription,
+    InvalidPolicyKey,
+    InvalidAdapterId,
+    InvalidCapability,
+    ParametersMustBeObject,
+}
+
+impl fmt::Display for DescriptorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidToolName => write!(f, "invalid namespaced tool name"),
+            Self::InvalidSchemaVersion => write!(f, "tool schema version must be positive"),
+            Self::InvalidDescription => write!(f, "invalid tool description"),
+            Self::InvalidPolicyKey => write!(f, "invalid namespaced policy key"),
+            Self::InvalidAdapterId => write!(f, "invalid namespaced adapter identifier"),
+            Self::InvalidCapability => write!(f, "invalid or excessive capability identifiers"),
+            Self::ParametersMustBeObject => write!(f, "tool parameters must use an object schema"),
+        }
+    }
+}
+
+impl std::error::Error for DescriptorError {}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ToolKey {
+    name: String,
+    schema_version: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegistryRevision([u8; 32]);
+
+impl RegistryRevision {
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    pub fn to_hex(self) -> String {
+        self.0.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistryError {
+    InvalidToolName,
+    UnknownTool,
+    UnsupportedSchemaVersion,
+    DuplicateTool,
+    TooManyTools,
+}
+
+impl fmt::Display for RegistryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidToolName => write!(f, "invalid namespaced tool name"),
+            Self::UnknownTool => write!(f, "unknown managed tool"),
+            Self::UnsupportedSchemaVersion => write!(f, "unsupported managed tool schema version"),
+            Self::DuplicateTool => write!(f, "duplicate managed tool and schema version"),
+            Self::TooManyTools => write!(f, "managed tool registry capacity exhausted"),
+        }
+    }
+}
+
+impl std::error::Error for RegistryError {}
+
+/// Immutable registry snapshot. It has no public registration or mutation
+/// methods; production descriptors are supplied only by reviewed built-ins.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManagedToolRegistry {
+    entries: BTreeMap<ToolKey, ToolDescriptor>,
+    revision: RegistryRevision,
+}
+
+impl Default for ManagedToolRegistry {
+    fn default() -> Self {
+        Self::builtins()
+    }
+}
+
+impl ManagedToolRegistry {
+    /// The current increment intentionally registers no executable Worker
+    /// Tools. Later reviewed built-ins can be added without opening dynamic
+    /// Worker-controlled registration.
+    pub fn builtins() -> Self {
+        Self::from_builtins(std::iter::empty())
+            .expect("the empty built-in registry is valid")
+    }
+
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn revision(&self) -> RegistryRevision { self.revision }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ToolDescriptor> {
+        self.entries.values()
+    }
+
+    pub fn resolve(
+        &self,
+        tool_name: &str,
+        schema_version: u32,
+    ) -> Result<&ToolDescriptor, RegistryError> {
+        if !valid_tool_name(tool_name) {
+            return Err(RegistryError::InvalidToolName);
+        }
+        let key = ToolKey { name: tool_name.to_owned(), schema_version };
+        if let Some(descriptor) = self.entries.get(&key) {
+            return Ok(descriptor);
+        }
+        if self.entries.keys().any(|registered| registered.name == tool_name) {
+            Err(RegistryError::UnsupportedSchemaVersion)
+        } else {
+            Err(RegistryError::UnknownTool)
+        }
+    }
+
+    pub(crate) fn from_builtins(
+        descriptors: impl IntoIterator<Item = ToolDescriptor>,
+    ) -> Result<Self, RegistryError> {
+        let mut entries = BTreeMap::new();
+        for descriptor in descriptors {
+            let key = ToolKey {
+                name: descriptor.tool_name.clone(),
+                schema_version: descriptor.schema_version,
+            };
+            if entries.contains_key(&key) {
+                return Err(RegistryError::DuplicateTool);
+            }
+            if entries.len() >= MAX_REGISTERED_TOOLS {
+                return Err(RegistryError::TooManyTools);
+            }
+            entries.insert(key, descriptor);
+        }
+
+        // BTreeMap ordering plus deterministic schema fields makes this
+        // revision stable across process restarts and insertion order.
+        let descriptors: Vec<&ToolDescriptor> = entries.values().collect();
+        let encoded = serde_json::to_vec(&descriptors)
+            .expect("managed tool descriptors are always serializable");
+        let mut digest = Sha256::new();
+        digest.update(b"winkterm-managed-tool-registry-v1\0");
+        digest.update(encoded);
+        let revision = RegistryRevision(digest.finalize().into());
+
+        Ok(Self { entries, revision })
+    }
+}
+
+fn valid_tool_name(value: &str) -> bool {
+    if value.is_empty() || value.len() > MAX_TOOL_NAME_BYTES {
+        return false;
+    }
+    let mut parts = value.split('.');
+    let mut count = 0;
+    for part in &mut parts {
+        count += 1;
+        let mut bytes = part.bytes();
+        if !bytes.next().is_some_and(|first| first.is_ascii_lowercase()) {
+            return false;
+        }
+        if !bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')) {
+            return false;
+        }
+    }
+    count >= 2
+}
+
+fn valid_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_IDENTIFIER_BYTES
+        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+fn valid_field_name(value: &str) -> bool {
+    if value.is_empty() || value.len() > MAX_IDENTIFIER_BYTES {
+        return false;
+    }
+    let mut bytes = value.bytes();
+    bytes.next().is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn read_text_descriptor(version: u32) -> ToolDescriptor {
+        let mut parameters = BTreeMap::new();
+        parameters.insert(
+            "path".into(),
+            FieldSchema::required(ValueSchema::String {
+                min_bytes: 1,
+                max_bytes: 4096,
+                allowed_values: None,
+            }),
+        );
+        parameters.insert(
+            "encoding".into(),
+            FieldSchema::optional(ValueSchema::String {
+                min_bytes: 1,
+                max_bytes: 16,
+                allowed_values: Some(["utf-8".to_owned(), "ascii".to_owned()].into_iter().collect()),
+            }),
+        );
+
+        let mut result_fields = BTreeMap::new();
+        result_fields.insert(
+            "content".into(),
+            FieldSchema::required(ValueSchema::String {
+                min_bytes: 0,
+                max_bytes: 8192,
+                allowed_values: None,
+            }),
+        );
+        result_fields.insert(
+            "bytes".into(),
+            FieldSchema::required(ValueSchema::Integer { min: 0, max: 8192 }),
+        );
+
+        ToolDescriptor::new(
+            "filesystem.read_text",
+            version,
+            "Read a bounded text file from the controller-resolved workspace.",
+            ToolRiskClass::ReadOnly,
+            ToolTargetKind::Workspace,
+            ["workspace.read".to_owned()].into_iter().collect(),
+            "tools.filesystem.read_text",
+            "filesystem.read_text",
+            PayloadSchema::new(ValueSchema::Object { fields: parameters }, 8192, 2).unwrap(),
+            PayloadSchema::new(ValueSchema::Object { fields: result_fields }, 16384, 2).unwrap(),
+        ).unwrap()
+    }
+
+    fn registry() -> ManagedToolRegistry {
+        ManagedToolRegistry::from_builtins([read_text_descriptor(1)]).unwrap()
+    }
+
+    #[test]
+    fn built_in_registry_is_empty_until_a_tool_is_reviewed() {
+        let registry = ManagedToolRegistry::builtins();
+        assert!(registry.is_empty());
+        assert_eq!(registry.len(), 0);
+        assert_eq!(registry.iter().count(), 0);
+        assert_eq!(registry.revision().to_hex().len(), 64);
+    }
+
+    #[test]
+    fn exact_name_and_schema_version_are_required() {
+        let registry = registry();
+        let descriptor = registry.resolve("filesystem.read_text", 1).unwrap();
+        assert_eq!(descriptor.tool_name(), "filesystem.read_text");
+        assert_eq!(descriptor.schema_version(), 1);
+        assert_eq!(descriptor.risk_class(), ToolRiskClass::ReadOnly);
+        assert_eq!(descriptor.target_kind(), ToolTargetKind::Workspace);
+        assert_eq!(descriptor.adapter_id(), "filesystem.read_text");
+        assert_eq!(registry.resolve("filesystem.unknown", 1), Err(RegistryError::UnknownTool));
+        assert_eq!(registry.resolve("filesystem.read_text", 2), Err(RegistryError::UnsupportedSchemaVersion));
+        assert_eq!(registry.resolve("terminal_exec", 1), Err(RegistryError::InvalidToolName));
+    }
+
+    #[test]
+    fn duplicate_and_excessive_registry_entries_are_rejected() {
+        assert_eq!(
+            ManagedToolRegistry::from_builtins([read_text_descriptor(1), read_text_descriptor(1)]),
+            Err(RegistryError::DuplicateTool),
+        );
+        let descriptors = (1..=MAX_REGISTERED_TOOLS as u32 + 1).map(read_text_descriptor);
+        assert_eq!(
+            ManagedToolRegistry::from_builtins(descriptors),
+            Err(RegistryError::TooManyTools),
+        );
+    }
+
+    #[test]
+    fn registry_revision_is_stable_and_changes_with_schema_version() {
+        let first = ManagedToolRegistry::from_builtins([
+            read_text_descriptor(1),
+            read_text_descriptor(2),
+        ]).unwrap();
+        let second = ManagedToolRegistry::from_builtins([
+            read_text_descriptor(2),
+            read_text_descriptor(1),
+        ]).unwrap();
+        let changed = ManagedToolRegistry::from_builtins([read_text_descriptor(2)]).unwrap();
+        assert_eq!(first.revision(), second.revision());
+        assert_ne!(first.revision(), changed.revision());
+    }
+
+    #[test]
+    fn parameter_validation_accepts_only_the_declared_shape() {
+        let descriptor = registry().resolve("filesystem.read_text", 1).unwrap();
+        let valid = json!({"path":"README.md","encoding":"utf-8"});
+        assert!(descriptor.validate_parameters(&valid).is_ok());
+        assert!(descriptor.validate_parameters(&json!({"path":"README.md"})).is_ok());
+
+        assert!(matches!(
+            descriptor.validate_parameters(&json!({"encoding":"utf-8"})),
+            Err(ValueValidationError::MissingField { .. })
+        ));
+        assert!(matches!(
+            descriptor.validate_parameters(&json!({"path":"README.md","approved":true})),
+            Err(ValueValidationError::UnknownField { .. })
+        ));
+        assert!(matches!(
+            descriptor.validate_parameters(&json!({"path":42})),
+            Err(ValueValidationError::WrongType { .. })
+        ));
+        assert!(descriptor.validate_parameters(&json!({"path":"README.md","encoding":"utf-16"})).is_err());
+        assert!(descriptor.validate_parameters(&json!({"path":""})).is_err());
+        assert!(descriptor.validate_parameters(&json!({"path":"x".repeat(4097)})).is_err());
+    }
+
+    #[test]
+    fn result_validation_is_separate_and_strict() {
+        let descriptor = registry().resolve("filesystem.read_text", 1).unwrap();
+        assert!(descriptor.validate_result(&json!({"content":"hello","bytes":5})).is_ok());
+        assert!(descriptor.validate_result(&json!({"content":"hello","bytes":9000})).is_err());
+        assert!(descriptor.validate_result(&json!({"content":"hello"})).is_err());
+        assert!(descriptor.validate_result(&json!({"content":"hello","bytes":5,"secret":"x"})).is_err());
+    }
+
+    #[test]
+    fn nested_array_and_payload_limits_are_enforced() {
+        let schema = PayloadSchema::new(
+            ValueSchema::Object {
+                fields: [(
+                    "items".to_owned(),
+                    FieldSchema::required(ValueSchema::Array {
+                        items: Box::new(ValueSchema::Integer { min: 1, max: 3 }),
+                        min_items: 1,
+                        max_items: 2,
+                    }),
+                )].into(),
+            },
+            32,
+            2,
+        ).unwrap();
+        assert!(schema.validate(&json!({"items":[1,2]})).is_ok());
+        assert!(schema.validate(&json!({"items":[1,2,3]})).is_err());
+        assert!(schema.validate(&json!({"items":[1,4]})).is_err());
+        assert!(schema.validate(&json!({"items":[]})).is_err());
+
+        let small = PayloadSchema::new(
+            ValueSchema::Object {
+                fields: [(
+                    "value".to_owned(),
+                    FieldSchema::required(ValueSchema::String {
+                        min_bytes: 0,
+                        max_bytes: 128,
+                        allowed_values: None,
+                    }),
+                )].into(),
+            },
+            16,
+            1,
+        ).unwrap();
+        assert_eq!(
+            small.validate(&json!({"value":"x".repeat(32)})),
+            Err(ValueValidationError::PayloadTooLarge),
+        );
+    }
+
+    #[test]
+    fn schema_definitions_reject_invalid_bounds_and_depth() {
+        assert_eq!(
+            PayloadSchema::new(ValueSchema::Boolean, 0, 1),
+            Err(SchemaDefinitionError::InvalidLimits),
+        );
+        assert_eq!(
+            PayloadSchema::new(
+                ValueSchema::String { min_bytes: 5, max_bytes: 2, allowed_values: None },
+                32,
+                1,
+            ),
+            Err(SchemaDefinitionError::InvalidValueDefinition),
+        );
+        assert_eq!(
+            PayloadSchema::new(
+                ValueSchema::Object {
+                    fields: [(
+                        "nested".to_owned(),
+                        FieldSchema::required(ValueSchema::Object {
+                            fields: [(
+                                "flag".to_owned(),
+                                FieldSchema::required(ValueSchema::Boolean),
+                            )].into(),
+                        }),
+                    )].into(),
+                },
+                32,
+                1,
+            ),
+            Err(SchemaDefinitionError::SchemaTooDeep),
+        );
+        assert!(PayloadSchema::new(
+            ValueSchema::Number { min: f64::NAN, max: 1.0 },
+            32,
+            1,
+        ).is_err());
+    }
+
+    #[test]
+    fn descriptor_rejects_untrusted_or_incomplete_metadata() {
+        let good = read_text_descriptor(1);
+        assert!(ToolDescriptor::new(
+            "terminal_exec",
+            1,
+            "bad un-namespaced name",
+            ToolRiskClass::Mutating,
+            ToolTargetKind::LocalSession,
+            BTreeSet::new(),
+            "tools.terminal.exec",
+            "terminal.exec",
+            good.parameter_schema().clone(),
+            good.result_schema().clone(),
+        ).is_err());
+        assert!(ToolDescriptor::new(
+            "filesystem.read_text",
+            0,
+            "Read file",
+            ToolRiskClass::ReadOnly,
+            ToolTargetKind::Workspace,
+            BTreeSet::new(),
+            "tools.filesystem.read_text",
+            "filesystem.read_text",
+            good.parameter_schema().clone(),
+            good.result_schema().clone(),
+        ).is_err());
+        assert!(ToolDescriptor::new(
+            "filesystem.read_text",
+            1,
+            "bad\ndescription",
+            ToolRiskClass::ReadOnly,
+            ToolTargetKind::Workspace,
+            BTreeSet::new(),
+            "tools.filesystem.read_text",
+            "filesystem.read_text",
+            good.parameter_schema().clone(),
+            good.result_schema().clone(),
+        ).is_err());
+    }
+}

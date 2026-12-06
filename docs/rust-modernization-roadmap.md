@@ -1570,4 +1570,15 @@ R10 is verified on the commit above. R01 reviews the existing `ai_tool.rs`, `ai_
 
 Adds `docs/rust-agent-managed-tool-registry.md` as the implementation contract: immutable built-in descriptors; exact Tool/schema validation; controller-resolved run/Task/target identity; deny/read-only/ask precedence with sensitive default-deny; approval bound to canonical parameters and complete run/Task/owner/target/Policy context; one-shot authorized dispatch; user-priority Session arbitration; bounded typed results and no automatic replay after unknown outcomes. No runtime code, route, dependency, Python behavior or production Worker launch changes. This is a design/contract milestone, not a claim that authorization is implemented.
 
-Next R02: implement immutable Registry descriptors and strict typed parameter/result validation, with adversarial tests and no dispatch path.
+R02 implemented immutable Registry descriptors and strict typed parameter/result validation. See the R02 implementation record below.
+
+
+## M3.2d.4e-R02 — Immutable Managed Tool Registry and strict schemas
+
+R01 was verified on commit 0671b44a32d77989f3a3075ea60a284077a69b4c: Rust backend CI #351 (47668040416) and Codex native CLI compatibility #101 (47668040561), Attempt 1; all six Rust jobs and all four Codex platform jobs succeeded.
+
+R02 adds `backend-rust/src/managed_tool_registry.rs`, exports it from the crate and records the contract implementation. Tool descriptors are immutable and crate-registered only; exact name/schema-version lookup distinguishes unknown Tools from unsupported versions. The registry revision is a deterministic SHA-256 digest of sorted descriptors. Recursive closed-world parameter and result schemas enforce required/optional fields, reject unknown fields and wrong types, and bound string/enumerated values, integer/number ranges, arrays, nesting and serialized payload size. Duplicate descriptor keys and registry capacity overflow fail closed. Nine unit tests cover lookup, duplicate/capacity limits, revision stability, parameter/result validation and invalid definitions.
+
+The built-in registry is intentionally empty. The descriptor's adapter ID is metadata only; no adapter presence check, Policy, approval, Worker transport integration or dispatch exists yet. Existing Chat terminal proposal/execution behavior is unchanged. No new dependency, route, native process launch or Python backend change.
+
+Next M3.2d.4e-R03: implement deny/read-only/ask Policy evaluation and risk-class precedence, with no dispatch path. CI pending.

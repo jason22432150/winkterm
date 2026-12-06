@@ -47,6 +47,8 @@ pub mod ai_approval;
 
 pub mod ai_tool;
 
+pub mod managed_tool_registry;
+
 mod ai_target;
 
 pub mod ai_local_exec;
