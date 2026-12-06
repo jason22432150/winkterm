@@ -1,0 +1,163 @@
+# Managed Tool Registry and authorization contract — M3.2d.4e R01
+
+Status: architecture review baseline. This document does not enable Worker launch or change an existing execution route.
+
+## 1. Purpose and boundary
+
+A Worker may propose a managed Tool operation. Only the Rust Controller may resolve its identity and target, validate the registered schema, evaluate current Policy, obtain human approval when required, dispatch the operation and report its result.
+
+The Worker Protocol is transport and observation, not authority. An identifier, message, capability declaration, approval ID or successful protocol handshake is never sufficient authorization.
+
+This contract applies to future Agent Worker Tools. It does not silently replace the existing Chat/Craft/Ask terminal preview flow. The existing flow is a separate implementation that may later be adapted to shared registry and policy primitives after regression tests.
+
+## 2. Review of the current implementation
+
+Reviewed at commit `118cd7aa44fb364438a8f8bc8e92ba44b4527582`.
+
+| Component | Existing behavior | Gap before Worker integration |
+|---|---|---|
+| `ai_tool.rs` | Provider-specific parsing for one `terminal_exec` proposal; rejects unknown argument fields | No server-owned multi-tool registry or per-tool schema lookup |
+| `ai_approval.rs` | One pending approval per Chat socket; 60-second expiry; exact proposal retained server-side; context and single-use consumption checked | Context has owner/conversation/generation/terminal instance/scope, but no Worker run, Task, Tool schema, canonical parameter digest or Policy revision |
+| `ai_ws.rs` | Chat WebSocket checks a live `ApiLease`, target identity, route stamp and execution setting; approval and execution are handled in the Chat socket | Chat-specific orchestration and direct Local/SSH executors are not a reusable Worker dispatch boundary |
+| `worker_protocol.rs` | `tool.requested` validates request/task IDs, tool name syntax, positive schema version and a bounded parameters object; request/Task correlation is tracked | No lookup against a registered Tool or validation against its exact parameter schema |
+| `ai_target.rs` | Resolves existing Local/SSH session handles and checks owner/instance identity | No general Worker run context or Workspace/Host target resolver |
+| `terminal.rs` | Local PTY input is serialized through a bounded FIFO queue; optional checks run before queued operations | FIFO serialization is not user-priority arbitration |
+| `ai_ssh_exec.rs` / `ai_local_exec.rs` | Separate, bounded direct command executors with approval/authorization checks | They are not a typed Tool adapter registry; SSH cancellation cannot guarantee remote process termination |
+| `worker_native.rs` / `worker_supervisor.rs` | Native process fixture and lifecycle model exist | Production Worker launch, Task admission, Tool dispatch and managed authorization remain disabled |
+
+The current Worker protocol already distinguishes proposal observations from controller-owned events and correlates requests to registered Tasks. That is a useful foundation, but it is not a Tool authorization implementation.
+
+## 3. Registry contract
+
+### 3.1 Authority and registration
+
+- The Registry is owned by the Rust Controller and populated only by built-in, reviewed adapters in this increment.
+- A Worker cannot register, replace, enable, version-bump or describe executable Tools.
+- External plugins and dynamic registration are out of scope until a separate trust and lifecycle design is approved.
+- Tool names are stable, namespaced identifiers. A name is meaningful only with an exact positive `schema_version`.
+- Unknown names, unsupported versions, missing adapters and duplicate registrations fail closed.
+
+### 3.2 Descriptor
+
+Each registered Tool descriptor contains:
+
+- canonical `tool_name` and exact `schema_version`;
+- human-readable description for approval UI;
+- strict parameter schema and typed validator;
+- risk class: `read_only`, `mutating`, or `sensitive`;
+- target kind: `none`, `workspace`, `local_session`, `ssh_session`, or `host`;
+- required capability identifiers;
+- Policy key and adapter identifier;
+- output/result schema and bounded input/output limits.
+
+The descriptor is immutable for the lifetime of a run. A registry revision identifies the exact descriptor set used for admission. Do not accept a Worker-provided schema, risk class, target, adapter, Policy key or revision.
+
+### 3.3 Proposal wire contract
+
+A Worker `tool.requested` event contains only:
+
+- `request_id`;
+- controller-bound `task_id`;
+- `tool_name`;
+- exact `schema_version`;
+- structured `parameters`.
+
+The Controller validates the envelope and correlation first, then resolves the descriptor and validates parameters against that descriptor. Per-Tool validation rejects unknown fields, wrong types, missing required fields, out-of-range values and unsupported combinations. The existing 1 MiB frame ceiling and 128 top-level parameter-field ceiling are transport/parser ceilings, not permission to accept arbitrary nested or unbounded data. Each Tool declares stricter measured limits.
+
+Worker proposals must not contain `owner_id`, role, credential, target/session/host/workspace path, approval state, Policy decision, executable path, shell command chosen outside the registered Tool schema, or controller-only event fields. Such fields are rejected rather than ignored.
+
+## 4. Controller-resolved execution context
+
+Before Policy evaluation, the Controller constructs a non-deserializable context from its authenticated run record:
+
+- principal/owner and live credential lease;
+- `agent_id`, `worker_id`, `run_id`, and `task_id`;
+- registry revision and Tool descriptor;
+- controller-resolved Workspace, Session, Host or other target identity;
+- target instance/generation handle;
+- request correlation and bounded deadline/resource budget.
+
+The Worker may refer to a Task and request ID already registered for that run. It cannot choose or override the principal, target, workspace root, host connection, terminal handle, permission or lease. Re-resolve and compare the exact live target immediately before dispatch.
+
+A same-user Worker process is fault isolation, not an OS sandbox. Managed Tool Policy controls only operations routed through the Registry; it does not restrict the Worker's ambient OS access.
+
+## 5. Policy and approval decision
+
+### 5.1 Policy precedence
+
+The initial decision set remains compatible with existing project behavior:
+
+- `deny`: deny every request for the applicable Tool/policy key;
+- `read_only`: allow only registered read-only Tools; reject mutating and sensitive Tools;
+- `ask`: allow eligible read-only Tools under their declared read-only policy and require a fresh human approval for mutating Tools.
+
+Deny always wins. Sensitive Tools are denied by default and remain unavailable until an explicit administrator-controlled policy enables a reviewed use case; when enabled, they still require explicit approval. No implicit `auto` or provider-controlled allow mode is introduced.
+
+The Controller evaluates the current policy on every dispatch. Policy changes invalidate pending approvals whose captured policy revision no longer matches. A policy snapshot is evidence, not a substitute for the live check.
+
+### 5.2 Approval binding
+
+A pending approval is bound to a digest of the canonical tuple:
+
+`tool_name + schema_version + canonical_parameters + principal + credential_generation + agent_id + worker_id + run_id + task_id + workspace_id + target_kind + target_id + target_instance + policy_revision + expiry`.
+
+The digest is computed by the Controller after strict validation and canonicalization. The approval record also retains the typed validated request; a digest alone is not executable data.
+
+- Approval IDs are random, opaque, server-created, single-use references; they are not bearer credentials.
+- Never store or send the raw access key as part of the approval.
+- Any parameter, Task, run, target, owner/lease, registry or Policy revision change invalidates the approval and requires a new proposal.
+- Approval expires on a monotonic deadline and is consumed exactly once.
+- Approval UI displays the exact Tool, target, risk, validated parameters and meaningful effects. Truncated or ambiguous display must not be approvable.
+- If no authorized interactive approval surface is available, deny immediately; do not queue a future approval.
+- The Worker cannot approve itself or report an approval result.
+
+The existing Chat `ApprovalSlot` remains valid for its current socket-bound terminal flow, but must not be reused as the Worker approval store without extending its context and tests.
+
+## 6. Dispatch and Session Input Coordinator
+
+After Policy and approval, the Controller produces a one-shot, non-cloneable authorized call. The adapter rechecks the live lease, target instance, Task/run state, registry revision and current Policy immediately before the side effect. Adapters accept typed validated parameters, not raw Worker JSON or arbitrary executable paths.
+
+Terminal operations use a controller-owned Session Input Coordinator. All user and Agent writes to one Session are serialized through the same actor; the Worker never receives a PTY/SSH actor handle. User-interactive input has priority over Agent writes. Queue capacity is bounded, Agent requests are rejected when full, and a user action can pre-empt or invalidate a not-yet-dispatched Agent write. Resize and close operations retain explicit ordering semantics. FIFO serialization alone does not satisfy this priority requirement.
+
+Local and SSH targets retain their existing owner, connection, host-key and live lease checks. An SSH channel close is not proof that a remote process stopped.
+
+## 7. Results, retries and audit
+
+- The Controller alone emits `tool.started`, `tool.completed`, `tool.failed` and approval-resolution events.
+- Every result/fault must match one outstanding request and its Task exactly once.
+- Result schemas are Tool-specific, bounded and redacted before forwarding or persistence.
+- A timeout, Worker crash or transport loss after dispatch is an unknown outcome. Do not automatically replay a mutating operation.
+- Record bounded metadata: Tool/schema, principal and target IDs, Task/run, policy decision/revision, approval reference, timestamps, outcome and cleanup evidence. Do not persist raw secrets or unrestricted terminal output as audit metadata.
+- A GUI disconnect does not silently revoke an otherwise authorized run, but any operation requiring interactive approval is denied if its approval surface is unavailable.
+
+## 8. Required adversarial tests
+
+Before enabling any Worker Tool dispatch, tests must cover:
+
+1. Unknown Tool, unsupported schema version, missing adapter and duplicate registry entry.
+2. Unknown/missing/extra parameters, wrong types, oversized nested values and canonicalization stability.
+3. Forged owner, role, target, Workspace, Session, Host, Policy, adapter and approval fields.
+4. Cross-run/cross-Task request IDs, replayed requests and mismatched response Task IDs.
+5. Deny precedence, read-only/mutating mismatch, sensitive default-deny and policy revision changes.
+6. Approval digest mismatch, altered parameters/target/Task, expiry, denial, duplicate consumption and unavailable approval UI.
+7. Credential rotation/revocation, role downgrade, owner deletion and target replacement immediately before dispatch and during long-running operations.
+8. User input priority, non-interleaving, bounded queue overflow, close/resize races and cancellation before dispatch.
+9. Unknown outcome after side effect: no automatic replay; explicit reconciliation required.
+10. Result schema violations, output bounds, redaction and controller-only event forgery.
+
+Linux, Windows and macOS 15 must each pass applicable native Session/IPC acceptance. Fixture process tests alone do not enable production Worker launch.
+
+## 9. Implementation sequence
+
+- **R01 — Contract review (this commit):** inventory existing modules, record gaps and establish the Registry/Policy/approval/Session arbitration contract. Documentation only.
+- **R02 — Registry types:** add immutable built-in descriptors, typed parameter/result validators and schema/version tests. No dispatch.
+- **R03 — Policy evaluator:** implement deny/read-only/ask precedence, risk-class checks and registry/policy revision snapshots. No dispatch.
+- **R04 — Worker approval broker:** bind approvals to canonical request and controller-resolved run/Task/target context; expiry, invalidation and one-shot consumption tests. No dispatch.
+- **R05 — Session Input Coordinator:** unify user/Agent operation ordering with user priority and bounded queues; preserve current terminal behavior.
+- **R06 — Adapter boundary:** create typed adapters that accept only authorized calls; do not connect Worker transport yet.
+- **R07 — Controller integration:** connect `tool.requested` to Registry → Policy → approval → adapter, with request/Task correlation and adversarial integration tests.
+- **R08 — Native acceptance:** validate all required platforms, controller loss, cancellation, unknown outcomes and cleanup evidence. Production launch remains disabled until all release gates pass.
+
+## 10. Explicit non-goals
+
+This increment does not add a public Worker route, arbitrary shell RPC, dynamic plugin installation, new credential transport, OS sandbox, automatic retry, enterprise authorization service or new dependency. It does not modify the legacy Python backend or existing browser terminal protocol.
