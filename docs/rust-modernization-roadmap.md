@@ -1474,7 +1474,10 @@ M3.2d.4c verified on commit c516df112df8a68c7d4a71c3d19b366fbbf6b2be: Rust backe
 - [x] Define Worker stdio process boundary and explicitly separate it from browser Terminal WebSocket/Session IPC.
 - [x] Define Tool request, Policy/approval binding, redaction, resource/backpressure and failure semantics.
 - [x] Keep this milestone documentation-only; no runtime endpoint, dependency, process launch, credential or Python behavior changes.
-M3.2d.4d verified on commit 41883e0660e2bb98ae937f84574427e5586e3fe3: Rust backend CI #330 (Run ID 47612728757, Attempt 1) and Codex native CLI compatibility CI #80 (Run ID 47612728751, Attempt 1) both succeeded for the exact pull_request commit.\n\n### M3.2d.4d — Worker Launch Sandbox design\n- [x] Define executable resolution, argument handling, Workspace filesystem grants and race-resistant path boundaries.
+M3.2d.4d verified on commit 41883e0660e2bb98ae937f84574427e5586e3fe3: Rust backend CI #330 (Run ID 47612728757, Attempt 1) and Codex native CLI compatibility CI #80 (Run ID 47612728751, Attempt 1) both succeeded for the exact pull_request commit.
+
+### M3.2d.4d — Worker Launch Sandbox design
+- [x] Define executable resolution, argument handling, Workspace filesystem grants and race-resistant path boundaries.
 - [x] Define environment/handle allowlist and run-scoped secret delivery; keep WinkTerm vault credentials inside Managed Tools.
 - [x] Define Linux Landlock/seccomp/namespaces/cgroup v2, macOS 15 App Sandbox constraints, and Windows Job Object + AppContainer containment requirements.
 - [x] Define explicit network profiles, resource accounting, graceful/forced process-tree shutdown and reaping semantics.
