@@ -78,7 +78,7 @@ async fn run_fixture(
     supervisor.await.map_err(|error| io::Error::other(error.to_string()))?;
     let result = raw_result.expect("selected result branch");
     let observed = match result {
-        Ok(output) => {
+        Ok(Ok(output)) => {
             let deadlines = RunDeadlines::new(
                 Instant::now(), Duration::from_secs(10), Duration::from_secs(10), Duration::from_secs(20),
             ).expect("valid parser deadlines");
@@ -94,14 +94,18 @@ async fn run_fixture(
             };
             Observation { outcome, exit_code: output.exit_code, kill_requested: false }
         }
-        Err("Local command timed out") => Observation {
+        Ok(Err("Local command timed out")) => Observation {
             outcome: Outcome::ExitDeadline, exit_code: None, kill_requested: true,
         },
-        Err("Local command cancelled") => Observation {
+        Ok(Err("Local command cancelled")) => Observation {
             outcome: Outcome::CancelRequested, exit_code: None, kill_requested: true,
         },
-        Err(_) => Observation {
+        Ok(Err(_)) => Observation {
             outcome: Outcome::SupervisorFailed("native process cleanup or pipe supervision failed"),
+            exit_code: None, kill_requested: false,
+        },
+        Err(_) => Observation {
+            outcome: Outcome::SupervisorFailed("native supervisor result unavailable"),
             exit_code: None, kill_requested: false,
         },
     };
