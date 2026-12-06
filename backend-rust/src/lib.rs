@@ -91,3 +91,5 @@ pub mod worker_platform;
 pub mod worker_supervisor;
 
 pub mod worker_budget;
+
+pub mod worker_pipe;

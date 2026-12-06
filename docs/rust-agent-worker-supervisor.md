@@ -41,3 +41,7 @@ R02 CI pending.
 ## R03 — Output accounting and monotonic deadlines
 
 R02 passed Rust CI #337 (47621507456) and Codex CI #87 (47621507414) on 65d27b8e83a172975299f5f935d3dd7236818c96. R03 adds worker_budget.rs with cumulative stdout/stderr and combined byte limits, sticky output faults, monotonic startup/idle/absolute run deadlines, and eight deterministic tests. Validated activity only refreshes idle after readiness; duplicate readiness does not reset idle. Limits are caller supplied, not production defaults. No actual pipe reader, rate limiter, OS resource enforcement or launcher is connected. Native containment and bounded pipe integration remain open.
+
+## M3.2d.4h-R04 — Bounded fixture pipe reader
+
+R03 verified on cac6bd017626d513066d11cad7bcaee3956eecb7: Rust CI #338 (47630014700) and Codex CI #88 (47630014786), attempt 1, both success. Add worker_pipe.rs with concurrent bounded async reads, cumulative byte accounting, monotonic deadline checks during idle and flood, strict frame/sequence checks, and fixture-only ready observation. Stderr is counted and discarded, never logged. EOF on both streams is not process exit evidence. Five unit tests and one Cargo-built fixture subprocess integration test are added. This is deliberately fixture-only: no production handshake authority, tool dispatch, rate limiting, native containment or supervisor launch. Next R05: integrate stop/cleanup ownership and test abnormal fixture process exits; native containment and measured resource profiles remain open. CI pending.
