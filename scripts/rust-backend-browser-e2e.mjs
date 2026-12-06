@@ -9,7 +9,7 @@ const web = "http://127.0.0.1:3000/";
 const origin = new URL(web).origin;
 const rust = "http://127.0.0.1:8001";
 assert.ok(process.env.CHROME_PATH && process.env.E2E_ADMIN_TOKEN);
-const legacy = /^\/api\/(settings(?:\/|$)|app\/update\/|ssh\/connections(?:\/|$)|sessions\/stream$|codex\/|models\/)/;
+const legacy = /^\/api\/(settings(?:\/|$)|app\/update\/|ssh\/connections(?:\/|$)|sessions\/stream$|codex\/|models\/|agent(?:\/|$))/;
 let stage = "initialization";
 function step(name) { stage = name; console.log("Backend E2E: " + name); }
 const servers = [];
@@ -132,6 +132,18 @@ async function assertPython(page, state){
   assert.ok(state.requests.some(x=>x.path==="/api/app/update/check"));
 }
 try{
+  step("real Rust legacy external agent API is not exposed");
+  // The legacy agent protocol is not a Rust compatibility API. A web access
+  // key must not activate a legacy handshake or allow implicit fallback.
+  for(const path of ["/api/agent/handshake","/api/agent/skill.md","/api/agent/http.md",
+    "/api/agent/install.md","/api/agent/terminals","/api/agent/ssh/connections",
+    "/api/agent/events/recent","/ws/agent"]){
+    for(const headers of [{},{"X-Access-Key":process.env.E2E_ADMIN_TOKEN}]){
+      const response=await fetch(rust+path,{headers,redirect:"manual",signal:AbortSignal.timeout(5000)});
+      assert.equal(response.status,404,"Unexpected legacy agent route: "+path);
+      await response.arrayBuffer();
+    }
+  }
   step("real Rust first-run language preference");
   const first=await open(rust,process.env.E2E_ADMIN_TOKEN,false);
   await first.page.waitForSelector(".language-selector-overlay",{visible:true});
