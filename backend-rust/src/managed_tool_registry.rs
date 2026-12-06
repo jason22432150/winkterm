@@ -928,6 +928,12 @@ pub mod policy {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct PolicyRevision([u8; 32]);
 
+    impl PolicyRevision {
+        pub fn as_bytes(&self) -> &[u8; 32] {
+            &self.0
+        }
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct PolicyEvaluation {
         registry_revision: RegistryRevision,
@@ -1151,6 +1157,511 @@ pub mod policy {
         fn invalid_policy_key_or_generation_is_rejected() {
             assert!(PolicySnapshot::new("invalid", None, None, None, false, 1).is_none());
             assert!(PolicySnapshot::new("tools.fixture.operation", None, None, None, false, 0).is_none());
+        }
+    }
+}
+
+
+/// M3.2d.4e-R04: controller-owned, single-slot approval primitive.
+/// No HTTP/IPC routes, live credential resolver, UI or adapter dispatch are
+/// connected. The Controller must supply authenticated current context and
+/// live policy; Worker messages must never construct this authority.
+pub mod approval {
+    use super::policy::{PolicyDecision, PolicyEvaluation, PolicySnapshot};
+    use super::*;
+    use std::time::{Duration, Instant};
+    use uuid::Uuid;
+
+    pub const APPROVAL_TTL: Duration = Duration::from_secs(60);
+
+    /// These identifiers are resolved by the Controller, not deserialized
+    /// from the proposal. Credential generation is an opaque non-secret ID.
+    #[derive(Clone, PartialEq, Eq, Serialize)]
+    pub struct ApprovalContext {
+        pub principal: String,
+        pub credential_generation: String,
+        pub agent_id: String,
+        pub worker_id: String,
+        pub run_id: String,
+        pub task_id: String,
+        pub request_id: String,
+        pub workspace_id: String,
+        pub target_kind: ToolTargetKind,
+        pub target_id: Option<String>,
+        pub target_instance: Option<String>,
+        pub approval_surface_id: String,
+    }
+
+    impl ApprovalContext {
+        fn valid(&self) -> bool {
+            [
+                &self.principal,
+                &self.credential_generation,
+                &self.agent_id,
+                &self.worker_id,
+                &self.run_id,
+                &self.task_id,
+                &self.request_id,
+                &self.workspace_id,
+                &self.approval_surface_id,
+            ]
+            .iter()
+            .all(|value| valid_identifier(value))
+                && match self.target_kind {
+                    ToolTargetKind::None => {
+                        self.target_id.is_none() && self.target_instance.is_none()
+                    }
+                    _ => {
+                        self.target_id.as_deref().is_some_and(valid_identifier)
+                            && self.target_instance.as_deref().is_some_and(valid_identifier)
+                    }
+                }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct ApprovalDigest([u8; 32]);
+
+    impl ApprovalDigest {
+        pub fn to_hex(self) -> String {
+            self.0.iter().map(|byte| format!("{byte:02x}")).collect()
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ApprovalError {
+        InvalidContext,
+        InvalidProposal,
+        NotApprovalEligible,
+        SurfaceUnavailable,
+        AlreadyPending,
+        InvalidDeadline,
+        NoPending,
+        Mismatch,
+        Invalidated,
+    }
+
+    // Only validated, canonicalized values are retained. No raw access key
+    // or Worker-selected target metadata enters this record.
+    struct Request {
+        context: ApprovalContext,
+        tool_name: String,
+        schema_version: u32,
+        parameters: Value,
+        evaluation: PolicyEvaluation,
+    }
+
+    fn canonical_value(value: Value) -> Value {
+        match value {
+            Value::Object(fields) => {
+                let sorted: BTreeMap<_, _> = fields.into_iter().collect();
+                Value::Object(
+                    sorted
+                        .into_iter()
+                        .map(|(key, value)| (key, canonical_value(value)))
+                        .collect(),
+                )
+            }
+            Value::Array(items) => Value::Array(items.into_iter().map(canonical_value).collect()),
+            other => other,
+        }
+    }
+
+    struct Pending {
+        id: Uuid,
+        digest: ApprovalDigest,
+        request: Request,
+        deadline: Instant,
+    }
+
+    impl Pending {
+        fn matches_live(
+            &self,
+            current: &ApprovalContext,
+            registry: &ManagedToolRegistry,
+            policy: &PolicySnapshot,
+            surface_available: bool,
+            now: Instant,
+        ) -> bool {
+            surface_available
+                && now < self.deadline
+                && &self.request.context == current
+                && policy.evaluate(
+                    registry,
+                    &self.request.tool_name,
+                    self.request.schema_version,
+                ) == self.request.evaluation
+        }
+    }
+
+    /// Borrowed complete request for the trusted approval surface. Never
+    /// send this notice to the Worker. A UI must not approve a truncated or
+    /// ambiguous rendering; the UI itself is a later integration task.
+    pub struct ApprovalNotice<'a> {
+        pub id: Uuid,
+        pub digest: ApprovalDigest,
+        pub context: &'a ApprovalContext,
+        pub tool_name: &'a str,
+        pub schema_version: u32,
+        pub parameters: &'a Value,
+        pub description: &'a str,
+        pub risk: ToolRiskClass,
+        pub expires_in: Duration,
+    }
+
+    /// Non-cloneable, one-use evidence, not a dispatch token. No constructor
+    /// is exposed. Recheck live context/policy/deadline before consuming it.
+    pub struct ApprovedRequest(Pending);
+
+    pub struct ValidatedRequest(Request);
+
+    impl ValidatedRequest {
+        pub fn context(&self) -> &ApprovalContext {
+            &self.0.context
+        }
+
+        pub fn tool_name(&self) -> &str {
+            &self.0.tool_name
+        }
+
+        pub fn schema_version(&self) -> u32 {
+            self.0.schema_version
+        }
+
+        pub fn parameters(&self) -> &Value {
+            &self.0.parameters
+        }
+    }
+
+    impl ApprovedRequest {
+        pub fn consume(
+            self,
+            current: &ApprovalContext,
+            registry: &ManagedToolRegistry,
+            policy: &PolicySnapshot,
+            surface_available: bool,
+            now: Instant,
+        ) -> Result<ValidatedRequest, ApprovalError> {
+            if !self.0.matches_live(current, registry, policy, surface_available, now) {
+                return Err(ApprovalError::Invalidated);
+            }
+            Ok(ValidatedRequest(self.0.request))
+        }
+    }
+
+    /// One pending request per Controller-owned run slot. The caller must
+    /// serialize access, bind the slot to its run and authenticate UI events.
+    pub struct ApprovalSlot {
+        origin: Instant,
+        pending: Option<Pending>,
+    }
+
+    impl ApprovalSlot {
+        pub fn new(now: Instant) -> Self {
+            Self {
+                origin: now,
+                pending: None,
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn propose<'a>(
+            &'a mut self,
+            context: ApprovalContext,
+            registry: &'a ManagedToolRegistry,
+            policy: &PolicySnapshot,
+            tool_name: &str,
+            schema_version: u32,
+            parameters: Value,
+            surface_available: bool,
+            now: Instant,
+        ) -> Result<ApprovalNotice<'a>, ApprovalError> {
+            self.expire(now);
+            if !surface_available {
+                return Err(ApprovalError::SurfaceUnavailable);
+            }
+            if !context.valid() {
+                return Err(ApprovalError::InvalidContext);
+            }
+            if self.pending.is_some() {
+                return Err(ApprovalError::AlreadyPending);
+            }
+            let descriptor = registry
+                .resolve(tool_name, schema_version)
+                .map_err(|_| ApprovalError::InvalidProposal)?;
+            if descriptor.target_kind() != context.target_kind {
+                return Err(ApprovalError::InvalidContext);
+            }
+            descriptor
+                .validate_parameters(&parameters)
+                .map_err(|_| ApprovalError::InvalidProposal)?;
+            let evaluation = policy.evaluate(registry, tool_name, schema_version);
+            if evaluation.decision() != PolicyDecision::ApprovalRequired {
+                return Err(ApprovalError::NotApprovalEligible);
+            }
+            let deadline = now
+                .checked_add(APPROVAL_TTL)
+                .ok_or(ApprovalError::InvalidDeadline)?;
+            let expiry_offset = deadline
+                .checked_duration_since(self.origin)
+                .filter(|_| now >= self.origin)
+                .ok_or(ApprovalError::InvalidDeadline)?;
+            let parameters = canonical_value(parameters);
+            let id = Uuid::new_v4();
+            // Structured serialization avoids delimiter ambiguity. Expiry is
+            // relative to this slot's monotonic origin, not wall-clock time.
+            let binding = serde_json::json!([
+                id.to_string(),
+                tool_name,
+                schema_version,
+                &parameters,
+                &context,
+                evaluation.registry_revision().to_hex(),
+                evaluation.policy_revision().as_bytes(),
+                expiry_offset.as_nanos().to_string(),
+            ]);
+            let mut hash = Sha256::new();
+            hash.update(b"winkterm-managed-tool-approval-v1\0");
+            hash.update(serde_json::to_vec(&binding).map_err(|_| ApprovalError::InvalidProposal)?);
+            let digest = ApprovalDigest(hash.finalize().into());
+            let pending = self.pending.insert(Pending {
+                id,
+                digest,
+                request: Request {
+                    context,
+                    tool_name: tool_name.to_owned(),
+                    schema_version,
+                    parameters,
+                    evaluation,
+                },
+                deadline,
+            });
+            Ok(ApprovalNotice {
+                id,
+                digest,
+                context: &pending.request.context,
+                tool_name: &pending.request.tool_name,
+                schema_version,
+                parameters: &pending.request.parameters,
+                description: descriptor.description(),
+                risk: descriptor.risk_class(),
+                expires_in: APPROVAL_TTL,
+            })
+        }
+
+        /// The caller authenticates the interactive decision; neither the
+        /// opaque ID nor the digest is a bearer credential.
+        #[allow(clippy::too_many_arguments)]
+        pub fn decide(
+            &mut self,
+            id: Uuid,
+            digest: ApprovalDigest,
+            current: &ApprovalContext,
+            registry: &ManagedToolRegistry,
+            policy: &PolicySnapshot,
+            approved: bool,
+            surface_available: bool,
+            now: Instant,
+        ) -> Result<Option<ApprovedRequest>, ApprovalError> {
+            self.expire(now);
+            let pending = self.pending.as_ref().ok_or(ApprovalError::NoPending)?;
+            if pending.id != id {
+                return Err(ApprovalError::Mismatch);
+            }
+            // A response for this slot is terminal even on digest mismatch,
+            // stale context, policy changes or human denial.
+            let pending = self.pending.take().ok_or(ApprovalError::NoPending)?;
+            if pending.digest != digest {
+                return Err(ApprovalError::Mismatch);
+            }
+            if !pending.matches_live(current, registry, policy, surface_available, now) {
+                return Err(ApprovalError::Invalidated);
+            }
+            Ok(approved.then_some(ApprovedRequest(pending)))
+        }
+
+        pub fn expire(&mut self, now: Instant) {
+            if self.pending.as_ref().is_some_and(|pending| now >= pending.deadline) {
+                self.pending = None;
+            }
+        }
+
+        pub fn cancel(&mut self) {
+            self.pending = None;
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::managed_tool_registry::policy::PolicyMode;
+        use serde_json::json;
+
+        fn registry(risk: ToolRiskClass) -> ManagedToolRegistry {
+            let schema = PayloadSchema::new(
+                ValueSchema::Object {
+                    fields: [("path".to_owned(), FieldSchema::required(ValueSchema::String {
+                        min_bytes: 1,
+                        max_bytes: 64,
+                        allowed_values: None,
+                    }))].into(),
+                },
+                128,
+                1,
+            ).unwrap();
+            ManagedToolRegistry::from_builtins([ToolDescriptor::new(
+                "fixture.write",
+                1,
+                "Fixture write",
+                risk,
+                ToolTargetKind::Workspace,
+                BTreeSet::new(),
+                "tools.fixture.write",
+                "fixture.write",
+                schema.clone(),
+                schema,
+            ).unwrap()]).unwrap()
+        }
+
+        fn policy(generation: u64, mode: PolicyMode) -> PolicySnapshot {
+            PolicySnapshot::new("tools.fixture.write", Some(mode), None, None, false, generation).unwrap()
+        }
+
+        fn context() -> ApprovalContext {
+            ApprovalContext {
+                principal: "owner".into(),
+                credential_generation: "generation-1".into(),
+                agent_id: "agent-1".into(),
+                worker_id: "worker-1".into(),
+                run_id: "run-1".into(),
+                task_id: "task-1".into(),
+                request_id: "request-1".into(),
+                workspace_id: "workspace-1".into(),
+                target_kind: ToolTargetKind::Workspace,
+                target_id: Some("workspace-1".into()),
+                target_instance: Some("instance-1".into()),
+                approval_surface_id: "surface-1".into(),
+            }
+        }
+
+        fn propose(
+            slot: &mut ApprovalSlot,
+            registry: &ManagedToolRegistry,
+            policy: &PolicySnapshot,
+            now: Instant,
+        ) -> (Uuid, ApprovalDigest) {
+            let notice = slot.propose(
+                context(), registry, policy, "fixture.write", 1,
+                json!({"path":"a.txt"}), true, now,
+            ).unwrap();
+            assert_eq!(notice.parameters, &json!({"path":"a.txt"}));
+            (notice.id, notice.digest)
+        }
+
+        #[test]
+        fn single_use_and_exact_retained_parameters() {
+            let now = Instant::now();
+            let registry = registry(ToolRiskClass::Mutating);
+            let policy = policy(1, PolicyMode::Ask);
+            let mut slot = ApprovalSlot::new(now);
+            let (id, digest) = propose(&mut slot, &registry, &policy, now);
+            assert!(slot.propose(context(), &registry, &policy, "fixture.write", 1,
+                json!({"path":"b.txt"}), true, now).is_err());
+            let approved = slot.decide(id, digest, &context(), &registry, &policy, true, true, now)
+                .unwrap().unwrap();
+            assert!(slot.decide(id, digest, &context(), &registry, &policy, true, true, now).is_err());
+            let request = approved.consume(&context(), &registry, &policy, true, now).unwrap();
+            assert_eq!(request.parameters(), &json!({"path":"a.txt"}));
+            assert_eq!(request.tool_name(), "fixture.write");
+        }
+
+        #[test]
+        fn wrong_context_digest_and_surface_cannot_approve() {
+            let now = Instant::now();
+            let registry = registry(ToolRiskClass::Mutating);
+            let policy = policy(1, PolicyMode::Ask);
+            let mut slot = ApprovalSlot::new(now);
+            let mut changed = context();
+            changed.task_id = "task-2".into();
+            let (id, digest) = propose(&mut slot, &registry, &policy, now);
+            assert!(slot.decide(id, digest, &changed, &registry, &policy, true, true, now).is_err());
+            let (id, digest) = propose(&mut slot, &registry, &policy, now);
+            let mut altered = digest;
+            altered.0[0] ^= 1;
+            assert!(slot.decide(id, altered, &context(), &registry, &policy, true, true, now).is_err());
+            assert!(slot.decide(id, digest, &context(), &registry, &policy, true, true, now).is_err());
+            let (id, digest) = propose(&mut slot, &registry, &policy, now);
+            assert!(slot.decide(id, digest, &context(), &registry, &policy, true, false, now).is_err());
+        }
+
+        #[test]
+        fn rejects_denied_read_only_invalid_and_unavailable_proposals() {
+            let now = Instant::now();
+            let mut slot = ApprovalSlot::new(now);
+            let reg = registry(ToolRiskClass::Mutating);
+            let ask = policy(1, PolicyMode::Ask);
+            for mode in [PolicyMode::Deny, PolicyMode::ReadOnly] {
+                assert!(slot.propose(context(), &reg, &policy(1, mode), "fixture.write", 1,
+                    json!({"path":"a"}), true, now).is_err());
+            }
+            assert!(slot.propose(context(), &registry(ToolRiskClass::ReadOnly), &ask,
+                "fixture.write", 1, json!({"path":"a"}), true, now).is_err());
+            assert!(slot.propose(context(), &reg, &ask, "fixture.write", 1,
+                json!({"path":"a","approved":true}), true, now).is_err());
+            assert!(slot.propose(context(), &reg, &ask, "fixture.write", 1,
+                json!({"path":"a"}), false, now).is_err());
+        }
+
+        #[test]
+        fn expiry_denial_and_cancellation_are_terminal() {
+            let now = Instant::now();
+            let registry = registry(ToolRiskClass::Mutating);
+            let policy = policy(1, PolicyMode::Ask);
+            let mut slot = ApprovalSlot::new(now);
+            let (id, digest) = propose(&mut slot, &registry, &policy, now);
+            assert!(slot.decide(id, digest, &context(), &registry, &policy, true, true,
+                now + APPROVAL_TTL).is_err());
+            let (id, digest) = propose(&mut slot, &registry, &policy, now);
+            assert!(slot.decide(id, digest, &context(), &registry, &policy, false, true, now)
+                .unwrap().is_none());
+            let (id, digest) = propose(&mut slot, &registry, &policy, now);
+            slot.cancel();
+            assert!(slot.decide(id, digest, &context(), &registry, &policy, true, true, now).is_err());
+        }
+
+        #[test]
+        fn live_recheck_rejects_policy_generation_target_and_expiry_changes() {
+            let now = Instant::now();
+            let registry = registry(ToolRiskClass::Mutating);
+            let ask = policy(1, PolicyMode::Ask);
+            let changed = policy(2, PolicyMode::Ask);
+            let mut slot = ApprovalSlot::new(now);
+            let (id, digest) = propose(&mut slot, &registry, &ask, now);
+            assert!(slot.decide(id, digest, &context(), &registry, &changed, true, true, now).is_err());
+            for case in 0..4 {
+                let (id, digest) = propose(&mut slot, &registry, &ask, now);
+                let approved = slot.decide(id, digest, &context(), &registry, &ask, true, true, now)
+                    .unwrap().unwrap();
+                let mut current = context();
+                if case == 1 {
+                    current.target_instance = Some("instance-2".into());
+                }
+                if case == 2 {
+                    current.credential_generation = "generation-2".into();
+                }
+                assert!(approved.consume(&current, &registry,
+                    if case == 0 { &changed } else { &ask }, true,
+                    if case == 3 { now + APPROVAL_TTL } else { now }).is_err());
+            }
+        }
+
+        #[test]
+        fn canonical_objects_preserve_values_and_array_order() {
+            let a = json!({"z":[2,1],"a":{"b":true,"a":null}});
+            let b = json!({"a":{"a":null,"b":true},"z":[2,1]});
+            assert_eq!(serde_json::to_vec(&canonical_value(a)).unwrap(),
+                serde_json::to_vec(&canonical_value(b)).unwrap());
+            assert_ne!(canonical_value(json!([1,2])), canonical_value(json!([2,1])));
         }
     }
 }
