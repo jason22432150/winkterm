@@ -4,8 +4,9 @@
 //! exactly that many UTF-8 JSON bytes. The decoder is incremental and keeps
 //! at most MAX_FRAME_BYTES + 4 bytes of incomplete frame state.
 
-use serde::Deserialize;
-use serde_json::Value;
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use serde_json::{Map, Number, Value};
 use std::fmt;
 
 pub const PROTOCOL_NAME: &str = "winkterm.agent-worker";
@@ -33,6 +34,7 @@ pub enum ProtocolError {
     UnsupportedWorkerEvent,
     UnexpectedWorkerCommand,
     TruncatedFrame,
+    StreamClosed,
 }
 
 impl fmt::Display for ProtocolError {
@@ -53,6 +55,7 @@ impl fmt::Display for ProtocolError {
             Self::UnsupportedWorkerEvent => write!(f, "unsupported worker event"),
             Self::UnexpectedWorkerCommand => write!(f, "worker sent a controller-only command"),
             Self::TruncatedFrame => write!(f, "EOF inside protocol frame"),
+            Self::StreamClosed => write!(f, "protocol stream is closed"),
         }
     }
 }
@@ -63,13 +66,40 @@ impl std::error::Error for ProtocolError {}
 pub struct FrameDecoder {
     pending: Vec<u8>,
     expected_payload: Option<usize>,
+    fault: Option<ProtocolError>,
+    closed: bool,
 }
 
 impl FrameDecoder {
     pub fn new() -> Self { Self::default() }
     pub fn buffered_len(&self) -> usize { self.pending.len() }
 
+    /// A framing fault is terminal for this decoder/run. No frame from a
+    /// failing feed is delivered, even if a valid frame preceded the fault.
     pub fn feed(&mut self, input: &[u8]) -> Result<Vec<Vec<u8>>, ProtocolError> {
+        if let Some(fault) = &self.fault {
+            return Err(fault.clone());
+        }
+        if self.closed {
+            return Err(ProtocolError::StreamClosed);
+        }
+        match self.feed_inner(input) {
+            Ok(frames) => Ok(frames),
+            Err(fault) => {
+                self.latch_fault(fault.clone());
+                Err(fault)
+            }
+        }
+    }
+
+    fn latch_fault(&mut self, fault: ProtocolError) {
+        self.pending = Vec::new();
+        self.expected_payload = None;
+        self.fault = Some(fault);
+        self.closed = true;
+    }
+
+    fn feed_inner(&mut self, input: &[u8]) -> Result<Vec<Vec<u8>>, ProtocolError> {
         if input.len() > MAX_READ_CHUNK_BYTES {
             return Err(ProtocolError::ReadChunkTooLarge);
         }
@@ -109,12 +139,19 @@ impl FrameDecoder {
         Ok(output)
     }
 
-    pub fn finish(&self) -> Result<(), ProtocolError> {
-        if self.expected_payload.is_some() || !self.pending.is_empty() {
-            Err(ProtocolError::TruncatedFrame)
-        } else {
-            Ok(())
+    /// EOF seals the decoder, including when no frame is pending. Repeated
+    /// finish calls return the original outcome; feed cannot reopen it.
+    pub fn finish(&mut self) -> Result<(), ProtocolError> {
+        if let Some(fault) = &self.fault {
+            return Err(fault.clone());
         }
+        if self.expected_payload.is_some() || !self.pending.is_empty() {
+            let fault = ProtocolError::TruncatedFrame;
+            self.latch_fault(fault.clone());
+            return Err(fault);
+        }
+        self.closed = true;
+        Ok(())
     }
 }
 
@@ -156,9 +193,93 @@ fn valid_identifier(value: &str) -> bool {
         && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
+// Deserialize JSON once with duplicate-key rejection at every object level.
+// serde_json's normal recursion limit remains enabled. Never return raw
+// deserializer errors (which can contain untrusted input) to the caller.
+struct StrictValue(Value);
+
+impl<'de> Deserialize<'de> for StrictValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(StrictVisitor)
+    }
+}
+
+struct StrictVisitor;
+
+impl<'de> Visitor<'de> for StrictVisitor {
+    type Value = StrictValue;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("JSON without duplicate object keys")
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(StrictValue(Value::Bool(value)))
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(StrictValue(Value::Number(Number::from(value))))
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(StrictValue(Value::Number(Number::from(value))))
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+        Number::from_f64(value)
+            .map(|number| StrictValue(Value::Number(number)))
+            .ok_or_else(|| E::custom("invalid JSON number"))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(StrictValue(Value::String(value.to_owned())))
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        Ok(StrictValue(Value::String(value)))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(StrictValue(Value::Null))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut values = Vec::new();
+        while let Some(value) = seq.next_element::<StrictValue>()? {
+            values.push(value.0);
+        }
+        Ok(StrictValue(Value::Array(values)))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut values = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if values.contains_key(&key) {
+                return Err(de::Error::custom("duplicate JSON object key"));
+            }
+            let value = map.next_value::<StrictValue>()?;
+            values.insert(key, value.0);
+        }
+        Ok(StrictValue(Value::Object(values)))
+    }
+}
+
 pub fn parse_envelope(json: &[u8], expected_run_id: &str) -> Result<Envelope, ProtocolError> {
+    if json.is_empty() {
+        return Err(ProtocolError::EmptyFrame);
+    }
+    if json.len() > MAX_FRAME_BYTES {
+        return Err(ProtocolError::FrameTooLarge {
+            declared: json.len(),
+            maximum: MAX_FRAME_BYTES,
+        });
+    }
     if !valid_identifier(expected_run_id) { return Err(ProtocolError::InvalidIdentifier); }
-    let envelope: Envelope = serde_json::from_slice(json).map_err(|_| ProtocolError::InvalidJson)?;
+    let strict: StrictValue = serde_json::from_slice(json).map_err(|_| ProtocolError::InvalidJson)?;
+    let envelope: Envelope = serde_json::from_value(strict.0).map_err(|_| ProtocolError::InvalidJson)?;
+    if !envelope.payload.is_object() {
+        return Err(ProtocolError::InvalidEnvelope("payload must be an object"));
+    }
     if envelope.protocol != PROTOCOL_NAME { return Err(ProtocolError::UnsupportedProtocol); }
     if envelope.version != PROTOCOL_VERSION { return Err(ProtocolError::UnsupportedVersion(envelope.version)); }
     if !valid_identifier(&envelope.message_id)
@@ -169,7 +290,7 @@ pub fn parse_envelope(json: &[u8], expected_run_id: &str) -> Result<Envelope, Pr
     {
         return Err(ProtocolError::InvalidIdentifier);
     }
-    if envelope.sent_at.is_empty() || envelope.sent_at.len() > MAX_TIMESTAMP_BYTES || !envelope.sent_at.is_ascii() {
+    if envelope.sent_at.is_empty() || envelope.sent_at.len() > MAX_TIMESTAMP_BYTES || !envelope.sent_at.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(ProtocolError::InvalidTimestamp);
     }
     Ok(envelope)
@@ -261,6 +382,8 @@ mod tests {
         let mut decoder = FrameDecoder::new();
         assert_eq!(decoder.feed(&[0, 0, 0, 0]), Err(ProtocolError::EmptyFrame));
         let too_large = (MAX_FRAME_BYTES as u32 + 1).to_be_bytes();
+        assert_eq!(decoder.feed(&too_large), Err(ProtocolError::EmptyFrame));
+        let mut decoder = FrameDecoder::new();
         assert!(matches!(decoder.feed(&too_large), Err(ProtocolError::FrameTooLarge { .. })));
     }
 
@@ -333,5 +456,101 @@ mod tests {
         assert_eq!(validate_worker_message(&command), Err(ProtocolError::UnexpectedWorkerCommand));
         let unknown = parse_envelope(&envelope("event", r#"{"event":"future.event"}"#, 1), "r1").unwrap();
         assert_eq!(validate_worker_message(&unknown), Err(ProtocolError::UnsupportedWorkerEvent));
+    }
+
+    #[test]
+    fn framing_fault_discards_batch_and_latches_first_error() {
+        let mut decoder = FrameDecoder::new();
+        let valid = encode_frame(b"{}").unwrap();
+        let mut batch = valid.clone();
+        batch.extend([0, 0, 0, 0]);
+        assert_eq!(decoder.feed(&batch), Err(ProtocolError::EmptyFrame));
+        assert_eq!(decoder.buffered_len(), 0);
+        assert_eq!(decoder.feed(&valid), Err(ProtocolError::EmptyFrame));
+        assert_eq!(decoder.finish(), Err(ProtocolError::EmptyFrame));
+    }
+
+    #[test]
+    fn clean_eof_seals_decoder() {
+        let mut decoder = FrameDecoder::new();
+        assert_eq!(decoder.finish(), Ok(()));
+        assert_eq!(decoder.finish(), Ok(()));
+        assert_eq!(decoder.feed(&[]), Err(ProtocolError::StreamClosed));
+    }
+
+    #[test]
+    fn partial_payload_eof_latches_truncation() {
+        let mut decoder = FrameDecoder::new();
+        decoder.feed(&[0, 0, 0, 2, b'{']).unwrap();
+        assert_eq!(decoder.finish(), Err(ProtocolError::TruncatedFrame));
+        assert_eq!(decoder.buffered_len(), 0);
+        assert_eq!(decoder.feed(b"}"), Err(ProtocolError::TruncatedFrame));
+        assert_eq!(decoder.finish(), Err(ProtocolError::TruncatedFrame));
+    }
+
+    #[test]
+    fn accepts_maximum_frame_split_into_bounded_reads() {
+        let payload = vec![b'x'; MAX_FRAME_BYTES];
+        let frame = encode_frame(&payload).unwrap();
+        let mut decoder = FrameDecoder::new();
+        let mut frames = Vec::new();
+        for chunk in frame.chunks(MAX_READ_CHUNK_BYTES) {
+            frames.extend(decoder.feed(chunk).unwrap());
+            assert!(decoder.buffered_len() <= MAX_FRAME_BYTES);
+        }
+        assert_eq!(frames, vec![payload]);
+        assert_eq!(decoder.finish(), Ok(()));
+    }
+
+    #[test]
+    fn direct_parser_enforces_frame_bounds_and_utf8() {
+        assert_eq!(parse_envelope(&[], "r1").unwrap_err(), ProtocolError::EmptyFrame);
+        let oversized = vec![b' '; MAX_FRAME_BYTES + 1];
+        assert!(matches!(parse_envelope(&oversized, "r1"), Err(ProtocolError::FrameTooLarge { .. })));
+        assert_eq!(parse_envelope(&[0xff], "r1").unwrap_err(), ProtocolError::InvalidJson);
+        assert_eq!(parse_envelope(b"{", "r1").unwrap_err(), ProtocolError::InvalidJson);
+        let mut trailing = envelope("event", r#"{"event":"worker.ready"}"#, 1);
+        trailing.extend(b"{}");
+        assert_eq!(parse_envelope(&trailing, "r1").unwrap_err(), ProtocolError::InvalidJson);
+    }
+
+    #[test]
+    fn rejects_duplicate_keys_even_nested_and_escaped() {
+        for payload in [
+            r#"{"event":"worker.ready","event":"tool.completed"}"#,
+            r#"{"event":"worker.ready","nested":{"secret":1,"secret":2}}"#,
+            r#"{"event":"worker.ready","array":[{"a":1,"\u0061":2}]}"#,
+        ] {
+            let error = parse_envelope(&envelope("event", payload, 1), "r1").unwrap_err();
+            assert_eq!(error, ProtocolError::InvalidJson);
+            assert_eq!(error.to_string(), "invalid protocol JSON");
+        }
+        let raw = String::from_utf8(envelope("event", "{}", 1)).unwrap()
+            .replace(r#""version":1"#, r#""version":1,"version":1"#);
+        assert_eq!(parse_envelope(raw.as_bytes(), "r1").unwrap_err(), ProtocolError::InvalidJson);
+    }
+
+    #[test]
+    fn accepts_distinct_keys_and_normal_json_values() {
+        let parsed = parse_envelope(&envelope("event",
+            r#"{"event":"worker.ready","items":[null,true,false,-1,2,1.25,"text",{"a":1},{"a":2}]}"#, 1), "r1").unwrap();
+        assert_eq!(parsed.payload["items"][0], Value::Null);
+        assert_eq!(parsed.payload["items"][5].as_f64(), Some(1.25));
+        assert_eq!(parsed.payload["items"][8]["a"].as_i64(), Some(2));
+    }
+
+    #[test]
+    fn rejects_non_object_payload_and_control_timestamp() {
+        assert_eq!(parse_envelope(&envelope("event", "[]", 1), "r1").unwrap_err(),
+            ProtocolError::InvalidEnvelope("payload must be an object"));
+        let raw = String::from_utf8(envelope("event", "{}", 1)).unwrap()
+            .replace("2026-12-06T00:00:00Z", r#"2026-12-06\n"#);
+        assert_eq!(parse_envelope(raw.as_bytes(), "r1").unwrap_err(), ProtocolError::InvalidTimestamp);
+    }
+
+    #[test]
+    fn rejects_excessive_json_nesting() {
+        let payload = format!(r#"{{"nested":{}null{}}}"#, "[".repeat(150), "]".repeat(150));
+        assert_eq!(parse_envelope(&envelope("event", &payload, 1), "r1").unwrap_err(), ProtocolError::InvalidJson);
     }
 }
