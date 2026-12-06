@@ -1490,4 +1490,11 @@ M3.2d.4d verified on commit 41883e0660e2bb98ae937f84574427e5586e3fe3: Rust backe
 - [x] Define exact-context, digest-bound, expiring, single-use approval and concurrency behavior.
 - [x] Define redaction, audit metadata, idempotency, unknown outcomes and shared MCP adapter boundary.
 - [x] Keep this milestone documentation-only; no runtime Tool, route, Policy store, UI, dependency, credential or Python behavior changed.
-- [ ] M3.2d.4f: implement protocol parser/state machine and adversarial protocol tests.
+### M3.2d.4f — Agent Worker Protocol Parser
+- [x] Choose one wire framing format: 4-byte big-endian length-prefixed UTF-8 JSON; enforce 1 MiB frame and 64 KiB read-chunk bounds.
+- [x] Add incremental decoder with fragmentation/coalescing support and strict EOF truncation detection.
+- [x] Add strict v1 envelope parsing, run binding, message-kind validation, direction-specific Worker event allowlist and controller-event forgery rejection.
+- [x] Add monotonic sequence guard rejecting duplicates, gaps and replay/out-of-order messages.
+- [x] Add adversarial unit tests for malformed/oversized/empty/truncated frames, unknown fields/version, run mismatch, forged events and sequence violations.
+- [ ] Run formatting, Rust unit tests, workspace checks and CI; protocol module is not connected to a process launcher or network route.
+- [ ] M3.2d.4g: implement platform provider interfaces and a minimal fixture Worker.
