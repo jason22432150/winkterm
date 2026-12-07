@@ -702,7 +702,8 @@ mod tests {
 /// allowing Agent writes. The queue never retries a dispatched operation.
 pub mod input_coordinator {
     use super::{INPUT_QUEUE, MAX_INPUT_BYTES};
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
+    use tokio::sync::oneshot;
     use uuid::Uuid;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -738,6 +739,40 @@ pub mod input_coordinator {
         Completed,
         RejectedBeforeIo,
         UnknownAfterIo,
+    }
+
+    /// A receipt describes transport input, not the result of a shell command.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum InputResult {
+        Completed,
+        CancelledBeforeDispatch,
+        RejectedBeforeIo,
+        UnknownAfterIo,
+    }
+
+    impl From<Outcome> for InputResult {
+        fn from(outcome: Outcome) -> Self {
+            match outcome {
+                Outcome::Completed => Self::Completed,
+                Outcome::RejectedBeforeIo => Self::RejectedBeforeIo,
+                Outcome::UnknownAfterIo => Self::UnknownAfterIo,
+            }
+        }
+    }
+
+    /// Receiver closure is not success or evidence of cancellation. Treat
+    /// an unexpectedly dropped actor as unknown; never replay automatically.
+    pub struct Receipt {
+        id: Uuid,
+        receiver: oneshot::Receiver<InputResult>,
+    }
+
+    impl Receipt {
+        pub fn id(&self) -> Uuid { self.id }
+
+        pub async fn result(self) -> InputResult {
+            self.receiver.await.unwrap_or(InputResult::UnknownAfterIo)
+        }
     }
 
     /// The actor owns the whole operation until it reports completion.
@@ -776,6 +811,7 @@ pub mod input_coordinator {
         users: VecDeque<Dispatch>,
         agents: VecDeque<Dispatch>,
         active: Option<Uuid>,
+        receipts: HashMap<Uuid, oneshot::Sender<InputResult>>,
     }
 
     impl Default for Coordinator {
@@ -785,6 +821,7 @@ pub mod input_coordinator {
                 users: VecDeque::new(),
                 agents: VecDeque::new(),
                 active: None,
+                receipts: HashMap::new(),
             }
         }
     }
@@ -808,6 +845,23 @@ pub mod input_coordinator {
             self.admit(source, Operation::Write(bytes.to_vec()))
         }
 
+        /// Optional one-shot receipt for a future authorized adapter.
+        /// This is scheduling only; it does not authorize or expose native IO.
+        pub fn submit_tracked_write(&mut self, source: Source, bytes: &[u8])
+            -> Result<(Admission, Receipt), Error> {
+            let admission = self.submit_write(source, bytes)?;
+            let (sender, receiver) = oneshot::channel();
+            self.receipts.insert(admission.id, sender);
+            let receipt = Receipt { id: admission.id, receiver };
+            Ok((admission, receipt))
+        }
+
+        fn notify(&mut self, id: Uuid, result: InputResult) {
+            if let Some(sender) = self.receipts.remove(&id) {
+                let _ = sender.send(result);
+            }
+        }
+
         /// Resize belongs to the interactive user path and is ordered with
         /// user writes. It also invalidates not-yet-dispatched Agent writes.
         pub fn submit_resize(&mut self, cols: u16, rows: u16) -> Result<Admission, Error> {
@@ -824,7 +878,7 @@ pub mod input_coordinator {
             // User admission may reclaim queued Agent capacity but must
             // never discard existing user operations. Agent admission
             // reserves one slot for interactive input.
-            let cancelled_agents = match source {
+            let cancelled_agents: Vec<Uuid> = match source {
                 Source::User => {
                     if self.users.len() + usize::from(self.active.is_some()) >= INPUT_QUEUE {
                         return Err(Error::Full);
@@ -838,6 +892,9 @@ pub mod input_coordinator {
                     Vec::new()
                 }
             };
+            for id in &cancelled_agents {
+                self.notify(*id, InputResult::CancelledBeforeDispatch);
+            }
             let id = Uuid::new_v4();
             let item = Dispatch { id, source, operation };
             match source {
@@ -853,7 +910,9 @@ pub mod input_coordinator {
             let Some(index) = self.agents.iter().position(|item| item.id == id) else {
                 return false;
             };
-            self.agents.remove(index).is_some()
+            self.agents.remove(index);
+            self.notify(id, InputResult::CancelledBeforeDispatch);
+            true
         }
 
         pub fn take_next(&mut self) -> Option<Dispatch> {
@@ -872,6 +931,7 @@ pub mod input_coordinator {
                 return Err(Error::NoMatchingDispatch);
             }
             self.active = None;
+            self.notify(id, outcome.into());
             if outcome == Outcome::UnknownAfterIo {
                 self.state = State::Failed;
                 return Ok(self.drain());
@@ -898,13 +958,67 @@ pub mod input_coordinator {
         }
 
         fn drain(&mut self) -> Vec<Uuid> {
-            self.users.drain(..).chain(self.agents.drain(..)).map(|item| item.id).collect()
+            let ids: Vec<Uuid> = self.users.drain(..).chain(self.agents.drain(..)).map(|item| item.id).collect();
+            for id in &ids { self.notify(*id, InputResult::CancelledBeforeDispatch); }
+            ids
         }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[tokio::test]
+        async fn tracked_receipts_report_cancellation_and_completion() {
+            let mut queue = Coordinator::default();
+            let (_, agent) = queue.submit_tracked_write(Source::Agent, b"agent").unwrap();
+            let (user, receipt) = queue.submit_tracked_write(Source::User, b"user").unwrap();
+            assert_eq!(user.cancelled_agents, vec![agent.id()]);
+            assert_eq!(agent.result().await, InputResult::CancelledBeforeDispatch);
+            let item = queue.take_next().unwrap();
+            assert_eq!(item.id(), receipt.id());
+            queue.finish(item.id(), Outcome::Completed).unwrap();
+            assert_eq!(receipt.result().await, InputResult::Completed);
+            assert!(queue.receipts.is_empty());
+        }
+
+        #[tokio::test]
+        async fn tracked_receipts_distinguish_rejection_unknown_and_queue_drain() {
+            let mut queue = Coordinator::default();
+            let (_, rejected) = queue.submit_tracked_write(Source::Agent, b"reject").unwrap();
+            let item = queue.take_next().unwrap();
+            queue.finish(item.id(), Outcome::RejectedBeforeIo).unwrap();
+            assert_eq!(rejected.result().await, InputResult::RejectedBeforeIo);
+            let (_, active) = queue.submit_tracked_write(Source::Agent, b"active").unwrap();
+            let item = queue.take_next().unwrap();
+            let (_, queued) = queue.submit_tracked_write(Source::Agent, b"queued").unwrap();
+            queue.finish(item.id(), Outcome::UnknownAfterIo).unwrap();
+            assert_eq!(active.result().await, InputResult::UnknownAfterIo);
+            assert_eq!(queued.result().await, InputResult::CancelledBeforeDispatch);
+            assert!(queue.receipts.is_empty());
+        }
+
+        #[tokio::test]
+        async fn tracked_close_and_actor_loss_are_not_success() {
+            let mut queue = Coordinator::default();
+            let (_, active) = queue.submit_tracked_write(Source::Agent, b"active").unwrap();
+            queue.take_next().unwrap();
+            let (_, queued) = queue.submit_tracked_write(Source::Agent, b"queued").unwrap();
+            queue.close();
+            assert_eq!(queued.result().await, InputResult::CancelledBeforeDispatch);
+            drop(queue);
+            assert_eq!(active.result().await, InputResult::UnknownAfterIo);
+        }
+
+        #[tokio::test]
+        async fn tracked_explicit_cancel_is_single_use() {
+            let mut queue = Coordinator::default();
+            let (_, receipt) = queue.submit_tracked_write(Source::Agent, b"cancel").unwrap();
+            assert!(queue.cancel_agent(receipt.id()));
+            assert!(!queue.cancel_agent(receipt.id()));
+            assert_eq!(receipt.result().await, InputResult::CancelledBeforeDispatch);
+            assert!(queue.receipts.is_empty());
+        }
 
         #[test]
         fn user_preempts_queued_agents_without_reordering_user_operations() {
