@@ -31,18 +31,18 @@ class BackupTests(unittest.TestCase):
 
 
     def test_rust_toolchain_policy(self):
-        valid = (b"rustc 1.100.1 (e64379e5e 2025-09-18)\\n"
-                 b"binary: rustc\\nhost: aarch64-apple-darwin\\n"
-                 b"release: 1.100.1\\nLLVM version: 20.1.7\\n")
+        valid = (b"rustc 1.100.1 (e64379e5e 2025-09-18)\n"
+                 b"binary: rustc\nhost: aarch64-apple-darwin\n"
+                 b"release: 1.100.1\nLLVM version: 20.1.7\n")
         self.assertEqual(backup.parse_rust_toolchain(valid),
                          {"host": backup.TARGET, "release": backup.TOOLCHAIN})
         invalid = (
             valid.replace(b"host: aarch64-apple-darwin", b"host: x86_64-apple-darwin"),
             valid.replace(b"release: 1.100.1", b"release: 1.100.0"),
             valid.replace(b"rustc 1.100.1", b"rustc 1.100.0"),
-            valid + b"host: aarch64-apple-darwin\\n",
-            valid.replace(b"host: aarch64-apple-darwin\\n", b""),
-            b"\\xff",
+            valid + b"host: aarch64-apple-darwin\n",
+            valid.replace(b"host: aarch64-apple-darwin\n", b""),
+            b"\xff",
             b"x" * 4097,
         )
         for output in invalid:

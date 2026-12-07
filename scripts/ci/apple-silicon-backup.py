@@ -31,7 +31,7 @@ def parse_rust_toolchain(output):
         lines = output.decode("utf-8").splitlines()
     except UnicodeDecodeError as exc:
         raise ValueError("Invalid Rust toolchain output") from exc
-    if not lines or not re.fullmatch(r"rustc 1\\.100\\.1 \\([^()\\r\\n]+\\)", lines[0]):
+    if not lines or not re.fullmatch(r"rustc 1\.100\.1 \([^()\r\n]+\)", lines[0]):
         raise ValueError("Expected pinned rustc 1.100.1 banner")
     fields = {}
     for line in lines[1:]:
