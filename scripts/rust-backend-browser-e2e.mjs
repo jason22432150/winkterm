@@ -760,6 +760,14 @@ try{
         Number.isFinite(baseY)&&baseY>=expected.minBaseY&&baseY<=expected.maxBaseY&&length>baseY;
     },{}, {scrollback,minBaseY,maxBaseY});
   step("terminal preferences: send real PTY scrollback command");
+  // The persisted fixture must still be applied to the actual mounted xterm
+  // before generating output. A rendered font alone does not prove this.
+  assert.equal(JSON.parse(savedPrefs).scrollback,10000,"Unexpected saved scrollback fixture");
+  await first.page.waitForFunction(()=>{
+    const t=[...document.querySelectorAll(".terminal-container .xterm")]
+      .find(element=>element.getClientRects().length>0);
+    return t?.dataset.winktermScrollback==="10000";
+  });
   const beforeGrowth=await readBufferMetrics();
   try {
     await sendFixtureCommand("seq 1 1400; printf '%s%s\\n' WINKTERM_SCROLL_ DONE");
