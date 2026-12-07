@@ -597,3 +597,336 @@ mod tests {
         assert!(!local.contains_id("shared"));
     }
 }
+
+
+/// M3.2d.4e-R05-R01: transport-neutral scheduling state machine for a
+/// single terminal actor. This does not grant authorization or perform I/O.
+/// Existing Local/SSH actors are deliberately unchanged in this increment.
+/// A controller must serialize calls, bind the instance to a live session,
+/// retain per-operation authorization, and integrate native teardown before
+/// allowing Agent writes. The queue never retries a dispatched operation.
+pub mod input_coordinator {
+    use super::{INPUT_QUEUE, MAX_INPUT_BYTES};
+    use std::collections::VecDeque;
+    use uuid::Uuid;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Source {
+        User,
+        Agent,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Operation {
+        Write(Vec<u8>),
+        Resize { cols: u16, rows: u16 },
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Error {
+        Closed,
+        Full,
+        InvalidInput,
+        NoMatchingDispatch,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum State {
+        Open,
+        Closing,
+        Closed,
+        Failed,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Outcome {
+        Completed,
+        RejectedBeforeIo,
+        UnknownAfterIo,
+    }
+
+    /// The actor owns the whole operation until it reports completion.
+    /// A partial SSH write must retain this exact operation, not return it
+    /// to the queue or allow the next operation to overtake it.
+    pub struct Dispatch {
+        id: Uuid,
+        source: Source,
+        operation: Operation,
+    }
+
+    impl Dispatch {
+        pub fn id(&self) -> Uuid {
+            self.id
+        }
+
+        pub fn source(&self) -> Source {
+            self.source
+        }
+
+        pub fn operation(&self) -> &Operation {
+            &self.operation
+        }
+    }
+
+    /// Accepted user input invalidates Agent operations that are still
+    /// queued. Report their IDs to the controller so cancellation cannot
+    /// be confused with completion. Active I/O is never preempted here.
+    pub struct Admission {
+        pub id: Uuid,
+        pub cancelled_agents: Vec<Uuid>,
+    }
+
+    pub struct Coordinator {
+        state: State,
+        users: VecDeque<Dispatch>,
+        agents: VecDeque<Dispatch>,
+        active: Option<Uuid>,
+    }
+
+    impl Default for Coordinator {
+        fn default() -> Self {
+            Self {
+                state: State::Open,
+                users: VecDeque::new(),
+                agents: VecDeque::new(),
+                active: None,
+            }
+        }
+    }
+
+    impl Coordinator {
+        pub fn state(&self) -> State {
+            self.state
+        }
+
+        /// Count the active operation as well as queued operations. With
+        /// bounded writes this caps retained operation data at 256 KiB
+        /// (excluding allocator overhead and any external caller buffers).
+        pub fn outstanding(&self) -> usize {
+            self.users.len() + self.agents.len() + usize::from(self.active.is_some())
+        }
+
+        pub fn submit_write(&mut self, source: Source, bytes: &[u8]) -> Result<Admission, Error> {
+            if bytes.is_empty() || bytes.len() > MAX_INPUT_BYTES {
+                return Err(Error::InvalidInput);
+            }
+            self.admit(source, Operation::Write(bytes.to_vec()))
+        }
+
+        /// Resize belongs to the interactive user path and is ordered with
+        /// user writes. It also invalidates not-yet-dispatched Agent writes.
+        pub fn submit_resize(&mut self, cols: u16, rows: u16) -> Result<Admission, Error> {
+            if !(20..=500).contains(&cols) || !(5..=200).contains(&rows) {
+                return Err(Error::InvalidInput);
+            }
+            self.admit(Source::User, Operation::Resize { cols, rows })
+        }
+
+        fn admit(&mut self, source: Source, operation: Operation) -> Result<Admission, Error> {
+            if self.state != State::Open {
+                return Err(Error::Closed);
+            }
+            // User admission may reclaim queued Agent capacity but must
+            // never discard existing user operations. Agent admission
+            // reserves one slot for interactive input.
+            let cancelled_agents = match source {
+                Source::User => {
+                    if self.users.len() + usize::from(self.active.is_some()) >= INPUT_QUEUE {
+                        return Err(Error::Full);
+                    }
+                    self.agents.drain(..).map(|item| item.id).collect()
+                }
+                Source::Agent => {
+                    if self.outstanding() >= INPUT_QUEUE - 1 {
+                        return Err(Error::Full);
+                    }
+                    Vec::new()
+                }
+            };
+            let id = Uuid::new_v4();
+            let item = Dispatch { id, source, operation };
+            match source {
+                Source::User => self.users.push_back(item),
+                Source::Agent => self.agents.push_back(item),
+            }
+            Ok(Admission { id, cancelled_agents })
+        }
+
+        /// Cancellation succeeds only while the Agent operation is queued.
+        /// Once dispatched, cancellation is a native lifecycle concern.
+        pub fn cancel_agent(&mut self, id: Uuid) -> bool {
+            let Some(index) = self.agents.iter().position(|item| item.id == id) else {
+                return false;
+            };
+            self.agents.remove(index).is_some()
+        }
+
+        pub fn take_next(&mut self) -> Option<Dispatch> {
+            if self.state != State::Open || self.active.is_some() {
+                return None;
+            }
+            let item = self.users.pop_front().or_else(|| self.agents.pop_front())?;
+            self.active = Some(item.id);
+            Some(item)
+        }
+
+        /// Report completion exactly once. Unknown I/O seals the queue and
+        /// returns all dropped IDs for explicit reconciliation. No replay.
+        pub fn finish(&mut self, id: Uuid, outcome: Outcome) -> Result<Vec<Uuid>, Error> {
+            if self.active != Some(id) {
+                return Err(Error::NoMatchingDispatch);
+            }
+            self.active = None;
+            if outcome == Outcome::UnknownAfterIo {
+                self.state = State::Failed;
+                return Ok(self.drain());
+            }
+            if self.state == State::Closing {
+                self.state = State::Closed;
+            }
+            Ok(Vec::new())
+        }
+
+        /// Stop admission and discard all queued operations. An active
+        /// operation remains outstanding until its actor settles it.
+        /// Closed here means scheduling is closed, not OS/SSH termination.
+        pub fn close(&mut self) -> Vec<Uuid> {
+            if self.state != State::Open {
+                return Vec::new();
+            }
+            self.state = if self.active.is_some() {
+                State::Closing
+            } else {
+                State::Closed
+            };
+            self.drain()
+        }
+
+        fn drain(&mut self) -> Vec<Uuid> {
+            self.users.drain(..).chain(self.agents.drain(..)).map(|item| item.id).collect()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn user_preempts_queued_agents_without_reordering_user_operations() {
+            let mut queue = Coordinator::default();
+            let first = queue.submit_write(Source::Agent, b"first").unwrap().id;
+            let second = queue.submit_write(Source::Agent, b"second").unwrap().id;
+            let user = queue.submit_write(Source::User, b"user").unwrap();
+            assert_eq!(user.cancelled_agents, vec![first, second]);
+            let resize = queue.submit_resize(100, 40).unwrap().id;
+            let later_agent = queue.submit_write(Source::Agent, b"later").unwrap().id;
+            for id in [user.id, resize, later_agent] {
+                let next = queue.take_next().unwrap();
+                assert_eq!(next.id(), id);
+                assert!(queue.take_next().is_none());
+                assert!(queue.finish(id, Outcome::Completed).unwrap().is_empty());
+            }
+            assert_eq!(queue.outstanding(), 0);
+        }
+
+        #[test]
+        fn active_operation_is_not_interleaved_or_replayed() {
+            let mut queue = Coordinator::default();
+            let id = queue.submit_write(Source::Agent, b"abcdef").unwrap().id;
+            let active = queue.take_next().unwrap();
+            assert_eq!(active.operation(), &Operation::Write(b"abcdef".to_vec()));
+            assert_eq!(active.source(), Source::Agent);
+            let user = queue.submit_write(Source::User, b"user").unwrap();
+            assert!(user.cancelled_agents.is_empty());
+            assert!(!queue.cancel_agent(id));
+            assert!(queue.take_next().is_none());
+            assert_eq!(queue.finish(user.id, Outcome::Completed), Err(Error::NoMatchingDispatch));
+            queue.finish(id, Outcome::Completed).unwrap();
+            assert_eq!(queue.finish(id, Outcome::Completed), Err(Error::NoMatchingDispatch));
+            assert_eq!(queue.take_next().unwrap().id(), user.id);
+        }
+
+        #[test]
+        fn capacity_and_reserved_user_slot_are_bounded() {
+            let mut queue = Coordinator::default();
+            for _ in 0..INPUT_QUEUE - 1 {
+                queue.submit_write(Source::Agent, &[0; MAX_INPUT_BYTES]).unwrap();
+            }
+            assert!(matches!(queue.submit_write(Source::Agent, b"x"), Err(Error::Full)));
+            let active = queue.take_next().unwrap();
+            assert_eq!(queue.outstanding(), INPUT_QUEUE - 1);
+            assert!(matches!(queue.submit_write(Source::Agent, b"x"), Err(Error::Full)));
+            assert_eq!(
+                queue.submit_write(Source::User, b"user").unwrap().cancelled_agents.len(),
+                INPUT_QUEUE - 2,
+            );
+            for _ in 0..INPUT_QUEUE - 2 {
+                queue.submit_write(Source::User, b"x").unwrap();
+            }
+            assert_eq!(queue.outstanding(), INPUT_QUEUE);
+            assert!(matches!(queue.submit_resize(80, 24), Err(Error::Full)));
+            queue.finish(active.id(), Outcome::Completed).unwrap();
+            assert_eq!(queue.outstanding(), INPUT_QUEUE - 1);
+        }
+
+        #[test]
+        fn invalid_input_does_not_cancel_queued_work() {
+            let mut queue = Coordinator::default();
+            let id = queue.submit_write(Source::Agent, b"x").unwrap().id;
+            assert!(matches!(queue.submit_write(Source::User, b""), Err(Error::InvalidInput)));
+            assert!(matches!(
+                queue.submit_write(Source::User, &[0; MAX_INPUT_BYTES + 1]),
+                Err(Error::InvalidInput),
+            ));
+            assert!(matches!(queue.submit_resize(19, 24), Err(Error::InvalidInput)));
+            assert!(queue.cancel_agent(id));
+            assert!(!queue.cancel_agent(id));
+            assert!(queue.take_next().is_none());
+        }
+
+        #[test]
+        fn close_discards_queued_operations_and_waits_for_active_settlement() {
+            let mut queue = Coordinator::default();
+            let active = queue.submit_write(Source::User, b"active").unwrap().id;
+            queue.take_next().unwrap();
+            let user = queue.submit_resize(80, 24).unwrap().id;
+            let agent = queue.submit_write(Source::Agent, b"agent").unwrap().id;
+            assert_eq!(queue.close(), vec![user, agent]);
+            assert_eq!(queue.state(), State::Closing);
+            assert_eq!(queue.outstanding(), 1);
+            assert!(queue.close().is_empty());
+            assert!(queue.take_next().is_none());
+            assert!(matches!(queue.submit_write(Source::User, b"x"), Err(Error::Closed)));
+            queue.finish(active, Outcome::Completed).unwrap();
+            assert_eq!(queue.state(), State::Closed);
+            assert_eq!(queue.outstanding(), 0);
+        }
+
+        #[test]
+        fn unknown_io_seals_queue_and_reports_dropped_ids() {
+            let mut queue = Coordinator::default();
+            let active = queue.submit_write(Source::Agent, b"partial").unwrap().id;
+            queue.take_next().unwrap();
+            let user = queue.submit_write(Source::User, b"user").unwrap().id;
+            assert_eq!(queue.finish(active, Outcome::UnknownAfterIo).unwrap(), vec![user]);
+            assert_eq!(queue.state(), State::Failed);
+            assert!(queue.take_next().is_none());
+            assert!(matches!(queue.submit_write(Source::Agent, b"retry"), Err(Error::Closed)));
+            assert!(queue.close().is_empty());
+            assert_eq!(queue.state(), State::Failed);
+        }
+
+        #[test]
+        fn rejection_before_io_allows_next_operation_but_never_requeues() {
+            let mut queue = Coordinator::default();
+            let first = queue.submit_write(Source::Agent, b"first").unwrap().id;
+            let second = queue.submit_write(Source::Agent, b"second").unwrap().id;
+            assert_eq!(queue.take_next().unwrap().id(), first);
+            queue.finish(first, Outcome::RejectedBeforeIo).unwrap();
+            assert_eq!(queue.take_next().unwrap().id(), second);
+            queue.finish(second, Outcome::Completed).unwrap();
+            assert!(queue.close().is_empty());
+            assert_eq!(queue.state(), State::Closed);
+        }
+    }
+}
