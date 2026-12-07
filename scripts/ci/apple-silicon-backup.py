@@ -22,6 +22,28 @@ REVIEWED_COMMITS = frozenset({"70108b34001071a5274486bfa24135fe1bd74dce"})
 LOG_LIMIT = 16 * 1024 * 1024
 
 
+
+def parse_rust_toolchain(output):
+    """Fail closed unless rustc reports the pinned release and native ARM64 host."""
+    if len(output) > 4096:
+        raise ValueError("Rust toolchain output is too large")
+    try:
+        lines = output.decode("utf-8").splitlines()
+    except UnicodeDecodeError as exc:
+        raise ValueError("Invalid Rust toolchain output") from exc
+    if not lines or not re.fullmatch(r"rustc 1\\.100\\.1 \\([^()\\r\\n]+\\)", lines[0]):
+        raise ValueError("Expected pinned rustc 1.100.1 banner")
+    fields = {}
+    for line in lines[1:]:
+        if line.startswith("host: ") or line.startswith("release: "):
+            key, value = line.split(": ", 1)
+            if key in fields:
+                raise ValueError("Duplicate Rust toolchain metadata")
+            fields[key] = value
+    if fields != {"host": TARGET, "release": TOOLCHAIN}:
+        raise ValueError("Expected Rust 1.100.1 for aarch64-apple-darwin")
+    return fields
+
 def parse_xcode_16_2(output):
     """Require the selected macOS 15-compatible backup Xcode baseline."""
     if len(output) > 4096:
@@ -135,6 +157,11 @@ def main():
             if actual != args.commit:
                 raise RuntimeError("Commit mismatch")
             run("rust-version", ["rustup", "run", TOOLCHAIN, "rustc", "-vV"], checkout, 30)
+            rust_policy = {"name": "rust-1.100.1-arm64-policy", "status": "failed"}
+            evidence["steps"].append(rust_policy)
+            with (out / "rust-version.log").open("rb") as source:
+                evidence["rust"] = parse_rust_toolchain(source.read(4097))
+            rust_policy["status"] = "success"
             run("xcode-version", ["/usr/bin/xcodebuild", "-version"], checkout, 30)
             xcode_policy = {"name": "xcode-16.2-policy", "status": "failed"}
             evidence["steps"].append(xcode_policy)
