@@ -31,17 +31,17 @@ class BackupTests(unittest.TestCase):
 
 
     def test_xcode_15_policy(self):
-        for output in (b"Xcode 15.0\\nBuild version 15A240d\\n",
-                       b"Xcode 15.4\\nBuild version 15F31d\\n"):
+        for output in (b"Xcode 15.0\nBuild version 15A240d\n",
+                       b"Xcode 15.4\nBuild version 15F31d\n"):
             self.assertTrue(backup.parse_xcode_15(output)["version"].startswith("Xcode 15."))
         invalid = (
-            b"Xcode 16.2\\nBuild version 16C5032a\\n",
-            b"Xcode 14.3\\nBuild version 14E222b\\n",
-            b"Xcode 15.4\\n",
-            b"Xcode 15.4\\nBuild version 15F31d\\nextra\\n",
-            b"Xcode 15.4-beta\\nBuild version 15F31d\\n",
-            b"Xcode 15.4\\nBuild version X;rm -rf\\n",
-            b"\\xff",
+            b"Xcode 16.2\nBuild version 16C5032a\n",
+            b"Xcode 14.3\nBuild version 14E222b\n",
+            b"Xcode 15.4\n",
+            b"Xcode 15.4\nBuild version 15F31d\nextra\n",
+            b"Xcode 15.4-beta\nBuild version 15F31d\n",
+            b"Xcode 15.4\nBuild version X;rm -rf\n",
+            b"\xff",
             b"x" * 4097,
         )
         for output in invalid:

@@ -31,7 +31,7 @@ def parse_xcode_15(output):
     except UnicodeDecodeError as exc:
         raise ValueError("Invalid Xcode version output") from exc
     if (len(lines) != 2
-            or not re.fullmatch(r"Xcode 15(?:\\.\\d+){1,2}", lines[0])
+            or not re.fullmatch(r"Xcode 15(?:\.\d+){1,2}", lines[0])
             or not re.fullmatch(r"Build version [A-Za-z0-9]+", lines[1])):
         raise ValueError("Xcode 15.x release with build identifier is required")
     return {"version": lines[0], "build": lines[1]}
