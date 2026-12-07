@@ -5,7 +5,7 @@
 use crate::{
     ssh::{SshCredential, SshTarget, VerifiedSshSession},
     storage::Store,
-    terminal::{valid_session_id, InputCheck},
+    terminal::{valid_session_id, InputCheck, input_coordinator::{Coordinator, Source, Operation, Outcome}},
     session_lifecycle::DetachedClock,
     ai_approval::{ApprovedCommand, ApprovalContext, ApprovalPolicy, ExecutionScope},
     ai_ssh_exec::SshOutput,
@@ -16,7 +16,6 @@ use std::{
     io::{ErrorKind, Read, Write},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
         Arc, Mutex,
     },
     thread,
@@ -37,7 +36,6 @@ const POLL_INTERVAL: Duration = Duration::from_millis(12);
 enum Command {
     Input(Vec<u8>),
     Resize { cols: u16, rows: u16 },
-    Stop,
     Exec(QueuedExec),
 }
 
@@ -88,7 +86,7 @@ impl PendingCommand {
     }
 
     fn admission(&self, alive: &AtomicBool) -> Admission {
-        if !alive.load(Ordering::Acquire) || matches!(&self.queued.command, Command::Stop) {
+        if !alive.load(Ordering::Acquire) {
             return Admission::Stop;
         }
         let allowed = self.queued.check.as_ref().is_none_or(|check| check());
@@ -99,10 +97,83 @@ impl PendingCommand {
     }
 }
 
+// Preserve the existing exclusive Exec ordering while using the shared
+// coordinator for PTY operations. No Agent input is admitted in this increment.
+enum QueueEntry {
+    Pty(uuid::Uuid),
+    Exec(QueuedCommand),
+}
+
+#[derive(Default)]
+struct SshInputQueue {
+    coordinator: Coordinator,
+    order: VecDeque<QueueEntry>,
+    checks: HashMap<uuid::Uuid, InputCheck>,
+    active: bool,
+    closed: bool,
+}
+
+impl SshInputQueue {
+    fn submit(&mut self, command: Command, check: Option<InputCheck>) -> Result<()> {
+        if self.closed { bail!("SSH input queue closed"); }
+        if self.order.len() + usize::from(self.active) >= INPUT_QUEUE {
+            bail!("SSH input queue is full");
+        }
+        let admission = match command {
+            Command::Input(bytes) if bytes.is_empty() => return Ok(()),
+            Command::Input(bytes) => self.coordinator.submit_write(Source::User, &bytes),
+            Command::Resize { cols, rows } => self.coordinator.submit_resize(cols, rows),
+            command @ Command::Exec(_) => {
+                self.order.push_back(QueueEntry::Exec(QueuedCommand { command, check }));
+                return Ok(());
+            }
+        }.map_err(|error| anyhow!("SSH input rejected: {:?}", error))?;
+        if let Some(check) = check { self.checks.insert(admission.id, check); }
+        self.order.push_back(QueueEntry::Pty(admission.id));
+        Ok(())
+    }
+
+    fn take(&mut self) -> Result<Option<(Option<uuid::Uuid>, QueuedCommand)>> {
+        if self.closed || self.active { return Ok(None); }
+        let Some(entry) = self.order.pop_front() else { return Ok(None) };
+        let result = match entry {
+            QueueEntry::Exec(command) => (None, command),
+            QueueEntry::Pty(id) => {
+                let dispatch = self.coordinator.take_next().ok_or_else(|| anyhow!("Missing SSH dispatch"))?;
+                if dispatch.id() != id { bail!("SSH dispatch order mismatch"); }
+                let command = match dispatch.operation() {
+                    Operation::Write(bytes) => Command::Input(bytes.clone()),
+                    Operation::Resize { cols, rows } => Command::Resize { cols: *cols, rows: *rows },
+                };
+                (Some(id), QueuedCommand { command, check: self.checks.remove(&id) })
+            }
+        };
+        self.active = true;
+        Ok(Some(result))
+    }
+
+    fn finish(&mut self, id: Option<uuid::Uuid>, outcome: Outcome) -> Result<()> {
+        if !self.active { bail!("No active SSH operation"); }
+        if let Some(id) = id {
+            self.coordinator.finish(id, outcome).map_err(|error| anyhow!("SSH completion rejected: {:?}", error))?;
+        }
+        self.active = false;
+        if outcome == Outcome::UnknownAfterIo { self.close(); }
+        Ok(())
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
+        self.coordinator.close();
+        self.order.clear();
+        self.checks.clear();
+    }
+}
+
 /// No passwords, key material or outbound SSH socket are held by this handle.
 pub struct RemoteTerminal {
     pub connection_id: String,
-    controls: SyncSender<QueuedCommand>,
+    controls: Arc<Mutex<SshInputQueue>>,
     output: broadcast::Sender<Vec<u8>>,
     replay: Arc<Mutex<VecDeque<u8>>>,
     alive: Arc<AtomicBool>,
@@ -157,7 +228,8 @@ impl RemoteTerminal {
         check()?;
         ssh.set_nonblocking();
 
-        let (controls, receiver) = mpsc::sync_channel(INPUT_QUEUE);
+        let controls = Arc::new(Mutex::new(SshInputQueue::default()));
+        let receiver = controls.clone();
         let (output, _) = broadcast::channel(128);
         let replay = Arc::new(Mutex::new(VecDeque::new()));
         let alive = Arc::new(AtomicBool::new(true));
@@ -213,8 +285,7 @@ impl RemoteTerminal {
 
     pub fn stop(&self) {
         self.alive.store(false, Ordering::Release);
-        let _ = self.controls.try_send(QueuedCommand { command: Command::Stop, check: None });
-        // When the bounded queue is full, the actor still observes alive=false.
+        if let Ok(mut queue) = self.controls.lock() { queue.close(); }
     }
 
     /// Internal one-shot admission. The caller must bind check to the
@@ -240,11 +311,9 @@ impl RemoteTerminal {
         if !self.is_alive() {
             bail!("SSH session is closed");
         }
-        match self.controls.try_send(QueuedCommand { command, check }) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => bail!("SSH input queue is full"),
-            Err(TrySendError::Disconnected(_)) => bail!("SSH worker has terminated"),
-        }
+        let mut queue = self.controls.lock().map_err(|_| anyhow!("SSH input queue poisoned"))?;
+        if !self.is_alive() { bail!("SSH session is closed"); }
+        queue.submit(command, check)
     }
 }
 
@@ -282,22 +351,33 @@ fn emit(
 fn run_actor(
     session: VerifiedSshSession,
     mut channel: ssh2::Channel,
-    rx: Receiver<QueuedCommand>,
+    rx: Arc<Mutex<SshInputQueue>>,
     output: broadcast::Sender<Vec<u8>>,
     replay: Arc<Mutex<VecDeque<u8>>>,
     alive: Arc<AtomicBool>,
 ) {
     let mut pending: Option<PendingCommand> = None;
+    let mut active_id = None;
+    let finish = |id, outcome| -> Result<()> {
+        rx.lock().map_err(|_| anyhow!("SSH input queue poisoned"))?.finish(id, outcome)
+    };
     let mut scratch = [0u8; 4096];
     let mut failed_exec: Option<(ExecCompletion, &'static str)> = None;
     while alive.load(Ordering::Acquire) {
         // Only one in-flight command, preserving FIFO and the exact
         // write buffer across libssh2 EAGAIN. Always service remote reads.
         if pending.is_none() {
-            match rx.try_recv() {
-                Ok(command) => pending = Some(PendingCommand::new(command)),
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => break,
+            let next = match rx.lock() {
+                Ok(mut queue) => queue.take(),
+                Err(_) => break,
+            };
+            match next {
+                Ok(Some((id, command))) => {
+                    active_id = id;
+                    pending = Some(PendingCommand::new(command));
+                }
+                Ok(None) => {}
+                Err(_) => break,
             }
         }
 
@@ -314,19 +394,24 @@ fn run_actor(
                 !completion.result.is_closed() && check.as_ref().is_some_and(|check| check()) &&
                 alive.load(Ordering::Acquire);
             if Instant::now() >= queued_until || !allowed() {
+                if finish(None, Outcome::RejectedBeforeIo).is_err() { break; }
                 completion.finish(Err("SSH execution cancelled before dispatch"));
                 continue;
             }
             let proposal = match grant.into_parts(&context, ApprovalPolicy::Ask, Instant::now()) {
                 Ok((_, proposal)) => proposal,
                 Err(message) => {
+                    if finish(None, Outcome::RejectedBeforeIo).is_err() { break; }
                     completion.finish(Err(message));
                     continue;
                 }
             };
             let outcome = session.execute_actor_channel(&proposal, allowed);
             match outcome {
-                Ok(output) => completion.finish(Ok(output)),
+                Ok(output) => {
+                    if finish(None, Outcome::Completed).is_err() { break; }
+                    completion.finish(Ok(output));
+                }
                 Err(message) => {
                     failed_exec = Some((completion, message));
                     break;
@@ -345,7 +430,6 @@ fn run_actor(
                     // or interleaving a potentially partial command.
                     item.attempted = true;
                     match &item.queued.command {
-                        Command::Stop => break,
                         Command::Exec(_) => unreachable!("handled by exclusive exec path"),
                         Command::Resize { cols, rows } => {
                             match channel.request_pty_size((*cols).into(), (*rows).into(), None, None) {
@@ -370,7 +454,11 @@ fn run_actor(
                     }
                 }
             };
-            if complete { pending = None; }
+            if complete {
+                let outcome = if item.attempted { Outcome::Completed } else { Outcome::RejectedBeforeIo };
+                if finish(active_id.take(), outcome).is_err() { break; }
+                pending = None;
+            }
         }
 
         match channel.read(&mut scratch) {
@@ -397,7 +485,10 @@ fn run_actor(
     // Drop queued requests without executing them.
     drop(channel);
     drop(session);
-    drop(rx);
+    if let Ok(mut queue) = rx.lock() {
+        if queue.active { let _ = queue.finish(active_id, Outcome::UnknownAfterIo); }
+        queue.close();
+    }
     if let Some((completion, message)) = failed_exec {
         completion.finish(Err(message));
     }
@@ -695,7 +786,7 @@ mod tests {
         sessions.reserve("ssh-reused", "new-conn").unwrap();
 
         // Fabricate the old handle without opening a real network socket.
-        let (controls, _rx) = mpsc::sync_channel(2);
+        let controls = Arc::new(Mutex::new(SshInputQueue::default()));
         let (output, _) = broadcast::channel(2);
         let alive = Arc::new(AtomicBool::new(true));
         let old = Arc::new(RemoteTerminal {
@@ -723,7 +814,7 @@ mod tests {
 
     #[test]
     fn cannot_enqueue_unbounded_input() {
-        let (controls, rx) = mpsc::sync_channel(INPUT_QUEUE);
+        let controls = Arc::new(Mutex::new(SshInputQueue::default()));
         let (output, _) = broadcast::channel(2);
         let terminal = RemoteTerminal {
             connection_id: "bounded".into(), controls, output,
@@ -737,10 +828,32 @@ mod tests {
             terminal.write(&vec![0; MAX_INPUT_BYTES]).unwrap();
         }
         assert!(terminal.resize(80, 24).is_err());
-        assert!(rx.try_recv().is_ok());
+        {
+            let mut queue = terminal.controls.lock().unwrap();
+            let (id, _) = queue.take().unwrap().unwrap();
+            assert!(terminal.alive.load(Ordering::Acquire));
+            assert_eq!(queue.order.len(), INPUT_QUEUE - 1);
+            assert!(queue.submit(Command::Input(b"overflow".to_vec()), None).is_err());
+            queue.finish(id, Outcome::Completed).unwrap();
+        }
         assert!(terminal.resize(80, 24).is_ok());
         terminal.stop();
         assert!(terminal.write(b"closed").is_err());
+    }
+
+    #[test]
+    fn ssh_queue_retains_active_dispatch_and_seals_uncertain_io() {
+        let mut queue = SshInputQueue::default();
+        queue.submit(Command::Input(b"first".to_vec()), None).unwrap();
+        queue.submit(Command::Resize { cols: 90, rows: 30 }, None).unwrap();
+        let (id, command) = queue.take().unwrap().unwrap();
+        assert!(matches!(command.command, Command::Input(bytes) if bytes == b"first"));
+        assert!(queue.take().unwrap().is_none());
+        queue.finish(id, Outcome::UnknownAfterIo).unwrap();
+        assert!(queue.take().unwrap().is_none());
+        assert!(queue.submit(Command::Input(b"retry".to_vec()), None).is_err());
+        assert!(queue.checks.is_empty());
+        assert_eq!(queue.coordinator.outstanding(), 0);
     }
 
     #[test]
@@ -855,7 +968,7 @@ mod account_resource_tests {
         let sessions = RemoteSessions::default();
         sessions.reserve_owned("alice-pty", "cap-alice", "alice").unwrap();
         sessions.reserve_owned("bob-pty", "cap-bob", "bob").unwrap();
-        let (controls, _rx) = mpsc::sync_channel(2);
+        let controls = Arc::new(Mutex::new(SshInputQueue::default()));
         let (output, _) = broadcast::channel(2);
         let alive = Arc::new(AtomicBool::new(true));
         let terminal = Arc::new(RemoteTerminal {
@@ -881,7 +994,7 @@ mod lifecycle_tests {
     use crate::session_lifecycle::DETACHED_GRACE;
 
     fn fake_terminal(id: &str) -> Arc<RemoteTerminal> {
-        let (controls, _) = mpsc::sync_channel(2);
+        let controls = Arc::new(Mutex::new(SshInputQueue::default()));
         let (output, _) = broadcast::channel(2);
         Arc::new(RemoteTerminal {
             connection_id: id.into(), controls, output,
@@ -932,7 +1045,7 @@ mod generation_tests {
         registry.reserve_bound("old-pending", "conn-pending", "alice", Some([1;32])).unwrap();
         registry.reserve_bound("new", "conn-new", "alice", Some([2;32])).unwrap();
         registry.reserve_bound("other", "conn-other", "bob", Some([1;32])).unwrap();
-        let (controls, _rx) = mpsc::sync_channel(2);
+        let controls = Arc::new(Mutex::new(SshInputQueue::default()));
         let (output, _) = broadcast::channel(2);
         let alive = Arc::new(AtomicBool::new(true));
         let ready = Arc::new(RemoteTerminal {
