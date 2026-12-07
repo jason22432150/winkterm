@@ -133,6 +133,23 @@ fn enqueue(queue: &LocalInputQueue, alive: &AtomicBool,
     Ok(())
 }
 
+// Keep tracked admission on the existing interactive path. A check is
+// mandatory; this helper does not grant Agent authority.
+#[cfg(test)]
+fn enqueue_tracked_user(queue: &LocalInputQueue, alive: &AtomicBool,
+    bytes: &[u8], check: InputCheck) -> Result<input_coordinator::Receipt> {
+    use input_coordinator::Source;
+    let mut state = queue.state.lock().map_err(|_| anyhow!("Local PTY input queue poisoned"))?;
+    if !alive.load(Ordering::Acquire) { bail!("Local terminal is closed"); }
+    let (admission, receipt) = state.coordinator.submit_tracked_write(Source::User, bytes)
+        .map_err(|error| anyhow!("Local PTY input rejected: {:?}", error))?;
+    for id in admission.cancelled_agents { state.checks.remove(&id); }
+    state.checks.insert(admission.id, check);
+    drop(state);
+    queue.ready.notify_one();
+    Ok(receipt)
+}
+
 pub struct Terminal {
     input: Arc<LocalInputQueue>,
     alive: Arc<AtomicBool>,
@@ -594,6 +611,35 @@ mod tests {
         assert_eq!(state.coordinator.outstanding(), 0);
         assert_eq!(state.coordinator.state(), input_coordinator::State::Failed);
         assert!(state.checks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_tracked_input_reports_actual_actor_outcomes() {
+        use input_coordinator::InputResult;
+        let alive = AtomicBool::new(true);
+        let queue = LocalInputQueue::default();
+        let denied = enqueue_tracked_user(&queue, &alive, b"denied", Arc::new(|| false)).unwrap();
+        let completed = enqueue_tracked_user(&queue, &alive, b"completed", Arc::new(|| true)).unwrap();
+        let uncertain = enqueue_tracked_user(&queue, &alive, b"uncertain", Arc::new(|| true)).unwrap();
+        let cancelled = enqueue_tracked_user(&queue, &alive, b"cancelled", Arc::new(|| true)).unwrap();
+        let mut seen = Vec::new();
+        run_input(&queue, &alive, |operation| {
+            match operation {
+                Input::Write(bytes) => {
+                    seen.push(bytes.clone());
+                    if bytes == b"uncertain" { bail!("simulated uncertain I/O"); }
+                    Ok(())
+                }
+                Input::Resize { .. } => panic!("unexpected resize"),
+            }
+        });
+        assert_eq!(seen, vec![b"completed".to_vec(), b"uncertain".to_vec()]);
+        assert_eq!(denied.result().await, InputResult::RejectedBeforeIo);
+        assert_eq!(completed.result().await, InputResult::Completed);
+        assert_eq!(uncertain.result().await, InputResult::UnknownAfterIo);
+        assert_eq!(cancelled.result().await, InputResult::CancelledBeforeDispatch);
+        assert!(queue.state.lock().unwrap().checks.is_empty());
+        assert!(enqueue_tracked_user(&queue, &alive, b"retry", Arc::new(|| true)).is_err());
     }
 
     #[test]
