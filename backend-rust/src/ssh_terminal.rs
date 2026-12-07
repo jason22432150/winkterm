@@ -128,9 +128,32 @@ impl SshInputQueue {
                 return Ok(());
             }
         }.map_err(|error| anyhow!("SSH input rejected: {:?}", error))?;
+        self.record_admission(admission, check);
+        Ok(())
+    }
+
+    fn record_admission(&mut self, admission: crate::terminal::input_coordinator::Admission,
+        check: Option<InputCheck>) -> Vec<uuid::Uuid> {
+        let cancelled = admission.cancelled_agents;
+        self.order.retain(|entry| !matches!(entry, QueueEntry::Pty(id) if cancelled.contains(id)));
+        for id in &cancelled { self.checks.remove(id); }
         if let Some(check) = check { self.checks.insert(admission.id, check); }
         self.order.push_back(QueueEntry::Pty(admission.id));
-        Ok(())
+        cancelled
+    }
+
+    // Test-only admission: production must obtain a one-shot authorized
+    // adapter call before exposing Agent writes.
+    #[cfg(test)]
+    fn submit_agent_fixture(&mut self, bytes: &[u8], check: InputCheck) -> Result<uuid::Uuid> {
+        if self.closed || self.order.len() + usize::from(self.active) >= INPUT_QUEUE - 1 {
+            bail!("SSH Agent fixture queue unavailable");
+        }
+        let admission = self.coordinator.submit_write(Source::Agent, bytes)
+            .map_err(|error| anyhow!("SSH Agent fixture rejected: {:?}", error))?;
+        let id = admission.id;
+        self.record_admission(admission, Some(check));
+        Ok(id)
     }
 
     fn take(&mut self) -> Result<Option<(Option<uuid::Uuid>, QueuedCommand)>> {
@@ -854,6 +877,56 @@ mod tests {
         assert!(queue.submit(Command::Input(b"retry".to_vec()), None).is_err());
         assert!(queue.checks.is_empty());
         assert_eq!(queue.coordinator.outstanding(), 0);
+    }
+
+    #[test]
+    fn user_input_removes_cancelled_agent_order_entries_and_checks() {
+        let mut queue = SshInputQueue::default();
+        let first = queue.submit_agent_fixture(b"agent one", Arc::new(|| true)).unwrap();
+        let second = queue.submit_agent_fixture(b"agent two", Arc::new(|| true)).unwrap();
+        queue.submit(Command::Input(b"user".to_vec()), Some(Arc::new(|| true))).unwrap();
+        assert!(!queue.checks.contains_key(&first));
+        assert!(!queue.checks.contains_key(&second));
+        assert_eq!(queue.order.len(), 1);
+        let (id, command) = queue.take().unwrap().unwrap();
+        assert!(matches!(command.command, Command::Input(bytes) if bytes == b"user"));
+        assert!(command.check.is_some());
+        queue.finish(id, Outcome::Completed).unwrap();
+        assert!(queue.take().unwrap().is_none());
+        assert!(queue.checks.is_empty());
+    }
+
+    #[test]
+    fn active_agent_fixture_is_not_interleaved_by_user_resize() {
+        let mut queue = SshInputQueue::default();
+        let first = queue.submit_agent_fixture(b"active", Arc::new(|| true)).unwrap();
+        let (id, _) = queue.take().unwrap().unwrap();
+        assert_eq!(id, Some(first));
+        let queued = queue.submit_agent_fixture(b"queued", Arc::new(|| true)).unwrap();
+        queue.submit(Command::Resize { cols: 100, rows: 40 }, None).unwrap();
+        assert!(!queue.checks.contains_key(&queued));
+        assert!(queue.take().unwrap().is_none());
+        queue.finish(id, Outcome::Completed).unwrap();
+        let (id, command) = queue.take().unwrap().unwrap();
+        assert!(matches!(command.command, Command::Resize { cols: 100, rows: 40 }));
+        queue.finish(id, Outcome::Completed).unwrap();
+        assert!(queue.take().unwrap().is_none());
+    }
+
+    #[test]
+    fn agent_fixture_reserves_user_capacity_and_close_clears_metadata() {
+        let mut queue = SshInputQueue::default();
+        for _ in 0..INPUT_QUEUE - 1 {
+            queue.submit_agent_fixture(b"fixture", Arc::new(|| true)).unwrap();
+        }
+        assert!(queue.submit_agent_fixture(b"overflow", Arc::new(|| true)).is_err());
+        queue.submit(Command::Input(b"user".to_vec()), None).unwrap();
+        assert_eq!(queue.order.len(), 1);
+        assert!(queue.checks.is_empty());
+        queue.close();
+        assert!(queue.order.is_empty());
+        assert!(queue.take().unwrap().is_none());
+        assert!(queue.submit_agent_fixture(b"closed", Arc::new(|| true)).is_err());
     }
 
     #[test]
