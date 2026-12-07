@@ -9,7 +9,7 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, PtySize};
 use std::{
     collections::{HashMap, VecDeque},
     io::{Read, Write},
-    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc::{self, Receiver, SyncSender, RecvTimeoutError, TrySendError}},
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc, Condvar},
 };
 use tokio::sync::broadcast;
 
@@ -25,9 +25,28 @@ enum Input {
     Resize { cols: u16, rows: u16 },
 }
 
-struct QueuedInput {
-    operation: Input,
-    check: Option<InputCheck>,
+// All existing callers are interactive users, including checked WebSocket
+// writes. Do not infer Agent authority from the presence of a check.
+#[derive(Default)]
+struct LocalInputState {
+    coordinator: input_coordinator::Coordinator,
+    checks: HashMap<uuid::Uuid, InputCheck>,
+}
+
+#[derive(Default)]
+struct LocalInputQueue {
+    state: Mutex<LocalInputState>,
+    ready: Condvar,
+}
+
+impl LocalInputQueue {
+    fn close(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.coordinator.close();
+            state.checks.clear();
+        }
+        self.ready.notify_all();
+    }
 }
 
 // Count worker groups, not just registry entries. A blocked writer/reader
@@ -50,33 +69,72 @@ impl Drop for WorkerExit {
     fn drop(&mut self) { self.0.store(false, Ordering::Release); }
 }
 
-fn run_input(rx: Receiver<QueuedInput>, alive: &AtomicBool,
+fn run_input(queue: &LocalInputQueue, alive: &AtomicBool,
     mut apply: impl FnMut(Input) -> Result<()>) {
+    use input_coordinator::{Operation, Outcome};
     while alive.load(Ordering::Acquire) {
-        let item = match rx.recv_timeout(std::time::Duration::from_millis(100)) {
-            Ok(item) => item,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => break,
+        let (item, check) = {
+            let Ok(mut state) = queue.state.lock() else { break };
+            if !alive.load(Ordering::Acquire) { break; }
+            if let Some(item) = state.coordinator.take_next() {
+                let check = state.checks.remove(&item.id());
+                (item, check)
+            } else {
+                if state.coordinator.state() != input_coordinator::State::Open { break; }
+                if queue.ready.wait_timeout(state, std::time::Duration::from_millis(100)).is_err() {
+                    break;
+                }
+                continue;
+            }
         };
-        if !alive.load(Ordering::Acquire) { break; }
-        if item.check.is_some_and(|check| !check()) { continue; }
-        if !alive.load(Ordering::Acquire) { break; }
-        if apply(item.operation).is_err() { break; }
+        // Neither authorization callbacks nor native I/O hold the queue lock.
+        let outcome = if !alive.load(Ordering::Acquire)
+            || check.is_some_and(|check| !check())
+            || !alive.load(Ordering::Acquire) {
+            Outcome::RejectedBeforeIo
+        } else {
+            let operation = match item.operation() {
+                Operation::Write(bytes) => Input::Write(bytes.clone()),
+                Operation::Resize { cols, rows } => Input::Resize { cols: *cols, rows: *rows },
+            };
+            if apply(operation).is_ok() { Outcome::Completed } else { Outcome::UnknownAfterIo }
+        };
+        let Ok(mut state) = queue.state.lock() else { break };
+        match state.coordinator.finish(item.id(), outcome) {
+            Ok(dropped) => {
+                for id in dropped { state.checks.remove(&id); }
+            }
+            Err(_) => break,
+        }
+        if outcome == Outcome::UnknownAfterIo {
+            alive.store(false, Ordering::Release);
+            break;
+        }
     }
+    alive.store(false, Ordering::Release);
+    queue.close();
 }
 
-fn enqueue(sender: &SyncSender<QueuedInput>, alive: &AtomicBool,
+fn enqueue(queue: &LocalInputQueue, alive: &AtomicBool,
     operation: Input, check: Option<InputCheck>) -> Result<()> {
+    use input_coordinator::Source;
+    let mut state = queue.state.lock().map_err(|_| anyhow!("Local PTY input queue poisoned"))?;
     if !alive.load(Ordering::Acquire) { bail!("Local terminal is closed"); }
-    match sender.try_send(QueuedInput { operation, check }) {
-        Ok(()) => Ok(()),
-        Err(TrySendError::Full(_)) => bail!("Local PTY input queue is full"),
-        Err(TrySendError::Disconnected(_)) => bail!("Local PTY input worker stopped"),
-    }
+    let admission = match operation {
+        // Preserve the historical empty-input no-op.
+        Input::Write(bytes) if bytes.is_empty() => return Ok(()),
+        Input::Write(bytes) => state.coordinator.submit_write(Source::User, &bytes),
+        Input::Resize { cols, rows } => state.coordinator.submit_resize(cols, rows),
+    }.map_err(|error| anyhow!("Local PTY input rejected: {:?}", error))?;
+    for id in admission.cancelled_agents { state.checks.remove(&id); }
+    if let Some(check) = check { state.checks.insert(admission.id, check); }
+    drop(state);
+    queue.ready.notify_one();
+    Ok(())
 }
 
 pub struct Terminal {
-    input: SyncSender<QueuedInput>,
+    input: Arc<LocalInputQueue>,
     alive: Arc<AtomicBool>,
     _worker_slot: Arc<WorkerSlot>,
     pub output: broadcast::Sender<Vec<u8>>,
@@ -122,7 +180,8 @@ impl Terminal {
 
         let (output, _) = broadcast::channel::<Vec<u8>>(128);
         let replay = Arc::new(Mutex::new(VecDeque::new()));
-        let (input, rx) = mpsc::sync_channel(INPUT_QUEUE);
+        let input = Arc::new(LocalInputQueue::default());
+        let input_worker = input.clone();
         let session = Arc::new(Self {
             input, alive: alive.clone(), _worker_slot: slot.clone(),
             output: output.clone(),
@@ -138,7 +197,7 @@ impl Terminal {
             .spawn(move || {
                 let _slot = input_slot;
                 let _exit = WorkerExit(input_alive.clone());
-                run_input(rx, &input_alive, |operation| {
+                run_input(&input_worker, &input_alive, |operation| {
                     match operation {
                         Input::Write(bytes) => {
                             writer.write_all(&bytes)?;
@@ -212,6 +271,7 @@ impl Terminal {
     fn stop(&self) {
         // Never kill or wait on the caller (including Drop on Tokio).
         self.alive.store(false, Ordering::Release);
+        self.input.close();
     }
 }
 
@@ -473,32 +533,67 @@ mod tests {
     #[test]
     fn input_queue_is_bounded_and_revoked_commands_are_skipped() {
         let alive = AtomicBool::new(true);
-        let (tx, rx) = mpsc::sync_channel(INPUT_QUEUE);
+        let queue = LocalInputQueue::default();
         let allowed = Arc::new(AtomicBool::new(true));
         let check: InputCheck = {
             let allowed = allowed.clone();
             Arc::new(move || allowed.load(Ordering::Acquire))
         };
         for _ in 0..INPUT_QUEUE {
-            enqueue(&tx, &alive, Input::Write(vec![0; MAX_INPUT_BYTES]), Some(check.clone())).unwrap();
+            enqueue(&queue, &alive, Input::Write(vec![0; MAX_INPUT_BYTES]), Some(check.clone())).unwrap();
         }
-        assert!(enqueue(&tx, &alive, Input::Resize { cols: 80, rows: 24 }, None).is_err());
+        assert!(enqueue(&queue, &alive, Input::Resize { cols: 80, rows: 24 }, None).is_err());
         allowed.store(false, Ordering::Release);
-        drop(tx);
-        run_input(rx, &alive, |_| panic!("Revoked queued input must not execute"));
-        let (tx, rx) = mpsc::sync_channel(2);
-        enqueue(&tx, &alive, Input::Write(b"first".to_vec()), None).unwrap();
-        enqueue(&tx, &alive, Input::Resize { cols: 90, rows: 30 }, None).unwrap();
-        drop(tx);
+        // Drain revoked entries, then stop on an authorized sentinel.
+        let sentinel_alive = &alive;
         let mut seen = Vec::new();
-        run_input(rx, &alive, |operation| {
-            match operation {
-                Input::Write(bytes) => seen.push(String::from_utf8(bytes).unwrap()),
-                Input::Resize { cols, rows } => seen.push(format!("{cols}x{rows}")),
+        // Make space by running the actor concurrently; no timing-based ordering.
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| run_input(&queue, &alive, |operation| {
+                match operation {
+                    Input::Write(bytes) => seen.push(String::from_utf8(bytes).unwrap()),
+                    Input::Resize { .. } => panic!("Unexpected resize"),
+                }
+                sentinel_alive.store(false, Ordering::Release);
+                Ok(())
+            }));
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            while enqueue(&queue, &alive, Input::Write(b"sentinel".to_vec()), None).is_err() {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
             }
-            Ok(())
+            worker.join().unwrap();
+        });
+        assert_eq!(seen, ["sentinel"]);
+    }
+
+    #[test]
+    fn local_actor_orders_operations_and_stops_on_unknown_io() {
+        let alive = AtomicBool::new(true);
+        let queue = LocalInputQueue::default();
+        enqueue(&queue, &alive, Input::Write(b"first".to_vec()), None).unwrap();
+        enqueue(&queue, &alive, Input::Resize { cols: 90, rows: 30 }, None).unwrap();
+        enqueue(&queue, &alive, Input::Write(b"never".to_vec()), None).unwrap();
+        let mut seen = Vec::new();
+        run_input(&queue, &alive, |operation| {
+            match operation {
+                Input::Write(bytes) => {
+                    seen.push(String::from_utf8(bytes).unwrap());
+                    Ok(())
+                }
+                Input::Resize { cols, rows } => {
+                    seen.push(format!("{cols}x{rows}"));
+                    bail!("simulated uncertain native I/O");
+                }
+            }
         });
         assert_eq!(seen, ["first", "90x30"]);
+        assert!(!alive.load(Ordering::Acquire));
+        assert!(enqueue(&queue, &alive, Input::Write(b"retry".to_vec()), None).is_err());
+        let state = queue.state.lock().unwrap();
+        assert_eq!(state.coordinator.outstanding(), 0);
+        assert_eq!(state.coordinator.state(), input_coordinator::State::Failed);
+        assert!(state.checks.is_empty());
     }
 
     #[test]
