@@ -23,3 +23,7 @@ The output directory must not exist. The script creates a temporary fresh checko
 5. Record supplemental evidence in PR; do not synthesize a successful GitHub check or waive original gate. Any permanent replacement gate requires separate explicit policy approval and implementation.
 
 No VM has been provisioned and no native execution has been performed yet.
+
+## R09 hardening
+
+Only the explicitly reviewed R07 SHA is permitted; future targets require a reviewed allowlist update. Step logs are capped at 16 MiB, and timeout/overflow attempts to kill the child process group. Processes escaping that group are not contained by the script; disposable VM remains mandatory. A separate Linux push workflow tests harness logic only, not macOS compatibility. Xcode version remains recorded rather than enforced pending guest compatibility verification.

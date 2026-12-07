@@ -7,6 +7,9 @@ import os
 from pathlib import Path
 import platform
 import re
+import signal
+import selectors
+import time
 import subprocess
 import sys
 import tempfile
@@ -15,6 +18,50 @@ from datetime import datetime, timezone
 REPO = "https://github.com/jason22432150/winkterm.git"
 TOOLCHAIN = "1.100.1"
 TARGET = "aarch64-apple-darwin"
+REVIEWED_COMMITS = frozenset({"70108b34001071a5274486bfa24135fe1bd74dce"})
+LOG_LIMIT = 16 * 1024 * 1024
+
+
+def validate_request(commit, confirmed):
+    if not confirmed or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("Explicit disposable VM confirmation and full lowercase commit SHA required")
+    if commit not in REVIEWED_COMMITS:
+        raise ValueError("Commit is not in the reviewed backup allowlist")
+    if platform.system() != "Darwin" or platform.machine() != "arm64" or platform.mac_ver()[0].split(".")[0] != "15":
+        raise ValueError("Native macOS 15 ARM64 required")
+    if os.geteuid() == 0:
+        raise ValueError("Do not run as root")
+
+
+def execute(command, cwd, env, stream, timeout):
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          start_new_session=True) as process:
+        try:
+            total = 0
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    chunk = os.read(process.stdout.fileno(), 65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > LOG_LIMIT:
+                        raise RuntimeError("Step log exceeded limit")
+                    stream.write(chunk)
+            return process.wait(timeout=max(0, deadline - time.monotonic()))
+        except BaseException:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            raise
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -22,12 +69,10 @@ def main():
     parser.add_argument("--evidence", required=True, type=Path)
     parser.add_argument("--confirm-disposable-vm", action="store_true")
     args = parser.parse_args()
-    if not args.confirm_disposable_vm or not re.fullmatch(r"[0-9a-f]{40}", args.commit):
-        parser.error("Explicit disposable VM confirmation and full lowercase commit SHA required")
-    if platform.system() != "Darwin" or platform.machine() != "arm64" or platform.mac_ver()[0].split(".")[0] != "15":
-        parser.error("Native macOS 15 ARM64 required")
-    if os.geteuid() == 0:
-        parser.error("Do not run as root")
+    try:
+        validate_request(args.commit, args.confirm_disposable_vm)
+    except ValueError as exc:
+        parser.error(str(exc))
     out = args.evidence.resolve()
     out.mkdir(mode=0o700, parents=False, exist_ok=False)
     evidence = {"schema": 1, "commit": args.commit, "target": TARGET,
@@ -58,16 +103,15 @@ def main():
                 evidence["steps"].append(step)
                 try:
                     with log.open("xb") as stream:
-                        result = subprocess.run(command, cwd=cwd, env=env,
-                                                stdin=subprocess.DEVNULL, stdout=stream,
-                                                stderr=subprocess.STDOUT, timeout=timeout)
-                    step["exit_code"] = result.returncode
-                    if result.returncode:
+                        exit_code = execute(command, cwd, env, stream, timeout)
+                    step["exit_code"] = exit_code
+                    if exit_code:
                         raise RuntimeError(name + " failed")
                     step["status"] = "success"
                 finally:
                     if log.exists():
-                        step["log_sha256"] = hashlib.file_digest(log.open("rb"), "sha256").hexdigest()
+                        with log.open("rb") as source:
+                            step["log_sha256"] = hashlib.file_digest(source, "sha256").hexdigest()
             checkout = root / "repo"
             run("clone", ["/usr/bin/git", "clone", "--no-checkout", REPO, str(checkout)], root, 600)
             run("checkout", ["/usr/bin/git", "checkout", "--detach", args.commit], checkout, 120)
