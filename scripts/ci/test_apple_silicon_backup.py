@@ -30,23 +30,25 @@ class BackupTests(unittest.TestCase):
                     backup.validate_request(SHA, True)
 
 
-    def test_xcode_15_policy(self):
-        for output in (b"Xcode 15.0\nBuild version 15A240d\n",
-                       b"Xcode 15.4\nBuild version 15F31d\n"):
-            self.assertTrue(backup.parse_xcode_15(output)["version"].startswith("Xcode 15."))
+    def test_xcode_16_2_policy(self):
+        output = b"Xcode 16.2\nBuild version 16C5032a\n"
+        self.assertEqual(backup.parse_xcode_16_2(output),
+                         {"version": "Xcode 16.2", "build": "Build version 16C5032a"})
         invalid = (
-            b"Xcode 16.2\nBuild version 16C5032a\n",
-            b"Xcode 14.3\nBuild version 14E222b\n",
-            b"Xcode 15.4\n",
-            b"Xcode 15.4\nBuild version 15F31d\nextra\n",
-            b"Xcode 15.4-beta\nBuild version 15F31d\n",
-            b"Xcode 15.4\nBuild version X;rm -rf\n",
+            b"Xcode 15.4\nBuild version 15F31d\n",
+            b"Xcode 16.1\nBuild version 16B40\n",
+            b"Xcode 16.4\nBuild version 16F6\n",
+            b"Xcode 26.0\nBuild version 17A1\n",
+            b"Xcode 16.2\n",
+            b"Xcode 16.2\nBuild version 16C5032a\nextra\n",
+            b"Xcode 16.2-beta\nBuild version 16C5032a\n",
+            b"Xcode 16.2\nBuild version invalid identifier\n",
             b"\xff",
             b"x" * 4097,
         )
         for output in invalid:
             with self.subTest(output=output[:60]), self.assertRaises(ValueError):
-                backup.parse_xcode_15(output)
+                backup.parse_xcode_16_2(output)
 
     def execute(self, code, timeout=5):
         with tempfile.TemporaryFile() as log:

@@ -22,8 +22,8 @@ REVIEWED_COMMITS = frozenset({"70108b34001071a5274486bfa24135fe1bd74dce"})
 LOG_LIMIT = 16 * 1024 * 1024
 
 
-def parse_xcode_15(output):
-    """Fail closed unless xcodebuild reports a recognizable Xcode 15.x release."""
+def parse_xcode_16_2(output):
+    """Require the selected macOS 15-compatible backup Xcode baseline."""
     if len(output) > 4096:
         raise ValueError("Xcode version output is too large")
     try:
@@ -31,9 +31,9 @@ def parse_xcode_15(output):
     except UnicodeDecodeError as exc:
         raise ValueError("Invalid Xcode version output") from exc
     if (len(lines) != 2
-            or not re.fullmatch(r"Xcode 15(?:\.\d+){1,2}", lines[0])
+            or lines[0] != "Xcode 16.2"
             or not re.fullmatch(r"Build version [A-Za-z0-9]+", lines[1])):
-        raise ValueError("Xcode 15.x release with build identifier is required")
+        raise ValueError("Xcode 16.2 with build identifier is required")
     return {"version": lines[0], "build": lines[1]}
 
 
@@ -136,10 +136,10 @@ def main():
                 raise RuntimeError("Commit mismatch")
             run("rust-version", ["rustup", "run", TOOLCHAIN, "rustc", "-vV"], checkout, 30)
             run("xcode-version", ["/usr/bin/xcodebuild", "-version"], checkout, 30)
-            xcode_policy = {"name": "xcode-15-policy", "status": "failed"}
+            xcode_policy = {"name": "xcode-16.2-policy", "status": "failed"}
             evidence["steps"].append(xcode_policy)
             with (out / "xcode-version.log").open("rb") as source:
-                evidence["xcode"] = parse_xcode_15(source.read(4097))
+                evidence["xcode"] = parse_xcode_16_2(source.read(4097))
             xcode_policy["status"] = "success"
             run("build", ["rustup", "run", TOOLCHAIN, "cargo", "build", "--locked", "--bin", "winkterm-rust"],
                 checkout / "backend-rust", 1800)
