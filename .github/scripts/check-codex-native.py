@@ -163,6 +163,46 @@ def readonly_signature_check(binary):
         print(json.dumps({"control": "readonly-codesign-verify",
                           "unavailable": True}), flush=True)
 
+def prepare_translated_binary(root, binary):
+    # CI-only, mandatory translation preparation. The pinned executable
+    # must answer correctly before the normal WinkTerm acceptance probes.
+    # This is not a cold-start performance or native Intel guarantee.
+    control = root / "translation-preparation"
+    control.mkdir(mode=0o700)
+    for name in ("home", "codex", "work", "tmp"):
+        (control / name).mkdir(mode=0o700)
+    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+           "HOME": str(control / "home"), "CODEX_HOME": str(control / "codex"),
+           "TMPDIR": str(control / "tmp")}
+    started = time.monotonic()
+    with subprocess.Popen([str(binary), "--version"], cwd=control / "work",
+                          env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, start_new_session=True) as child:
+        try:
+            stdout, stderr = child.communicate(timeout=90)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.kill()
+            child.wait(timeout=5)
+            print(json.dumps({"stage": "translation-preparation", "timeout": True,
+                              "elapsed_seconds": round(time.monotonic() - started, 3)},
+                             sort_keys=True), flush=True)
+            raise RuntimeError("Translated Codex preparation timed out") from None
+        valid = (child.returncode == 0 and len(stdout) <= 8192
+                 and stdout.strip() == ("codex-cli " + VERSION).encode()
+                 and not stderr)
+        print(json.dumps({"stage": "translation-preparation",
+                          "valid_version": valid, "returncode": child.returncode,
+                          "stdout_bytes": len(stdout), "stderr_bytes": len(stderr),
+                          "elapsed_seconds": round(time.monotonic() - started, 3)},
+                         sort_keys=True), flush=True)
+        require(valid, "Translated Codex preparation failed")
+        require(not os.path.lexists(control / "codex" / "auth.json"),
+                "Unexpected auth file in translation preparation")
+
 def translated_failure_controls(root, binary, native_winkterm):
     # Failure-only comparison. A successful control must never replace the
     # original translated WinkTerm acceptance result. Use separate roots.
@@ -265,6 +305,8 @@ def main():
                                                  text=True, timeout=30).strip()
                 require(arches == "x86_64", "Unexpected translated executable architecture")
             print("x86_64 diagnostic via Rosetta on ARM64; not native Intel acceptance")
+            prepare_translated_binary(root, binary)
+            print("Translation-prepared compatibility; cold-start latency not certified", flush=True)
         # The actual diagnostic must create this root, not the test.
         started = time.monotonic()
         result = subprocess.run(
