@@ -8,10 +8,12 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import platform
+import re
 import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 import urllib.request
 
 VERSION = "0.173.0"
@@ -46,6 +48,55 @@ ASSETS = {
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
+
+# Never echo arbitrary child output; only match complete fixed Rust error
+# messages or bounded numeric OS/exit status fields.
+def diagnostic_category(stderr):
+    if len(stderr) > 8192:
+        return "unclassified"
+    try:
+        message = stderr.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return "unclassified"
+    fixed = {
+        "Offline Codex probe timed out",
+        "Offline Codex process cleanup failed",
+        "Offline Codex process wait failed",
+        "Offline Codex probe output limit exceeded",
+        "Offline Codex probe output unavailable",
+        "Offline Codex probe cancelled",
+        "Offline Codex probe or cleanup failed",
+        "Offline Codex supervisor unavailable",
+        "Offline Codex supervisor failed",
+        "Unrecognized Codex CLI version",
+        "Codex diagnostic output limit exceeded",
+        "Cannot create new offline Codex root",
+        "Offline Codex root is not private",
+        "Cannot prepare offline Codex directory",
+        "Codex login status did not complete normally",
+    }
+    prefix = "Error: "
+    if not message.startswith(prefix):
+        return "unclassified"
+    message = message[len(prefix):]
+    if message in fixed or re.fullmatch(
+        r"(?:Offline Codex version check failed \(exit code: |Cannot start offline Codex diagnostic \(OS error: )(?:None|Some\(-?[0-9]{1,10}\))\)",
+        message,
+    ):
+        return message
+    return "unclassified"
+
+def require_probe_success(result, stage, started):
+    if result.returncode != 0:
+        print(json.dumps({
+            "stage": stage,
+            "returncode": result.returncode,
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "stdout_bytes": len(result.stdout),
+            "stderr_bytes": len(result.stderr),
+            "category": diagnostic_category(result.stderr),
+        }, sort_keys=True), flush=True)
+        raise RuntimeError(f"Real Codex {stage} diagnostic failed")
 
 def download(path, name, expected_hash, expected_size):
     url = f"https://github.com/openai/codex/releases/download/{TAG}/{name}"
@@ -111,12 +162,13 @@ def main():
                 require(arches == "x86_64", "Unexpected translated executable architecture")
             print("x86_64 diagnostic via Rosetta on ARM64; not native Intel acceptance")
         # The actual diagnostic must create this root, not the test.
+        started = time.monotonic()
         result = subprocess.run(
             [str(winkterm), "codex-check", "--binary", str(binary),
              "--offline-root", str(root / "diagnostic")],
             stdin=subprocess.DEVNULL, capture_output=True, timeout=90, check=False,
         )
-        require(result.returncode == 0, "Real Codex version-only diagnostic failed")
+        require_probe_success(result, "version-only", started)
         require(len(result.stdout) <= 8192 and not result.stderr,
                 "Unexpected diagnostic output")
         expected = {"cli_version": VERSION, "credentials_checked": False,
@@ -141,12 +193,13 @@ def main():
         require(not any((diagnostic / "work").iterdir()), "Unexpected work directory contents")
         with (codex_home / "config.toml").open("x", encoding="utf-8") as config:
             config.write('cli_auth_credentials_store = "file"\ncheck_for_update_on_startup = false\n')
+        started = time.monotonic()
         result = subprocess.run(
             [str(winkterm), "codex-check", "--binary", str(binary),
              "--login-root", str(diagnostic)],
             stdin=subprocess.DEVNULL, capture_output=True, timeout=90, check=False,
         )
-        require(result.returncode == 0, "Real Codex empty-root login diagnostic failed")
+        require_probe_success(result, "empty-root login", started)
         require(len(result.stdout) <= 8192 and not result.stderr,
                 "Unexpected login diagnostic output")
         expected = {"cli_version": VERSION, "credentials_checked": True,

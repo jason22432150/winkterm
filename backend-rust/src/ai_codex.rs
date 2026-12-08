@@ -94,7 +94,8 @@ fn checked_output(output: crate::ai_local_exec::LocalOutput, probe: Probe) -> an
         "Codex diagnostic output limit exceeded");
     match probe {
         Probe::Version => {
-            anyhow::ensure!(output.exit_code == Some(0), "Offline Codex version check failed");
+            anyhow::ensure!(output.exit_code == Some(0),
+                "Offline Codex version check failed (exit code: {:?})", output.exit_code);
             Ok(serde_json::Value::String(version(&stdout)?))
         }
         Probe::LoginStatus => match output.exit_code {
@@ -103,6 +104,23 @@ fn checked_output(output: crate::ai_local_exec::LocalOutput, probe: Probe) -> an
             None => anyhow::bail!("Codex login status did not complete normally"),
         }
     }
+}
+
+#[cfg(unix)]
+fn unix_probe_failure(error: &'static str) -> anyhow::Error {
+    // Only fixed supervisor classifications may cross the diagnostic boundary.
+    let category = match error {
+        "Local command timed out" => "Offline Codex probe timed out",
+        "Local process group cleanup could not be verified" |
+        "Local process group cleanup failed" |
+        "Local command cleanup failed" => "Offline Codex process cleanup failed",
+        "Local command wait failed" => "Offline Codex process wait failed",
+        "Local command output limit exceeded" => "Offline Codex probe output limit exceeded",
+        "Local command output unavailable" => "Offline Codex probe output unavailable",
+        "Local command cancelled" => "Offline Codex probe cancelled",
+        _ => "Offline Codex probe or cleanup failed",
+    };
+    anyhow::anyhow!(category)
 }
 
 #[cfg(unix)]
@@ -130,7 +148,7 @@ async fn isolated_probe(binary: &Path, root: &Path, deadline: Duration, probe: P
     let worker = tokio::spawn(supervise_group(child, deadline, tx, None));
     let result = rx.await.map_err(|_| anyhow::anyhow!("Offline Codex supervisor unavailable"))?;
     worker.await.map_err(|_| anyhow::anyhow!("Offline Codex supervisor failed"))?;
-    let output = result.map_err(|_| anyhow::anyhow!("Offline Codex probe or cleanup failed"))?;
+    let output = result.map_err(unix_probe_failure)?;
     checked_output(output, probe)
 }
 
@@ -304,6 +322,36 @@ mod tests {
             assert!(version(bad).is_err());
         }
         assert!(executable(Path::new("codex")).is_err());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn failed_version_reports_only_numeric_exit_status() {
+        for (exit_code, expected) in [
+            (Some(7), "Offline Codex version check failed (exit code: Some(7))"),
+            (None, "Offline Codex version check failed (exit code: None)"),
+        ] {
+            let output = crate::ai_local_exec::LocalOutput {
+                exit_code,
+                stdout: b"private stdout".to_vec(),
+                stderr: b"private stderr".to_vec(),
+            };
+            assert_eq!(checked_output(output, Probe::Version).unwrap_err().to_string(), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supervisor_diagnostics_use_only_fixed_categories() {
+        for (error, expected) in [
+            ("Local command timed out", "Offline Codex probe timed out"),
+            ("Local process group cleanup could not be verified", "Offline Codex process cleanup failed"),
+            ("Local command wait failed", "Offline Codex process wait failed"),
+            ("Local command output limit exceeded", "Offline Codex probe output limit exceeded"),
+            ("private unexpected detail", "Offline Codex probe or cleanup failed"),
+        ] {
+            assert_eq!(unix_probe_failure(error).to_string(), expected);
+        }
     }
 
     #[test]
