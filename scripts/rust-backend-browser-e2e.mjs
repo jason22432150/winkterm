@@ -589,6 +589,40 @@ try{
     return v("size")==="auto"&&v("scrollback")==="20000"&&
       c("copy-selection")===true&&v("copy-shortcut")==="terminal"&&c("confirm-paste")===false;
   });
+  step("terminal preferences: single-field edit preserves newer persisted behavior");
+  // Change storage without notifying the currently mounted settings form.
+  // A font edit must not overwrite unrelated fields from its stale render.
+  await first.page.evaluate(key=>{
+    const p=JSON.parse(localStorage.getItem(key));
+    localStorage.setItem(key,JSON.stringify({...p,scrollback:10000,copyOnSelection:false}));
+  },key);
+  assert.equal(await first.page.$eval("#rust-terminal-scrollback",el=>el.value),"20000");
+  await first.page.select("#rust-terminal-size","18");
+  await first.page.waitForFunction(key=>{
+    const p=JSON.parse(localStorage.getItem(key)||"null");
+    return !!p&&p.fontSize===18&&p.scrollback===10000&&p.copyOnSelection===false&&
+      p.copyShortcut==="terminal"&&p.confirmMultilinePaste===false;
+  },{},key);
+  await first.page.waitForFunction(()=>document.querySelector("#rust-terminal-scrollback")?.value==="10000");
+  step("terminal preferences: stale-render scrollback reduction still requires consent");
+  // Rendered value is 10000; the persisted capacity has increased to 20000.
+  // Selecting the rendered value would not fire change, so select 5000.
+  // Use 20000 -> 10000 via a stale rendered 1000 to exercise a reduction
+  // which would look like an increase to the old rendered comparison.
+  await writeRaw(JSON.stringify({...JSON.parse(savedPrefs),scrollback:1000}));
+  await first.page.waitForFunction(()=>document.querySelector("#rust-terminal-scrollback")?.value==="1000");
+  await first.page.evaluate(key=>{
+    const p=JSON.parse(localStorage.getItem(key));
+    localStorage.setItem(key,JSON.stringify({...p,scrollback:20000}));
+  },key);
+  let staleReductionDialogs=0;
+  const denyStaleReduction=async dialog=>{staleReductionDialogs++;await dialog.dismiss();};
+  first.page.on("dialog",denyStaleReduction);
+  try {
+    await first.page.select("#rust-terminal-scrollback","10000");
+    assert.equal(staleReductionDialogs,1,"Reduction compared with stale rendered capacity");
+    assert.equal(await first.page.evaluate(key=>JSON.parse(localStorage.getItem(key)).scrollback,key),20000);
+  }finally{first.page.off("dialog",denyStaleReduction);}
   step("terminal preferences: restore saved values");
   assert.equal(JSON.parse(savedPrefs).fontSize,18,"Saved fixture font size was not 18");
   await writeRaw(savedPrefs);
@@ -759,15 +793,25 @@ try{
       return actualScrollback===expected.scrollback&&Number.isFinite(length)&&
         Number.isFinite(baseY)&&baseY>=expected.minBaseY&&baseY<=expected.maxBaseY&&length>baseY;
     },{}, {scrollback,minBaseY,maxBaseY});
-  step("terminal preferences: send real PTY scrollback command");
+  step("terminal preferences: verify persisted and mounted scrollback before PTY growth");
   // The persisted fixture must still be applied to the actual mounted xterm
   // before generating output. A rendered font alone does not prove this.
   assert.equal(JSON.parse(savedPrefs).scrollback,10000,"Unexpected saved scrollback fixture");
-  await first.page.waitForFunction(()=>{
-    const t=[...document.querySelectorAll(".terminal-container .xterm")]
-      .find(element=>element.getClientRects().length>0);
-    return t?.dataset.winktermScrollback==="10000";
-  });
+  try {
+    await first.page.waitForFunction(()=>{
+      const p=JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")||"null");
+      const t=[...document.querySelectorAll(".terminal-container .xterm")]
+        .find(element=>element.getClientRects().length>0);
+      return p?.scrollback===10000&&t?.dataset.winktermScrollback==="10000";
+    });
+  }catch(error){
+    console.log("Scrollback precondition numeric diagnostics:",JSON.stringify({
+      persisted:await first.page.evaluate(key=>JSON.parse(localStorage.getItem(key)||"null")?.scrollback??null,key),
+      mounted:await readBufferMetrics(),socketCount:first.terminalSockets.length
+    }));
+    throw error;
+  }
+  step("terminal preferences: send real PTY scrollback command");
   const beforeGrowth=await readBufferMetrics();
   try {
     await sendFixtureCommand("seq 1 1400; printf '%s%s\\n' WINKTERM_SCROLL_ DONE");
