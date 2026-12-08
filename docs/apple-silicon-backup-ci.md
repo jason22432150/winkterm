@@ -49,3 +49,23 @@ The requested operating-system constraint is macOS 15, not Xcode 15. Apple's sup
 ## R14 Verify the pinned Rust toolchain before native compilation
 
 R13 backup harness CI #4 (run 47880175532, attempt 1) passed on 42d23f7c53365b527104189fa11199ef2ee56a0a. The backup harness now parses the actual `rustc -vV` output and requires release 1.100.1 and the native `aarch64-apple-darwin` host, in addition to its existing macOS 15, non-root, reviewed commit, and Xcode 16.2 checks. Missing, duplicate, malformed, oversized, or invalid UTF-8 Rust metadata stops before compilation, and the output is recorded in `result.json` under `rust`. The Linux harness workflow exercises passing and rejecting paths but cannot verify native VM execution. This additional gate never substitutes for the original failed Codex ARM64 GitHub required check; no physical host or guest was accessed.
+
+## R15 — exported evidence consistency gate and native VM readiness (not native acceptance)
+
+R14-R02 Linux harness CI #6 (run 47883222883, attempt 1) passed on commit 78fbd439db4789e88a07b35cc4dda6a7cb3907d7. R15 adds a **read-only** consistency checker for operator-exported evidence; this is preparatory work, not a VM deployment, host audit, runner registration, or successful Apple Silicon execution.
+
+On a trusted analysis workstation, after manually reviewing the files exported from a disposable guest, run:
+
+    python3 scripts/ci/verify_apple_silicon_evidence.py --commit 70108b34001071a5274486bfa24135fe1bd74dce --evidence /path/to/reviewed-evidence
+
+The tool reads result.json and six bounded regular log files without executing any exported file, accessing the network or modifying host configuration. It checks reviewed commit, macOS 15, Rust 1.100.1 ARM64, Xcode 16.2, required successful steps, exit codes, and SHA-256 log consistency. It rejects symlinked files, missing files, malformed evidence and unexpected steps. A success only means **internal consistency of the supplied data**, not its authenticity, isolation, real OS provenance, or the GitHub required check. Evidence can be fabricated with internally consistent hashes. Keep original raw evidence in read-only storage, review it for secrets before sharing, and do not automatically upload results.
+
+Native R15 prerequisites remain unfulfilled and must be documented separately before execution:
+- Record Apple Silicon host architecture and macOS release; verify supported Tart and Softnet versions. Upstream Softnet requires a macOS 26+ host, but version eligibility alone does not prove correct isolation.
+- Obtain a reviewed macOS 15 restore IPSW from a trusted source and record its origin and SHA-256. Install a fresh, non-root disposable guest with the exact Xcode 16.2 and Rust 1.100.1 ARM64 toolchains.
+- Record virtual CPU/RAM/disk limits, guest OS build, powered-off clean baseline, clone identity, and the absence of shared folders, clipboard, USB passthrough, host agents, credentials and account synchronization.
+- Record **observed** host and private-LAN denial tests for IPv4 and IPv6, and separately verify the limited outbound access needed for public source/build dependencies. NAT alone is insufficient proof. Stop if blocked-network tests fail or the isolation configuration is unknown.
+- Snapshot/backup the baseline before testing. Execute only in an explicitly identified throwaway clone; export reviewed non-secret artifacts, then record clone destruction or clean restoration. Do not delete the baseline or change host firewall settings automatically.
+- Never label the original PR's cancelled `aarch64-apple-darwin` job as success, even if this supplementary consistency checker passes.
+
+Current blocker: this GitHub-connected environment has no access to an actual Apple Silicon host or disposable macOS 15 VM. Neither network isolation nor native execution has been verified.

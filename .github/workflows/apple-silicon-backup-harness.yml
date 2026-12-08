@@ -5,6 +5,8 @@ on:
     paths:
       - 'scripts/ci/apple-silicon-backup.py'
       - 'scripts/ci/test_apple_silicon_backup.py'
+      - 'scripts/ci/verify_apple_silicon_evidence.py'
+      - 'scripts/ci/test_apple_silicon_evidence.py'
       - '.github/workflows/apple-silicon-backup-harness.yml'
 permissions:
   contents: read
@@ -16,5 +18,5 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - run: python3 -m py_compile scripts/ci/apple-silicon-backup.py scripts/ci/test_apple_silicon_backup.py
-      - run: python3 scripts/ci/test_apple_silicon_backup.py
+      - run: python3 -m py_compile scripts/ci/apple-silicon-backup.py scripts/ci/test_apple_silicon_backup.py scripts/ci/verify_apple_silicon_evidence.py scripts/ci/test_apple_silicon_evidence.py
+      - run: python3 -m unittest discover -s scripts/ci -p 'test_apple_silicon_*.py' -v
