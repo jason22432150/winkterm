@@ -8,6 +8,10 @@ WinkTerm is an AI + terminal "human-machine fusion" ops tool. The AI and the use
 
 ## Common Commands
 
+### Rust Backend Development (experimental)
+
+Keep `backend-rust/Cargo.lock` under version control. Use `cargo check --locked --all-targets` and `cargo test --locked --all-targets` from `backend-rust/` so builds cannot silently resolve different package versions. Review any intentional manifest and lockfile changes together; do not hand-edit generated checksums. The Rust CI and Dockerfile.rust use locked resolution. Preserve the existing Python deployment during migration.
+
 ### Backend Development
 ```bash
 cd backend

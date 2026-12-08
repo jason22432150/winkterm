@@ -1,12 +1,15 @@
-import { useEffect, useRef, useCallback } from "react";
+import { useEffect, useRef, useCallback, useState } from "react";
 import type { Terminal } from "@xterm/xterm";
 import type { FitAddon } from "@xterm/addon-fit";
 import type { SerializeAddon } from "@xterm/addon-serialize";
-import { getWebSocket } from "@/lib/websocket";
+import { TerminalWebSocket } from "@/lib/websocket";
+import { useBackendEngine } from "@/lib/backendEngine";
+import { terminalLink } from "@/lib/terminalTransport";
 import { xtermDarkTheme, xtermLightTheme } from "@/lib/theme";
 import { useI18n } from "@/lib/i18n";
 import { useToast } from "@/lib/toast";
 import axios from "@/lib/axios";
+import { defaultAppearance, fonts, readAppearance, useRustAppearance } from "@/lib/rustTerminalPreferences";
 
 const DEBUG = process.env.NODE_ENV === "development";
 const SCREEN_SYNC_DELAY = 200; // Debounce delay (ms)
@@ -24,6 +27,16 @@ function getTerminalFontSettings(isCompact: boolean) {
     fontSize: mobile ? MOBILE_FONT_SIZE : DESKTOP_FONT_SIZE,
     lineHeight: mobile ? MOBILE_LINE_HEIGHT : DESKTOP_LINE_HEIGHT,
   };
+}
+
+// Expose only numeric xterm buffer diagnostics in the dedicated browser E2E
+// build. Never expose terminal text, commands, or clipboard contents.
+function syncE2ETerminalDiagnostics(term: Terminal) {
+  if (process.env.NEXT_PUBLIC_WINKTERM_E2E !== "1" || !term.element) return;
+  const buffer = term.buffer.active;
+  term.element.dataset.winktermScrollback = String(term.options.scrollback);
+  term.element.dataset.winktermBufferLength = String(buffer.length);
+  term.element.dataset.winktermBufferBaseY = String(buffer.baseY);
 }
 
 /** Sync write to clipboard within user gesture (keydown); async clipboard API failures are silently caught */
@@ -56,11 +69,18 @@ export function useTerminal(
   const termRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
   const serializeAddonRef = useRef<SerializeAddon | null>(null);
-  const wsRef = useRef(getWebSocket(sessionId, terminalType, sshConnectionId));
+  const backend = useBackendEngine();
+  const appearance = useRustAppearance(backend.engine === "rust");
+  // The mounted terminal owns its socket; no cross-workspace cache reuse.
+  const [socket] = useState(() => new TerminalWebSocket(backend, sessionId, terminalType, sshConnectionId));
+  const wsRef = useRef(socket);
   const initRef = useRef(false);
+  const selectionCleanupRef = useRef<(() => void) | null>(null);
   const screenSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // i18n + toast for connection-failure notifications.
   const { t } = useI18n();
+  const translateRef = useRef(t);
+  useEffect(() => { translateRef.current = t; }, [t]);
   const toast = useToast();
   // Store cleanup functions
   const unsubRef = useRef<{ msg?: () => void; status?: () => void; reconnectFailed?: () => void }>({});
@@ -100,50 +120,126 @@ export function useTerminal(
       return;
     }
 
+    const initial = backend.engine === "rust" ? readAppearance() : defaultAppearance;
     const { fontSize, lineHeight } = getTerminalFontSettings(isCompact);
     const term = new Terminal({
       theme: resolvedTheme === "light" ? xtermLightTheme : xtermDarkTheme,
-      fontFamily: "'Cascadia Code', 'Fira Code', 'JetBrains Mono', Consolas, monospace",
-      fontSize,
-      lineHeight,
-      cursorBlink: true,
-      cursorStyle: "bar",
+      fontFamily: fonts[initial.font],
+      fontSize: initial.fontSize ?? fontSize,
+      lineHeight: initial.lineHeight ?? lineHeight,
+      cursorBlink: initial.cursorBlink,
+      cursorStyle: initial.cursorStyle,
       allowProposedApi: true,
-      scrollback: 5000,
+      scrollback: initial.scrollback,
     });
 
     const fitAddon = new FitAddon();
     const serializeAddon = new SerializeAddon();
     term.loadAddon(fitAddon);
     term.loadAddon(serializeAddon);
-    // Custom link handler: open in system browser via backend API
+    // Rust has no legacy open-url route. Open only HTTP(S) links directly
+    // from the user gesture; Python keeps its desktop bridge behavior.
     term.loadAddon(new WebLinksAddon((_event: MouseEvent, uri: string) => {
-      axios.post("/api/open-url", { url: uri }).catch((e) => {
-        console.error("打开链接失败:", e);
-      });
+      if (backend.engine === "python") {
+        axios.post("/api/open-url", { url: uri }).catch(() => {});
+      } else {
+        try { window.open(terminalLink(uri), "_blank", "noopener,noreferrer"); }
+        catch { /* Unsupported URL; never forward it to the backend. */ }
+      }
     }));
     term.open(containerRef.current);
+    if (process.env.NEXT_PUBLIC_WINKTERM_E2E === "1") {
+      syncE2ETerminalDiagnostics(term);
+      term.onWriteParsed(() => syncE2ETerminalDiagnostics(term));
+    }
     fitAddon.fit();
 
     // When selection exists, Ctrl/Cmd+C copies to clipboard instead of sending SIGINT (\x03)
     term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
       if (event.type !== "keydown") return true;
-      const isCopyKey =
-        (event.ctrlKey || event.metaKey) &&
-        !event.shiftKey &&
-        !event.altKey &&
-        (event.key === "c" || event.key === "C" || event.code === "KeyC");
+      const isC = event.key === "c" || event.key === "C" || event.code === "KeyC";
+      if (!isC || event.altKey) return true;
+      const rust = backend.engine === "rust";
+      const terminalMode = rust && readAppearance().copyShortcut === "terminal";
+      const explicitCopy = rust && event.ctrlKey && event.shiftKey && !event.metaKey;
+      const isCopyKey = explicitCopy || (!event.shiftKey &&
+        (event.metaKey || (event.ctrlKey && !terminalMode)));
       if (!isCopyKey) return true;
 
       const selection = term.getSelection();
-      if (!selection) return true;
+      if (!selection) {
+        // An explicit copy shortcut with no selection must not send SIGINT.
+        if (explicitCopy) { event.preventDefault(); return false; }
+        return true;
+      }
 
       event.preventDefault();
-      if (!syncCopyText(selection) && navigator.clipboard?.writeText) {
+      if (rust && navigator.clipboard?.writeText) {
+        // Avoid moving focus to a temporary textarea during xterm selection.
+        void navigator.clipboard.writeText(selection).catch(() => {});
+      } else if (rust) {
+        try {
+          const focused = document.activeElement;
+          syncCopyText(selection);
+          if (focused instanceof HTMLElement && term.element?.contains(focused)) focused.focus({preventScroll:true});
+        } catch { /* Clipboard unavailable. */ }
+      } else if (!syncCopyText(selection) && navigator.clipboard?.writeText) {
         void navigator.clipboard.writeText(selection).catch(() => {});
       }
       return false;
     });
+
+    // Copy only a completed, trusted mouse selection, never output-driven
+    // or programmatic selection events. Read the preference at gesture time.
+    if (backend.engine === "rust") {
+      const element = term.element!;
+      let selecting = false;
+      let previous = "";
+      const down = (event: MouseEvent) => {
+        selecting = event.isTrusted && event.button === 0 && readAppearance().copyOnSelection;
+        previous = selecting ? term.getSelection() : "";
+      };
+      const up = (event: MouseEvent) => {
+        const armed = selecting;
+        selecting = false;
+        if (!armed || !event.isTrusted || event.button !== 0 ||
+            !element.contains(event.target as Node) || !readAppearance().copyOnSelection ||
+            !element.isConnected || !document.hasFocus()) return;
+        const text = term.getSelection();
+        if (!text || text === previous) return;
+        // Preserve terminal focus and never forward selected text to the server.
+        if (navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(text).catch(() => {});
+        } else {
+          try {
+            const focused = document.activeElement;
+            syncCopyText(text);
+            if (focused instanceof HTMLElement && element.contains(focused)) focused.focus({preventScroll:true});
+          } catch { /* Clipboard unavailable. */ }
+        }
+      };
+      const cancel = () => { selecting = false; };
+      // Capture before xterm processes the original clipboard event. On
+      // approval leave the event intact, including xterm bracketed paste.
+      const paste = (event: ClipboardEvent) => {
+        if (!readAppearance().confirmMultilinePaste) return;
+        const text = event.clipboardData?.getData("text/plain");
+        if (!text || !/[\r\n]/.test(text)) return;
+        if (window.confirm(translateRef.current("terminal.confirmMultilinePaste"))) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      };
+      element.addEventListener("paste", paste, true);
+      element.addEventListener("mousedown", down, true);
+      window.addEventListener("mouseup", up);
+      window.addEventListener("blur", cancel);
+      selectionCleanupRef.current = () => {
+        element.removeEventListener("paste", paste, true);
+        element.removeEventListener("mousedown", down, true);
+        window.removeEventListener("mouseup", up);
+        window.removeEventListener("blur", cancel);
+      };
+    }
 
     termRef.current = term;
     fitAddonRef.current = fitAddon;
@@ -223,7 +319,7 @@ export function useTerminal(
     ws.connect();
 
     DEBUG && console.log(`[useTerminal] 初始化完成, sessionId=${sessionId}, type=${terminalType}, cols=`, cols, "rows=", rows);
-  }, [containerRef, sessionId, terminalType, sshConnectionId, isCompact, resolvedTheme]);
+  }, [containerRef, sessionId, terminalType, sshConnectionId, isCompact, resolvedTheme, backend]);
 
   // Update font size and refit on mobile/desktop switch
   useEffect(() => {
@@ -232,11 +328,22 @@ export function useTerminal(
     const el = containerRef.current;
     if (!term || !fitAddon || !el) return;
 
-    const { fontSize, lineHeight } = getTerminalFontSettings(isCompact);
-    if (term.options.fontSize === fontSize && term.options.lineHeight === lineHeight) return;
+    const defaults = getTerminalFontSettings(isCompact);
+    const fontSize = appearance.fontSize ?? defaults.fontSize;
+    const lineHeight = appearance.lineHeight ?? defaults.lineHeight;
+    const fontFamily = fonts[appearance.font];
+    if (term.options.scrollback !== appearance.scrollback) {
+      term.options.scrollback = appearance.scrollback;
+      syncE2ETerminalDiagnostics(term);
+    }
+    if (term.options.cursorStyle !== appearance.cursorStyle) term.options.cursorStyle = appearance.cursorStyle;
+    if (term.options.cursorBlink !== appearance.cursorBlink) term.options.cursorBlink = appearance.cursorBlink;
+    if (term.options.fontSize === fontSize && term.options.lineHeight === lineHeight &&
+        term.options.fontFamily === fontFamily) return;
 
     term.options.fontSize = fontSize;
     term.options.lineHeight = lineHeight;
+    term.options.fontFamily = fontFamily;
 
     if (el.clientWidth < 100 || el.clientHeight < 50) return;
     try {
@@ -248,7 +355,7 @@ export function useTerminal(
     } catch {
       // ignore fit errors during transitions
     }
-  }, [isCompact, containerRef]);
+  }, [isCompact, containerRef, appearance]);
 
   // Update xterm theme when theme changes
   useEffect(() => {
@@ -305,6 +412,8 @@ export function useTerminal(
       if (unsubRef.current.msg) unsubRef.current.msg();
       if (unsubRef.current.status) unsubRef.current.status();
       if (unsubRef.current.reconnectFailed) unsubRef.current.reconnectFailed();
+      selectionCleanupRef.current?.();
+      selectionCleanupRef.current = null;
       wsRef.current.disconnect();
     };
   }, []);

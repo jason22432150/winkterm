@@ -1,0 +1,93 @@
+name: Codex native CLI compatibility
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - '.github/workflows/codex-native-compat.yml'
+      - '.github/scripts/check-codex-native.py'
+      - 'backend-rust/src/ai_codex.rs'
+      - 'backend-rust/src/ai_windows_exec.rs'
+      - 'backend-rust/src/ai_local_exec.rs'
+      - 'backend-rust/src/ai_windows_job.rs'
+      - 'backend-rust/Cargo.toml'
+      - 'backend-rust/Cargo.lock'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codex-native-compat-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  version-only:
+    name: Real Codex diagnostics (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - runner: macos-15
+            target: x86_64-apple-darwin
+            translated: true
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: backend-rust
+          key: codex-native-compat
+      - name: Verify macOS 15 ARM64 host
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == arm64 ]]
+          [[ "$(sw_vers -productVersion)" == 15.* ]]
+      - name: Build WinkTerm diagnostic
+        if: matrix.translated != true
+        working-directory: backend-rust
+        run: cargo build --locked --bin winkterm-rust
+      - name: Build x86_64 diagnostic and verify Rosetta availability
+        if: matrix.translated == true
+        shell: bash
+        working-directory: backend-rust
+        run: |
+          set -euo pipefail
+          /usr/bin/arch -x86_64 /usr/bin/true
+          rustup target add x86_64-apple-darwin
+          cargo build --locked --bin winkterm-rust --target x86_64-apple-darwin --features ssh2/vendored-openssl
+          [[ "$(/usr/bin/lipo -archs target/x86_64-apple-darwin/debug/winkterm-rust)" == x86_64 ]]
+      - name: Verify translated version-probe deadline
+        if: matrix.translated == true
+        shell: bash
+        working-directory: backend-rust
+        env:
+          WINKTERM_CI_EXPECT_VERSION_PROBE_SECONDS: "30"
+        run: cargo test --locked --lib --target x86_64-apple-darwin --features ssh2/vendored-openssl ai_codex::tests::version_probe_timeout_matches_runtime -- --exact
+      - name: Build native ARM64 diagnostic for failure comparison
+        if: matrix.translated == true
+        shell: bash
+        working-directory: backend-rust
+        run: |
+          set -euo pipefail
+          cargo build --locked --bin winkterm-rust
+          [[ "$(/usr/bin/lipo -archs target/debug/winkterm-rust)" == arm64 ]]
+      - name: Verify pinned official Codex diagnostics (no sign-in or inference)
+        timeout-minutes: 8
+        env:
+          CODEX_COMPAT_TARGET: ${{ matrix.target }}
+          CODEX_COMPAT_TRANSLATED: ${{ matrix.translated == true }}
+        run: python .github/scripts/check-codex-native.py
