@@ -176,3 +176,8 @@ The `adapter_id` is descriptor metadata only in R02; adapter existence, Policy e
 Nine unit tests cover empty built-ins, exact lookup/version handling, duplicate/capacity rejection, deterministic revisions, strict parameters, strict results, nested array and byte limits, invalid schema definitions, and descriptor metadata validation. No dependency, route, Worker process, Python backend or existing terminal execution behavior changes.
 
 Next R03: implement the separate deny/read-only/ask Policy evaluator and risk-class precedence. Keep the Worker dispatch path disabled.
+
+
+## M3.2d.4e-R05-R08 — GitHub-hosted macOS 15 ARM64 CI
+
+R07 commit 70108b34001071a5274486bfa24135fe1bd74dce passed Rust CI #364 (47793370440; six jobs) and Codex CI #114 (47793370553; four jobs). The user selected only GitHub-hosted macos-15 ARM64 runners. Rust CI now fixes macos-15 for PR and manual runs, checks ARM64 and macOS 15, and retains all existing test steps. The Codex workflow keeps all four target diagnostics, using an explicitly checked x86_64 cross-build with vendored OpenSSL and Rosetta for the Intel target on the ARM64 host. This is translated compatibility, not native Intel hardware validation. Both executable architectures and actual version/login diagnostics must pass; missing Rosetta or build failures fail closed. No self-hosted runner, production code, new Tool or Worker dispatch is enabled. CI pending; Session Input Coordinator and subsequent adapter acceptance remain separate.

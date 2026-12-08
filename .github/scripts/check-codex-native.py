@@ -83,11 +83,20 @@ def main():
     target = os.environ["CODEX_COMPAT_TARGET"]
     asset, digest, size, system = ASSETS[target]
     machines = ("arm64", "aarch64") if target.startswith("aarch64-") else ("amd64", "x86_64")
-    require(platform.system() == system and platform.machine().lower() in machines,
-            "Unexpected runner OS or architecture")
+    translated = os.environ.get("CODEX_COMPAT_TRANSLATED") == "true"
+    if translated:
+        require(target == "x86_64-apple-darwin" and platform.system() == "Darwin"
+                and platform.machine().lower() == "arm64",
+                "Unexpected Rosetta host or target")
+        subprocess.run(["/usr/bin/arch", "-x86_64", "/usr/bin/true"], check=True, timeout=30)
+    else:
+        require(platform.system() == system and platform.machine().lower() in machines,
+                "Unexpected runner OS or architecture")
     suffix = ".exe" if os.name == "nt" else ""
-    winkterm = (Path(__file__).resolve().parents[2] / "backend-rust" / "target"
-                / "debug" / ("winkterm-rust" + suffix))
+    target_dir = Path(__file__).resolve().parents[2] / "backend-rust" / "target"
+    if translated:
+        target_dir = target_dir / target
+    winkterm = target_dir / "debug" / ("winkterm-rust" + suffix)
     require(winkterm.is_file(), "WinkTerm diagnostic executable missing")
     with tempfile.TemporaryDirectory(prefix="winkterm-codex-real-") as temp:
         root = Path(temp).resolve()
@@ -95,6 +104,12 @@ def main():
         binary = root / ("codex" + suffix)
         download(archive, asset, digest, size)
         extract_binary(archive, binary, asset)
+        if translated:
+            for executable in (winkterm, binary):
+                arches = subprocess.check_output(["/usr/bin/lipo", "-archs", str(executable)],
+                                                 text=True, timeout=30).strip()
+                require(arches == "x86_64", "Unexpected translated executable architecture")
+            print("x86_64 diagnostic via Rosetta on ARM64; not native Intel acceptance")
         # The actual diagnostic must create this root, not the test.
         result = subprocess.run(
             [str(winkterm), "codex-check", "--binary", str(binary),

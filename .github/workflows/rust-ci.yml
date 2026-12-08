@@ -5,15 +5,6 @@ on:
     types: [opened, synchronize, reopened, labeled, unlabeled]
     paths: ["backend-rust/**", "frontend/**", ".github/workflows/rust-ci.yml", "Dockerfile.rust", "docker-compose.rust.yml", "scripts/rust-vault-browser-e2e.mjs", "scripts/rust-chat-browser-e2e.mjs", "scripts/rust-vnc-browser-e2e.mjs", "scripts/rust-backend-browser-e2e.mjs", "scripts/rust-vnc-rfb-fixture.py", "scripts/rust-vnc-desktop-fixture.py", "scripts/rust-vnc-desktop-e2e.sh", "scripts/package*.json", ".github/scripts/setup-sshd-test.sh", ".github/scripts/check-rust-advisories.py"]
   workflow_dispatch:
-    inputs:
-      macos_runner:
-        description: "macOS 15 architecture (use ARM64 for milestone/release validation)"
-        type: choice
-        required: true
-        default: macos-15-intel
-        options:
-          - macos-15-intel
-          - macos-15
 
 permissions:
   contents: read
@@ -412,11 +403,10 @@ jobs:
         run: npm run build
 
   macos-keychain:
-    # Keep the check name and job ID stable. Intel is the daily default;
-    # opt into native ARM64 using the PR label or a manual dispatch.
-    # Neither architecture may silently skip the native tests.
+    # Keep the check name and job ID stable. Use only GitHub-hosted macOS 15 ARM64.
+    # All existing native tests remain mandatory.
     name: macOS Keychain vault source
-    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.macos_runner) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos-arm64') && 'macos-15') || 'macos-15-intel' }}
+    runs-on: macos-15
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -432,7 +422,7 @@ jobs:
         shell: bash
         env:
           RUNNER_ARCHITECTURE: ${{ runner.arch }}
-          EXPECTED_RUNNER: ${{ (github.event_name == 'workflow_dispatch' && inputs.macos_runner) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos-arm64') && 'macos-15') || 'macos-15-intel' }}
+          EXPECTED_RUNNER: macos-15
         run: |
           set -euo pipefail
           sw_vers
@@ -440,7 +430,7 @@ jobs:
           rustc -vV
           echo "Requested runner: $EXPECTED_RUNNER; architecture: $RUNNER_ARCHITECTURE"
           case "$EXPECTED_RUNNER:$RUNNER_ARCHITECTURE:$(uname -m)" in
-            macos-15-intel:X64:x86_64|macos-15:ARM64:arm64) ;;
+            macos-15:ARM64:arm64) ;;
             *) echo "::error::Unexpected macOS runner architecture"; exit 1 ;;
           esac
           [[ "$(sw_vers -productVersion)" == 15.* ]]
