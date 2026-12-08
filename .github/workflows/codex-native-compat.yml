@@ -77,6 +77,14 @@ jobs:
         env:
           WINKTERM_CI_EXPECT_VERSION_PROBE_SECONDS: "30"
         run: cargo test --locked --lib --target x86_64-apple-darwin --features ssh2/vendored-openssl ai_codex::tests::version_probe_timeout_matches_runtime -- --exact
+      - name: Build native ARM64 diagnostic for failure comparison
+        if: matrix.translated == true
+        shell: bash
+        working-directory: backend-rust
+        run: |
+          set -euo pipefail
+          cargo build --locked --bin winkterm-rust
+          [[ "$(/usr/bin/lipo -archs target/debug/winkterm-rust)" == arm64 ]]
       - name: Verify pinned official Codex diagnostics (no sign-in or inference)
         timeout-minutes: 8
         env:

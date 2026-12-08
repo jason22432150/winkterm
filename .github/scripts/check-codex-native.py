@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
@@ -130,6 +131,69 @@ def extract_binary(archive, binary, asset):
     if os.name != "nt":
         binary.chmod(0o700)
 
+def translated_failure_controls(root, binary, native_winkterm):
+    # Failure-only comparison. A successful control must never replace the
+    # original translated WinkTerm acceptance result. Use separate roots.
+    started = time.monotonic()
+    try:
+        result = subprocess.run(
+            [str(native_winkterm), "codex-check", "--binary", str(binary),
+             "--offline-root", str(root / "native-control")],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=45, check=False,
+        )
+        expected = {"cli_version": VERSION, "credentials_checked": False,
+                    "inference_verified": False}
+        try:
+            valid = (result.returncode == 0 and not result.stderr
+                     and len(result.stdout) <= 8192 and json.loads(result.stdout) == expected)
+        except (ValueError, UnicodeError):
+            valid = False
+        print(json.dumps({"control": "native-arm64-supervisor-x86_64-child",
+                          "valid_version": valid, "returncode": result.returncode,
+                          "category": diagnostic_category(result.stderr),
+                          "elapsed_seconds": round(time.monotonic() - started, 3)},
+                         sort_keys=True), flush=True)
+    except subprocess.TimeoutExpired:
+        print(json.dumps({"control": "native-arm64-supervisor-x86_64-child",
+                          "outer_timeout": True}), flush=True)
+    # Direct launch from native Python, with a fresh private environment and
+    # no inherited credentials. Only a pinned version query; no login.
+    control = root / "direct-control"
+    control.mkdir(mode=0o700)
+    for name in ("home", "codex", "work", "tmp"):
+        (control / name).mkdir(mode=0o700)
+    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+           "HOME": str(control / "home"), "CODEX_HOME": str(control / "codex"),
+           "TMPDIR": str(control / "tmp")}
+    started = time.monotonic()
+    with subprocess.Popen([str(binary), "--version"], cwd=control / "work",
+                          env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, start_new_session=True) as child:
+        try:
+            stdout, stderr = child.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            # Do not treat a timeout as successful; terminate the private
+            # group before reaping its direct child. Disposable CI only.
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.kill()
+            child.wait(timeout=5)
+            print(json.dumps({"control": "direct-x86_64-version",
+                              "timeout": True,
+                              "elapsed_seconds": round(time.monotonic() - started, 3)}),
+                  flush=True)
+            return
+        print(json.dumps({"control": "direct-x86_64-version",
+                          "returncode": child.returncode,
+                          "valid_version": (child.returncode == 0 and
+                                            stdout.strip() == ("codex-cli " + VERSION).encode()
+                                            and len(stderr) <= 8192),
+                          "stdout_bytes": len(stdout), "stderr_bytes": len(stderr),
+                          "elapsed_seconds": round(time.monotonic() - started, 3)},
+                         sort_keys=True), flush=True)
+
 def main():
     target = os.environ["CODEX_COMPAT_TARGET"]
     asset, digest, size, system = ASSETS[target]
@@ -168,6 +232,13 @@ def main():
              "--offline-root", str(root / "diagnostic")],
             stdin=subprocess.DEVNULL, capture_output=True, timeout=90, check=False,
         )
+        if translated and result.returncode != 0:
+            # Preserve the original elapsed time before the comparison.
+            try:
+                require_probe_success(result, "version-only", started)
+            finally:
+                translated_failure_controls(root, binary,
+                                            target_dir.parent / "debug" / "winkterm-rust")
         require_probe_success(result, "version-only", started)
         require(len(result.stdout) <= 8192 and not result.stderr,
                 "Unexpected diagnostic output")

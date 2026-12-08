@@ -440,6 +440,26 @@ mod tests {
         assert!(parser.line(DONE).is_err());
         assert!(parser.finish(true).is_err());
     }
+    // Linux concurrent test forks can briefly inherit an open-for-write
+    // fixture descriptor before exec closes it. Retry only a rejected spawn
+    // (ETXTBSY), never a probe that started, timed out or failed cleanup.
+    #[cfg(unix)]
+    async fn fixture_version(script: &Path, root: &Path, deadline: Duration) -> anyhow::Result<String> {
+        for attempt in 0..=10 {
+            let result = offline_version(script, root, deadline).await;
+            #[cfg(target_os = "linux")]
+            if attempt < 10 && result.as_ref().err().is_some_and(|error|
+                error.to_string() == format!("Cannot start offline Codex diagnostic (OS error: Some({}))", libc::ETXTBSY))
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            }
+            let _ = attempt;
+            return result;
+        }
+        unreachable!("bounded fixture attempts always return")
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn offline_version_fixed_args_environment_and_cleanup() {
@@ -460,14 +480,23 @@ if read -r line; then exit 13; fi
 printf 'codex-cli 0.123.4\n'
 "#).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(offline_version(&script, &root, Duration::from_secs(5)).await.unwrap(), "0.123.4");
+        assert_eq!(fixture_version(&script, &root, Duration::from_secs(5)).await.unwrap(), "0.123.4");
 
-        std::fs::write(&script, "#!/bin/sh\nprintf 'codex-cli 0.123.4\\n'; exit 7\n").unwrap();
-        assert!(offline_version(&script, &root, Duration::from_secs(5)).await.is_err());
-        std::fs::write(&script, "#!/bin/sh\nhead -c 9000 /dev/zero >&2; printf 'codex-cli 0.123.4\\n'\n").unwrap();
-        assert!(offline_version(&script, &root, Duration::from_secs(5)).await.is_err());
-        std::fs::write(&script, "#!/bin/sh\nsleep 10\n").unwrap();
-        assert!(offline_version(&script, &root, Duration::from_millis(200)).await.is_err());
+        // Do not rewrite a previously executed inode. Each negative case
+        // must fail for its expected reason, not an unrelated spawn failure.
+        for (name, body, deadline, expected) in [
+            ("nonzero", "#!/bin/sh\nprintf 'codex-cli 0.123.4\\n'; exit 7\n",
+                Duration::from_secs(5), "Offline Codex version check failed (exit code: Some(7))"),
+            ("overflow", "#!/bin/sh\nhead -c 9000 /dev/zero >&2; printf 'codex-cli 0.123.4\\n'\n",
+                Duration::from_secs(5), "Codex diagnostic output limit exceeded"),
+            ("timeout", "#!/bin/sh\nexec sleep 10\n",
+                Duration::from_millis(200), "Offline Codex probe timed out"),
+        ] {
+            let script = root.join(name);
+            std::fs::write(&script, body).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(fixture_version(&script, &root, deadline).await.unwrap_err().to_string(), expected);
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
