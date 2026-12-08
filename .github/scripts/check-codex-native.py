@@ -131,6 +131,38 @@ def extract_binary(archive, binary, asset):
     if os.name != "nt":
         binary.chmod(0o700)
 
+def readonly_macos_diagnostics(pid):
+    # Only read the pinned executable and this test's direct child.
+    # Never print raw samples, paths, addresses, signing output or arguments.
+    try:
+        result = subprocess.run(
+            ["/usr/bin/sample", str(pid), "1", "10", "-file", "/dev/stdout"],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=False,
+        )
+        markers = (b"_dyld_start", b"dyld4::", b"rosetta", b"__ulock_wait",
+                   b"mach_msg", b"__psynch", b"codex_cli")
+        print(json.dumps({"control": "readonly-process-sample",
+                          "returncode": result.returncode,
+                          "markers": [m.decode("ascii") for m in markers
+                                      if m.lower() in result.stdout.lower()]},
+                         sort_keys=True), flush=True)
+    except (OSError, subprocess.TimeoutExpired):
+        print(json.dumps({"control": "readonly-process-sample",
+                          "unavailable": True}), flush=True)
+
+def readonly_signature_check(binary):
+    try:
+        result = subprocess.run(
+            ["/usr/bin/codesign", "--verify", "--strict", str(binary)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=15, check=False,
+        )
+        print(json.dumps({"control": "readonly-codesign-verify",
+                          "returncode": result.returncode}, sort_keys=True), flush=True)
+    except (OSError, subprocess.TimeoutExpired):
+        print(json.dumps({"control": "readonly-codesign-verify",
+                          "unavailable": True}), flush=True)
+
 def translated_failure_controls(root, binary, native_winkterm):
     # Failure-only comparison. A successful control must never replace the
     # original translated WinkTerm acceptance result. Use separate roots.
@@ -165,12 +197,20 @@ def translated_failure_controls(root, binary, native_winkterm):
     env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
            "HOME": str(control / "home"), "CODEX_HOME": str(control / "codex"),
            "TMPDIR": str(control / "tmp")}
+    readonly_signature_check(binary)
     started = time.monotonic()
     with subprocess.Popen([str(binary), "--version"], cwd=control / "work",
                           env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, start_new_session=True) as child:
         try:
-            stdout, stderr = child.communicate(timeout=30)
+            try:
+                stdout, stderr = child.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                # Observe the live hang without changing the executable or
+                # execution policy. Keep the original direct-probe budget.
+                readonly_macos_diagnostics(child.pid)
+                stdout, stderr = child.communicate(
+                    timeout=max(0, 30 - (time.monotonic() - started)))
         except subprocess.TimeoutExpired:
             # Do not treat a timeout as successful; terminate the private
             # group before reaping its direct child. Disposable CI only.
