@@ -70,6 +70,13 @@ jobs:
           rustup target add x86_64-apple-darwin
           cargo build --locked --bin winkterm-rust --target x86_64-apple-darwin --features ssh2/vendored-openssl
           [[ "$(/usr/bin/lipo -archs target/x86_64-apple-darwin/debug/winkterm-rust)" == x86_64 ]]
+      - name: Verify translated version-probe deadline
+        if: matrix.translated == true
+        shell: bash
+        working-directory: backend-rust
+        env:
+          WINKTERM_CI_EXPECT_VERSION_PROBE_SECONDS: "30"
+        run: cargo test --locked --lib --target x86_64-apple-darwin --features ssh2/vendored-openssl ai_codex::tests::version_probe_timeout_matches_runtime -- --exact
       - name: Verify pinned official Codex diagnostics (no sign-in or inference)
         timeout-minutes: 8
         env:

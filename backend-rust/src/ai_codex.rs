@@ -10,6 +10,36 @@ use serde_json::Value;
 
 const MAX_PROBE_OUTPUT: usize = 8192;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+// A cold x86_64 Codex binary can need extra startup time under Rosetta.
+// Select a bounded version-only deadline from the OS, not caller input.
+// Native diagnostics and login-status probes retain the original deadline.
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+fn version_probe_timeout() -> Duration {
+    let mut translated: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    // SAFETY: the name is NUL-terminated; the writable value and length are
+    // valid for the call. No new value is supplied (read-only sysctl).
+    let result = unsafe {
+        libc::sysctlbyname(
+            c"sysctl.proc_translated".as_ptr(),
+            (&mut translated as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result == 0 && size == std::mem::size_of::<libc::c_int>() && translated == 1 {
+        Duration::from_secs(30)
+    } else {
+        PROBE_TIMEOUT
+    }
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+fn version_probe_timeout() -> Duration {
+    PROBE_TIMEOUT
+}
 const MAX_LINE: usize = 64 * 1024;
 const MAX_STREAM: usize = 1024 * 1024;
 const MAX_ANSWER: usize = 8192;
@@ -191,7 +221,7 @@ async fn run_login_check(binary: &Path, root: &Path) -> anyhow::Result<()> {
     anyhow::ensure!(std::fs::read_dir(root.join("work"))
         .map_err(|_| anyhow::anyhow!("Codex work directory unavailable"))?.next().is_none(),
         "Codex work directory must be empty");
-    let cli_version = offline_version(binary, &root, PROBE_TIMEOUT).await?;
+    let cli_version = offline_version(binary, &root, version_probe_timeout()).await?;
     let root = verify_login_root(&root)?;
     anyhow::ensure!(std::fs::read_dir(root.join("work"))
         .map_err(|_| anyhow::anyhow!("Codex work directory unavailable"))?.next().is_none(),
@@ -209,7 +239,7 @@ async fn run_login_check(binary: &Path, root: &Path) -> anyhow::Result<()> {
 #[cfg(any(unix, windows))]
 async fn run_offline_check(binary: &Path, root: &Path) -> anyhow::Result<()> {
     let root = prepare_offline_root(root)?;
-    let cli_version = offline_version(binary, &root, PROBE_TIMEOUT).await?;
+    let cli_version = offline_version(binary, &root, version_probe_timeout()).await?;
     println!("{}", serde_json::json!({
         "cli_version": cli_version,
         "credentials_checked": false,
@@ -313,6 +343,20 @@ mod tests {
     const TURN: &[u8] = br#"{"type":"turn.started"}"#;
     const ANSWER: &[u8] = br#"{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"Answer"}}"#;
     const DONE: &[u8] = br#"{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":2}}"#;
+
+    #[test]
+    fn version_probe_timeout_matches_runtime() {
+        let timeout = version_probe_timeout();
+        assert_eq!(PROBE_TIMEOUT, Duration::from_secs(10));
+        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        assert_eq!(timeout, PROBE_TIMEOUT);
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        assert!(timeout == PROBE_TIMEOUT || timeout == Duration::from_secs(30));
+        // Test-only expectation; never used to select the runtime deadline.
+        if let Ok(expected) = std::env::var("WINKTERM_CI_EXPECT_VERSION_PROBE_SECONDS") {
+            assert_eq!(timeout.as_secs(), expected.parse::<u64>().unwrap());
+        }
+    }
 
     #[test]
     fn version_is_bounded_and_does_not_echo_raw_output() {

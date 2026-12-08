@@ -174,7 +174,9 @@ def main():
         expected = {"cli_version": VERSION, "credentials_checked": False,
                     "inference_verified": False}
         require(json.loads(result.stdout) == expected, "Unexpected diagnostic result")
-        print(json.dumps({"target": target, "verified_archive": True, **expected}, sort_keys=True))
+        print(json.dumps({"target": target, "verified_archive": True,
+                          "elapsed_seconds": round(time.monotonic() - started, 3),
+                          **expected}, sort_keys=True))
 
         # A newly created private diagnostic root is intentionally unauthenticated.
         # Pin file-mode auth for this disposable test to avoid OS keyring lookup.
@@ -208,7 +210,9 @@ def main():
         # adapter must preserve that ambiguity; this is not proof of logout.
         require(json.loads(result.stdout) == expected, "Unexpected empty-root login result")
         require(not os.path.lexists(codex_home / "auth.json"), "Unexpected auth file created")
-        print(json.dumps({"target": target, "empty_root_login_probe": True, **expected}, sort_keys=True))
+        print(json.dumps({"target": target, "empty_root_login_probe": True,
+                          "elapsed_seconds": round(time.monotonic() - started, 3),
+                          **expected}, sort_keys=True))
 
 if __name__ == "__main__":
     main()
