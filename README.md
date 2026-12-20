@@ -359,7 +359,7 @@ We welcome contributions! See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
 
 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`) © 2026 Cznorth
 
-> Source-available license derived from MIT; not OSI Open Source. Grants MIT-style terms to everyone except Anthropic, PBC and its affiliates (see [LICENSE](LICENSE)). Third-party components and prior external contributions (including Apache-2.0 Gradle wrapper scripts and French locale PR #25 originally submitted under MIT) retain their original licenses.
+> Source-available license derived from MIT; not OSI Open Source. Grants MIT-style terms to everyone except Anthropic, PBC and its affiliates (see [LICENSE](LICENSE)). Third-party components and prior external contributions (including Apache-2.0 Gradle wrapper scripts and French locale PR #25 originally submitted under MIT; text preserved in [LICENSES/MIT-prior-contributions.txt](LICENSES/MIT-prior-contributions.txt)) retain their original licenses.
 
 ---
 

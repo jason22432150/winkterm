@@ -349,7 +349,7 @@ npm run gen:api
 
 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`）© 2026 Cznorth
 
-> 基于 MIT 的源码可用（source-available）许可证，非 OSI 开源许可证。向除 Anthropic, PBC 及其关联方外的所有人授予 MIT 式许可（详见 [LICENSE](LICENSE)）。第三方组件及先前外部贡献（包括 Apache-2.0 的 Gradle wrapper 脚本及原按 MIT 提交的法语本地化 PR #25）保留其原有许可。
+> 基于 MIT 的源码可用（source-available）许可证，非 OSI 开源许可证。向除 Anthropic, PBC 及其关联方外的所有人授予 MIT 式许可（详见 [LICENSE](LICENSE)）。第三方组件及先前外部贡献（包括 Apache-2.0 的 Gradle wrapper 脚本及原按 MIT 提交的法语本地化 PR #25，原文保留于 [LICENSES/MIT-prior-contributions.txt](LICENSES/MIT-prior-contributions.txt)）保留其原有许可。
 
 ---
 
