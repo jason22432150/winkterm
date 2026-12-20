@@ -5,7 +5,7 @@
     "url": "https://github.com/Cznorth"
   },
   "metadata": {
-    "description": "Plugins for WinkTerm, an open-source AI terminal where the AI shares your pty session.",
+    "description": "Plugins for WinkTerm, a source-available AI terminal where the AI shares your pty session.",
     "version": "1.0.0"
   },
   "plugins": [
@@ -19,7 +19,7 @@
         "url": "https://github.com/Cznorth"
       },
       "homepage": "https://github.com/Cznorth/winkterm",
-      "license": "MIT",
+      "license": "LicenseRef-MITNC-1.0",
       "keywords": ["terminal", "ssh", "ops", "remote", "pty", "devops"]
     }
   ]

@@ -8,6 +8,6 @@
   },
   "homepage": "https://github.com/Cznorth/winkterm",
   "repository": "https://github.com/Cznorth/winkterm",
-  "license": "MIT",
+  "license": "LicenseRef-MITNC-1.0",
   "keywords": ["terminal", "ssh", "ops", "remote", "pty", "devops"]
 }

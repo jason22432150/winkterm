@@ -2,7 +2,7 @@
 name: winkterm-remote
 description: Drive a running WinkTerm backend — prefer the `winkterm-mcp` MCP server when available; otherwise use the `winkterm` CLI (WebSocket long-connection, so long-running commands aren't cut by a reverse proxy's idle timeout) with HTTP as fallback. Manage SSH connections (create/read/update/delete), open local/SSH terminals, send commands and read output, take snapshots, run managed long commands, and transfer files via SSH. Use when you need to run shell commands on remote servers or inside a controlled terminal. Requires a reachable WinkTerm backend.
 version: 9
-license: MIT
+license: LicenseRef-MITNC-1.0
 homepage: https://github.com/Cznorth/winkterm
 ---
 

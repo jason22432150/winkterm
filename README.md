@@ -15,7 +15,7 @@
 
 <div align="center">
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-lightgrey.svg)](LICENSE)
 [![TypeScript](https://img.shields.io/badge/language-TypeScript%20%2F%20Python-blue)](https://github.com/Cznorth/winkterm)
 [![Docker](https://img.shields.io/badge/deploy-Docker-2496ED?logo=docker)](docker-compose.yml)
 [![GitHub Stars](https://img.shields.io/github/stars/Cznorth/winkterm?style=social)](https://github.com/Cznorth/winkterm)
@@ -174,7 +174,7 @@ A real incident write-up: user said only "the 107.173 server's load is high," an
 | Feature | WinkTerm | Warp | Tabby | Claude Code |
 |---------|----------|------|-------|-------------|
 | Shared PTY (AI types in your terminal) | ✅ | ❌ | ❌ | ❌ |
-| Open source | ✅ | ✅ | ✅ | ❌ |
+| Open source / Source-available | Source-available (MITNC-1.0) | ✅ | ✅ | ❌ |
 | Self-hosted / BYO LLM | ✅ | ❌ | ❌ | ✅ |
 | Codex OAuth (ChatGPT login) | ✅ | ❌ | ❌ | ❌ |
 | Web UI | ✅ | ✅ | ✅ | ❌ (CLI only) |
@@ -357,7 +357,9 @@ We welcome contributions! See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
 
 ## 📄 License
 
-[MIT](LICENSE) © 2026 Cznorth
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`) © 2026 Cznorth
+
+> Source-available license derived from MIT; not OSI Open Source. Grants MIT-style terms to everyone except Anthropic, PBC and its affiliates (see [LICENSE](LICENSE)). Third-party components and prior external contributions (including Apache-2.0 Gradle wrapper scripts and French locale PR #25 originally submitted under MIT) retain their original licenses.
 
 ---
 

@@ -15,7 +15,7 @@
 
 <div align="center">
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-lightgrey.svg)](LICENSE)
 [![TypeScript](https://img.shields.io/badge/language-TypeScript%20%2F%20Python-blue)](https://github.com/Cznorth/winkterm)
 [![Docker](https://img.shields.io/badge/deploy-Docker-2496ED?logo=docker)](docker-compose.yml)
 [![GitHub Stars](https://img.shields.io/github/stars/Cznorth/winkterm?style=social)](https://github.com/Cznorth/winkterm)
@@ -164,7 +164,7 @@ curl -s http://<your-winkterm-host>:8000/api/agent/skill.md > SKILL.md
 | 特性 | WinkTerm | Warp | Tabby | Claude Code |
 |------|----------|------|-------|-------------|
 | 共享 PTY（AI 在终端中打字） | ✅ | ❌ | ❌ | ❌ |
-| 开源 | ✅ | ✅ | ✅ | ❌ |
+| 开源 / 源码可用 | 源码可用 (MITNC-1.0) | ✅ | ✅ | ❌ |
 | 自托管 / 自带 LLM | ✅ | ❌ | ❌ | ✅ |
 | Codex OAuth（ChatGPT 登录） | ✅ | ❌ | ❌ | ❌ |
 | Web UI | ✅ | ✅ | ✅ | ❌（仅 CLI） |
@@ -347,7 +347,9 @@ npm run gen:api
 
 ## 📄 许可证
 
-[MIT](LICENSE) © 2026 Cznorth
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`）© 2026 Cznorth
+
+> 基于 MIT 的源码可用（source-available）许可证，非 OSI 开源许可证。向除 Anthropic, PBC 及其关联方外的所有人授予 MIT 式许可（详见 [LICENSE](LICENSE)）。第三方组件及先前外部贡献（包括 Apache-2.0 的 Gradle wrapper 脚本及原按 MIT 提交的法语本地化 PR #25）保留其原有许可。
 
 ---
 
