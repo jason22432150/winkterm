@@ -32,12 +32,25 @@ class MockModel(http.server.BaseHTTPRequestHandler):
 
 def test(binary):
     with tempfile.TemporaryDirectory(prefix="winkterm-desktop-ai-") as temp:
-        root=Path(temp).resolve(); app=root/"app-data";app.mkdir();operator=root/"operator";operator.mkdir();bin_dir=operator/".local"/"bin";bin_dir.mkdir(parents=True);project=root/"project";project.mkdir(); web=root/"web"; web.mkdir(); (web/"index.html").write_text("<title>Desktop AI fixture</title>")
+        root=Path(temp).resolve()
+        app=root/"app-data";app.mkdir()
+        operator=root/"operator";operator.mkdir()
+        # Model a real operator with an agent installed in their home. The
+        # isolated CLI receives a separate HOME; these are empty fixtures.
+        private_home=root/"runtime-home";private_home.mkdir()
+        bin_dir=operator/".local"/"bin";bin_dir.mkdir(parents=True)
+        credentials=operator/".cursor"/"fixture";credentials.mkdir(parents=True)
+        projects=operator/"Projects";project=projects/"demo";project.mkdir(parents=True)
+        alias=projects/"config-alias";alias.symlink_to(credentials,target_is_directory=True)
+        foreign=root/"another-home";foreign_project=foreign/"project";foreign_project.mkdir(parents=True)
+        (foreign/".cursor").mkdir()
+        web=root/"web";web.mkdir();(web/"index.html").write_text("<title>Desktop AI fixture</title>")
         model=http.server.ThreadingHTTPServer(("127.0.0.1",0),MockModel)
         thread=threading.Thread(target=model.serve_forever,daemon=True);thread.start()
         key=secrets.token_hex(32)
-        env={n:v for n,v in os.environ.items() if not n.startswith("WINKTERM_") and not n.endswith("_API_KEY")}
-        env.update(HOME=temp,USERPROFILE=temp,WINKTERM_DESKTOP_OPERATOR_HOME=str(operator),WINKTERM_DESKTOP_READY="1",WINKTERM_BIND="127.0.0.1:0",
+        # No host account, token, SSH-agent socket or provider configuration.
+        env={n:os.environ[n] for n in ("PATH","LANG","LC_ALL","LC_CTYPE","TZ") if n in os.environ}
+        env.update(HOME=str(private_home),USERPROFILE=str(private_home),WINKTERM_DESKTOP_OPERATOR_HOME=str(operator),WINKTERM_DESKTOP_READY="1",WINKTERM_BIND="127.0.0.1:0",
                    WINKTERM_STATIC_DIR=str(web),WINKTERM_DB_PATH=str(app/"desktop.sqlite3"),WINKTERM_WEB_ACCESS_KEY=key)
         version_marker=root/"verified-version"
         codex=bin_dir/"codex"
@@ -124,17 +137,34 @@ if [ "$1" = --version ]; then printf 'cursor 1.2.3\n'; else printf 'Available mo
             assert req("POST",agents+"/pick-path",{"kind":"project","provider":None,"confirmed":False})[0]==400
             assert req("POST",agents+"/pick-path",{"kind":"project","provider":None,"confirmed":True},auth=False)[0]==401
             if sys.platform!="darwin":assert req("POST",agents+"/pick-path",{"kind":"project","provider":None,"confirmed":True})[0]==501
-            assert req("POST",agents+"/project",{"path":str(operator),"confirmed":True})[0]==400
+            # Only the exact operator home is exempt from the ancestor
+            # marker scan. Neither that directory nor private descendants,
+            # symlink aliases or foreign config-bearing ancestors are projects.
+            for rejected in (operator,root,credentials.parent,credentials,alias,app,foreign_project):
+                assert req("POST",agents+"/project",{"path":str(rejected),"confirmed":True})[0]==400, rejected
+            assert req("GET",agents)[1]["projects"]==[]
             assert req("POST",agents+"/project",{"path":str(project),"confirmed":False})[0]==400
             st,approved=req("POST",agents+"/project",{"path":str(project),"confirmed":True});assert st==200
             assert req("GET",agents)[1]["projects"][0]["path"]==str(project)
-            st,task=req("POST",agents+"/start",{"provider":"codex","project_id":approved["id"],"model":"__vendor_default__","prompt":"fixture only","mode":"read_only","confirmed":True});assert st==200
+            start_payload={"provider":"codex","project_id":approved["id"],"model":"__vendor_default__","prompt":"fixture only","mode":"read_only","confirmed":True}
+            assert req("POST",agents+"/start",{**start_payload,"confirmed":False})[0]==400
+            marker=projects/".cursor";marker.mkdir()
+            assert req("POST",agents+"/start",start_payload)[0]==409
+            assert req("GET",agents)[1]["tasks"]==[]
+            marker.rmdir()
+            st,task=req("POST",agents+"/start",start_payload);assert st==200
             import time
             for _ in range(80):
                 status=req("GET",agents+"/"+task["id"])[1]
                 if status["state"]!="running":break
                 time.sleep(.05)
-            assert status["state"]=="completed" and status["answer"]=="Default model fixture",status["state"]
+            assert status["state"]=="completed" and status["can_resume"] and status["answer"]=="Default model fixture",status["state"]
+            # A recorded successful session is not a reusable grant after
+            # the directory changes. Recheck on resume as well as start.
+            (project/".mcp.json").write_text("{}")
+            assert req("POST",agents+"/"+task["id"]+"/resume",{"prompt":"fixture again","confirmed":True})[0]==409
+            assert len(req("GET",agents)[1]["tasks"])==1
+            print("PASS: normal project with .cursor sibling; private roots, aliases, foreign ancestors, missing consent and changed project on start/resume refused")
             print("PASS: exact CLI path discovery without execution, verification, catalog (Codex RPC + Cursor CLI), default omitted, project consent and unsaved model discovery")
             body={"revision":0,"provider":"openai","model":"fixture","base_url":f"http://127.0.0.1:{model.server_port}/v1","default":True,"secret_action":"remove","api_key":None}
             assert req("POST",path,{**body,"base_url":"http://invalid.invalid/v1"})[0]==400

@@ -43,6 +43,13 @@ credential and host/origin checks, plus an app-local registry.
    restarting WinkTerm clears the selection/history (vendor session storage
    may persist in app-private folders). To start a fresh turn, select Start.
 
+An ordinary project such as `~/Projects/demo` can be selected even when the
+operator has `~/.cursor`. The home itself, hidden directories (including
+their resolved symlink targets), app data, and projects with unsupported
+startup configuration at or above the project outside the operator-home
+exception remain ineligible. Starting or resuming checks the project again;
+selecting a folder alone does not start an agent.
+
 ## Capability and validation limits
 
 - Unix (Linux/macOS): Codex restricted read-only adapter. Actual vendor login

@@ -89,7 +89,11 @@ WINKTERM_REAL_WEB="$app/Contents/Resources/web" \
   cargo test --locked --manifest-path desktop-rust/launcher-core/Cargo.toml
 python3 backend-rust/tests/desktop_ready_process_test.py
 python3 backend-rust/tests/desktop_ready_live.py "$app/Contents/MacOS/winkterm-rust"
-python3 backend-rust/tests/desktop_ai_live.py "$app/Contents/MacOS/winkterm-rust"
+# This test creates a synthetic operator HOME. Its absolute ancestry must
+# not include the real runner's home/checkout startup config. Python makes
+# a fresh mode-0700 directory below Darwin's system temp, and removes it.
+# Keep the rest of the build and all archived outputs checkout-local.
+TMPDIR=/private/tmp python3 backend-rust/tests/desktop_ai_live.py "$app/Contents/MacOS/winkterm-rust"
 python3 "$gate" verify "$app" "$staged_web" "$staged_notices"
 
 # A private test archive is not an installer, notarized product or Developer
