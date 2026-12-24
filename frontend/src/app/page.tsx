@@ -1,12 +1,13 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import SplitLayout from "@/components/Layout";
 import AIPanel from "@/components/AIPanel";
 import LanguageSelector from "@/components/LanguageSelector";
 import axios from "@/lib/axios";
 import { useI18n } from "@/lib/i18n";
 import { useTheme } from "@/lib/theme";
+import { BackendEngineGate, useBackendEngine } from "@/lib/backendEngine";
 
 interface UpdateInfo {
   current_version: string;
@@ -55,6 +56,11 @@ const formatBytes = (bytes: number) => {
 };
 
 export default function Home() {
+  return <BackendEngineGate><HomeContent /></BackendEngineGate>;
+}
+
+function HomeContent() {
+  const { engine } = useBackendEngine();
   const { t, setLocale } = useI18n();
   const { setThemeMode } = useTheme();
   const [showLangSelector, setShowLangSelector] = useState(false);
@@ -63,6 +69,13 @@ export default function Home() {
   const [updating, setUpdating] = useState(false);
   const [updateJob, setUpdateJob] = useState<UpdateJob | null>(null);
   const [isDesktop, setIsDesktop] = useState(false);
+  const updateTimer = useRef<number | null>(null);
+  const updateAbort = useRef<AbortController | null>(null);
+
+  useEffect(() => () => {
+    if (updateTimer.current !== null) window.clearInterval(updateTimer.current);
+    updateAbort.current?.abort();
+  }, []);
 
   useEffect(() => {
     const savedLang = localStorage.getItem("winkterm-language");
@@ -77,7 +90,15 @@ export default function Home() {
       return;
     }
 
-    axios.get("/api/settings").then((res) => {
+    if (engine === "rust") {
+      if (!savedLang) setShowLangSelector(true);
+      setReady(true);
+      return;
+    }
+
+    const abort = new AbortController();
+    axios.get("/api/settings", {signal:abort.signal}).then((res) => {
+      if (abort.signal.aborted) return;
       if (!savedLang) {
         const lang = res.data.language;
         if (lang) {
@@ -91,21 +112,27 @@ export default function Home() {
       }
       setReady(true);
     }).catch(() => {
+      if (abort.signal.aborted) return;
       if (!savedLang) setShowLangSelector(true);
       setReady(true);
     });
-  }, [setLocale, setThemeMode]);
+    return () => abort.abort();
+  }, [engine, setLocale, setThemeMode]);
 
   useEffect(() => {
     setIsDesktop(isDesktopRuntime());
-    axios.get("/api/app/update/check").then((res) => {
+    if (engine !== "python") return;
+    const abort = new AbortController();
+    axios.get("/api/app/update/check", {signal:abort.signal}).then((res) => {
+      if (abort.signal.aborted) return;
       const latest = res.data?.latest_version;
       const skipped = latest && localStorage.getItem("winkterm-skip-update-version") === latest;
       if (res.data?.update_available && !skipped) {
         setUpdateInfo(res.data);
       }
     }).catch(() => {});
-  }, []);
+    return () => abort.abort();
+  }, [engine]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setIsDesktop(isDesktopRuntime()), 300);
@@ -116,36 +143,53 @@ export default function Home() {
     setLocale(language);
     setShowLangSelector(false);
     // Save to backend config
-    axios.post("/api/settings", { language }).catch(() => {});
+    if (engine === "python") axios.post("/api/settings", { language }).catch(() => {});
   };
 
   const handleInstallUpdate = async () => {
-    if (!updateInfo) return;
+    if (engine !== "python" || !updateInfo) return;
     if (!updateInfo.platform_supported) {
       window.open(updateInfo.release_url, "_blank", "noopener,noreferrer");
       return;
     }
     setUpdating(true);
     setUpdateJob(null);
+    const abort = new AbortController();
+    updateAbort.current?.abort();
+    if (updateTimer.current !== null) window.clearInterval(updateTimer.current);
+    updateAbort.current = abort;
     try {
-      const res = await axios.post("/api/app/update/install");
+      const res = await axios.post("/api/app/update/install", undefined, {signal:abort.signal});
+      if (abort.signal.aborted) return;
       const jobId = res.data?.job_id;
       if (!jobId) {
         setUpdating(false);
         return;
       }
-      const timer = window.setInterval(async () => {
-        const jobRes = await axios.get(`/api/app/update/install/${jobId}`);
-        const job = jobRes.data as UpdateJob;
-        setUpdateJob(job);
-        if (job.done) {
-          window.clearInterval(timer);
+      let polling = false;
+      updateTimer.current = window.setInterval(async () => {
+        if (polling || abort.signal.aborted) return;
+        polling = true;
+        try {
+          const jobRes = await axios.get(`/api/app/update/install/${jobId}`, {signal:abort.signal});
+          if (abort.signal.aborted) return;
+          const job = jobRes.data as UpdateJob;
+          setUpdateJob(job);
+          if (job.done) {
+            if (updateTimer.current !== null) window.clearInterval(updateTimer.current);
+            updateTimer.current = null;
+            setUpdating(false);
+            if (!job.error) setUpdateInfo(null);
+          }
+        } catch {
+          if (abort.signal.aborted) return;
+          if (updateTimer.current !== null) window.clearInterval(updateTimer.current);
+          updateTimer.current = null;
           setUpdating(false);
-          if (!job.error) setUpdateInfo(null);
-        }
+        } finally { polling = false; }
       }, 500);
     } catch {
-      setUpdating(false);
+      if (!abort.signal.aborted) setUpdating(false);
     }
   };
 

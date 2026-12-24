@@ -6,12 +6,15 @@ import { useSessionsStream, type SessionInfo } from "@/hooks/useSessionsStream";
 import { useBreakpoint } from "@/hooks/useBreakpoint";
 import { useI18n } from "@/lib/i18n";
 import { useToast } from "@/lib/toast";
+import { useBackendEngine } from "@/lib/backendEngine";
 import Terminal from "@/components/Terminal";
-import SettingsPanel from "@/components/SettingsPanel";
+import SettingsPanel from "@/components/RustAISettings/BackendSettings";
 import SSHPanel from "@/components/SSHPanel";
+import RustSSHPanel from "@/components/RustSSHPanel";
 import TitleBar from "@/components/TitleBar";
 import SplitContainer from "@/components/SplitContainer";
 import "./Layout.css";
+import type { ToolTargetOption } from "@/components/AIPanel/RustToolPanel";
 
 interface LayoutProps {
   aiPanel: ReactNode;
@@ -95,6 +98,8 @@ const MOBILE_NAV_ITEMS: typeof ACTIVITY_ITEMS = [
 ];
 
 export default function SplitLayout({ aiPanel }: LayoutProps) {
+  const { engine } = useBackendEngine();
+  const rustSshEnabled = engine === "rust" && process.env.NEXT_PUBLIC_EXPERIMENTAL_RUST_SSH === "1";
   const { t } = useI18n();
   const toast = useToast();
   const {
@@ -189,13 +194,26 @@ export default function SplitLayout({ aiPanel }: LayoutProps) {
     setActiveActivity("terminal");
   }, []);
 
+  // Only terminal identifiers and titles cross into the AI panel, not tab credentials.
+  const toolTargets = useMemo<ToolTargetOption[]>(() => {
+    const options = new Map<string, ToolTargetOption>();
+    for (const tab of panes.flatMap(p => p.tabs)) {
+      if (tab.type !== "local" && (tab.type !== "ssh" || !tab.sshConnectionId)) continue;
+      const target = tab.type === "local" ? {type: "local" as const, session_id: tab.id} :
+        {type: "ssh" as const, session_id: tab.id, connection_id: tab.sshConnectionId!};
+      const key = JSON.stringify(target);
+      options.set(key, { key, title: tab.title, target });
+    }
+    return [...options.values()];
+  }, [panes]);
+
   const renderAIPanel = useCallback((onClose?: () => void) => {
     if (!isValidElement(aiPanel)) return aiPanel;
     return cloneElement(
-      aiPanel as ReactElement<{ onClose?: () => void }>,
-      onClose ? { onClose } : undefined,
+      aiPanel as ReactElement<{ onClose?: () => void; toolTargets?: ToolTargetOption[] }>,
+      { onClose, toolTargets },
     );
-  }, [aiPanel]);
+  }, [aiPanel, toolTargets]);
 
   // Backend session events → sync tab bar (agent-created visible terminals auto-add tab)
   const handleSessionCreated = useCallback((s: SessionInfo) => {
@@ -230,16 +248,27 @@ export default function SplitLayout({ aiPanel }: LayoutProps) {
 
   // Tab close: notify backend to close session first, then remove local tab (backend close also broadcasts; idempotent on frontend)
   const handleTabClose = useCallback((paneId: string, tabId: string) => {
+    // Find the SSH connection capability before clearing the local tab.
+    // Never put it in the URL; only the specific closing request carries it.
+    const tab = panes.find((pane) => pane.id === paneId)?.tabs.find((t) => t.id === tabId);
+    const sshConnectionId = tab?.type === "ssh" ? tab.sshConnectionId : undefined;
+    if (tab?.rustVncCredentialId) {
+      closeTabById(tabId);
+      return; // Rust VNC lifetime belongs to the socket, not /api/sessions.
+    }
     closeTab(paneId, tabId);
     import("@/lib/axios").then(({ default: axios }) => {
-      axios.delete(`/api/sessions/${encodeURIComponent(tabId)}`).catch(() => {});
+      axios.delete("/api/sessions/" + encodeURIComponent(tabId), {
+        headers: sshConnectionId ? { "x-ssh-connection-id": sshConnectionId } : {},
+      }).catch(() => {});
     });
-  }, [closeTab]);
+  }, [closeTab, closeTabById, panes]);
 
   // Handle SSH connection — add to first pane
-  const handleSSHConnect = (conn: { id: string; title: string; host: string; color?: string }) => {
+  const handleSSHConnect = (conn: { id: string; sessionId?: string; title: string; host: string; color?: string }) => {
     const firstPaneId = panes[0].id;
     addTab(firstPaneId, {
+      id: conn.sessionId,
       type: "ssh",
       sshConnectionId: conn.id,
       title: conn.title || conn.host,
@@ -258,6 +287,15 @@ export default function SplitLayout({ aiPanel }: LayoutProps) {
       vncPassword,
       title: `${conn.title || conn.host} (VNC:${vncPort})`,
       color: conn.color,
+    });
+    setActiveActivity("terminal");
+  };
+
+  const handleRustVNCConnect = (credentialId: string, title: string, vncPort: number) => {
+    addTab(panes[0].id, {
+      id: "vnc-" + crypto.randomUUID().replace(/-/g, ""),
+      type: "vnc", rustVncCredentialId: credentialId, vncPort,
+      title: title + " (VNC:" + vncPort + ")",
     });
     setActiveActivity("terminal");
   };
@@ -284,6 +322,13 @@ export default function SplitLayout({ aiPanel }: LayoutProps) {
     isCompact && activeActivity === "chat"
       ? true
       : !isCompact && (activeActivity === "ssh" || activeActivity === "settings");
+
+  const sshPanel = engine === "python"
+    ? <SSHPanel onConnect={handleSSHConnect} onVNCConnect={handleVNCConnect} />
+    : rustSshEnabled
+      ? <RustSSHPanel onConnect={handleSSHConnect}
+        onVncConnect={process.env.NEXT_PUBLIC_EXPERIMENTAL_RUST_VNC === "1" ? handleRustVNCConnect : undefined} />
+      : <div className="settings-panel" role="status">{t("backend.rustSshDisabled")}</div>;
 
   return (
     <div
@@ -359,10 +404,10 @@ export default function SplitLayout({ aiPanel }: LayoutProps) {
           {activeActivity === "ssh" &&
             (isCompact ? (
               <div className="side-panel-overlay">
-                <SSHPanel onConnect={handleSSHConnect} onVNCConnect={handleVNCConnect} />
+                {sshPanel}
               </div>
             ) : (
-              <SSHPanel onConnect={handleSSHConnect} onVNCConnect={handleVNCConnect} />
+              sshPanel
             ))}
           {activeActivity === "settings" &&
             (isCompact ? (

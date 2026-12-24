@@ -29,6 +29,11 @@ const translations = {
   "tabbar.close": { zh: "关闭", en: "Close", fr: "Fermer" },
   "tabbar.newTerminal": { zh: "新建终端", en: "New Terminal", fr: "Nouveau terminal" },
   "tabbar.localTerminal": { zh: "本地终端", en: "Local Terminal", fr: "Terminal local" },
+  "backend.incompatibleTab": { zh: "此分頁與目前後端不相容，請關閉後重新建立。", en: "This tab is incompatible with the current backend. Close it and create a new one.", fr: "Cet onglet est incompatible avec le serveur actuel. Fermez-le et créez-en un autre." },
+  "backend.detecting": { zh: "正在辨識後端…", en: "Detecting backend…", fr: "Identification du serveur…" },
+  "backend.unavailable": { zh: "無法辨識後端，請確認服務後重試。", en: "Backend unavailable or unrecognized. Check the service and retry.", fr: "Serveur indisponible ou non reconnu. Réessayez." },
+  "backend.rustSshDisabled": { zh: "Rust SSH 面板尚未啟用，請使用實驗性建置。", en: "Rust SSH panel is disabled. Use the experimental build.", fr: "Le panneau SSH Rust est désactivé. Utilisez la version expérimentale." },
+  "backend.rustSshSidebar": { zh: "SSH／SFTP 請使用側邊面板", en: "Open SSH/SFTP from the sidebar", fr: "Ouvrez SSH/SFTP depuis le panneau latéral" },
   "tabbar.sshConnection": { zh: "SSH 连接", en: "SSH Connection", fr: "Connexion SSH" },
   "tabbar.switchTab": { zh: "切换标签页", en: "Switch tab", fr: "Changer d'onglet" },
   "tabbar.tabs": { zh: "标签页", en: "Tabs", fr: "Onglets" },
@@ -288,6 +293,12 @@ const translations = {
   "settings.agentAccessCopied": { zh: "已复制", en: "Copied", fr: "Copié" },
 
   // === VNC ===
+  "vnc.displayControls": { zh: "顯示控制", en: "Display controls", fr: "Contrôles d’affichage" },
+  "vnc.fit": { zh: "符合視窗", en: "Fit to window", fr: "Adapter à la fenêtre" },
+  "vnc.viewOnly": { zh: "唯讀模式", en: "View only", fr: "Lecture seule" },
+  "vnc.remoteResize": { zh: "請求遠端解析度調整", en: "Request remote resize", fr: "Demander le redimensionnement distant" },
+  "vnc.remoteResizeHint": { zh: "僅支援此協定的伺服器可能接受調整；不保證成功。", en: "Only supporting servers may accept resize requests; success is not guaranteed.", fr: "Le serveur doit prendre en charge cette demande ; réussite non garantie." },
+  "vnc.disconnectAction": { zh: "中斷連線", en: "Disconnect", fr: "Déconnecter" },
   "vnc.connect": { zh: "VNC 连接", en: "VNC Connect", fr: "Connexion VNC" },
   "vnc.connectTo": { zh: "VNC 连接到 ", en: "VNC Connect to ", fr: "Connexion VNC à " },
   "vnc.port": { zh: "VNC 端口", en: "VNC Port", fr: "Port VNC" },
@@ -584,6 +595,11 @@ const translations = {
   "toast.sshRestored": { zh: "连接已恢复", en: "Connection restored", fr: "Connexion restaurée" },
   "toast.sshRestoreFailed": { zh: "恢复失败", en: "Failed to restore connection", fr: "Échec de la restauration de la connexion" },
   "toast.importFailed": { zh: "导入失败", en: "Import failed", fr: "Échec de l'importation" },
+  "terminal.confirmMultilinePaste": {
+    zh: "剪貼簿內容包含換行，貼上後可能立即執行指令。確定貼上？",
+    en: "Clipboard text contains line breaks and may execute commands immediately. Paste anyway?",
+    fr: "Le texte contient des sauts de ligne et peut exécuter des commandes immédiatement. Coller quand même ?",
+  },
   "toast.terminalDisconnected": {
     zh: "终端连接已断开且无法恢复，请重新打开该终端",
     en: "Terminal connection lost and could not be recovered. Please reopen the terminal.",

@@ -2,8 +2,8 @@
 
 import { useState, useEffect, useCallback, ReactNode } from "react";
 import axios from "@/lib/axios";
-import { setAccessKey } from "@/lib/auth";
-import { isNativeApp, getBackendUrl, setBackendUrl } from "@/lib/backend";
+import { setAccessKey, clearAccessKey } from "@/lib/auth";
+import { isNativeApp, getBackendUrl, setBackendUrl, normalizeBackendUrl } from "@/lib/backend";
 import { useI18n } from "@/lib/i18n";
 
 type Phase = "loading" | "ok" | "setup" | "login" | "neterror" | "server";
@@ -51,15 +51,16 @@ export default function AuthGate({ children }: { children: ReactNode }) {
 
   const handleSaveServer = () => {
     setError("");
-    const raw = server.trim();
     try {
-      const u = new URL(raw);
-      if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error();
+      const next = normalizeBackendUrl(server);
+      // Never forward the previous backend's stored credential to a new
+      // server. Re-enter the key even when selecting the same server.
+      clearAccessKey();
+      setBackendUrl(next);
     } catch {
       setError(t("auth.errBadUrl"));
       return;
     }
-    setBackendUrl(raw);
     // Reload so axios baseURL / WS clients re-init against the new backend.
     window.location.reload();
   };

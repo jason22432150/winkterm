@@ -2,6 +2,7 @@
 
 import { useState, useCallback, useEffect } from "react";
 import type { TabState } from "./useTabs";
+import { useBackendEngine } from "@/lib/backendEngine";
 
 // Layout type
 export type LayoutType = "single" | "horizontal" | "vertical" | "grid";
@@ -72,14 +73,14 @@ function syncCountersFromState(state: SplitState) {
 syncCountersFromState(getDefaultState());
 
 // Load state from localStorage (client only)
-function loadStateFromStorage(): SplitState | null {
+function loadStateFromStorage(storageKey: string): SplitState | null {
   if (typeof window === "undefined") return null;
   try {
-    const saved = localStorage.getItem(STORAGE_KEY);
+    const saved = localStorage.getItem(storageKey);
     if (saved) {
       const parsed = JSON.parse(saved) as SplitState;
       if (parsed.panes && parsed.panes.length > 0) {
-        return parsed;
+        return withoutRustVncTabs(parsed);
       }
     }
   } catch (e) {
@@ -98,10 +99,23 @@ function createPane(): Pane {
   };
 }
 
-function saveState(state: SplitState) {
+// Rust VNC is deliberately never resumed from disk or restored into the
+// legacy viewer. Preserve ordinary Python tabs and layout.
+function withoutRustVncTabs(state: SplitState): SplitState {
+  return { ...state, panes: state.panes.map(pane => {
+    const tabs = pane.tabs.filter(tab => !tab.rustVncCredentialId && !tab.id.startsWith("vnc-"));
+    if (tabs.length === 0) {
+      const replacement = createPane();
+      return { ...replacement, id: pane.id };
+    }
+    return { ...pane, tabs, activeTabId: tabs.some(tab => tab.id === pane.activeTabId) ? pane.activeTabId : tabs[0].id };
+  }) };
+}
+
+function saveState(state: SplitState, storageKey: string) {
   if (typeof window === "undefined") return;
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    localStorage.setItem(storageKey, JSON.stringify(withoutRustVncTabs(state)));
   } catch (e) {
     console.error("Failed to save split state:", e);
   }
@@ -187,7 +201,7 @@ export interface UsePanesReturn {
   layout: LayoutType;
   panes: Pane[];
   setLayout: (layout: LayoutType) => void;
-  addTab: (paneId: string, options?: { id?: string; type?: "local" | "ssh" | "vnc"; sshConnectionId?: string; vncPort?: number; vncPassword?: string; title?: string; color?: string }) => string;
+  addTab: (paneId: string, options?: { id?: string; type?: "local" | "ssh" | "vnc"; sshConnectionId?: string; rustVncCredentialId?: string; vncPort?: number; vncPassword?: string; title?: string; color?: string }) => string;
   closeTabById: (tabId: string) => void;
   hasTab: (tabId: string) => boolean;
   closeTab: (paneId: string, tabId: string) => void;
@@ -197,13 +211,17 @@ export interface UsePanesReturn {
 }
 
 export function usePanes(): UsePanesReturn {
+  const { engine, origin } = useBackendEngine();
+  // Never restore legacy connection IDs or VNC passwords into Rust.
+  // Keep Python's existing storage untouched; Rust state is origin-scoped.
+  const storageKey = engine === "python" ? STORAGE_KEY : STORAGE_KEY + ":rust:" + origin;
   // Initialize with default state (SSR-safe)
   const [state, setState] = useState<SplitState>(getDefaultState);
   const [isHydrated, setIsHydrated] = useState(false);
 
   // Client hydration: load from localStorage
   useEffect(() => {
-    const savedState = loadStateFromStorage();
+    const savedState = loadStateFromStorage(storageKey);
     if (savedState) {
       const layoutNormalized = normalizeSplitState(savedState);
       syncCountersFromState(layoutNormalized);
@@ -214,14 +232,14 @@ export function usePanes(): UsePanesReturn {
       syncCountersFromState(getDefaultState());
     }
     setIsHydrated(true);
-  }, []);
+  }, [storageKey]);
 
   // Persist state (only after hydration completes)
   useEffect(() => {
     if (isHydrated) {
-      saveState(state);
+      saveState(state, storageKey);
     }
-  }, [state, isHydrated]);
+  }, [state, isHydrated, storageKey]);
 
   // Switch layout
   const setLayout = useCallback((layout: LayoutType) => {
@@ -275,7 +293,7 @@ export function usePanes(): UsePanesReturn {
   }, []);
 
   // Add tab
-  const addTab = useCallback((paneId: string, options?: { id?: string; type?: "local" | "ssh" | "vnc"; sshConnectionId?: string; vncPort?: number; vncPassword?: string; title?: string; color?: string }) => {
+  const addTab = useCallback((paneId: string, options?: { id?: string; type?: "local" | "ssh" | "vnc"; sshConnectionId?: string; rustVncCredentialId?: string; vncPort?: number; vncPassword?: string; title?: string; color?: string }) => {
     let newId = options?.id || `tab-${++tabIdCounter}`;
     const tabType = options?.type || "local";
 
@@ -290,6 +308,7 @@ export function usePanes(): UsePanesReturn {
         title: options?.title || `Terminal ${tabIdCounter}`,
         type: tabType,
         sshConnectionId: options?.sshConnectionId,
+        rustVncCredentialId: options?.rustVncCredentialId,
         vncPort: options?.vncPort,
         vncPassword: options?.vncPassword,
         color: options?.color,

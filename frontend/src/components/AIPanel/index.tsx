@@ -7,6 +7,8 @@ import { useI18n } from "@/lib/i18n";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import "./AIPanel.css";
+import RustToolPanel, { type ToolTargetOption } from "./RustToolPanel";
+import RustReviewerPanel from "./RustReviewerPanel";
 
 interface ModelInfo {
   id: string;
@@ -244,6 +246,8 @@ function ConvTabs({
   onNew,
   onDelete,
   onRegenerateTitle,
+  rustMode = false,
+  busy = false,
 }: {
   conversations: Conversation[];
   activeConvId: string;
@@ -251,8 +255,21 @@ function ConvTabs({
   onNew: () => void;
   onDelete: (id: string) => void;
   onRegenerateTitle: (id: string) => void;
+  rustMode?: boolean;
+  busy?: boolean;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const [query, setQuery] = useState("");
+  const tr = (en: string, zh: string, fr: string) => locale === "zh" ? zh : locale === "fr" ? fr : en;
+  const searchLabel = tr("Search conversation titles", "搜尋對話標題", "Rechercher les titres");
+  const needle = rustMode ? query.trim().toLowerCase() : "";
+  const visible = conversations.map((conv, i) => ({ conv, title: conv.title || `${t("ai.conversation")} ${i + 1}` }))
+    .filter(({ title }) => !needle || title.toLowerCase().includes(needle));
+  const requestDelete = (id: string) => {
+    if (busy) return;
+    if (rustMode && !window.confirm(tr("Permanently delete this conversation?", "確定永久刪除此對話？", "Supprimer définitivement cette conversation ?"))) return;
+    onDelete(id);
+  };
   const listRef = useRef<HTMLDivElement>(null);
   const [canScrollLeft, setCanScrollLeft] = useState(false);
   const [canScrollRight, setCanScrollRight] = useState(false);
@@ -282,7 +299,7 @@ function ConvTabs({
       el.removeEventListener("wheel", onWheel);
       ro.disconnect();
     };
-  }, [conversations, updateScrollState]);
+  }, [conversations, query, updateScrollState]);
 
   // Scroll active tab into view when active conv changes
   useEffect(() => {
@@ -290,7 +307,7 @@ function ConvTabs({
     if (!el) return;
     const active = el.querySelector(".ai-tab.active") as HTMLElement | null;
     active?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [activeConvId]);
+  }, [activeConvId, query]);
 
   const scroll = (dir: "left" | "right") => {
     listRef.current?.scrollBy({ left: dir === "left" ? -120 : 120, behavior: "smooth" });
@@ -298,13 +315,20 @@ function ConvTabs({
 
   /** Middle-click close (same as terminal tab bar) */
   const handleTabMouseDown = (e: React.MouseEvent, convId: string) => {
-    if (e.button !== 1 || conversations.length <= 1) return;
+    if (e.button !== 1 || busy || (!rustMode && conversations.length <= 1)) return;
     e.preventDefault();
     e.stopPropagation();
-    onDelete(convId);
+    requestDelete(convId);
   };
 
   return (
+    <>
+    {rustMode && <div className="ai-history-search">
+      <input type="search" aria-label={searchLabel} placeholder={searchLabel} value={query}
+        maxLength={256} onChange={event => setQuery(event.target.value)} />
+      {query && <button type="button" onClick={() => setQuery("")}>{tr("Clear", "清除", "Effacer")}</button>}
+      <span role="status">{visible.length}/{conversations.length} {tr("conversations", "筆對話", "conversations")}</span>
+    </div>}
     <div className="ai-tabs">
       {canScrollLeft && (
         <button className="ai-tabs-scroll-btn" onClick={() => scroll("left")}>
@@ -314,21 +338,23 @@ function ConvTabs({
         </button>
       )}
       <div className="ai-tabs-list" ref={listRef}>
-        {conversations.map((conv, i) => (
+        {needle && visible.length === 0 && <span className="ai-history-empty">{tr("No matching titles", "沒有相符的標題", "Aucun titre correspondant")}</span>}
+        {visible.map(({ conv, title }) => (
           <div
             key={conv.id}
             className={`ai-tab ${conv.id === activeConvId ? "active" : ""}`}
             onClick={() => onSwitch(conv.id)}
             onMouseDown={(e) => handleTabMouseDown(e, conv.id)}
-            title={conv.title || `${t("ai.conversation")} ${i + 1}`}
+            title={title}
           >
             <span className="ai-tab-title">
-              {conv.title || `${t("ai.conversation")} ${i + 1}`}
+              {title}
             </span>
             {conv.messages.length > 0 && (
               <button
                 className="ai-tab-regen"
-                title={t("ai.regenerateTitle")}
+                title={rustMode ? "Rename conversation" : t("ai.regenerateTitle")}
+                disabled={busy}
                 onClick={(e) => {
                   e.stopPropagation();
                   onRegenerateTitle(conv.id);
@@ -347,12 +373,14 @@ function ConvTabs({
                 </svg>
               </button>
             )}
-            {conversations.length > 1 && (
+            {(rustMode || conversations.length > 1) && (
               <button
                 className="ai-tab-close"
+                aria-label={rustMode ? tr("Delete conversation", "刪除對話", "Supprimer la conversation") : undefined}
+                disabled={busy}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onDelete(conv.id);
+                  requestDelete(conv.id);
                 }}
               >
                 ×
@@ -368,19 +396,23 @@ function ConvTabs({
           </svg>
         </button>
       )}
-      <button className="ai-tab-new" onClick={onNew} title={t("ai.newConversation")}>
+      <button className="ai-tab-new" disabled={busy} onClick={() => { if (rustMode) setQuery(""); onNew(); }} title={t("ai.newConversation")}>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" width="12" height="12">
           <line x1="12" y1="5" x2="12" y2="19" />
           <line x1="5" y1="12" x2="19" y2="12" />
         </svg>
       </button>
     </div>
+    </>
   );
 }
 
-export default function AIPanel({ onClose }: { onClose?: () => void }) {
-  const { t } = useI18n();
-  const { conversations, activeConvId, messages, isStreaming, isConnected, error, mode, model, inputTokens, outputTokens, maxContext, messageQueue, pendingApproval, sendMessage, stopGeneration, sendToolDecision, interruptAndSend, removeFromQueue, newConversation, switchConversation, deleteConversation, updateConvTitle, switchMode, switchModel, reconnect } = useChatWs();
+export default function AIPanel({ onClose, toolTargets = [] }: { onClose?: () => void; toolTargets?: ToolTargetOption[] }) {
+  const { t, locale } = useI18n();
+  const chat = useChatWs();
+  const [titleBusy, setTitleBusy] = useState(false);
+  const titlePending = useRef(false);
+  const { rustToolBusy, engine, conversations, activeConvId, messages, isStreaming, isConnected, error, mode, model, inputTokens, outputTokens, maxContext, messageQueue, pendingApproval, sendMessage, stopGeneration, sendToolDecision, interruptAndSend, removeFromQueue, newConversation, switchConversation, deleteConversation, updateConvTitle, switchMode, switchModel, reconnect } = chat;
   const [input, setInput] = useState("");
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [modeDropdownOpen, setModeDropdownOpen] = useState(false);
@@ -392,13 +424,14 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
   const isComposingRef = useRef(false);
 
   const fetchModels = useCallback(() => {
+    if (engine !== "python") { setModels([]); return; }
     axios.get("/api/settings").then((res) => {
       setModels(res.data.models || []);
       if (!model && res.data.selected_model) {
         switchModel(res.data.selected_model);
       }
     }).catch(() => {});
-  }, [model, switchModel]);
+  }, [engine, model, switchModel]);
 
   useEffect(() => {
     fetchModels();
@@ -419,6 +452,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
   useEffect(() => {
     const wasStreaming = prevIsStreamingRef.current;
     prevIsStreamingRef.current = isStreaming;
+    if (engine !== "python") { setSuggestions([]); return; }
     if (wasStreaming && !isStreaming && messages.length > 0) {
       // Streaming just finished — fetch follow-up suggestions
       const payload = messages.slice(-6).map((m) => ({
@@ -432,7 +466,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
     if (isStreaming) {
       setSuggestions([]);
     }
-  }, [isStreaming, messages]);
+  }, [engine, isStreaming, messages]);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -449,7 +483,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (isComposingRef.current) return;
+    if (isComposingRef.current || !isConnected || (engine === "rust" && (isStreaming || rustToolBusy))) return;
     const text = input.trim();
     if (!text) return;
 
@@ -461,7 +495,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
     setInput("");
     setSuggestions([]);
 
-    if (isFirstMessage) {
+    if (engine === "python" && isFirstMessage) {
       axios.post("/api/chat/title", { messages: [{ role: "user", content: text }] })
         .then((res) => {
           if (res.data.title) updateConvTitle(convId, res.data.title);
@@ -473,6 +507,13 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
   const handleRegenerateTitle = useCallback((convId: string) => {
     const conv = conversations.find((c) => c.id === convId);
     if (!conv || conv.messages.length === 0) return;
+    if (engine === "rust") {
+      if (isStreaming || rustToolBusy || !isConnected) return;
+      const title = window.prompt("Conversation title", conv.title);
+      if (title !== null) updateConvTitle(convId, title, conv.title);
+      return;
+    }
+    if (engine !== "python") return;
     const payload = conv.messages.slice(0, 8).map((m) => ({
       role: m.role,
       content: typeof m.content === "string" ? m.content : "",
@@ -482,7 +523,28 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
         if (res.data.title) updateConvTitle(convId, res.data.title);
       })
       .catch(() => {});
-  }, [conversations, updateConvTitle]);
+  }, [engine, isStreaming, rustToolBusy, isConnected, conversations, updateConvTitle]);
+
+  const handleSuggestTitle = async () => {
+    if (engine !== "rust" || isStreaming || rustToolBusy || !isConnected || titlePending.current ||
+        !conversations.find(c => c.id === activeConvId)?.messages.length) return;
+    const local = (en: string, zh: string, fr: string) => locale === "zh" ? zh : locale === "fr" ? fr : en;
+    if (!window.confirm(local(
+      "Send up to 512 characters of the first retained message to the configured Chat model to suggest a title? Model charges may apply.",
+      "將第一則保留訊息的前 512 個字元傳送至已設定的 Chat 模型以建議標題？可能產生模型費用。",
+      "Envoyer les 512 premiers caractères du premier message conservé au modèle Chat configuré ? Des frais peuvent s’appliquer."))) return;
+    titlePending.current = true;
+    setTitleBusy(true);
+    try {
+      await chat.suggestConvTitle(activeConvId, conversations.find(c => c.id === activeConvId)!.title, suggestion => window.prompt(local(
+        "Review or edit the suggested title. OK saves it; Cancel keeps the current title.",
+        "確認或修改建議標題。按確定儲存，取消則保留原標題。",
+        "Vérifiez ou modifiez le titre proposé. OK enregistre, Annuler conserve le titre actuel."), suggestion));
+    } finally {
+      titlePending.current = false;
+      setTitleBusy(false);
+    }
+  };
 
   const handleModeSelect = (m: ChatMode) => {
     switchMode(m);
@@ -515,6 +577,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
                 type="button"
                 className="ai-header-icon-btn"
                 onClick={newConversation}
+                disabled={engine === "rust" && (rustToolBusy || isStreaming || !isConnected)}
                 aria-label={t("ai.newConversation")}
                 title={t("ai.newConversation")}
               >
@@ -543,7 +606,15 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
         onNew={newConversation}
         onDelete={deleteConversation}
         onRegenerateTitle={handleRegenerateTitle}
+        rustMode={engine === "rust"}
+        busy={engine === "rust" && (isStreaming || rustToolBusy || !isConnected || titleBusy)}
       />
+      {engine === "rust" && <div className="ai-title-actions">
+        <button type="button" data-ai-suggest-title disabled={titleBusy || isStreaming || rustToolBusy || !isConnected || !messages.length}
+          onClick={() => void handleSuggestTitle()}>{titleBusy
+          ? (locale === "zh" ? "產生標題中…" : locale === "fr" ? "Génération…" : "Generating title…")
+          : (locale === "zh" ? "AI 智慧命名" : locale === "fr" ? "Proposer un titre IA" : "Suggest AI title")}</button>
+      </div>}
 
       <div className="ai-messages">
         {messages.length === 0 && (
@@ -565,6 +636,8 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
           </div>
         )}
         <div ref={messagesEndRef} />
+        {engine === "rust" && <RustToolPanel key={activeConvId} chat={chat} targets={toolTargets} />}
+        {engine === "rust" && isConnected && <RustReviewerPanel key={"review-"+activeConvId} />}
       </div>
 
       {messageQueue.length > 0 && (
@@ -643,7 +716,9 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
 
       {error && (
         <div className="ai-error">
-          <span>{error}</span>
+          <span>{locale === "zh" && error.startsWith("Conversation title changed elsewhere.")
+            ? "對話標題已在其他地方修改，本次修改未儲存。" + (error.endsWith("Reconnect to refresh.") ? " 請重新連線以更新。" : "")
+            : error}</span>
           <button className="ai-error-retry" onClick={reconnect}>
             Reconnect
           </button>
@@ -670,7 +745,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
               }
             }}
             placeholder={isConnected ? t("ai.placeholder") : t("ai.waitingConnection")}
-            disabled={!isConnected}
+            disabled={!isConnected || (engine === "rust" && rustToolBusy)}
             rows={1}
           />
         </form>
@@ -696,8 +771,8 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
           )}
           <button
             className="ai-mode-btn"
-            onClick={() => isConnected && setModeDropdownOpen(!modeDropdownOpen)}
-            disabled={!isConnected}
+            onClick={() => isConnected && engine === "python" && setModeDropdownOpen(!modeDropdownOpen)}
+            disabled={!isConnected || engine !== "python"}
           >
             {MODE_ICONS[mode]}
             <span className="ai-mode-btn-text">{t(modeKeys.label)}</span>
@@ -725,7 +800,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
           <button
             className="ai-mode-btn"
             onClick={() => models.length > 0 && setModelDropdownOpen(!modelDropdownOpen)}
-            disabled={models.length === 0}
+            disabled={engine !== "python" || models.length === 0}
             title={model || "Select model"}
           >
             <span className="ai-mode-btn-text">
@@ -736,7 +811,10 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
         </div>
 
         <div className="ai-toolbar-right">
-          <ContextMeter inputTokens={inputTokens} outputTokens={outputTokens} maxContext={maxContext} />
+          {maxContext > 0 && <ContextMeter inputTokens={inputTokens} outputTokens={outputTokens} maxContext={maxContext} />}
+          {engine === "rust" && (inputTokens > 0 || outputTokens > 0) && (
+            <span title="Token usage (model context limit unknown)">{formatTokens(inputTokens)} / {formatTokens(outputTokens)}</span>
+          )}
           {isStreaming ? (
             <button
               type="button"
@@ -752,7 +830,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
             <button
               type="button"
               className="ai-send-btn"
-              disabled={!isConnected || !input.trim() || isStreaming}
+              disabled={!isConnected || !input.trim() || isStreaming || (engine === "rust" && rustToolBusy)}
               onClick={handleSubmit}
             >
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" width="14" height="14">

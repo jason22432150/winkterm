@@ -1,7 +1,10 @@
 "use client";
 
 import { useEffect, useRef, useCallback, forwardRef, useImperativeHandle, useState } from "react";
-import { getVncWsBaseUrl } from "@/lib/config";
+import { getApiBaseUrl, getVncWsBaseUrl } from "@/lib/config";
+import { useBackendEngine } from "@/lib/backendEngine";
+import { chatApiOrigin, chatEngine } from "@/lib/chatTransport";
+import { legacyVncSocketUrl } from "@/lib/terminalTransport";
 import { getAccessKey } from "@/lib/auth";
 import { useI18n } from "@/lib/i18n";
 import "./VNCViewer.css";
@@ -77,6 +80,8 @@ const VNCViewer = forwardRef<VNCViewerRef, VNCViewerProps>(
     ref
   ) {
     const { t } = useI18n();
+    const backend = useBackendEngine();
+    const keyRef = useRef(getAccessKey());
     const containerRef = useRef<HTMLDivElement>(null);
     const rfbRef = useRef<InstanceType<RFBClass> | null>(null);
     const mountedRef = useRef(true);
@@ -88,16 +93,11 @@ const VNCViewer = forwardRef<VNCViewerRef, VNCViewerProps>(
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
     const getVncUrl = useCallback(() => {
-      const baseUrl = getVncWsBaseUrl();
-      const params = new URLSearchParams();
-      params.set("connection_id", sshConnectionId);
-      params.set("port", String(vncPort));
-      const accessKey = getAccessKey();
-      if (accessKey) {
-        params.set("key", accessKey);
-      }
-      return `${baseUrl}/${sessionId}?${params}`;
-    }, [sessionId, sshConnectionId, vncPort]);
+      if (getAccessKey() !== keyRef.current ||
+          chatApiOrigin(window.location.href, getApiBaseUrl(), backend.origin) !== backend.origin)
+        throw new Error("VNC backend changed");
+      return legacyVncSocketUrl(backend, getVncWsBaseUrl(), sessionId, sshConnectionId, vncPort, keyRef.current);
+    }, [backend, sessionId, sshConnectionId, vncPort]);
 
     const reportError = useCallback((message: string) => {
       suppressReconnectRef.current = true;
@@ -158,9 +158,15 @@ const VNCViewer = forwardRef<VNCViewerRef, VNCViewerProps>(
       }
       layoutAttemptRef.current = 0;
 
-      const url = getVncUrl();
-
       try {
+        // The permanent legacy query key is allowed only after fresh
+        // credential-free Python health verification on the same origin.
+        getVncUrl();
+        const response = await fetch(new URL("/health", backend.origin), {
+          signal:AbortSignal.timeout(10000), credentials:"omit", redirect:"error", cache:"no-store",
+        });
+        if (!response.ok || chatEngine(await response.json()) !== "python")
+          throw new Error("Legacy VNC backend unavailable");
         const { default: RFB } = await loadRFB();
         if (
           !mountedRef.current ||
@@ -171,6 +177,7 @@ const VNCViewer = forwardRef<VNCViewerRef, VNCViewerProps>(
           return;
         }
 
+        const url = getVncUrl();
         const rfb = new RFB(containerRef.current, url, {
           shared: true,
           credentials: vncPassword ? { password: vncPassword } : undefined,
@@ -250,11 +257,11 @@ const VNCViewer = forwardRef<VNCViewerRef, VNCViewerProps>(
 
         rfbRef.current = rfb;
         applyRfbResize(rfb, container);
-      } catch (err) {
-        console.error("[VNC] Connection failed:", err);
-        reportError(t("vnc.connectionFailed"));
+      } catch {
+        if (mountedRef.current && connectGen === connectGenRef.current)
+          reportError(t("vnc.connectionFailed"));
       }
-    }, [getVncUrl, isActive, vncPassword, isCompact, reportError, t]);
+    }, [backend, getVncUrl, isActive, vncPassword, isCompact, reportError, t]);
 
     const reconnect = useCallback(() => {
       disconnect();

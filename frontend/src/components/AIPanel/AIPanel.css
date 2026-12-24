@@ -1359,3 +1359,64 @@
     width: 16px;
   }
 }
+
+/* Rust-only tools: use existing theme tokens and keep the scrollable chat area. */
+.rust-tool-panel { border: 1px solid var(--border-default); border-radius: 6px; padding: 10px; margin: 8px 0; font-size: 12px; overflow-wrap: anywhere; }
+.rust-tool-panel p { margin: 6px 0; line-height: 1.5; }
+.rust-tool-panel button, .rust-tool-panel select, .rust-tool-panel input:not([type=checkbox]), .rust-tool-panel textarea {
+  background: var(--bg-tertiary); color: var(--fg-primary); border: 1px solid var(--border-default); border-radius: 4px; padding: 6px; max-width: 100%; font: inherit; box-sizing: border-box;
+}
+.rust-tool-panel button { cursor: pointer; margin: 3px 3px 3px 0; }
+.rust-tool-panel button:disabled { opacity: .5; cursor: not-allowed; }
+.rust-tool-panel .rust-tool-toggle { width: 100%; text-align: left; font-weight: 600; }
+.rust-tool-panel label { display: block; margin: 6px 0; }
+.rust-tool-panel label > select, .rust-tool-panel label > textarea, .rust-tool-panel label > input:not([type=checkbox]) { display: block; width: 100%; margin-top: 4px; }
+.rust-tool-panel textarea { min-height: 64px; resize: vertical; }
+.rust-tool-panel pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 200px; overflow: auto; background: var(--bg-tertiary); padding: 8px; border-radius: 4px; unicode-bidi: isolate; }
+.rust-tool-range { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 6px; }
+.rust-tool-stream, .rust-tool-analysis, .rust-tool-share-preview { margin-top: 10px; border-top: 1px solid var(--border-default); padding-top: 8px; }
+.rust-tool-panel .rust-tool-consent { line-height: 1.5; }
+.rust-tool-panel .rust-tool-approve, .rust-tool-panel .rust-tool-analyze { border-color: var(--accent-light); }
+
+.rust-tool-panel textarea.rust-tool-output {
+  display: block; width: 100%; min-height: 76px; max-height: 220px;
+  font-family: var(--font-mono, monospace); white-space: pre-wrap; unicode-bidi: isolate;
+}
+
+.rust-reviewer-panel .rust-reviewer-destination { display: block; margin: 6px 0; }
+.rust-reviewer-panel .rust-reviewer-material { min-height: 110px; font-family: var(--font-mono, monospace); }
+.rust-reviewer-panel .rust-reviewer-submit { border-color: var(--accent-light); }
+
+/* Rust-only local title filter; no conversation content is transmitted. */
+.ai-history-search {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--border-default);
+}
+.ai-history-search input {
+  flex: 1 1 140px;
+  min-width: 0;
+  padding: 4px 6px;
+  color: var(--fg-primary);
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-default);
+  border-radius: 4px;
+}
+.ai-history-search button {
+  color: var(--fg-primary);
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-default);
+  padding: 4px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.ai-history-search span, .ai-history-empty { font-size: 11px; color: var(--fg-secondary); }
+.ai-history-empty { padding: 6px 8px; white-space: nowrap; }
+
+.ai-title-actions { flex-shrink: 0; padding: 4px 8px; }
+.ai-title-actions button { color: var(--fg-primary); background: var(--bg-tertiary); border: 1px solid var(--border-default); border-radius: 4px; padding: 4px 8px; cursor: pointer; }
+.ai-title-actions button:disabled { opacity: .5; cursor: default; }
