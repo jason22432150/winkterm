@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-npm --prefix scripts ci --ignore-scripts --no-audit --no-fund
+python3 ci/check-lock-registry.py scripts/package-lock.json
+npm --prefix scripts ci --registry=https://registry.npmjs.org --ignore-scripts --no-audit --no-fund
 binary="$(realpath ci-out/rust/winkterm-rust)"
 chmod 0755 "$binary"
 web="$(mktemp -d)"

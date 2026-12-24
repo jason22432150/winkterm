@@ -188,7 +188,7 @@ try{
   step("session inventory: opt-in live authenticated stream");
   const auto = inventory + " [data-session-auto-refresh]";
   const eventResponse = first.page.waitForResponse(r =>
-    r.url() === rust + "/api/sessions/events" && r.request().method() === "GET");
+    r.url() === rust + "/api/session-events" && r.request().method() === "GET");
   await first.page.click(auto);
   const live = await eventResponse;
   assert.equal(live.status(),200);
@@ -200,7 +200,7 @@ try{
   assert.equal(await first.page.$eval(auto,el=>el.checked),false);
   let requestsAfterStop=0;
   const countSession=req=>{
-    if (req.url()===rust+"/api/sessions/events" && req.method()==="GET") requestsAfterStop++;
+    if (req.url()===rust+"/api/session-events" && req.method()==="GET") requestsAfterStop++;
   };
   first.page.on("request",countSession);
   await new Promise(resolve=>setTimeout(resolve,5500));

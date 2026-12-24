@@ -11,7 +11,7 @@ def status(port, path, token=None):
 
 def stream(port, token):
     conn = http_client.HTTPConnection("127.0.0.1", port, timeout=6)
-    conn.request("GET", "/api/sessions/events", headers={"X-Access-Key": token, "Accept":"text/event-stream"})
+    conn.request("GET", "/api/session-events", headers={"X-Access-Key": token, "Accept":"text/event-stream"})
     res = conn.getresponse()
     assert res.status == 200, f"Session feed status {res.status}"
     assert res.getheader("Content-Type").startswith("text/event-stream")
@@ -65,14 +65,14 @@ def main(binary):
                 time.sleep(.1)
             else: raise RuntimeError("Readiness timeout")
             # Baseline must fail here with 404, not wrong fixture setup.
-            assert status(port,"/api/sessions/events")==401
-            assert status(port,"/api/sessions/events?key="+admin)==401
-            assert status(port,"/api/sessions/events",viewer)==403
+            assert status(port,"/api/session-events")==401
+            assert status(port,"/api/session-events?key="+admin)==401
+            assert status(port,"/api/session-events",viewer)==403
             c,r=stream(port,admin);opened.append(c);snapshot(r,set())
             c2,r2=stream(port,admin);opened.append(c2);snapshot(r2,set())
-            assert status(port,"/api/sessions/events",admin)==429
+            assert status(port,"/api/session-events",admin)==429
             co,ro=stream(port,op);opened.append(co);snapshot(ro,set())
-            sid="event-fixture"
+            sid="events"
             state,term=upgrade(port,issue(port,admin,sid),session=sid);assert state==101
             try:
                 snapshot(r,{sid});snapshot(r2,{sid})
@@ -91,7 +91,7 @@ def main(binary):
                 if ended is None: break
                 assert ended[0]=="heartbeat", "Revoked stream still emits inventory"
             else: raise AssertionError("Revoked stream did not close")
-            assert status(port,"/api/sessions/events",admin)==401
+            assert status(port,"/api/session-events",admin)==401
             print("PASS: session feed auth, owner visibility, live creation/close, capacity and revocation")
         finally:
             for c in opened:c.close()

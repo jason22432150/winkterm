@@ -133,7 +133,7 @@ pub fn router_with_chat_and_vnc(state: AppState, chat: Option<Arc<crate::ai_ws::
         .route("/api/admin/accounts/{id}/rotate", post(rotate_api_account))
         .route("/api/admin/accounts/{id}/revoke", post(revoke_api_account))
         .route("/api/sessions", get(list_sessions))
-        .route("/api/sessions/events", get(session_events))
+        .route("/api/session-events", get(session_events))
         .route("/api/sessions/{id}", axum::routing::delete(close_session))
         .route("/api/ai/routes", get(list_routes))
         .route("/api/ai/models", get(model_inventory))

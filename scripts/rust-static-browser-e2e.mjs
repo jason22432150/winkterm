@@ -59,7 +59,7 @@ try {
   await page.click('.activity-item[title="Settings"]');
   const inventory='[data-rust-session-inventory]';
   await page.waitForSelector(inventory,{visible:true});
-  const eventResponse=page.waitForResponse(r=>r.url()===origin+"/api/sessions/events");
+  const eventResponse=page.waitForResponse(r=>r.url()===origin+"/api/session-events");
   await page.click(inventory+" [data-session-auto-refresh]");
   const live=await eventResponse;
   assert.equal(live.status(),200);
