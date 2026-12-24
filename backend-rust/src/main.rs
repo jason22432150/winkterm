@@ -1,6 +1,6 @@
 use anyhow::{bail, Result};
 use winkterm_rust::vault_key_source::VaultKeySource;
-use std::sync::Arc;
+use std::{sync::Arc, future::IntoFuture, io::Write};
 use tracing::info;
 use winkterm_rust::{
     config::Config,
@@ -14,7 +14,9 @@ use winkterm_rust::{
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Stdout is reserved for the one desktop readiness frame.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| "winkterm_rust=info".into()))
         .init();
@@ -27,7 +29,35 @@ async fn main() -> Result<()> {
     if !args.is_empty() {
         return winkterm_rust::vault_maintenance::run_cli(&args);
     }
-    let config = Config::from_env()?;
+    let mut config = Config::from_env()?;
+    let desktop = match std::env::var("WINKTERM_DESKTOP_READY") {
+        Ok(value) if value == "1" => true,
+        Ok(_) => bail!("WINKTERM_DESKTOP_READY must be 1 or unset"),
+        Err(std::env::VarError::NotPresent) => false,
+        Err(_) => bail!("Invalid desktop mode"),
+    };
+    let static_dir = std::env::var_os("WINKTERM_STATIC_DIR");
+    if desktop {
+        // Fail invalid desktop configuration before writing a database.
+        if config.bind != "127.0.0.1:0".parse::<std::net::SocketAddr>()?
+            || config.rbac_accounts.is_some() || config.access_key.len() < 32
+            || !config.database_path.is_absolute()
+            || !static_dir.as_ref().is_some_and(|p| std::path::Path::new(p).is_absolute()) {
+            bail!("Desktop mode requires ephemeral IPv4 loopback, a private access key, and absolute isolated data/static paths");
+        }
+    }
+    let web = static_dir
+        .map(|root| winkterm_rust::static_web::StaticWeb::load(std::path::Path::new(&root)))
+        .transpose()?;
+    let listener = tokio::net::TcpListener::bind(config.bind).await?;
+    let actual = listener.local_addr()?;
+    let desktop_origin = desktop.then(|| format!("http://{actual}"));
+    if let Some(origin) = &desktop_origin {
+        // Never trust inherited CORS settings or permit a permanent
+        // alternate origin in the embedded desktop process.
+        config.bind = actual;
+        config.allowed_origins = vec![origin.clone()];
+    }
     let chat = winkterm_rust::ai_ws::ChatRuntime::from_env()?;
     // Hold the process lock until the listener and all state are dropped.
     let _database_lock = winkterm_rust::vault_maintenance::DatabaseLock::acquire(&config.database_path)?;
@@ -57,11 +87,9 @@ async fn main() -> Result<()> {
         tickets: Arc::new(Tickets::default()),
         config: Arc::new(config.clone()),
     };
-    let web = std::env::var_os("WINKTERM_STATIC_DIR")
-        .map(|root| winkterm_rust::static_web::StaticWeb::load(std::path::Path::new(&root)))
-        .transpose()?;
-    let listener = tokio::net::TcpListener::bind(config.bind).await?;
-    info!(bind = %config.bind, "Rust migration service listening");
+    info!(bind = %actual, "Rust migration service listening");
+    let local_registry = state.sessions.clone();
+    let remote_registry = state.ssh_sessions.clone();
     let sessions = Arc::downgrade(&state.sessions);
     let ssh_sessions = Arc::downgrade(&state.ssh_sessions);
     let uploads = Arc::downgrade(&state.upload_sessions);
@@ -90,9 +118,63 @@ async fn main() -> Result<()> {
         router = router.layer(axum::Extension(Arc::new(web)));
         info!("Static Rust web export loaded");
     }
-    let result = axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
-    reaper.abort();
-    let _ = reaper.await;
-    result?;
-    Ok(())
+    if let Some(origin) = desktop_origin {
+        use axum::http::{HeaderName, HeaderValue};
+        // Next's trusted production export includes inline hydration/CSS.
+        // Constrain remote fetches, frames, form submission and navigation
+        // primitives; never grant arbitrary webview IPC.
+        let policy = HeaderValue::from_str(&format!(
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://{actual}; img-src 'self' data: blob:; font-src 'self' data:; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'"
+        ))?;
+        router = router.layer(axum::middleware::map_response(move |mut response: axum::response::Response| {
+            let policy = policy.clone();
+            async move {
+                response.headers_mut().insert(HeaderName::from_static("content-security-policy"), policy);
+                response
+            }
+        }));
+        let (closed, eof) = tokio::sync::oneshot::channel();
+        // The parent owns a private stdin pipe; only EOF is interpreted.
+        // Do not use spawn_blocking: a broken server must not hang runtime
+        // shutdown waiting for a permanently blocked stdin reader.
+        std::thread::Builder::new().name("winkterm-desktop-parent".into()).spawn(move || {
+            let result = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            let _ = closed.send(result);
+        })?;
+        println!("{}", serde_json::json!({"event":"ready","origin":origin}));
+        std::io::stdout().flush()?;
+        let result = {
+            let server = axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).into_future();
+            tokio::pin!(server);
+            tokio::select! {
+                result = &mut server => result,
+                status = eof => {
+                    // EOF (or a broken parent pipe) ends the listener.
+                    if !matches!(status, Ok(Ok(_))) {
+                        tracing::warn!("Desktop parent pipe closed unexpectedly");
+                    }
+                    Ok(())
+                }
+            }
+        };
+        reaper.abort();
+        let _ = reaper.await;
+        local_registry.shutdown()?;
+        remote_registry.shutdown()?;
+        // The local supervisor owns and waits on its direct child. Refuse
+        // to claim graceful exit if worker references/processes do not drain.
+        tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            while local_registry.active_workers() != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }).await.map_err(|_| anyhow::anyhow!("Desktop local PTY cleanup timed out"))?;
+        result?;
+        Ok(())
+    } else {
+        let result = axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
+        reaper.abort();
+        let _ = reaper.await;
+        result?;
+        Ok(())
+    }
 }

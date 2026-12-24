@@ -10,17 +10,42 @@ import puppeteer from "puppeteer-core";
 const binary=resolve(process.argv[2]), web=resolve(process.argv[3]);
 const root=await mkdtemp(join(tmpdir(),"winkterm-static-browser-"));
 const key=randomBytes(32).toString("hex");
-const reservation=createServer();
-await new Promise((ok,fail)=>{reservation.once("error",fail);reservation.listen(0,"127.0.0.1",ok)});
-const port=reservation.address().port;
-await new Promise(ok=>reservation.close(ok));
-const origin="http://127.0.0.1:"+port;
+const desktop=process.argv.includes("--desktop");
+let port=0;
+if(!desktop){
+  const reservation=createServer();
+  await new Promise((ok,fail)=>{reservation.once("error",fail);reservation.listen(0,"127.0.0.1",ok)});
+  port=reservation.address().port;
+  await new Promise(ok=>reservation.close(ok));
+}
+let origin="http://127.0.0.1:"+port;
 const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!k.startsWith("WINKTERM_")));
 Object.assign(env,{HOME:root,SHELL:"/bin/sh",WINKTERM_STATIC_DIR:web,WINKTERM_BIND:"127.0.0.1:"+port,
   WINKTERM_ALLOWED_ORIGINS:origin,WINKTERM_DB_PATH:join(root,"db.sqlite"),WINKTERM_WEB_ACCESS_KEY:key});
-const child=spawn(binary,[],{cwd:root,env,stdio:"ignore"});
+if(desktop)env.WINKTERM_DESKTOP_READY="1";
+const child=spawn(binary,[],{cwd:root,env,stdio:desktop?["pipe","pipe","ignore"]:"ignore"});
 let browser;
 try {
+  if(desktop){
+    const record=await new Promise((ok,fail)=>{
+      let buffer="";
+      const timeout=setTimeout(()=>fail(new Error("Desktop readiness timeout")),15000);
+      child.stdout.on("data",chunk=>{
+        buffer+=chunk.toString("utf8");
+        if(buffer.length>4096){clearTimeout(timeout);fail(new Error("Oversized readiness frame"));return;}
+        const end=buffer.indexOf("\n");
+        if(end>=0){
+          clearTimeout(timeout);
+          try{ok(JSON.parse(buffer.slice(0,end)));}catch{fail(new Error("Invalid readiness frame"));}
+        }
+      });
+      child.once("exit",()=>{clearTimeout(timeout);fail(new Error("Desktop sidecar exited"));});
+    });
+    assert.equal(record.event,"ready");
+    const bound=new URL(record.origin);
+    assert.ok(bound.protocol==="http:"&&bound.hostname==="127.0.0.1"&&Number(bound.port)>0&&bound.origin===record.origin);
+    origin=bound.origin;
+  }
   let ready=false;
   for(let i=0;i<100;i++){
     try {const r=await fetch(origin+"/health");if(r.ok&&(await r.json()).engine==="rust"){ready=true;break;}}catch{}
@@ -75,7 +100,13 @@ try {
   assert.ok(!requests.some(r=>/^\/api\/(settings(?:\/|$)|app\/update\/|ssh\/connections(?:\/|$)|sessions\/stream$|codex\/|agent(?:\/|$))/.test(r.path)),"No Python-only fallback");
   console.log("Real browser: Rust sign-in, language UI, xterm shared PTY, scoped same-origin WebSocket, isolated command and live session inventory passed");
 } finally {
-  if(browser)await browser.close();child.kill("SIGTERM");
-  await new Promise(ok=>{if(child.exitCode!==null||child.signalCode!==null)return ok();child.once("exit",ok);setTimeout(()=>{child.kill("SIGKILL");ok()},3000).unref()});
+  if(browser)await browser.close();
+  if(desktop)child.stdin.end();else child.kill("SIGTERM");
+  await new Promise((ok,fail)=>{
+    if(child.exitCode!==null||child.signalCode!==null)return ok();
+    const deadline=setTimeout(()=>{child.kill("SIGKILL");desktop?fail(new Error("Desktop cleanup timed out")):ok()},desktop?9000:3000);
+    child.once("exit",()=>{clearTimeout(deadline);ok()});
+  });
+  if(desktop)assert.equal(child.exitCode,0,"Desktop child failed graceful shutdown");
   await rm(root,{recursive:true,force:true});
 }

@@ -350,6 +350,7 @@ pub struct Sessions {
     namespace: Mutex<()>,
     sessions: Mutex<HashMap<String, LocalSlot>>,
     workers: Arc<AtomicUsize>,
+    shutting_down: AtomicBool,
 }
 
 struct Creation<'a> {
@@ -382,6 +383,7 @@ impl Sessions {
     pub(crate) fn reserve_remote_bound(&self, remote: &crate::ssh_terminal::RemoteSessions,
         id: &str, connection_id: &str, owner: &str, digest: Option<[u8; 32]>) -> Result<()> {
         let _namespace = self.lock_namespace()?;
+        if self.shutting_down.load(Ordering::Acquire) { bail!("Terminal registry is shutting down"); }
         // Even a dead local entry owns its ID until removed. This avoids
         // ambiguous routing while the reaper is reclaiming the old shell.
         if self.sessions.lock().map_err(|_| anyhow!("Sessions poisoned"))?.contains_key(id) {
@@ -420,6 +422,7 @@ impl Sessions {
         if !check() { bail!("Local terminal creation authorization expired"); }
         let (creation, worker) = {
             let _namespace = self.lock_namespace()?;
+            if self.shutting_down.load(Ordering::Acquire) { bail!("Terminal registry is shutting down"); }
             if !namespace_available() { bail!("Session ID already used by SSH"); }
             let mut sessions = self.sessions.lock().map_err(|_| anyhow!("Sessions poisoned"))?;
             match sessions.get(id) {
@@ -483,6 +486,24 @@ impl Sessions {
         for terminal in &removed { terminal.stop(); }
         Ok(removed.len())
     }
+
+    /// Prevent new admissions and signal all local shells, including
+    /// sessions whose browser still owns a reference. Pending reservations
+    /// become invalid and their already-reserved worker must drain.
+    pub fn shutdown(&self) -> Result<()> {
+        let removed = {
+            let _namespace = self.lock_namespace()?;
+            self.shutting_down.store(true, Ordering::Release);
+            let mut sessions = self.sessions.lock().map_err(|_| anyhow!("Sessions poisoned"))?;
+            std::mem::take(&mut *sessions)
+        };
+        for slot in removed.into_values() {
+            if let LocalSlot::Ready(terminal) = slot { terminal.stop(); }
+        }
+        Ok(())
+    }
+
+    pub fn active_workers(&self) -> usize { self.workers.load(Ordering::Acquire) }
 
     pub fn close(&self, id: &str) -> Result<bool> {
         let session = self.sessions.lock().map_err(|_| anyhow!("Sessions poisoned"))?.remove(id);
@@ -1223,5 +1244,19 @@ mod pty_environment_tests {
         strip_service_pty_env(&mut cmd);
         for key in protected { assert!(cmd.get_env(key).is_none()); }
         assert_eq!(cmd.get_env("APP_VISIBLE_TEST_FIXTURE"), Some(std::ffi::OsStr::new("preserve")));
+    }
+}
+
+#[cfg(test)]
+mod desktop_shutdown_tests {
+    use super::*;
+    #[test]
+    fn shutdown_permanently_rejects_new_local_and_cross_registry_reservations() {
+        let local=Sessions::default();
+        let remote=crate::ssh_terminal::RemoteSessions::default();
+        local.shutdown().unwrap();
+        assert!(local.get_or_create("closed").is_err());
+        assert!(local.reserve_remote(&remote,"closed","conn","owner").is_err());
+        assert_eq!(local.active_workers(),0);
     }
 }

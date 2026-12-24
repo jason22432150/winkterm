@@ -11,3 +11,4 @@ CHROME_PATH="$(find /ms-playwright -type f -name chrome-headless-shell -print -q
 test -n "$CHROME_PATH" && test -x "$CHROME_PATH"
 export CHROME_PATH
 node scripts/rust-static-browser-e2e.mjs "$binary" "$web"
+node scripts/rust-static-browser-e2e.mjs "$binary" "$web" --desktop

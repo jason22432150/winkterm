@@ -533,6 +533,7 @@ impl Slot {
 #[derive(Default)]
 pub struct RemoteSessions {
     slots: Mutex<HashMap<String, Slot>>,
+    shutting_down: AtomicBool,
 }
 
 impl RemoteSessions {
@@ -558,6 +559,7 @@ impl RemoteSessions {
             bail!("Invalid SSH session or connection ID");
         }
         let mut slots = self.slots.lock().map_err(|_| anyhow!("SSH registry poisoned"))?;
+        if self.shutting_down.load(Ordering::Acquire) { bail!("SSH registry is shutting down"); }
         if slots.contains_key(id) {
             bail!("SSH session ID is already in use");
         }
@@ -739,6 +741,20 @@ impl RemoteSessions {
             terminal.stop();
         }
         Ok(removed.1)
+    }
+
+    /// Cancel pending handshakes, stop existing SSH actors, refuse new
+    /// reservations. Remote process termination is best effort, not promised.
+    pub fn shutdown(&self) -> Result<()> {
+        let removed = {
+            let mut slots = self.slots.lock().map_err(|_| anyhow!("SSH registry poisoned"))?;
+            self.shutting_down.store(true, Ordering::Release);
+            std::mem::take(&mut *slots)
+        };
+        for slot in removed.into_values() {
+            if let Slot::Ready { terminal, .. } = slot { terminal.stop(); }
+        }
+        Ok(())
     }
 
     pub fn close(&self, id: &str) -> bool {
@@ -1134,5 +1150,18 @@ mod generation_tests {
         assert!(registry.reservation_matches("new", "conn-new"));
         assert!(registry.reservation_matches("other", "conn-other"));
         assert_eq!(registry.close_generation("alice", &[1;32]).unwrap(), 0);
+    }
+}
+
+#[cfg(test)]
+mod desktop_remote_shutdown_tests {
+    use super::*;
+    #[test]
+    fn shutdown_cancels_connecting_slots_and_prevents_new_reservations() {
+        let sessions=RemoteSessions::default();
+        sessions.reserve_owned("first","conn","owner").unwrap();
+        sessions.shutdown().unwrap();
+        assert!(!sessions.has_id("first"));
+        assert!(sessions.reserve_owned("second","conn2","owner").is_err());
     }
 }
