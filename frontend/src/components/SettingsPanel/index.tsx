@@ -1,5 +1,6 @@
 "use client";
 
+import {useAppDialog} from "@/lib/appConfirmation";
 import { useState, useEffect, useRef, useCallback } from "react";
 import axios from "@/lib/axios";
 import { useI18n } from "@/lib/i18n";
@@ -227,6 +228,7 @@ const SECTION_IDS: SettingsSectionId[] = [
 
 export default function SettingsPanel() {
   const { t, locale, setLocale } = useI18n();
+  const {confirm}=useAppDialog(locale);
   const toast = useToast();
   const { themeMode, setThemeMode } = useTheme();
   const [settings, setSettings] = useState<Settings>({
@@ -311,8 +313,8 @@ export default function SettingsPanel() {
   const installGuideUrl = `${getApiBaseUrl() || (typeof window !== "undefined" ? window.location.origin : "")}/api/agent/install.md`;
   const installPrompt = `${t("settings.agentAccessPrompt")}${installGuideUrl}`;
 
-  const handleGenerateToken = () => {
-    if (settings.agent_api_token && !window.confirm(t("settings.regenerateTokenConfirm"))) {
+  const handleGenerateToken = async () => {
+    if (settings.agent_api_token && !await confirm(t("settings.regenerateTokenConfirm"),{danger:true})) {
       return;
     }
     const bytes = crypto.getRandomValues(new Uint8Array(24));
@@ -725,7 +727,7 @@ export default function SettingsPanel() {
   };
 
   const handleCodexLogout = async () => {
-    if (!window.confirm(t("settings.codexLogoutConfirm"))) return;
+    if (!await confirm(t("settings.codexLogoutConfirm"),{danger:true})) return;
     setCodexLoggingOut(true);
     setCodexOAuthError("");
     try {

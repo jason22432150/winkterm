@@ -1,4 +1,5 @@
 "use client";
+import {useAppDialog} from "@/lib/appConfirmation";
 import React,{useState,useEffect,useRef} from "react";
 import {getAccessKey} from "@/lib/auth";
 import {getApiBaseUrl} from "@/lib/config";
@@ -20,9 +21,11 @@ export async function desktopRequest<T>(path:string,method="GET",body?:unknown,s
 type Profile={id:string;provider:string;model:string;base_url:string;default:boolean;has_key:boolean};
 type Inventory={revision:number;profiles:Profile[]};
 type Draft={id?:string;provider:string;model:string;base_url:string;default:boolean;has_key:boolean};
+function modelTarget(p:Draft){let endpoint="";try{const u=new URL(p.base_url);if(!u.username&&!u.password&&!u.search&&!u.hash)endpoint=u.origin+u.pathname;}catch{/* Invalid URL remains subject to server validation. */}return [p.provider+" / "+p.model,endpoint].filter(Boolean).join("\n");}
 const blank:Draft={provider:"openai",model:"",base_url:"http://127.0.0.1:8080/v1",default:true,has_key:false};
 export default function Models({zh,onChanged}:{zh:boolean;onChanged?:()=>void}){
  const t=(en:string,tw:string)=>zh?tw:en;
+ const {confirm}=useAppDialog(zh?"zh":"en");
  const [registry,setRegistry]=useState<Inventory|null>(null),[draft,setDraft]=useState<Draft>({...blank});
  const [secret,setSecret]=useState(""),[action,setAction]=useState("retain"),[busy,setBusy]=useState(false),[status,setStatus]=useState(""),[available,setAvailable]=useState<string[]>([]);
  const mounted=useRef(true);const running=useRef(false);
@@ -33,14 +36,14 @@ export default function Models({zh,onChanged}:{zh:boolean;onChanged?:()=>void}){
  const original=registry?.profiles.find(p=>p.id===draft.id);
  const missing=modelRequirements(draft,original,action,secret);
  const needs:Record<string,string>={base:t("enter the base URL","輸入服務端點"),model:t("enter the model ID","輸入模型 ID"),rebind:t("an endpoint, provider or model changed; explicitly replace or remove its existing key","模型服務、端點或模型已變更，請明確更換或移除原金鑰"),anthropicKey:t("Anthropic requires an API key; select Set new native key","Anthropic 需要 API 金鑰，請選擇設定新系統金鑰"),newKey:t("enter the new API key","輸入新 API 金鑰")};
- function save(){if(!registry||missing.length||!window.confirm(t("Save this model and endpoint? Future Chat context may be sent to the chosen model.","儲存模型與端點？之後對話內容可能傳給所選模型。")))return;
+ async function save(){if(!registry||running.current||missing.length||!await confirm(t("Save this model and endpoint? Future Chat context may be sent to the chosen model.","儲存模型與端點？之後對話內容可能傳給所選模型。"),{title:t("Save model","儲存模型"),detail:modelTarget(draft),confirmLabel:t("Save model","確認儲存模型")}))return;
  const value={revision:registry.revision,provider:draft.provider,model:draft.model,base_url:draft.base_url,default:draft.default,secret_action:action,api_key:action==="replace"?secret:null};
  setSecret("");
  void run(async()=>{const r=await desktopRequest<{credential_cleanup:boolean}>("/api/desktop-ai/models"+(draft.id?"/"+encodeURIComponent(draft.id):""),draft.id?"PUT":"POST",value);await refresh();edit();onChanged?.();setStatus(r.credential_cleanup?t("Saved","已儲存"):t("Saved. The obsolete native credential may require manual cleanup.","已儲存；舊的系統憑證可能需要手動清除。"));});
  }
- function remove(p:Profile){if(!registry||!window.confirm(t("Remove profile and its stored credential?","移除此模型及其儲存的憑證？")))return;void run(async()=>{const r=await desktopRequest<{credential_cleanup:boolean}>("/api/desktop-ai/models/"+encodeURIComponent(p.id),"DELETE",{revision:registry.revision});await refresh();onChanged?.();edit();setStatus(r.credential_cleanup?t("Removed","已移除"):t("Removed profile. Clean up obsolete native credential manually.","已移除模型；請手動清理舊憑證。"));});}
+ async function remove(p:Profile){if(!registry||running.current||!await confirm(t("Remove this profile and its stored credential?","移除此模型及其儲存的憑證？"),{title:t("Remove model","移除模型"),detail:modelTarget(p),confirmLabel:t("Remove model","確認移除模型"),danger:true}))return;void run(async()=>{const r=await desktopRequest<{credential_cleanup:boolean}>("/api/desktop-ai/models/"+encodeURIComponent(p.id),"DELETE",{revision:registry.revision});await refresh();onChanged?.();edit();setStatus(r.credential_cleanup?t("Removed","已移除"):t("Removed profile. Clean up obsolete native credential manually.","已移除模型；請手動清理舊憑證。"));});}
  function discover(p:Profile){void run(async()=>{const r=await desktopRequest<{models:string[]}>("/api/desktop-ai/models/"+encodeURIComponent(p.id)+"/discover","POST");edit(p);setAvailable(r.models);setStatus(t("Model list received; choose and save.","已取得模型清單，請選擇並儲存。"));});}
- function probe(p:Profile){if(!window.confirm(t("Send a short test prompt to the selected provider? Charges may apply.","向此 Provider 送出簡短測試提示詞？可能產生費用。")))return;void run(async()=>{await desktopRequest("/api/ai/models/probe","POST",{provider:p.provider,model:p.model});setStatus(t("Model test passed","模型連線測試通過"));});}
+ async function probe(p:Profile){if(running.current||!await confirm(t("Send a short test prompt to the selected provider? Charges may apply.","向此 Provider 送出簡短測試提示詞？可能產生費用。"),{title:t("Test model","測試模型"),detail:modelTarget(p),confirmLabel:t("Send test","確認測試")}))return;void run(async()=>{await desktopRequest("/api/ai/models/probe","POST",{provider:p.provider,model:p.model});setStatus(t("Model test passed","模型連線測試通過"));});}
  return <div className="rust-ai-content" aria-busy={busy} data-desktop-models>
  <h3>{t("Model management","模型管理")}</h3>
  <p>{t("Local settings. HTTPS or explicit trusted numeric LAN IP; API keys require HTTPS or numeric loopback. Credentials live in the OS store, not WinkTerm settings. llama.cpp and other OpenAI-compatible servers use /v1; Ollama uses the root URL.","本機設定。使用 HTTPS 或明確信任的區網數字 IP；金鑰僅允許 HTTPS 或本機 loopback。金鑰保存在系統憑證儲存。llama.cpp 與 OpenAI 相容端點使用 /v1；Ollama 使用根網址。")}</p>

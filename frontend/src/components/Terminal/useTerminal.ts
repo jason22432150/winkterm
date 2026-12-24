@@ -1,3 +1,4 @@
+import {useAppDialog} from "@/lib/appConfirmation";
 import { useEffect, useRef, useCallback, useState } from "react";
 import type { Terminal } from "@xterm/xterm";
 import type { FitAddon } from "@xterm/addon-fit";
@@ -78,9 +79,12 @@ export function useTerminal(
   const selectionCleanupRef = useRef<(() => void) | null>(null);
   const screenSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // i18n + toast for connection-failure notifications.
-  const { t } = useI18n();
+  const { t,locale } = useI18n();
+  const {confirm}=useAppDialog(locale);
   const translateRef = useRef(t);
   useEffect(() => { translateRef.current = t; }, [t]);
+  const confirmRef=useRef(confirm);
+  useEffect(()=>{confirmRef.current=confirm;},[confirm]);
   const toast = useToast();
   // Store cleanup functions
   const unsubRef = useRef<{ msg?: () => void; status?: () => void; reconnectFailed?: () => void }>({});
@@ -219,15 +223,21 @@ export function useTerminal(
         }
       };
       const cancel = () => { selecting = false; };
-      // Capture before xterm processes the original clipboard event. On
-      // approval leave the event intact, including xterm bracketed paste.
+      // Stop the original multi-line event before xterm sees it. Only an
+      // explicit in-window approval may replay the captured text, using
+      // xterm's own paste path (including bracketed paste) and the same socket.
       const paste = (event: ClipboardEvent) => {
         if (!readAppearance().confirmMultilinePaste) return;
         const text = event.clipboardData?.getData("text/plain");
         if (!text || !/[\r\n]/.test(text)) return;
-        if (window.confirm(translateRef.current("terminal.confirmMultilinePaste"))) return;
         event.preventDefault();
         event.stopImmediatePropagation();
+        const current=wsRef.current.captureSendScope();
+        if(!current())return;
+        void confirmRef.current(translateRef.current("terminal.confirmMultilinePaste")).then(approved=>{
+          if(approved&&termRef.current===term&&element.isConnected&&element.getClientRects().length&&current())
+            term.paste(text);
+        });
       };
       element.addEventListener("paste", paste, true);
       element.addEventListener("mousedown", down, true);

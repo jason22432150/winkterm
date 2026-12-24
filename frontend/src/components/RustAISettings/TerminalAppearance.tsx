@@ -1,11 +1,13 @@
 "use client";
 
+import {useAppDialog} from "@/lib/appConfirmation";
 import { useState } from "react";
 import { useI18n } from "@/lib/i18n";
 import { defaultAppearance, fonts, readAppearance, saveAppearance, useRustAppearance, type Appearance } from "@/lib/rustTerminalPreferences";
 
 export default function TerminalAppearance() {
   const { locale } = useI18n();
+  const {confirm}=useAppDialog(locale);
   const tr = (en: string, zh: string, fr: string) => locale === "zh" ? zh : locale === "fr" ? fr : en;
   const p = useRustAppearance(true);
   const [failed, setFailed] = useState(false);
@@ -63,12 +65,12 @@ export default function TerminalAppearance() {
     <label><input id="rust-terminal-blink" type="checkbox" checked={p.cursorBlink} onChange={e=>patch({cursorBlink:e.target.checked})}/> {tr("Blink cursor", "游標閃爍", "Curseur clignotant")}</label>
     <div className="settings-field">
       <label className="settings-label" htmlFor="rust-terminal-scrollback">{tr("Scrollback lines", "歷史緩衝區行數", "Lignes d’historique")}</label>
-      <select className="settings-select" id="rust-terminal-scrollback" value={p.scrollback} onChange={e=>{
+      <select className="settings-select" id="rust-terminal-scrollback" value={p.scrollback} onChange={async e=>{
         const scrollback = Number(e.target.value);
         const current = readAppearance();
-        if (scrollback < current.scrollback && !window.confirm(tr("Reducing scrollback may permanently discard older terminal output. Continue?", "減少歷史緩衝區可能永久清除較早的終端機輸出，確定繼續？", "Réduire l’historique peut supprimer définitivement les anciennes sorties. Continuer ?"))) return;
+        if (scrollback < current.scrollback && !await confirm(tr("Reducing scrollback may permanently discard older terminal output. Continue?", "減少歷史緩衝區可能永久清除較早的終端機輸出，確定繼續？", "Réduire l’historique peut supprimer définitivement les anciennes sorties. Continuer ?"),{detail:String(current.scrollback)+" → "+scrollback,danger:true})) return;
         // Preserve the consent comparison against the latest stored value.
-        save({...current,scrollback});
+        if(readAppearance().scrollback!==current.scrollback)return;save({...readAppearance(),scrollback});
       }}>
         {[1000,5000,10000,20000].map(lines=><option key={lines} value={lines}>{lines}</option>)}
       </select>

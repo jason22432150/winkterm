@@ -1,5 +1,6 @@
 "use client";
 
+import {useAppDialog} from "@/lib/appConfirmation";
 import { useState } from "react";
 import { parseVncPort } from "@/components/VNCViewer/rustTransport";
 import { isAxiosError } from "axios";
@@ -82,6 +83,7 @@ function newId(prefix: string): string {
 }
 
 export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
+  const {confirm}=useAppDialog("zh");
   const [vncPortInput, setVncPortInput] = useState("5900");
   const vncPort = parseVncPort(vncPortInput);
   const [host, setHost] = useState("");
@@ -228,7 +230,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
     const auth = inlineAuth();
     if (!auth) return;
     const old = replaceTarget;
-    if (old && !window.confirm("確定以新登入資料替換「" + old.label + "」？舊憑證 ID 將失效，已建立的 SSH 連線可能仍存在，VNC 需重新連線。")) return;
+    if (old && !await confirm("確定以新登入資料替換「" + old.label + "」？舊憑證 ID 將失效，已建立的 SSH 連線可能仍存在，VNC 需重新連線。",{title:"替換 SSH 憑證",confirmLabel:"確認替換",danger:true})) return;
     setBusy(true);
     setMessage("");
     try {
@@ -290,7 +292,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
   };
 
   const deleteCredential = async (item: SavedCredential) => {
-    if (!window.confirm("確定刪除此加密憑證「" + item.label + "」？已建立的 SSH 連線不會因此中斷。")) return;
+    if (!await confirm("確定刪除此加密憑證「" + item.label + "」？已建立的 SSH 連線不會因此中斷。",{title:"刪除 SSH 憑證",confirmLabel:"確認刪除",danger:true})) return;
     setBusy(true);
     setMessage("");
     try {
@@ -509,7 +511,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
     if (busy || !destination || !item || !readyForTransfer()) return;
     const path = sftpChild(item.parent,item.name);
     if (!path) return;
-    if (!window.confirm("確定重新命名「" + path + "」為「" + destination + "」？不覆蓋同名項目。")) return;
+    if (!await confirm("確定重新命名「" + path + "」為「" + destination + "」？不覆蓋同名項目。",{title:"重新命名遠端項目",confirmLabel:"確認重新命名"})) return;
     setBusy(true);
     setMessage("");
     let confirmed = false;
@@ -838,9 +840,9 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
 
   const removePendingUpload = async (upload: ChunkUploadStatus) => {
     if (!readyForTransfer()) return;
-    if (!window.confirm(
+    if (!await confirm(
       "確定清除遠端暫存上傳「" + upload.relative_path +
-      "」？只刪除對應的 WinkTerm 暫存檔，不會刪除正式檔案。"
+      "」？只刪除對應的 WinkTerm 暫存檔，不會刪除正式檔案。",{title:"清除遠端暫存上傳",confirmLabel:"確認清理",danger:true}
     )) return;
     setBusy(true);
     setMessage("");
@@ -1251,7 +1253,7 @@ export default function RustSSHPanel({ onConnect, onVncConnect }: Props) {
                   </button>
                   {chunkUpload && <p>暫存上傳：{chunkUpload.path}，已確認 {chunkProgress}%</p>}
                   {chunkUpload && <button disabled={busy || !readyForTransfer()}
-                    onClick={()=>{if(window.confirm("確定放棄上傳並清理遠端暫存檔？"))void abortChunkUpload();}}>
+                    onClick={async()=>{if(await confirm("確定放棄上傳並清理遠端暫存檔？",{title:"放棄暫存上傳",detail:chunkUpload.path,confirmLabel:"確認放棄",danger:true}))void abortChunkUpload();}}>
                     放棄上傳並刪除遠端暫存檔
                   </button>}
                   <h4>找回或清理未完成上傳</h4>

@@ -56,8 +56,11 @@ try {
   browser=await puppeteer.launch({executablePath:process.env.CHROME_PATH||"/usr/bin/chromium",
     headless:true,args:["--no-sandbox","--disable-dev-shm-usage"],defaultViewport:{width:1500,height:900}});
   const page=await browser.newPage();page.setDefaultTimeout(20000);
+  // Reproduce the native WKWebView failure: JS confirm calls are silently
+  // refused. Real app-rendered dialogs must still work.
+  await page.evaluateOnNewDocument(()=>{ window.confirm=()=>false; window.prompt=()=>null; });
   const requests=[];
-  page.on("request",request=>{const u=new URL(request.url());if(u.protocol==="http:"||u.protocol==="https:")requests.push({origin:u.origin,path:u.pathname})});
+  page.on("request",request=>{const u=new URL(request.url());if(u.protocol==="http:"||u.protocol==="https:")requests.push({origin:u.origin,path:u.pathname,method:request.method()})});
   const sockets=[]; const cdp=await page.createCDPSession();
   await cdp.send("Network.enable");
   cdp.on("Network.webSocketCreated",({url})=>{
@@ -77,6 +80,26 @@ try {
   await page.click(".terminal-container .xterm");await term.focus();
   await page.keyboard.type("printf '%s\\n' WINKTERM_STATIC_BROWSER_OK");await page.keyboard.press("Enter");
   await page.waitForFunction(()=>[...document.querySelectorAll(".terminal-container .xterm-rows > div")].some(r=>r.textContent.trim()==="WINKTERM_STATIC_BROWSER_OK"));
+  // The original clipboard event is intercepted. Cancel must send nothing;
+  // explicit confirmation replays via xterm into this same disposable PTY.
+  const deliverPaste=async marker=>{
+    await term.focus();
+    await page.evaluate(marker=>{
+      const target=document.querySelector(".terminal-container .xterm .xterm-helper-textarea");
+      const data=new DataTransfer();
+      data.setData("text/plain","printf '%s\\n' "+marker+"\n");
+      target.dispatchEvent(new ClipboardEvent("paste",{clipboardData:data,bubbles:true,cancelable:true}));
+    },marker);
+    await page.waitForSelector(".wink-confirm-dialog[open]",{visible:true});
+  };
+  await deliverPaste("WINKTERM_CANCELLED_PASTE");
+  assert.equal(await page.$eval(".wink-confirm-dialog .wink-confirm-cancel",e=>e===document.activeElement),true);
+  await page.click(".wink-confirm-dialog .wink-confirm-cancel");
+  await page.waitForSelector(".wink-confirm-dialog",{hidden:true});
+  assert.ok(!(await page.$eval(".terminal-container .xterm",e=>e.textContent.includes("WINKTERM_CANCELLED_PASTE"))),"Cancelled paste never reached PTY");
+  await deliverPaste("WINKTERM_APPROVED_PASTE");
+  await page.click(".wink-confirm-dialog .wink-confirm-accept");
+  await page.waitForFunction(()=>[...document.querySelectorAll(".terminal-container .xterm-rows > div")].some(r=>r.textContent.trim()==="WINKTERM_APPROVED_PASTE"));
   const sessions=await fetch(origin+"/api/sessions",{headers:{"X-Access-Key":key}});
   assert.equal(sessions.status,200);assert.ok((await sessions.json()).sessions?.length>0,"Server session inventory");
   // Opt-in live Rust inventory uses a single header-authenticated stream,
@@ -96,6 +119,27 @@ try {
   assert.ok(visible.length>0,"Live Rust inventory rendered");
   await page.click(inventory+" [data-session-auto-refresh]");
   assert.equal(await page.$eval(inventory+" [data-session-auto-refresh]",el=>el.checked),false);
+  if(desktop){
+    const models="[data-desktop-models]";
+    await page.waitForSelector(models+" form",{visible:true});
+    const fields=await page.$$(models+" form input[required]");
+    assert.equal(fields.length,2);
+    await fields[1].type("native-confirm-fixture");
+    const saves=()=>requests.filter(r=>r.path==="/api/desktop-ai/models"&&r.method==="POST").length;
+    await page.click(models+" form button[type=submit]");
+    await page.waitForSelector(".wink-confirm-dialog[open]",{visible:true});
+    assert.ok((await page.$eval(".wink-confirm-dialog",e=>e.textContent)).includes("native-confirm-fixture"));
+    assert.equal(saves(),0);
+    await page.click(".wink-confirm-dialog .wink-confirm-cancel");
+    await page.waitForSelector(".wink-confirm-dialog",{hidden:true});
+    assert.equal(saves(),0);
+    await page.click(models+" form button[type=submit]");
+    await page.waitForSelector(".wink-confirm-dialog[open]",{visible:true});
+    await page.click(".wink-confirm-dialog .wink-confirm-accept");
+    await page.waitForFunction(sel=>document.querySelector(sel)?.textContent?.includes("native-confirm-fixture"),{},models+" .rust-ai-row strong");
+    assert.equal(saves(),1);
+    console.log("Real desktop model save: native JS confirmation unavailable, visible cancel/accept guarded actual registry write");
+  }
   assert.ok(requests.every(r=>r.origin===origin),"No external HTTP requests");
   assert.ok(!requests.some(r=>/^\/api\/(settings(?:\/|$)|app\/update\/|ssh\/connections(?:\/|$)|sessions\/stream$|codex\/|agent(?:\/|$))/.test(r.path)),"No Python-only fallback");
   console.log("Real browser: Rust sign-in, language UI, xterm shared PTY, scoped same-origin WebSocket, isolated command and live session inventory passed");

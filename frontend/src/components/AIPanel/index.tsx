@@ -1,5 +1,6 @@
 "use client";
 
+import {useAppDialog} from "@/lib/appConfirmation";
 import { rustHistoryBlock } from "@/lib/historyControls";
 import { useState, useRef, useEffect, useCallback } from "react";
 import { useChatWs, ChatMessage, ChatMode, ToolCall, ContentBlock, Conversation } from "@/lib/chatWs";
@@ -262,15 +263,21 @@ function ConvTabs({
   busyReason?: string;
 }) {
   const { t, locale } = useI18n();
+  const {confirm}=useAppDialog(locale);
   const [query, setQuery] = useState("");
   const tr = (en: string, zh: string, fr: string) => locale === "zh" ? zh : locale === "fr" ? fr : en;
   const searchLabel = tr("Search conversation titles", "搜尋對話標題", "Rechercher les titres");
   const needle = rustMode ? query.trim().toLowerCase() : "";
   const visible = conversations.map((conv, i) => ({ conv, title: conv.title || `${t("ai.conversation")} ${i + 1}` }))
     .filter(({ title }) => !needle || title.toLowerCase().includes(needle));
-  const requestDelete = (id: string) => {
+  const requestDelete = async (id: string) => {
     if (busy) return;
-    if (rustMode && !window.confirm(tr("Permanently delete this conversation?", "確定永久刪除此對話？", "Supprimer définitivement cette conversation ?"))) return;
+    const target=visible.find(({conv})=>conv.id===id);
+    if(!target)return;
+    if (rustMode && !await confirm(tr("Permanently delete this conversation and its saved message history? This cannot be undone.", "永久刪除此對話及已儲存的訊息？此操作無法復原。", "Supprimer définitivement cette conversation et son historique ? Cette action est irréversible."), {
+      title:tr("Delete conversation","刪除對話","Supprimer la conversation"),detail:target.title,
+      confirmLabel:tr("Delete conversation","確認永久刪除","Supprimer définitivement"),danger:true
+    })) return;
     onDelete(id);
   };
   const listRef = useRef<HTMLDivElement>(null);
@@ -415,6 +422,7 @@ function ConvTabs({
 
 export default function AIPanel({ onClose, toolTargets = [] }: { onClose?: () => void; toolTargets?: ToolTargetOption[] }) {
   const { t, locale } = useI18n();
+  const {confirm,prompt}=useAppDialog(locale);
   const chat = useChatWs();
   const [titleBusy, setTitleBusy] = useState(false);
   const titlePending = useRef(false);
@@ -510,12 +518,12 @@ export default function AIPanel({ onClose, toolTargets = [] }: { onClose?: () =>
     }
   };
 
-  const handleRegenerateTitle = useCallback((convId: string) => {
+  const handleRegenerateTitle = useCallback(async (convId: string) => {
     const conv = conversations.find((c) => c.id === convId);
     if (!conv || conv.messages.length === 0) return;
     if (engine === "rust") {
       if (isStreaming || rustToolBusy || !isConnected) return;
-      const title = window.prompt("Conversation title", conv.title);
+      const title = await prompt(locale==="zh"?"輸入新對話標題":locale==="fr"?"Saisissez le nouveau titre":"Enter the new conversation title",{title:locale==="zh"?"對話命名":locale==="fr"?"Renommer la conversation":"Rename conversation",initial:conv.title});
       if (title !== null) updateConvTitle(convId, title, conv.title);
       return;
     }
@@ -529,23 +537,23 @@ export default function AIPanel({ onClose, toolTargets = [] }: { onClose?: () =>
         if (res.data.title) updateConvTitle(convId, res.data.title);
       })
       .catch(() => {});
-  }, [engine, isStreaming, rustToolBusy, isConnected, conversations, updateConvTitle]);
+  }, [engine, isStreaming, rustToolBusy, isConnected, conversations, updateConvTitle,prompt,locale]);
 
   const handleSuggestTitle = async () => {
     if (engine !== "rust" || isStreaming || rustToolBusy || !isConnected || titlePending.current ||
         !conversations.find(c => c.id === activeConvId)?.messages.length) return;
     const local = (en: string, zh: string, fr: string) => locale === "zh" ? zh : locale === "fr" ? fr : en;
-    if (!window.confirm(local(
+    if (!await confirm(local(
       "Send up to 512 characters of the first retained message to the configured Chat model to suggest a title? Model charges may apply.",
       "將第一則保留訊息的前 512 個字元傳送至已設定的 Chat 模型以建議標題？可能產生模型費用。",
-      "Envoyer les 512 premiers caractères du premier message conservé au modèle Chat configuré ? Des frais peuvent s’appliquer."))) return;
+      "Envoyer les 512 premiers caractères du premier message conservé au modèle Chat configuré ? Des frais peuvent s’appliquer."),{title:local("Suggest AI title","AI 智慧命名","Proposer un titre IA"),detail:conversations.find(c=>c.id===activeConvId)?.title,confirmLabel:local("Request title","確認產生標題","Demander un titre")})) return;
     titlePending.current = true;
     setTitleBusy(true);
     try {
-      await chat.suggestConvTitle(activeConvId, conversations.find(c => c.id === activeConvId)!.title, suggestion => window.prompt(local(
+      await chat.suggestConvTitle(activeConvId, conversations.find(c => c.id === activeConvId)!.title, suggestion => prompt(local(
         "Review or edit the suggested title. OK saves it; Cancel keeps the current title.",
         "確認或修改建議標題。按確定儲存，取消則保留原標題。",
-        "Vérifiez ou modifiez le titre proposé. OK enregistre, Annuler conserve le titre actuel."), suggestion));
+        "Vérifiez ou modifiez le titre proposé. OK enregistre, Annuler conserve le titre actuel."), {title:local("Review suggested title","確認建議標題","Vérifier le titre"),initial:suggestion}));
     } finally {
       titlePending.current = false;
       setTitleBusy(false);

@@ -872,7 +872,7 @@ export function useChatWs() {
   }, []);
 
   // Suggestion is read-only until the caller explicitly accepts a title.
-  const suggestConvTitle = useCallback(async (id: string, expectedTitle: string, confirmTitle: (title: string) => string | null) => {
+  const suggestConvTitle = useCallback(async (id: string, expectedTitle: string, confirmTitle: (title: string) => string | null | Promise<string | null>) => {
     if (engineRef.current !== "rust" || historyMutation.current || isStreamingRef.current ||
         connecting.current || rustSession.current.busy || activeConvIdRef.current !== id) return;
     historyMutation.current = true;
@@ -896,7 +896,7 @@ export function useChatWs() {
       if (typeof suggestion !== "string" || !suggestion.trim() ||
           new TextEncoder().encode(suggestion).length > 256 || /[\u0000-\u001f\u007f-\u009f]/.test(suggestion))
         throw new Error("Invalid title suggestion");
-      const chosen = confirmTitle(suggestion);
+      const chosen = await confirmTitle(suggestion);
       if (chosen === null) return;
       const title = chosen.trim();
       if (!title || new TextEncoder().encode(title).length > 256 ||

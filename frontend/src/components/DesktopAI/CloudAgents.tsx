@@ -1,4 +1,5 @@
 "use client";
+import {useAppDialog} from "@/lib/appConfirmation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getApiBaseUrl } from "@/lib/config";
 import { getAccessKey } from "@/lib/auth";
@@ -27,6 +28,7 @@ const field="settings-input";
 const button="settings-btn settings-btn-secondary";
 export default function CloudAgents({zh}:{zh:boolean}){
  const t=(en:string,zhText:string)=>zh?zhText:en;
+ const {confirm}=useAppDialog(zh?"zh":"en");
  const [token,setToken]=useState(""),[configured,config]=useState(false),[busy,setBusy]=useState(false),[error,err]=useState(""),[note,info]=useState("");
  const [repo,setRepo]=useState(""),[branch,setBranch]=useState("main"),[prompt,setPrompt]=useState(""),[model,setModel]=useState(""),[repos,setRepos]=useState<string[]>([]),[models,setModels]=useState<string[]>([]);
  const [preview,setPreview]=useState<Preview|null>(null),[agents,setAgents]=useState<Agent[]>([]),[selection,select]=useState(""),[runs,setRuns]=useState<Run[]>([]),[usage,setUsage]=useState<Usage|null>(null),[live,setLive]=useState(false),[stopping,stop]=useState("");
@@ -59,7 +61,7 @@ export default function CloudAgents({zh}:{zh:boolean}){
  <p className="text-sm">{t("Run tasks in Cursor’s hosted environment. Only the repository, starting branch, model choice and prompt you approve are sent.", "任務在 Cursor 雲端執行。建立時只提交你核對的儲存庫、起始分支、模型選擇和提示詞。")}</p>
  <div className={row}><label>{t("Cloud API key","雲端 API 金鑰")}<FieldTag zh={zh} kind={configured?"replace":"setup"}/> <input aria-required={!configured} aria-describedby="cloud-key-hint" className={field} type="password" autoComplete="new-password" value={token} disabled={busy} onChange={e=>setToken(e.target.value)} /></label>
  <button className={button} disabled={busy||!token.trim()} onClick={()=>void work(async()=>{const k=token;setToken("");await api("save-key",{key:k});clearAccount();config(true);})}>{t("Save securely","安全儲存")}</button>
- <button className={button} disabled={disabled} onClick={()=>void work(async()=>{await api("forget-key");clearAccount();config(false);setToken("");})}>{t("Forget key","移除金鑰")}</button><span>{configured?t("Key saved","已儲存金鑰"):t("Not configured","尚未設定")}</span></div>
+ <button className={button} disabled={disabled} onClick={async()=>{if(!await confirm(t("Remove the saved Cursor Cloud API key from native storage? This does not cancel any cloud tasks.","從系統憑證儲存移除 Cursor Cloud API 金鑰？不會取消任何雲端任務。"),{title:t("Forget cloud key","移除雲端金鑰"),confirmLabel:t("Remove key","確認移除金鑰"),danger:true}))return;void work(async()=>{await api("forget-key");clearAccount();config(false);setToken("");});}}>{t("Forget key","移除金鑰")}</button><span>{configured?t("Key saved","已儲存金鑰"):t("Not configured","尚未設定")}</span></div>
  <p id="cloud-key-hint" className="ai-field-hint">{configured?t("A key is already saved. Leave the field blank unless replacing it.","金鑰已儲存；不更換時請保留空白。"):t("Save your Cursor Cloud API key before creating or tracking tasks.","建立或追蹤任務前，請先儲存 Cursor Cloud API 金鑰。")}</p>
  <fieldset className="ai-cloud-group" disabled={disabled}><legend>{t("Create task","建立任務")}</legend>
  <div className={row}><label>{t("Repository HTTPS URL","儲存庫 HTTPS 網址")}<FieldTag zh={zh}/> <input aria-required="true" className={field} list="wink-cloud-repos" value={repo} placeholder="https://github.com/owner/repo" onChange={e=>change(()=>setRepo(e.target.value))}/></label><datalist id="wink-cloud-repos">{repos.map(r=><option key={r} value={r}/>)}</datalist><button className={button} onClick={()=>void work(async()=>{const list=(await api<{items:string[]}>("repositories")).items;setRepos(list);info(list.length?t("Choose a repository in the URL field.","請從網址欄選擇儲存庫。"):t("No GitHub repositories listed. Enter the HTTPS URL directly.","清單沒有 GitHub 儲存庫，可直接輸入 HTTPS 網址。"));})}>{t("Load GitHub repositories","取得 GitHub 儲存庫")}</button></div>

@@ -1,5 +1,6 @@
 "use client";
 
+import {useAppDialog} from "@/lib/appConfirmation";
 import { useEffect, useRef, useState } from "react";
 import axios from "@/lib/axios";
 import { getAccessKey } from "@/lib/auth";
@@ -27,6 +28,7 @@ const policyFor = (mode: string) => mode === "reviewer" ? "read_only" : ["ask", 
 
 export default function RustAISettings() {
   const { locale } = useI18n();
+  const {confirm}=useAppDialog(locale);
   const zh = locale === "zh";
   const tr = (en: string, tw: string) => zh ? tw : en;
   const [inventory, setInventory] = useState<Inventory | null>(null);
@@ -128,15 +130,15 @@ export default function RustAISettings() {
     }
   }
 
-  function saveProfiles(profiles: ManagedProfile[]) {
+  async function saveProfiles(profiles: ManagedProfile[]) {
     if (!registry || !admin || busy || running.current) return;
-    if (!window.confirm(tr("Save model configuration? Changing a model, endpoint or default may send subsequent conversation context to another provider. Removed or replaced keys remain in the vault.", "儲存模型設定？修改模型、端點或預設模型可能將後續對話傳送至其他 Provider。移除或替換的金鑰仍會保留在 Vault。"))) return;
+    if (!await confirm(tr("Save model configuration? Changing a model, endpoint or default may send subsequent conversation context to another provider. Removed or replaced keys remain in the vault.", "儲存模型設定？修改模型、端點或預設模型可能將後續對話傳送至其他 Provider。移除或替換的金鑰仍會保留在 Vault。"),{title:tr("Save model configuration","儲存模型設定"),confirmLabel:tr("Save","確認儲存")})) return;
     void mutate(() => axios.put("/api/ai/profiles", { revision: registry.revision, profiles }));
   }
 
   async function probe(model: Model) {
     if (running.current || busy || !admin) return;
-    if (!window.confirm(tr("Send a small test prompt to this model? Provider charges may apply.", "傳送測試提示詞至此模型？Provider 可能收費。"))) return;
+    if (!await confirm(tr("Send a small test prompt to this model? Provider charges may apply.", "傳送測試提示詞至此模型？Provider 可能收費。"),{title:tr("Test model","測試模型"),detail:model.provider+" / "+model.model,confirmLabel:tr("Send test","確認測試")})) return;
     running.current = true;
     setBusy(true);
     setMessage("");
@@ -155,10 +157,10 @@ export default function RustAISettings() {
     }
   }
 
-  function changeRoute(route: Route, value: string) {
-    if (route.mode === "chat" && !window.confirm(tr(
+  async function changeRoute(route: Route, value: string) {
+    if (route.mode === "chat" && !await confirm(tr(
       "Changing Chat models may send existing conversation context to a different provider. Continue?",
-      "變更 Chat 模型可能將現有對話傳送至其他 Provider，是否繼續？"))) return;
+      "變更 Chat 模型可能將現有對話傳送至其他 Provider，是否繼續？"),{title:tr("Change Chat model","變更 Chat 模型"),detail:inventory?.models.find(m=>modelValue(m)===value)?.model||tr("Default model","預設模型"),confirmLabel:tr("Change model","確認變更模型")})) return;
     const path = "/api/ai/routes/" + encodeURIComponent(route.mode);
     if (!value) { void mutate(() => axios.delete(path)); return; }
     const model = inventory?.models.find(m => modelValue(m) === value);
@@ -167,15 +169,15 @@ export default function RustAISettings() {
       approval: policyFor(route.mode) ? "deny" : route.configured?.approval || "deny" }));
   }
 
-  function changeToolApproval(route: Route, approval: string) {
+  async function changeToolApproval(route: Route, approval: string) {
     const enabledPolicy = policyFor(route.mode);
     if (busy || !admin || running.current || !route.configured || !enabledPolicy ||
         !["deny", enabledPolicy].includes(approval)) return;
-    if (approval === enabledPolicy && !window.confirm(route.mode === "reviewer" ? tr(
+    if (approval === enabledPolicy && !await confirm(route.mode === "reviewer" ? tr(
       "Enable read-only review with this model? Only explicitly submitted material and questions may be sent to the configured provider. Each review still requires sharing consent. No command execution is allowed.",
       "啟用此模型的唯讀審查？僅可將明確提交的內容及問題送至指定 Provider，每次審查仍須同意分享，不允許執行指令。") : tr(
       "Enable AI command proposals for this model? Each execution still requires explicit approval and backend permission. Prompts are sent to the configured provider.",
-      "允許此模型產生 AI 指令提案？每次執行仍須明確核准及後端權限，提示詞會傳送至已設定的 Provider。"))) return;
+      "允許此模型產生 AI 指令提案？每次執行仍須明確核准及後端權限，提示詞會傳送至已設定的 Provider。"),{title:tr("Change AI permissions","變更 AI 權限"),detail:route.mode+" / "+route.configured.provider+" / "+route.configured.model,confirmLabel:tr("Enable","確認啟用")})) return;
     const { provider, model } = route.configured;
     void mutate(() => axios.put("/api/ai/routes/" + encodeURIComponent(route.mode), {
       mode: route.mode, provider, model, approval,
@@ -188,8 +190,8 @@ export default function RustAISettings() {
     void mutate(() => axios.put("/api/ai/keys/" + encodeURIComponent(item.id), { api_key: value }));
   }
 
-  function deleteKey(item: Key) {
-    if (!window.confirm(tr("Delete this stored key? Future requests may fail.", "刪除這組金鑰？之後的推論可能失敗。"))) return;
+  async function deleteKey(item: Key) {
+    if (!await confirm(tr("Delete this stored key? Future requests may fail.", "刪除這組金鑰？之後的推論可能失敗。"),{title:tr("Delete stored key","刪除金鑰"),detail:item.provider+" / "+item.model,confirmLabel:tr("Delete key","確認刪除金鑰"),danger:true})) return;
     void mutate(() => axios.delete("/api/ai/keys/" + encodeURIComponent(item.id)));
   }
 

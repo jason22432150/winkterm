@@ -314,6 +314,14 @@ export class TerminalWebSocket {
     };
   }
 
+  /** Bind delayed human consent to this exact live socket, not a later
+   * reconnection or another terminal's session. No credentials exposed. */
+  captureSendScope(): () => boolean {
+    const ws=this.ws,generation=this.generation;
+    return ()=>!!ws&&ws===this.ws&&generation===this.generation&&
+      ws.readyState===WebSocket.OPEN&&this.scopeCurrent();
+  }
+
   get isConnected(): boolean {
     return this.ws?.readyState === WebSocket.OPEN;
   }

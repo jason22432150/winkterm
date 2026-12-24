@@ -1,3 +1,4 @@
+import {useAppDialog} from "@/lib/appConfirmation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { desktopRequest } from "./Models";
 import {FieldTag,ActionNeeds} from "./RequiredField";
@@ -74,6 +75,7 @@ function VendorTerminal({ id, zh, request }: { id: string; zh: boolean; request:
 }
 export default function LocalAgents({ zh }: { zh: boolean }) {
   const tr = (english: string, chinese: string) => zh ? chinese : english;
+  const {confirm}=useAppDialog(zh?"zh":"en");
   const identity=useRef<BoundIdentity|null>(null);
   const request=useCallback(async function<T>(path:string,method="GET",body?:unknown,signal?:AbortSignal):Promise<T> {
     const expected=identity.current;
@@ -146,8 +148,8 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
         {selected.candidates.map(path=><option key={path}>{path}</option>)}
       </select>
     </label>}
-    <button className="settings-btn settings-btn-secondary" disabled={disabled || !executable.trim()} onClick={()=>{
-      if (!window.confirm(tr("Run --version on this trusted executable? Only choose the official CLI you installed.", "確認在這個信任的程式執行 --version？請只選你安裝的官方 CLI。"))) return;
+    <button className="settings-btn settings-btn-secondary" disabled={disabled || !executable.trim()} onClick={async()=>{
+      if (disabled||!await confirm(tr("Run --version on this trusted executable? Only choose the official CLI you installed.", "確認在這個信任的程式執行 --version？請只選你安裝的官方 CLI。"),{title:tr("Verify installed CLI","驗證已安裝 CLI"),detail:labels[provider]+"\n"+executable,confirmLabel:tr("Verify","確認驗證")})) return;
       void perform(async()=>{ await request(base+"/discover","POST",{provider,path:executable,confirmed:true}); await refresh();setLogin(null); });
     }}>{tr("Verify installed CLI", "驗證已安裝 CLI")}</button>
     <p>{selected?.available ? tr("Version: ", "版本：")+selected.version : tr("Not verified", "尚未驗證")}</p>
@@ -164,8 +166,8 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
       <input className="settings-input" value={directory} disabled={disabled} onChange={event=>setDirectory(event.target.value)} aria-describedby="project-path-hint" placeholder="/path/to/project" />
     </label>
     <p id="project-path-hint" className="ai-field-hint">{tr("Enter a path to add a project, or select a previously approved one below.","輸入路徑新增專案，或直接從下方選擇已授權的專案。")}</p>
-    <button className="settings-btn settings-btn-secondary" disabled={disabled || !directory.trim()} onClick={()=>{
-      if (!window.confirm(tr("Allow the selected official read-only agent to inspect this project's contents? Model requests may send project content to the provider.", "允許所選的官方唯讀 Agent 檢視此專案內容？模型請求可能傳送專案內容至提供者。"))) return;
+    <button className="settings-btn settings-btn-secondary" disabled={disabled || !directory.trim()} onClick={async()=>{
+      if (disabled||!await confirm(tr("Allow the selected official read-only agent to inspect this project's contents? Model requests may send project content to the provider.", "允許所選的官方唯讀 Agent 檢視此專案內容？模型請求可能傳送專案內容至提供者。"),{title:tr("Select project","選擇專案"),detail:directory,confirmLabel:tr("Allow project","確認授權專案")})) return;
       void perform(async()=>{const response=await request<Project>(base+"/project","POST",{path:directory,confirmed:true});setProject(response.id);await refresh();});
     }}>{tr("Select project", "選擇專案")}</button>
     <label className="block">{tr("Selected project", "已選取專案")}<FieldTag zh={zh}/>
@@ -181,11 +183,11 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
       <textarea aria-required="true" rows={4} maxLength={8192} className="settings-input ai-task-textarea" value={prompt} disabled={disabled} onChange={event=>setPrompt(event.target.value)}/>
     </label>
     <ActionNeeds zh={zh} id="local-start-needs" action={tr("start a task","啟動任務")} items={missing.map(k=>needs[k])}/>
-    <button className="settings-btn settings-btn-primary" aria-describedby={missing.length?"local-start-needs":undefined} disabled={disabled || !!missing.length} onClick={()=>{
-      if (!window.confirm(selected?.mode==="interactive" ?
+    <button className="settings-btn settings-btn-primary" aria-describedby={missing.length?"local-start-needs":undefined} disabled={disabled || !!missing.length} onClick={async()=>{
+      if (disabled||missing.length||!await confirm(selected?.mode==="interactive" ?
         tr("Open the genuine vendor terminal in Ask/plan mode? The CLI may request permission to execute commands or modify files. You must review each prompt yourself. Usage may incur cost.",
           "開啟官方 CLI 的 Ask／plan 模式？CLI 可能要求執行指令或修改檔案。你必須自行審核每個提示，且可能產生用量費用。") :
-        tr("Start this read-only vendor model request? This can use your provider quota.", "開始這次唯讀模型請求？可能消耗提供者用量。"))) return;
+        tr("Start this read-only vendor model request? This can use your provider quota.", "開始這次唯讀模型請求？可能消耗提供者用量。"),{title:tr("Start task","啟動任務"),detail:[labels[provider],inventory?.projects.find(p=>p.id===project)?.path||project,model,prompt].join("\n"),confirmLabel:tr("Start task","確認啟動任務")})) return;
       void perform(async()=>{const response=await request<Task>(base+"/start","POST",{provider,project_id:project,model,prompt,mode:selected?.mode || "read_only",confirmed:true});setTask(response);await refresh();});
     }}>{selected?.mode==="interactive"?tr("Open official terminal","開啟官方終端機"):tr("Start read-only task","開始唯讀任務")}</button>
     {!!inventory?.tasks.length && <label className="block">{tr("Recent tasks", "近期任務")}<FieldTag zh={zh} kind="optional"/>
@@ -203,8 +205,8 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
         {task.provider==="cursor" && <p>{tr("Use the vendor's own /resume picker within this terminal when needed. WinkTerm does not guess a Cursor chat ID.", "需要時請在官方終端機使用 /resume 選單；WinkTerm 不會猜測 Cursor 對話 ID。")}</p>}
       </>}
       {task.answer && <pre className="whitespace-pre-wrap break-words border rounded p-2 select-text">{task.answer}</pre>}
-      {task.can_resume && <button className="settings-btn settings-btn-secondary" disabled={disabled || !prompt.trim()} onClick={()=>{
-        if (!window.confirm(tr("Resume the same project, model and approved CLI? Interactive tasks require manual input in the vendor terminal.", "以相同專案、模型與已驗證 CLI 繼續？互動式任務仍須在官方終端機手動輸入。"))) return;
+      {task.can_resume && <button className="settings-btn settings-btn-secondary" disabled={disabled || !prompt.trim()} onClick={async()=>{
+        if (disabled||!await confirm(tr("Resume the same project, model and approved CLI? Interactive tasks require manual input in the vendor terminal.", "以相同專案、模型與已驗證 CLI 繼續？互動式任務仍須在官方終端機手動輸入。"),{title:tr("Resume task","繼續任務"),detail:[labels[task.provider],inventory?.projects.find(p=>p.id===task.project_id)?.path||task.project_id,task.model,prompt].join("\n"),confirmLabel:tr("Resume task","確認繼續任務")})) return;
         void perform(async()=>{const response=await request<Task>(base+"/"+encodeURIComponent(task.id)+"/resume","POST",{prompt,confirmed:true});setTask(response);await refresh();});
       }}>{tr("Resume with task above", "以上方任務內容繼續")}</button>}
       {task.state==="failed" && <p>{tr("No complete safe result returned. Check your official CLI version, manual login, supported model and sandbox, or output/time limits.", "未收到完整結果。請檢查官方 CLI 版本、手動登入、支援的模型和沙箱，以及輸出／時間限制。")}</p>}
