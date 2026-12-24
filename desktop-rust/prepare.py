@@ -32,12 +32,19 @@ def main():
     target = next(line.split(": ", 1)[1] for line in text.splitlines() if line.startswith("host: "))
     if target not in SUPPORTED:
         raise SystemExit(f"Native target not in alpha test matrix: {target}")
-    if len(sys.argv) != 1:
+    ci_test = sys.argv[1:] == ["--ci-test"]
+    if sys.argv[1:] and not ci_test:
         raise SystemExit("No target overrides; run on the native target OS/architecture.")
+    if ci_test and target != "x86_64-unknown-linux-gnu":
+        raise SystemExit("CI test artifacts are Linux x86_64 only.")
     if os.environ.get("CARGO_TARGET_DIR"):
         raise SystemExit("Unset CARGO_TARGET_DIR for the documented native build and staging workflow.")
     suffix = ".exe" if "windows" in target else ""
     backend = REPO / "backend-rust" / "target" / target / "release" / ("winkterm-rust" + suffix)
+    if ci_test:
+        # Origin's already-built and tested debug sidecar, deliberately not
+        # copied to or described as the normal release artifact.
+        backend = REPO / "ci-out" / "rust" / "winkterm-rust"
     web = REPO / "frontend" / "out"
     index=web / "index.html"
     if backend.is_symlink() or not backend.is_file() or index.is_symlink() or not index.is_file():
@@ -66,7 +73,7 @@ def main():
     file(REPO/"frontend"/"assets"/"icon-only.png",icons/"icon.png")
     file(REPO/"assets"/"logo.ico",icons/"icon.ico")
     file(REPO/"assets"/"logo.icns",icons/"icon.icns")
-    print("Staged target:",target,"(generated files only; no personal configuration)")
+    print("Staged target:", target, "(CI test artifact only)" if ci_test else "(native release input)", "(generated files only; no personal configuration)")
 
 if __name__=="__main__":
     main()
