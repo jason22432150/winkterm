@@ -35,7 +35,9 @@ elif [[ -n "${WINKTERM_NATIVE_SYSROOT:-}" ]]; then
   export PKG_CONFIG_SYSROOT_DIR="$root"
   export PKG_CONFIG_LIBDIR="$root/usr/lib/x86_64-linux-gnu/pkgconfig:$root/usr/share/pkgconfig"
   unset PKG_CONFIG_PATH
-  pkg-config --modversion glib-2.0 gtk+-3.0 webkit2gtk-4.1 javascriptcoregtk-4.1 > "$dir/native-runtime-dependencies.tsv"
+  for pkg in glib-2.0 gtk+-3.0 webkit2gtk-4.1 javascriptcoregtk-4.1; do
+    printf '%s\t%s\n' "$pkg" "$(pkg-config --modversion "$pkg")"
+  done > "$dir/native-runtime-dependencies.tsv"
 else
   echo 'Use --origin in the isolated CI container or set WINKTERM_NATIVE_SYSROOT to a verified local sysroot.' >&2
   exit 1
@@ -46,6 +48,8 @@ pkg-config --modversion glib-2.0 gtk+-3.0 webkit2gtk-4.1 javascriptcoregtk-4.1
 # Consume the exact core and React artifacts, never rebuild/relabel those
 # inputs as a release or load a remote server.
 test -f ci-out/rust/winkterm-rust && test ! -L ci-out/rust/winkterm-rust
+# Origin restored artifacts may not preserve the producer executable mode.
+chmod 0755 ci-out/rust/winkterm-rust
 test -s ci-out/web/winkterm-web.tar.gz
 test ! -e frontend/out
 mkdir -p frontend/out
