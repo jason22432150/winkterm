@@ -88,6 +88,7 @@ struct Records {
 pub struct DesktopAgents {
     root: PathBuf,
     real_home: Option<PathBuf>,
+    selector_slot: Arc<tokio::sync::Semaphore>,
     records: Mutex<Records>,
 }
 fn private_dir(path: &Path) -> anyhow::Result<()> {
@@ -112,9 +113,11 @@ impl DesktopAgents {
         anyhow::ensure!(root.is_absolute(), "Absolute app data directory required");
         let root = root.canonicalize()?.join("agents-v1");
         private_dir(&root)?;
-        let real_home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-            .and_then(|value| PathBuf::from(value).canonicalize().ok());
-        Ok(Self { root, real_home, records: Mutex::new(Records::default()) })
+        let real_home = std::env::var_os("WINKTERM_DESKTOP_OPERATOR_HOME")
+            .or_else(||std::env::var_os("HOME")).or_else(||std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from).filter(|p|p.is_absolute()).and_then(|p|p.canonicalize().ok())
+            .filter(|p|p.is_dir()&&p.parent().is_some());
+        Ok(Self { root, real_home, selector_slot:Arc::new(tokio::sync::Semaphore::new(1)), records: Mutex::new(Records::default()) })
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, Records> {
         self.records.lock().unwrap_or_else(|e| e.into_inner())
@@ -173,6 +176,8 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/desktop-ai/agents", get(list))
         .route("/api/desktop-ai/agents/project", post(project))
         .route("/api/desktop-ai/agents/discover", post(discover))
+        .route("/api/desktop-ai/agents/pick-path", post(pick_path))
+        .route("/api/desktop-ai/agents/model-catalog", post(model_catalog))
         .route("/api/desktop-ai/agents/login", post(login))
         .route("/api/desktop-ai/agents/start", post(start))
         .route("/api/desktop-ai/agents/{id}", get(status))
@@ -182,25 +187,47 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/desktop-ai/agents/{id}/input", post(terminal_input))
         .layer(DefaultBodyLimit::max(16 * 1024))
 }
-// Listing checks only named executable files in explicit absolute PATH entries.
- // It never executes a candidate until the user confirms its displayed path.
-fn candidates(provider:Provider)->Vec<String>{
-    if !provider.run_supported(){return Vec::new()}
-    let mut dirs=vec![PathBuf::from("/opt/homebrew/bin"),PathBuf::from("/usr/local/bin"),PathBuf::from("/usr/bin")];
-    if let Some(path)=std::env::var_os("PATH"){dirs.extend(std::env::split_paths(&path).take(48).filter(|p|p.is_absolute()));}
+// Metadata only, known named CLI locations. Never walk a user directory,
+// arbitrary PATH, credential files, or execute on discovery.
+fn binary_identity(provider:Provider,path:&Path)->anyhow::Result<Identity>{
+    anyhow::ensure!(path.file_name().and_then(|n|n.to_str()).is_some_and(|n|provider.names().contains(&n)),"Unexpected CLI name");
+    let id=Identity::capture(path,true)?;
+    anyhow::ensure!(id.path.file_name().and_then(|n|n.to_str()).is_some_and(|n|provider.names().contains(&n)),"Unexpected CLI target");
+    Ok(id)
+}
+fn candidates_in(provider:Provider,dirs:impl IntoIterator<Item=PathBuf>)->Vec<String>{
     let mut out=Vec::new();
     for dir in dirs{
+        if !dir.is_absolute(){continue}
         for name in provider.names(){
-            let path=dir.join(name);
-            if let Ok(id)=Identity::capture(&path,true){
-                if id.path.file_name().and_then(|n|n.to_str()).is_some_and(|n|provider.names().contains(&n)){
-                    let text=path.to_string_lossy().into_owned();if !out.contains(&text){out.push(text);}
-                    if out.len()>=8{return out}
+            if let Ok(id)=binary_identity(provider,&dir.join(name)){
+                if let Some(path)=id.path.to_str().filter(|p|p.len()<=4096&&!p.chars().any(char::is_control)){
+                    if !out.iter().any(|old|old==path){out.push(path.to_owned());}
                 }
+                if out.len()>=16{return out}
             }
         }
     }
     out
+}
+fn candidates(provider:Provider,home:Option<&Path>)->Vec<String>{
+    if !provider.run_supported(){return Vec::new()}
+    let mut dirs=vec![PathBuf::from("/opt/homebrew/bin"),PathBuf::from("/usr/local/bin"),PathBuf::from("/usr/bin")];
+    if let Some(home)=home{
+        for name in [".local/bin","bin",".npm-global/bin",".cargo/bin"]{dirs.push(home.join(name))}
+    }
+    candidates_in(provider,dirs)
+}
+const VENDOR_DEFAULT:&str="__vendor_default__";
+fn observed_models(records:&Records,provider:Provider)->Vec<String>{
+    let mut values=records.tasks.values().filter(|t|t.view.provider==provider&&t.view.state=="completed"&&valid_model(&t.view.model))
+        .map(|t|t.view.model.clone()).collect::<Vec<_>>();
+    values.sort();values.dedup();values.truncate(32);values
+}
+fn vendor_aliases(provider:Provider)->&'static [&'static str]{
+    // Official Claude Code CLI --model aliases. They resolve at runtime;
+    // account availability is not guaranteed.
+    if provider==Provider::Claude{&["sonnet","opus","haiku"]}else{&[]}
 }
 async fn list(State(state): State<AppState>, headers: HeaderMap, ext: Ext) -> Result<Json<Value>, Response> {
     let engine = context(&state,&headers,ext).await?;
@@ -208,10 +235,11 @@ async fn list(State(state): State<AppState>, headers: HeaderMap, ext: Ext) -> Re
     let providers: Vec<_> = [Provider::Codex,Provider::Cursor,Provider::Claude].into_iter().map(|p| {
         let binary = records.binaries.get(&p).filter(|b| b.identity.valid());
         json!({"provider":p,"names":p.names(),"available":binary.is_some(),
-            "version":binary.map(|b|&b.version),"path":binary.map(|b|&b.identity.path),"candidates":candidates(p),
+            "version":binary.map(|b|&b.version),"path":binary.map(|b|&b.identity.path),"candidates":candidates(p,engine.real_home.as_deref()),
+            "recent_models":observed_models(&records,p),"vendor_aliases":vendor_aliases(p),
             "run_supported":p.run_supported(),"mode":p.mode(),"streaming":p.mode()=="interactive"})
     }).collect();
-    Ok(Json(json!({"providers":providers,"projects":records.projects.values().map(|p|&p.view).collect::<Vec<_>>(),
+    Ok(Json(json!({"native_picker":cfg!(target_os="macos")&&Path::new("/usr/bin/osascript").is_file(),"providers":providers,"projects":records.projects.values().map(|p|&p.view).collect::<Vec<_>>(),
         "tasks":records.tasks.values().map(|t|&t.view).collect::<Vec<_>>()})))
 }
 #[derive(Deserialize)]
@@ -227,6 +255,122 @@ async fn project(State(state): State<AppState>, headers: HeaderMap, ext: Ext, Js
     let view=ProjectView{id:Uuid::new_v4(),path:identity.path.to_string_lossy().into_owned()};
     records.projects.insert(view.id,Project{identity,view:view.clone()});
     Ok(Json(view))
+}
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all="snake_case")]
+enum PickKind{Executable,Project}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PickRequest{kind:PickKind,provider:Option<Provider>,confirmed:bool}
+#[cfg(any(target_os="macos",test))]
+fn selected_path(engine:&DesktopAgents,kind:&PickKind,provider:Option<Provider>,raw:&[u8])->Result<String,Response>{
+    let value=std::str::from_utf8(raw).map_err(|_|invalid())?.trim_end_matches(['\r','\n']);
+    if value.is_empty()||value.len()>4096||value.chars().any(char::is_control){return Err(invalid())}
+    let path=Path::new(value);
+    let identity=match kind{
+        PickKind::Executable=>binary_identity(provider.ok_or_else(invalid)?,path),
+        PickKind::Project=>engine.project_identity(path),
+    }.map_err(|_|invalid())?;
+    identity.path.to_str().filter(|s|s.len()<=4096&&!s.chars().any(char::is_control)).map(str::to_owned).ok_or_else(invalid)
+}
+async fn pick_path(State(state):State<AppState>,headers:HeaderMap,ext:Ext,Json(req):Json<PickRequest>)->Result<Json<Value>,Response>{
+    let engine=context(&state,&headers,ext).await?;
+    if !req.confirmed||matches!(req.kind,PickKind::Executable)!=req.provider.is_some(){return Err(invalid())}
+    #[cfg(not(target_os="macos"))]
+    {let _=engine;Err(unsupported())}
+    #[cfg(target_os="macos")]
+    {
+        let permit=engine.selector_slot.clone().try_acquire_owned().map_err(|_|conflict())?;
+        // Fixed Standard Additions modal only. No Finder/System Events,
+        // arbitrary AppleScript, user-supplied shell, path, or interpolation.
+        let script=match req.kind{
+            PickKind::Executable=>r#"POSIX path of (choose file with prompt "Choose the installed official Agent CLI")"#,
+            PickKind::Project=>r#"POSIX path of (choose folder with prompt "Choose a project folder")"#,
+        };
+        let mut cmd=tokio::process::Command::new("/usr/bin/osascript");
+        cmd.args(["-e",script]).env_clear().env("PATH","/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME",&engine.root).current_dir(&engine.root)
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        let group=crate::ai_local_exec::spawn_group(cmd).map_err(|_|unsupported())?;
+        let (tx,rx)=oneshot::channel();
+        let worker=tokio::spawn(async move{let _permit=permit;crate::ai_local_exec::supervise_group(group,Duration::from_secs(120),tx,None).await});
+        let result=rx.await;let _=worker.await;
+        let output=result.ok().and_then(Result::ok).ok_or_else(invalid)?;
+        crate::desktop_ai::authorize(&headers,&state).await?;
+        if output.exit_code!=Some(0){
+            // AppleScript cancellation has error number -128. Never expose
+            // raw UI or script diagnostics (which could contain a path).
+            if output.stderr.windows(6).any(|b|b==b"(-128)"){return Ok(Json(json!({"path":null})))}
+            return Err(invalid())
+        }
+        let path=selected_path(&engine,&req.kind,req.provider,&output.stdout)?;
+        // No store update and no trust or execution, just the chosen path.
+        Ok(Json(json!({"path":path})))
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogRequest{provider:Provider,confirmed:bool}
+fn codex_models(body:&Value)->Option<Vec<String>>{
+    let data=body.get("data")?.as_array()?;
+    let mut result=Vec::new();
+    for model in data.iter().take(100){
+        if model["hidden"].as_bool()==Some(true){continue}
+        if let Some(id)=model["model"].as_str().filter(|s|valid_model(s)){
+            if !result.iter().any(|x|x==id){result.push(id.into())}
+        }
+    }
+    Some(result)
+}
+fn cursor_models(bytes:&[u8])->Option<Vec<String>>{
+    // CLI's stable command is documented, but not a machine-readable schema.
+    // Accept only a recognisable catalogue header & model-ID/list-label rows;
+    // fail closed for novel format instead of guessing IDs from diagnostics.
+    let text=std::str::from_utf8(bytes).ok()?;
+    let mut header=false;let mut out=Vec::new();
+    for raw in text.lines(){
+        let line=raw.trim();
+        if matches!(line.to_ascii_lowercase().as_str(),"available models:"|"available models"){header=true;continue}
+        if !header||line.is_empty(){continue}
+        let line=line.strip_prefix("- ").unwrap_or(line);
+        if let Some((id,label))=line.split_once(" - "){
+            if valid_model(id)&&!label.trim().is_empty()&&!label.chars().any(char::is_control)&&!out.iter().any(|x|x==id){out.push(id.into())}
+        }
+        if out.len()>=100{break}
+    }
+    header.then_some(out)
+}
+async fn model_catalog(State(state):State<AppState>,headers:HeaderMap,ext:Ext,Json(req):Json<CatalogRequest>)->Result<Json<Value>,Response>{
+    let engine=context(&state,&headers,ext).await?;
+    if !req.confirmed{return Err(invalid())}
+    if req.provider==Provider::Claude{return Ok(Json(json!({"models":vendor_aliases(req.provider),"source":"official_aliases"})))}
+    #[cfg(not(unix))]
+    {let _=engine;Err(unsupported())}
+    #[cfg(unix)]
+    {
+        let binary=engine.lock().binaries.get(&req.provider).filter(|b|b.identity.valid()).cloned().ok_or_else(missing)?;
+        let permit=engine.selector_slot.clone().try_acquire_owned().map_err(|_|conflict())?;
+        let dir=engine.provider_dir(req.provider).map_err(|_|invalid())?;
+        let mut cmd=command(&binary.identity.path,&dir,&dir);
+        let models=if req.provider==Provider::Codex{
+            cmd.args(["app-server","--listen","stdio://"]).stderr(std::process::Stdio::null());
+            let group=crate::ai_local_exec::spawn_group(cmd).map_err(|_|invalid())?;
+            let (tx,rx)=oneshot::channel();
+            let worker=tokio::spawn(async move{let _permit=permit;crate::ai_local_exec::supervise_codex_catalog(group,tx).await});
+            let response=rx.await;let _=worker.await;
+            response.ok().and_then(Result::ok).and_then(|body|codex_models(&body))
+        }else{
+            cmd.arg("--list-models").stdin(std::process::Stdio::null());
+            let group=crate::ai_local_exec::spawn_group(cmd).map_err(|_|invalid())?;
+            let (tx,rx)=oneshot::channel();
+            let worker=tokio::spawn(async move{let _permit=permit;crate::ai_local_exec::supervise_group(group,Duration::from_secs(15),tx,None).await});
+            let response=rx.await;let _=worker.await;
+            response.ok().and_then(Result::ok).filter(|o|o.exit_code==Some(0)).and_then(|o|cursor_models(&o.stdout))
+        };
+        crate::desktop_ai::authorize(&headers,&state).await?;
+        if !binary.identity.valid()||!engine.lock().binaries.get(&req.provider).is_some_and(|b|b.identity==binary.identity){return Err(conflict())}
+        Ok(Json(match models{Some(models)=>json!({"models":models,"source":"vendor_catalog"}),None=>json!({"models":[],"source":"unavailable"})}))
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -261,11 +405,8 @@ async fn discover(State(state): State<AppState>, headers: HeaderMap, ext: Ext, J
     #[cfg(not(unix))]
     { let _=(engine,req); Err(unsupported()) }
     #[cfg(unix)] {
-        if !req.confirmed || !req.path.file_name().and_then(|n|n.to_str()).is_some_and(|name|req.provider.names().contains(&name)) { return Err(invalid()); }
-        let identity=Identity::capture(&req.path,true).map_err(|_|invalid())?;
-        // No symlink to a differently named executable. Paths chosen by the
-        // local operator are trusted binaries, not cryptographically attested.
-        if !identity.path.file_name().and_then(|n|n.to_str()).is_some_and(|name|req.provider.names().contains(&name)) { return Err(invalid()); }
+        if !req.confirmed{return Err(invalid())}
+        let identity=binary_identity(req.provider,&req.path).map_err(|_|invalid())?;
         let dir=engine.provider_dir(req.provider).map_err(|_|invalid())?;
         let mut cmd=command(&identity.path,&dir,&dir);
         cmd.arg("--version").stdin(std::process::Stdio::null());
@@ -335,7 +476,7 @@ fn parse_turn(output: crate::ai_local_exec::LocalOutput, expected_thread: Option
 }
 async fn start(State(state): State<AppState>, headers:HeaderMap, ext:Ext, Json(req):Json<StartRequest>)->Result<Json<TaskView>,Response>{
     let engine=context(&state,&headers,ext).await?;
-    if !req.confirmed||req.mode!=req.provider.mode()||!valid_model(&req.model)||!valid_prompt(&req.prompt){return Err(invalid());}
+    if !req.confirmed||req.mode!=req.provider.mode()||!(valid_model(&req.model)||req.model==VENDOR_DEFAULT)||!valid_prompt(&req.prompt){return Err(invalid());}
     launch(engine,req.provider,req.project_id,req.model,req.prompt,None,None).map(Json)
 }
 async fn resume(State(state):State<AppState>,headers:HeaderMap,ext:Ext,RoutePath(id):RoutePath<Uuid>,Json(req):Json<ResumeRequest>)->Result<Json<TaskView>,Response>{
@@ -371,9 +512,10 @@ fn launch(engine:Arc<DesktopAgents>,provider:Provider,project_id:Uuid,model:Stri
             // No auto-confirm, trust, force, skip-permissions, MCP or cloud
             // flags. The interactive operator handles all vendor prompts.
             let args=match provider {
-                Provider::Cursor=>vec!["--mode=ask".to_string(),"--model".into(),model.clone()],
+                Provider::Cursor=>{let mut args=vec!["--mode=ask".to_string()];if model!=VENDOR_DEFAULT{args.extend(["--model".into(),model.clone()]);}args},
                 Provider::Claude=>{
-                    let mut args=vec!["--permission-mode".into(),"plan".into(),"--model".into(),model.clone(),"--no-chrome".into()];
+                    let mut args=vec!["--permission-mode".into(),"plan".into(),"--no-chrome".into()];
+                    if model!=VENDOR_DEFAULT{args.extend(["--model".into(),model.clone()]);}
                     args.push(if thread.is_some(){"--resume".into()}else{"--session-id".into()});
                     args.push(session.clone().ok_or_else(invalid)?);
                     args
@@ -400,7 +542,8 @@ fn launch(engine:Arc<DesktopAgents>,provider:Provider,project_id:Uuid,model:Stri
             return Ok(view);
         }
         let mut cmd=command(&binary.identity.path,&dir,&identity.path);
-        cmd.args(["--ask-for-approval","never","exec","--ignore-user-config","--json","--sandbox","read-only","--skip-git-repo-check","--model",&model]);
+        cmd.args(["--ask-for-approval","never","exec","--ignore-user-config","--json","--sandbox","read-only","--skip-git-repo-check"]);
+        if model!=VENDOR_DEFAULT{cmd.args(["--model",&model]);}
         if let Some(ref session)=thread {cmd.args(["resume",session]);}
         cmd.arg("-");
         // Bounded output and process group supervision. A disconnected UI
@@ -527,6 +670,36 @@ mod tests {
         std::fs::create_dir(project.join(".codex")).unwrap();
         assert!(engine.project_identity(&project).is_err());
         assert!(launch(engine,Provider::Codex,id,"test".into(),"test".into(),None,None).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(all(test,unix))]
+mod selector_tests {
+    use super::*;
+    #[test]fn catalog_rejects_diagnostics_duplicates_hidden_and_flags(){
+        assert_eq!(codex_models(&json!({"data":[{"model":"model-1"},{"model":"model-1"},{"model":"hidden","hidden":true},{"model":"--flag"},{"id":"guessed"}]})).unwrap(),vec!["model-1".to_string()]);
+        assert!(codex_models(&json!({"error":"not a catalog"})).is_none());
+        assert_eq!(cursor_models(b"Available models:\nmodel-2 - A model\n--flag - Bad\nmodel-2 - Duplicate\n").unwrap(),vec!["model-2".to_string()]);
+        assert!(cursor_models(b"Error - Not authenticated\n").is_none());
+    }
+    #[test]fn native_selection_only_validates_exact_path_without_trust_or_execution(){
+        use std::os::unix::fs::{PermissionsExt,symlink};
+        let root=std::env::temp_dir().join(format!("selector-fixture-{}",Uuid::new_v4()));
+        let app=root.join("app");std::fs::create_dir_all(&app).unwrap();
+        let engine=DesktopAgents::new(&app).unwrap();
+        let bin=root.join("bin");std::fs::create_dir_all(&bin).unwrap();
+        let cli=bin.join("codex");std::fs::write(&cli,"fixture").unwrap();std::fs::set_permissions(&cli,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let wrong=bin.join("agent");symlink(&cli,&wrong).unwrap();
+        let none=Vec::<PathBuf>::new();assert!(candidates_in(Provider::Codex,none).is_empty());
+        let list=candidates_in(Provider::Codex,[bin.clone(),bin.clone()]);
+        assert_eq!(list,vec![cli.canonicalize().unwrap().to_str().unwrap().to_string()]);
+        assert!(candidates_in(Provider::Cursor,[bin.clone()]).is_empty());
+        assert!(selected_path(&engine,&PickKind::Executable,Some(Provider::Codex),cli.to_str().unwrap().as_bytes()).is_ok());
+        assert!(selected_path(&engine,&PickKind::Executable,Some(Provider::Cursor),wrong.to_str().unwrap().as_bytes()).is_err());
+        assert!(selected_path(&engine,&PickKind::Executable,Some(Provider::Codex),b"codex").is_err());
+        assert!(selected_path(&engine,&PickKind::Project,None,app.to_str().unwrap().as_bytes()).is_err());
+        {let records=engine.lock();assert!(records.binaries.is_empty()&&records.projects.is_empty());}
         std::fs::remove_dir_all(root).unwrap();
     }
 }

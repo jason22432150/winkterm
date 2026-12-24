@@ -352,6 +352,54 @@ pub(crate) async fn supervise_group_with_cancel(mut group: GroupChild, deadline:
     let _ = tx.send(result);
 }
 
+/// Only the documented Codex initialize/initialized/model/list handshake.
+#[cfg(unix)]
+pub(crate) async fn supervise_codex_catalog(mut group:GroupChild,mut tx:tokio::sync::oneshot::Sender<Result<serde_json::Value,&'static str>>) {
+    use tokio::io::{AsyncReadExt,AsyncWriteExt};
+    use serde_json::json;
+    let work=async {
+        let mut input=group.child.stdin.take().ok_or("Catalog input unavailable")?;
+        let mut output=group.child.stdout.take().ok_or("Catalog output unavailable")?;
+        async fn send(input:&mut tokio::process::ChildStdin,value:serde_json::Value)->Result<(),&'static str>{
+            let text=format!("{}\n",value);
+            input.write_all(text.as_bytes()).await.map_err(|_|"Catalog request failed")?;
+            input.flush().await.map_err(|_|"Catalog request failed")
+        }
+        async fn receive(output:&mut tokio::process::ChildStdout,id:u64,used:&mut usize)->Result<serde_json::Value,&'static str>{
+            let mut line=Vec::new();
+            loop{
+                let byte=output.read_u8().await.map_err(|_|"Catalog response unavailable")?;
+                *used+=1;
+                if *used>MAX_PIPE_BYTES{return Err("Catalog output limit exceeded")}
+                if byte==b'\n'{
+                    let value:serde_json::Value=serde_json::from_slice(&line).map_err(|_|"Invalid catalog response")?;
+                    line.clear();
+                    if value["id"].as_u64()==Some(id){
+                        if value.get("error").is_some(){return Err("Vendor catalog unavailable")}
+                        return value.get("result").cloned().ok_or("Invalid catalog response");
+                    }
+                }else{line.push(byte)}
+            }
+        }
+        let mut used=0;
+        send(&mut input,json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"winkterm","title":"WinkTerm","version":"0.1.0"}}})).await?;
+        receive(&mut output,1,&mut used).await?;
+        send(&mut input,json!({"method":"initialized"})).await?;
+        send(&mut input,json!({"id":2,"method":"model/list","params":{"limit":100}})).await?;
+        receive(&mut output,2,&mut used).await
+    };
+    let result=tokio::select!{
+        biased;
+        _=tx.closed()=>Err("Catalog cancelled"),
+        result=tokio::time::timeout(std::time::Duration::from_secs(15),work)=>result.unwrap_or(Err("Vendor catalog timed out")),
+    };
+    let cleanup=cleanup_group(&group).await;
+    group.armed=false;
+    if cleanup.is_err(){let _=group.child.start_kill();}
+    let reaped=group.child.wait().await;
+    let _=tx.send(if cleanup.is_err()||reaped.is_err(){Err("Catalog process cleanup failed")}else{result});
+}
+
 #[cfg(all(test, unix))]
 async fn run_unix(command: &str, cwd: &Path, deadline: std::time::Duration)
     -> Result<LocalOutput, &'static str>

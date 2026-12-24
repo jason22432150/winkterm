@@ -577,14 +577,22 @@ async fn discover(
     }
 }
 async fn discover_models(p: &DesktopProfile, key: Option<&str>) -> Result<Vec<String>, Error> {
-    validate_base(&p.base_url, key.is_some())?;
-    let kind = ProviderKind::parse(&p.provider)?;
+    discover_endpoint(&p.provider,&p.base_url,key).await
+}
+async fn discover_endpoint(provider:&str,base_url:&str,key:Option<&str>)->Result<Vec<String>,Error>{
+    let kind=ProviderKind::parse(provider)?;
+    if kind.name()!=provider{return Err("Invalid model provider")}
+    let base=validate_base(base_url,key.is_some())?;
+    if kind==ProviderKind::Anthropic&&key.is_none(){return Err("Anthropic requires API key")}
+    if matches!(kind,ProviderKind::OpenAiCompatible|ProviderKind::Anthropic)&&!base.path().trim_end_matches('/').ends_with("/v1"){
+        return Err("Base URL must include /v1");
+    }
     let suffix = if kind == ProviderKind::Ollama {
         "api/tags"
     } else {
         "models"
     };
-    let (client, endpoint, bearer) = crate::ai_http::model_transport(&p.base_url, key, suffix)?;
+    let (client, endpoint, bearer) = crate::ai_http::model_transport(base_url, key, suffix)?;
     let mut req = client
         .get(endpoint)
         .timeout(std::time::Duration::from_secs(15));
@@ -629,6 +637,7 @@ async fn discover_models(p: &DesktopProfile, key: Option<&str>) -> Result<Vec<St
         {
             if !id.is_empty()
                 && id.len() <= 160
+                && id.trim()==id
                 && !id.chars().any(char::is_control)
                 && !models.iter().any(|s| s == id)
             {
@@ -638,11 +647,58 @@ async fn discover_models(p: &DesktopProfile, key: Option<&str>) -> Result<Vec<St
     }
     Ok(models)
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DraftDiscovery {
+    revision:i64, provider:String, base_url:String, profile_id:Option<String>,
+    secret_action:String, api_key:Option<String>, confirmed:bool,
+}
+impl Drop for DraftDiscovery {
+    fn drop(&mut self){if let Some(s)=&mut self.api_key{s.zeroize()}}
+}
+async fn discover_draft(
+    State(s):State<AppState>,headers:HeaderMap,ext:Option<Extension<Arc<DesktopModels>>>,
+    Json(mut b):Json<DraftDiscovery>,
+)->Response{
+    let m=match checked(&headers,&s,ext).await{Ok(m)=>m,Err(e)=>return e};
+    if !b.confirmed || m.revision()!=Some(b.revision) {
+        return response(StatusCode::BAD_REQUEST,"Confirm endpoint and refresh model registry");
+    }
+    // No draft is saved, and retained credentials may only be sent to the
+    // exact previously selected provider and base URL. No model is needed.
+    let provider=b.provider.clone();let base=b.base_url.clone();
+    let credential=match b.secret_action.as_str(){
+        "remove" if b.api_key.is_none()=>None,
+        "replace"=>match b.api_key.take(){Some(k) if !k.is_empty()=>Some(Zeroizing::new(k)),_=>return response(StatusCode::BAD_REQUEST,"New API key required")},
+        "retain" if b.api_key.is_none()=>{
+            if let Some(id)=b.profile_id.clone(){
+                let model=m.clone();let expected=b.revision;
+                let exact_provider=provider.clone();let exact_base=base.clone();
+                let result=tokio::task::spawn_blocking(move||{
+                    let r=model.registry.lock().map_err(|_|"Registry unavailable")?;
+                    if r.revision!=expected{return Err("Registry changed; reload")}
+                    let p=r.profiles.iter().find(|p|p.id==id).ok_or("Model not found")?;
+                    if p.provider!=exact_provider||p.base_url!=exact_base{return Err("Changed endpoint requires explicit replacement/removal")}
+                    p.credential_id.as_ref().map(|id|model.secrets.get(id).and_then(|k|k.ok_or("Secure credential missing"))).transpose()
+                }).await;
+                match result{Ok(Ok(k))=>k,_=>return response(StatusCode::BAD_REQUEST,"Retained credential or endpoint unavailable")}
+            }else{None}
+        },
+        _=>return response(StatusCode::BAD_REQUEST,"Invalid discovery credential action"),
+    };
+    if m.revision()!=Some(b.revision){return response(StatusCode::BAD_REQUEST,"Registry changed; reload")}
+    match discover_endpoint(&provider,&base,credential.as_ref().map(|k|k.as_str())).await{
+        Ok(models) if m.revision()==Some(b.revision)=>ok(json!({"models":models})),
+        Ok(_)=>response(StatusCode::CONFLICT,"Registry changed; reload"),
+        Err(e)=>response(StatusCode::BAD_REQUEST,e),
+    }
+}
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/desktop-ai/models", get(list).post(create))
         .route("/api/desktop-ai/models/{id}", put(update).delete(remove))
         .route("/api/desktop-ai/models/{id}/discover", post(discover))
+        .route("/api/desktop-ai/models/discover-draft", post(discover_draft))
         .layer(DefaultBodyLimit::max(16384))
 }
 

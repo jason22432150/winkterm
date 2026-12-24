@@ -149,14 +149,14 @@ impl Backend{
         // Validate the app-local root before creating any descendant; do not
         // follow a linked app-data root into another application directory.
         let app_data=validate_private_dir(app_data)?;
-        // Existing old WinkTerm data is never used. Resolve only directory
-        // identity, not contents, if the old path exists.
-        if let Some(old_home)=env::var_os("HOME").or_else(||env::var_os("USERPROFILE")){
-            if let Ok(home)=PathBuf::from(old_home).canonicalize(){
-                let old=home.join(".winkterm");
-                let old=old.canonicalize().unwrap_or(old);
-                if app_data.starts_with(&old){return Err(LaunchError("Legacy WinkTerm state is not a desktop data directory."))}
-            }
+        // Retain only the canonical operator home path for narrowly scoped
+        // installed-binary discovery. The actual child HOME remains private.
+        let operator_home=env::var_os("HOME").or_else(||env::var_os("USERPROFILE"))
+            .and_then(|p|PathBuf::from(p).canonicalize().ok())
+            .filter(|p|p.is_absolute()&&p.is_dir());
+        if let Some(home)=&operator_home {
+            let old=home.join(".winkterm");let old=old.canonicalize().unwrap_or(old);
+            if app_data.starts_with(&old){return Err(LaunchError("Legacy WinkTerm state is not a desktop data directory."))}
         }
         let runtime=validate_private_dir(&app_data.join("runtime-v1"))?;
         if runtime.parent()!=Some(app_data.as_path()){return Err(LaunchError("Runtime path escapes app data root."))}
@@ -183,6 +183,10 @@ impl Backend{
             .env("WINKTERM_DESKTOP_READY","1").env("WINKTERM_BIND","127.0.0.1:0")
             .env("WINKTERM_WEB_ACCESS_KEY",&key).env("WINKTERM_DB_PATH",&db)
             .env("WINKTERM_STATIC_DIR",&resources);
+        if let Some(path)=operator_home {
+            // No user configuration or credential values are passed.
+            command.env("WINKTERM_DESKTOP_OPERATOR_HOME",path);
+        }
         #[cfg(windows)]{
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000); // CREATE_NO_WINDOW

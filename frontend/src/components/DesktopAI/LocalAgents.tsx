@@ -8,12 +8,13 @@ import { Terminal as XTerm } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 
 type Provider = "codex" | "cursor" | "claude";
-type ProviderInfo = { provider: Provider; names: string[]; candidates?:string[]; available: boolean; version?: string; path?: string; run_supported: boolean; mode: "read_only" | "interactive" };
+type ProviderInfo = { provider: Provider; names: string[]; candidates?:string[]; recent_models?:string[]; vendor_aliases?:string[]; available: boolean; version?: string; path?: string; run_supported: boolean; mode: "read_only" | "interactive" };
 type Project = { id: string; path: string };
 type Task = { id: string; provider: Provider; project_id: string; model: string; state: string; answer?: string; can_resume: boolean; mode: "read_only" | "interactive" };
-type Inventory = { providers: ProviderInfo[]; projects: Project[]; tasks: Task[] };
+type Inventory = { native_picker?:boolean; providers: ProviderInfo[]; projects: Project[]; tasks: Task[] };
 type Login = { executable: string; cwd: string; args: string[]; env: Record<string, string> };
 const base = "/api/desktop-ai/agents";
+const vendorDefault="__vendor_default__";
 const labels: Record<Provider, string> = { codex: "Codex CLI", cursor: "Cursor CLI", claude: "Claude Code" };
 function quote(value: string): string { return "'" + value.replace(/'/g, "'\\''") + "'"; }
 export function manualLoginCommand(login: Login): string {
@@ -90,6 +91,9 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
   const [directory, setDirectory] = useState("");
   const [project, setProject] = useState("");
   const [model, setModel] = useState("");
+  const [customModel,setCustomModel]=useState(false);
+  const [catalog,setCatalog]=useState<string[]>([]);
+  const [catalogNote,setCatalogNote]=useState("");
   const [prompt, setPrompt] = useState("");
   const [task, setTask] = useState<Task | null>(null);
   const [login, setLogin] = useState<Login | null>(null);
@@ -97,6 +101,12 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
   const [error, setError] = useState(false);
   const [pollError, setPollError] = useState(false);
   const selected = inventory?.providers.find(p => p.provider === provider);
+  const verified=!!selected?.available&&(!executable||executable===selected.path);
+  const paths=[...new Set([...(selected?.path?[selected.path]:[]),...(selected?.candidates||[])])];
+  const choices=[...new Set([...(selected?.vendor_aliases||[]),...catalog,...(selected?.recent_models||[])])];
+  const modelLabel=(id:string)=>id===vendorDefault?tr("Vendor default (chosen by CLI)","使用官方 CLI 預設模型"):id;
+  const changeExecutable=(value:string)=>{setExecutable(value);setLogin(null);setCatalog([]);setCatalogNote("");setModel("");setCustomModel(false);};
+
   const running = task?.state === "running" || task?.state === "cancelling";
   const refresh = useCallback(async (signal?:AbortSignal) => { const data=await request<Inventory>(base,"GET",undefined,signal); if (!signal?.aborted) setInventory(data); }, [request]);
   useEffect(() => {
@@ -126,34 +136,40 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
     try { await fn(); } catch { setError(true); } finally { setBusy(false); }
   }
   const disabled = busy || running;
-  const missing=localRequirements(selected,project,model,prompt);
-  const needs:Record<string,string>={verified:tr("verify the installed CLI","驗證已安裝的 CLI"),unsupported:tr("choose a supported provider","選擇此平台支援的提供者"),project:tr("select an approved project","選取已授權的專案"),model:tr("enter the exact model ID","輸入確切模型 ID"),prompt:tr("enter the task","輸入任務內容")};
+  const missing=localRequirements(selected?{...selected,available:verified}:undefined,project,model,prompt);
+  const needs:Record<string,string>={verified:tr("verify the installed CLI","驗證已安裝的 CLI"),unsupported:tr("choose a supported provider","選擇此平台支援的提供者"),project:tr("select an approved project","選取已授權的專案"),model:tr("select a model or enter a custom ID","選取模型或輸入自訂模型 ID"),prompt:tr("enter the task","輸入任務內容")};
   return <section className="ai-required-panel ai-local-agent-panel">
     <h3 className="font-semibold">{tr("Official local agent CLI", "本機官方 Agent CLI")}</h3>
     <p>{tr("Only inside the desktop app. Explicit project/model. Codex uses read-only sandbox and final-result polling; Cursor and Claude use their real interactive terminal, with vendor permissions. No automatic installation, login or approvals.", "僅桌面版可使用。須選擇專案與模型。Codex 使用唯讀沙箱與結果輪詢；Cursor、Claude 使用真實官方互動終端機及其權限機制。不會自動安裝、登入或核准。")}</p>
     <label className="block">{tr("Provider", "提供者")}<FieldTag zh={zh}/>
       <select className="settings-select" value={provider} aria-required="true" disabled={disabled}
-        onChange={event => { setProvider(event.target.value as Provider);setExecutable("");setLogin(null); }}>
+        onChange={event => { setProvider(event.target.value as Provider);changeExecutable(""); }}>
         {Object.entries(labels).map(([id, text]) => <option key={id} value={id}>{text}</option>)}
       </select>
     </label>
-    <label className="block">{tr("Trusted installed CLI absolute path", "已安裝且信任的 CLI 絕對路徑")}<FieldTag zh={zh} kind="verify"/>
-      <input className="settings-input" value={executable} disabled={disabled}
-        aria-describedby="cli-path-hint" placeholder={selected?.path || "/path/to/" + (selected?.names[0] || provider)} onChange={event=>setExecutable(event.target.value)} />
-    </label>
-    <p id="cli-path-hint" className="ai-field-hint">{tr("Enter or choose this path to verify the CLI. An already verified CLI does not need to be entered again.","驗證 CLI 時請輸入或選取路徑；已驗證的 CLI 啟動任務時不用重填。")}</p>
-    {!!selected?.candidates?.length && <label>{tr("Detected executable paths (verify before use)", "偵測到的執行檔（使用前驗證）")}<FieldTag zh={zh} kind="optional"/>
-      <select className="settings-select" value={selected.candidates.includes(executable)?executable:""} onChange={e=>setExecutable(e.target.value)} disabled={disabled}>
-        <option value="">{tr("Choose a path", "選擇路徑")}</option>
-        {selected.candidates.map(path=><option key={path}>{path}</option>)}
+    <label className="block">{tr("Installed CLI location", "已安裝 CLI 位置")}<FieldTag zh={zh} kind="verify"/>
+      <select data-cli-path-select className="settings-select" value={paths.includes(executable||selected?.path||"")?(executable||selected?.path||""):""} onChange={e=>changeExecutable(e.target.value)} disabled={disabled||!paths.length}>
+        <option value="">{paths.length?tr("Choose a detected path", "選擇偵測到的路徑"):tr("No automatically detected CLI", "沒有自動偵測到 CLI")}</option>
+        {paths.map(path=><option key={path} value={path}>{path}{path===selected?.path&&selected.available?tr(" · verified"," · 已驗證"):""}</option>)}
       </select>
-    </label>}
+    </label>
+    <div className="settings-inline-actions">
+      <button type="button" className="settings-btn settings-btn-secondary" disabled={disabled||!inventory} onClick={()=>void perform(()=>refresh())}>{tr("Rescan installed CLI","重新偵測已安裝 CLI")}</button>
+      <button type="button" data-browse-executable className="settings-btn settings-btn-secondary" disabled={disabled||!inventory?.native_picker}
+        onClick={()=>void perform(async()=>{const result=await request<{path:string|null}>(base+"/pick-path","POST",{kind:"executable",provider,confirmed:true});if(result.path)changeExecutable(result.path);})}>{tr("Browse executable…","瀏覽執行檔…")}</button>
+    </div>
+    {!inventory?.native_picker&&<p className="ai-field-hint">{tr("Native browsing is not available on this platform. Choose a detected path or enter an absolute path below.","此平台沒有原生瀏覽功能；可選擇偵測到的路徑或手動輸入絕對路徑。")}</p>}
+    <label className="block">{tr("Manual CLI path (if not listed)", "手動 CLI 路徑（清單沒有時）")}<FieldTag zh={zh} kind="optional"/>
+      <input data-cli-path-input className="settings-input" value={executable} disabled={disabled}
+        aria-describedby="cli-path-hint" placeholder={selected?.path || "/path/to/" + (selected?.names[0] || provider)} onChange={event=>changeExecutable(event.target.value)} />
+    </label>
+    <p id="cli-path-hint" className="ai-field-hint">{tr("Selecting a path does not trust or run it. Verify the exact official executable before starting.","選擇路徑不會自動信任或執行；啟動前仍須驗證確切的官方執行檔。")}</p>
     <button className="settings-btn settings-btn-secondary" disabled={disabled || !executable.trim()} onClick={async()=>{
       if (disabled||!await confirm(tr("Run --version on this trusted executable? Only choose the official CLI you installed.", "確認在這個信任的程式執行 --version？請只選你安裝的官方 CLI。"),{title:tr("Verify installed CLI","驗證已安裝 CLI"),detail:labels[provider]+"\n"+executable,confirmLabel:tr("Verify","確認驗證")})) return;
-      void perform(async()=>{ await request(base+"/discover","POST",{provider,path:executable,confirmed:true}); await refresh();setLogin(null); });
+      void perform(async()=>{ const result=await request<{path:string}>(base+"/discover","POST",{provider,path:executable,confirmed:true});changeExecutable(result.path);await refresh(); });
     }}>{tr("Verify installed CLI", "驗證已安裝 CLI")}</button>
-    <p>{selected?.available ? tr("Version: ", "版本：")+selected.version : tr("Not verified", "尚未驗證")}</p>
-    {selected?.available && <button className="settings-btn settings-btn-secondary" disabled={disabled} onClick={()=>void perform(async()=>{
+    <p>{verified ? tr("Version: ", "版本：")+selected?.version : tr("Selected executable not verified", "所選執行檔尚未驗證")}</p>
+    {verified && <button className="settings-btn settings-btn-secondary" disabled={disabled} onClick={()=>void perform(async()=>{
       const response=await request<Login>(base+"/login","POST",{provider});setLogin(response);
     })}>{tr("Show isolated manual login", "顯示獨立帳戶手動登入指令")}</button>}
     {login && <div>
@@ -162,23 +178,38 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
       <button className="settings-btn settings-btn-secondary" onClick={()=>void perform(async()=>{await navigator.clipboard.writeText(manualLoginCommand(login));})}>{tr("Copy command", "複製指令")}</button>
     </div>}
     {selected && !selected.run_supported && <p role="status">{tr("This platform does not support starting this native adapter.", "此平台暫不支援啟動這個本機 Agent。")}</p>}
-    <label className="block">{tr("Project absolute path", "專案絕對路徑")}<FieldTag zh={zh} kind="register"/>
-      <input className="settings-input" value={directory} disabled={disabled} onChange={event=>setDirectory(event.target.value)} aria-describedby="project-path-hint" placeholder="/path/to/project" />
-    </label>
-    <p id="project-path-hint" className="ai-field-hint">{tr("Enter a path to add a project, or select a previously approved one below.","輸入路徑新增專案，或直接從下方選擇已授權的專案。")}</p>
-    <button className="settings-btn settings-btn-secondary" disabled={disabled || !directory.trim()} onClick={async()=>{
-      if (disabled||!await confirm(tr("Allow the selected official read-only agent to inspect this project's contents? Model requests may send project content to the provider.", "允許所選的官方唯讀 Agent 檢視此專案內容？模型請求可能傳送專案內容至提供者。"),{title:tr("Select project","選擇專案"),detail:directory,confirmLabel:tr("Allow project","確認授權專案")})) return;
-      void perform(async()=>{const response=await request<Project>(base+"/project","POST",{path:directory,confirmed:true});setProject(response.id);await refresh();});
-    }}>{tr("Select project", "選擇專案")}</button>
-    <label className="block">{tr("Selected project", "已選取專案")}<FieldTag zh={zh}/>
-      <select className="settings-select" aria-required="true" disabled={disabled} value={project} onChange={event=>setProject(event.target.value)}>
-        <option value="">{tr("Select…","選取…")}</option>
+    <label className="block">{tr("Approved project", "已授權專案")}<FieldTag zh={zh}/>
+      <select data-project-select className="settings-select" aria-required="true" disabled={disabled} value={project} onChange={event=>setProject(event.target.value)}>
+        <option value="">{inventory?.projects.length?tr("Choose project…","選取專案…"):tr("No approved project yet","尚未授權專案")}</option>
         {inventory?.projects.map(p=><option key={p.id} value={p.id}>{p.path}</option>)}
       </select>
     </label>
-    <label className="block">{tr("Exact model ID", "確切模型 ID")}<FieldTag zh={zh}/>
-      <input className="settings-input" maxLength={128} aria-required="true" disabled={disabled} value={model} onChange={event=>setModel(event.target.value)}/>
+    <button type="button" data-browse-project className="settings-btn settings-btn-secondary" disabled={disabled||!inventory?.native_picker}
+      onClick={()=>void perform(async()=>{const result=await request<{path:string|null}>(base+"/pick-path","POST",{kind:"project",provider:null,confirmed:true});if(result.path)setDirectory(result.path);})}>{tr("Browse project folder…","瀏覽專案資料夾…")}</button>
+    <label className="block">{tr("New project location (manual fallback)", "新專案位置（亦可手動輸入）")}<FieldTag zh={zh} kind="register"/>
+      <input data-project-path-input className="settings-input" value={directory} disabled={disabled} onChange={event=>setDirectory(event.target.value)} aria-describedby="project-path-hint" placeholder="/path/to/project" />
     </label>
+    <p id="project-path-hint" className="ai-field-hint">{tr("Browse or enter the directory, then explicitly approve it. Cancel leaves your selection unchanged.","瀏覽或輸入資料夾後，仍須明確授權。取消不會變更目前選擇。")}</p>
+    <button className="settings-btn settings-btn-secondary" disabled={disabled || !directory.trim()} onClick={async()=>{
+      if (disabled||!await confirm(tr("Allow the selected official read-only agent to inspect this project's contents? Model requests may send project content to the provider.", "允許所選的官方唯讀 Agent 檢視此專案內容？模型請求可能傳送專案內容至提供者。"),{title:tr("Select project","選擇專案"),detail:directory,confirmLabel:tr("Allow project","確認授權專案")})) return;
+      void perform(async()=>{const response=await request<Project>(base+"/project","POST",{path:directory,confirmed:true});setProject(response.id);await refresh();});
+    }}>{tr("Approve selected folder", "授權所選資料夾")}</button>
+    <label className="block">{tr("Model", "模型")}<FieldTag zh={zh}/>
+      <select data-local-model-select className="settings-select" aria-required="true" disabled={disabled} value={customModel?"custom":model===vendorDefault?"default":choices.includes(model)?"model-"+choices.indexOf(model):""} onChange={event=>{
+        const value=event.target.value;setCustomModel(value==="custom");setModel(value==="default"?vendorDefault:value.startsWith("model-")?choices[Number(value.slice(6))]||"":"");
+      }}>
+        <option value="">{tr("Select model…","選擇模型…")}</option>
+        <option value="default">{modelLabel(vendorDefault)}</option>
+        {choices.map((id,i)=><option key={id} value={"model-"+i}>{id}{selected?.vendor_aliases?.includes(id)?tr(" · official alias"," · 官方別名"):catalog.includes(id)?tr(" · vendor catalog"," · 官方清單"):tr(" · previously completed"," · 先前完成的任務")}</option>)}
+        <option value="custom">{tr("Custom model ID","自訂模型 ID")}</option>
+      </select>
+    </label>
+    {customModel&&<label>{tr("Exact custom model ID","確切自訂模型 ID")}<input data-custom-model className="settings-input" maxLength={128} aria-required="true" disabled={disabled} value={model} onChange={event=>setModel(event.target.value)}/></label>}
+    <button type="button" className="settings-btn settings-btn-secondary" data-load-cli-models disabled={disabled||!verified} onClick={async()=>{
+      if(!await confirm(tr("Ask this verified official CLI for its model catalog? The vendor may contact its account service; no inference task will be submitted.","向已驗證官方 CLI 查詢模型清單？官方程式可能連線至帳戶服務，不會送出推理任務。"),{title:tr("Load model catalog","取得模型清單"),detail:labels[provider],confirmLabel:tr("Load models","確認取得模型")}))return;
+      void perform(async()=>{const response=await request<{models:string[];source:string}>(base+"/model-catalog","POST",{provider,confirmed:true});setCatalog(response.models);setCatalogNote(response.models.length?tr("Model catalog received. Access may depend on your account; select an ID.","已取得模型清單；實際可用性仍依帳戶權限，請選取 ID。"):tr("No confirmed model list available. Use vendor default or enter an exact custom ID.","未取得可確認的模型清單；可選官方預設或輸入確切自訂 ID。"));if(!customModel&&model!==vendorDefault&&!response.models.includes(model)&&!selected?.vendor_aliases?.includes(model)&&!selected?.recent_models?.includes(model))setModel("");});
+    }}>{tr("Load official CLI models","取得官方 CLI 模型")}</button>
+    <p role="status" className="ai-field-hint">{catalogNote||tr("The default is resolved by the verified CLI. Account access is checked by the vendor, not assumed by WinkTerm.","預設模型由已驗證 CLI 決定；實際帳戶權限由官方服務檢查。")}</p>
     <label className="block">{tr("Task", "任務")}<FieldTag zh={zh}/>
       <textarea aria-required="true" rows={4} maxLength={8192} className="settings-input ai-task-textarea" value={prompt} disabled={disabled} onChange={event=>setPrompt(event.target.value)}/>
     </label>
@@ -187,13 +218,13 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
       if (disabled||missing.length||!await confirm(selected?.mode==="interactive" ?
         tr("Open the genuine vendor terminal in Ask/plan mode? The CLI may request permission to execute commands or modify files. You must review each prompt yourself. Usage may incur cost.",
           "開啟官方 CLI 的 Ask／plan 模式？CLI 可能要求執行指令或修改檔案。你必須自行審核每個提示，且可能產生用量費用。") :
-        tr("Start this read-only vendor model request? This can use your provider quota.", "開始這次唯讀模型請求？可能消耗提供者用量。"),{title:tr("Start task","啟動任務"),detail:[labels[provider],inventory?.projects.find(p=>p.id===project)?.path||project,model,prompt].join("\n"),confirmLabel:tr("Start task","確認啟動任務")})) return;
+        tr("Start this read-only vendor model request? This can use your provider quota.", "開始這次唯讀模型請求？可能消耗提供者用量。"),{title:tr("Start task","啟動任務"),detail:[labels[provider],inventory?.projects.find(p=>p.id===project)?.path||project,modelLabel(model),prompt].join("\n"),confirmLabel:tr("Start task","確認啟動任務")})) return;
       void perform(async()=>{const response=await request<Task>(base+"/start","POST",{provider,project_id:project,model,prompt,mode:selected?.mode || "read_only",confirmed:true});setTask(response);await refresh();});
     }}>{selected?.mode==="interactive"?tr("Open official terminal","開啟官方終端機"):tr("Start read-only task","開始唯讀任務")}</button>
     {!!inventory?.tasks.length && <label className="block">{tr("Recent tasks", "近期任務")}<FieldTag zh={zh} kind="optional"/>
       <select className="settings-select" value={task?.id || ""} disabled={disabled} onChange={event=>{
         setTask(inventory.tasks.find(t=>t.id===event.target.value)||null);
-      }}><option value="">{tr("Select…","選取…")}</option>{inventory.tasks.map(t=><option key={t.id} value={t.id}>{labels[t.provider]} · {t.model} · {t.state}</option>)}</select>
+      }}><option value="">{tr("Select…","選取…")}</option>{inventory.tasks.map(t=><option key={t.id} value={t.id}>{labels[t.provider]} · {modelLabel(t.model)} · {t.state}</option>)}</select>
     </label>}
     {task && <div aria-live="polite" className="space-y-2">
       <p>{tr("Task status: ", "任務狀態：")}{({running:tr("Running","進行中"),cancelling:tr("Stopping","停止中"),cancelled:tr("Cancelled","已取消"),completed:tr("Completed","已完成"),failed:tr("Failed","失敗"),cleanup_failed:tr("Cleanup could not be verified","未能驗證程序清理"),disconnected:tr("Disconnected, stopped","已斷線停止"),timeout:tr("Timed out","已逾時")} as Record<string,string>)[task.state] || task.state}</p>
@@ -206,7 +237,7 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
       </>}
       {task.answer && <pre className="whitespace-pre-wrap break-words border rounded p-2 select-text">{task.answer}</pre>}
       {task.can_resume && <button className="settings-btn settings-btn-secondary" disabled={disabled || !prompt.trim()} onClick={async()=>{
-        if (disabled||!await confirm(tr("Resume the same project, model and approved CLI? Interactive tasks require manual input in the vendor terminal.", "以相同專案、模型與已驗證 CLI 繼續？互動式任務仍須在官方終端機手動輸入。"),{title:tr("Resume task","繼續任務"),detail:[labels[task.provider],inventory?.projects.find(p=>p.id===task.project_id)?.path||task.project_id,task.model,prompt].join("\n"),confirmLabel:tr("Resume task","確認繼續任務")})) return;
+        if (disabled||!await confirm(tr("Resume the same project, model and approved CLI? Interactive tasks require manual input in the vendor terminal.", "以相同專案、模型與已驗證 CLI 繼續？互動式任務仍須在官方終端機手動輸入。"),{title:tr("Resume task","繼續任務"),detail:[labels[task.provider],inventory?.projects.find(p=>p.id===task.project_id)?.path||task.project_id,modelLabel(task.model),prompt].join("\n"),confirmLabel:tr("Resume task","確認繼續任務")})) return;
         void perform(async()=>{const response=await request<Task>(base+"/"+encodeURIComponent(task.id)+"/resume","POST",{prompt,confirmed:true});setTask(response);await refresh();});
       }}>{tr("Resume with task above", "以上方任務內容繼續")}</button>}
       {task.state==="failed" && <p>{tr("No complete safe result returned. Check your official CLI version, manual login, supported model and sandbox, or output/time limits.", "未收到完整結果。請檢查官方 CLI 版本、手動登入、支援的模型和沙箱，以及輸出／時間限制。")}</p>}
