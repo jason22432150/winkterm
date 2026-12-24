@@ -1,0 +1,25 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "WinkTerm Rust Desktop",
+  "version": "0.1.0-alpha.1",
+  "identifier": "com.winkterm.rustdesktop",
+  "build": {"frontendDist": "../ui-placeholder"},
+  "app": {
+    "windows": [],
+    "withGlobalTauri": false,
+    "security": {
+      "capabilities": [],
+      "csp": "default-src 'none'; style-src 'self'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "externalBin": ["binaries/winkterm-rust"],
+    "resources": {
+      "web/": "web/",
+      "notices/": "notices/"
+    },
+    "icon": ["icons/icon.png", "icons/icon.ico", "icons/icon.icns"]
+  }
+}

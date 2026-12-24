@@ -14,12 +14,15 @@ use winkterm_rust::{
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Stdout is reserved for the one desktop readiness frame.
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| "winkterm_rust=info".into()))
-        .init();
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "winkterm_rust=info".into());
+    if std::env::var("WINKTERM_DESKTOP_READY").as_deref() == Ok("1") {
+        // Only desktop reserves stdout for the one readiness frame.
+        tracing_subscriber::fmt().with_writer(std::io::stderr).with_env_filter(filter).init();
+    } else {
+        // Preserve the legacy stdout startup notification for existing tools.
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
 
     // Offline maintenance never creates a listener or requires API tokens.
     let args: Vec<_> = std::env::args_os().skip(1).collect();

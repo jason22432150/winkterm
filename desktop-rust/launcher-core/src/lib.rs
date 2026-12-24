@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+//! Native launch boundary. No browser IPC, shell wrapper, or user executable
+//! lookup. Only the adjacent packaged sidecar receives the ephemeral key.
+use reqwest::{blocking::Client,header::HeaderValue};
+use serde_json::Value;
+use std::{
+    env,fmt,fs,
+    io::{BufRead,BufReader,Read},
+    path::{Path,PathBuf},
+    process::{Child,Command,Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration,Instant},
+};
+
+const MAX_READY: usize=512;
+const MAX_PROBE: u64=8192;
+const READY_TIMEOUT: Duration=Duration::from_secs(10);
+const SHUTDOWN_TIMEOUT: Duration=Duration::from_secs(10);
+
+#[derive(Debug)]
+pub struct LaunchError(&'static str);
+impl fmt::Display for LaunchError { fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str(self.0)} }
+impl std::error::Error for LaunchError {}
+type Result<T>=std::result::Result<T,LaunchError>;
+
+pub fn parse_ready(bytes:&[u8])->Result<String>{
+    let invalid=||LaunchError("Invalid backend readiness frame.");
+    if bytes.len()>MAX_READY{return Err(invalid())}
+    let value:Value=serde_json::from_slice(bytes).map_err(|_|invalid())?;
+    if value.as_object().is_none_or(|object|object.len()!=2)||value["event"]!="ready"{return Err(invalid())}
+    let origin=value["origin"].as_str().ok_or_else(invalid)?;
+    let port=origin.strip_prefix("http://127.0.0.1:").ok_or_else(invalid)?
+        .parse::<u16>().map_err(|_|invalid())?;
+    // An OS-assigned loopback port is nonzero, nonprivileged and explicit.
+    if port<1024||origin!=format!("http://127.0.0.1:{port}"){return Err(invalid())}
+    Ok(origin.to_owned())
+}
+
+pub fn navigation_allowed(origin:&str,url:&str)->bool{
+    // Native UI is a single static document. Reject credentials, query,
+    // external protocols, API paths, and all other document navigations.
+    let Ok(parsed)=reqwest::Url::parse(url) else{return false};
+    parsed.origin().ascii_serialization()==origin
+        && parsed.username().is_empty()&&parsed.password().is_none()
+        && parsed.query().is_none()
+        && matches!(parsed.path(),"/"|"/index.html")
+}
+
+fn validate_private_dir(path:&Path)->Result<PathBuf>{
+    if !path.is_absolute(){return Err(LaunchError("Private data directory must be absolute."))}
+    let mut builder=fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]{
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path).map_err(|_|LaunchError("Cannot create private app data directory."))?;
+    let meta=fs::symlink_metadata(path).map_err(|_|LaunchError("App data directory unavailable."))?;
+    if !meta.is_dir()||meta.file_type().is_symlink(){return Err(LaunchError("App data directory must not be a link."))}
+    #[cfg(unix)]{
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode()&0o077!=0{return Err(LaunchError("App data directory permissions must be private."))}
+    }
+    path.canonicalize().map_err(|_|LaunchError("App data directory unavailable."))
+}
+
+fn regular_file(path:&Path)->Result<PathBuf>{
+    let meta=fs::symlink_metadata(path).map_err(|_|LaunchError("Bundled application file is missing."))?;
+    if !meta.is_file()||meta.file_type().is_symlink(){return Err(LaunchError("Bundled application file must be regular."))}
+    path.canonicalize().map_err(|_|LaunchError("Bundled application file unavailable."))
+}
+
+fn key()->Result<String>{
+    let mut entropy=[0u8;32];
+    getrandom::getrandom(&mut entropy).map_err(|_|LaunchError("Cannot generate desktop access key."))?;
+    Ok(entropy.iter().map(|byte|format!("{byte:02x}")).collect())
+}
+
+fn probe_get(client:&Client,origin:&str,path:&str,key:Option<&str>)->Result<Value>{
+    let mut request=client.get(format!("{origin}{path}"));
+    if let Some(key)=key {
+        let mut header=HeaderValue::from_str(key).map_err(|_|LaunchError("Invalid desktop access key."))?;
+        header.set_sensitive(true);
+        request=request.header("X-Access-Key",header);
+    }
+    let response=request.send().map_err(|_|LaunchError("Bundled backend probe failed."))?;
+    if response.status()!=reqwest::StatusCode::OK||response.content_length().is_some_and(|size|size>MAX_PROBE){
+        return Err(LaunchError("Bundled backend probe rejected."));
+    }
+    let mut bytes=Vec::new();
+    response.take(MAX_PROBE+1).read_to_end(&mut bytes).map_err(|_|LaunchError("Bundled backend probe failed."))?;
+    if bytes.len() as u64>MAX_PROBE{return Err(LaunchError("Bundled backend probe exceeds size limit."))}
+    serde_json::from_slice(&bytes).map_err(|_|LaunchError("Invalid bundled backend probe response."))
+}
+
+fn verify_backend(origin:&str,key:&str)->Result<()>{
+    let client=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .referer(false).connect_timeout(Duration::from_secs(2)).timeout(Duration::from_secs(3))
+        .build().map_err(|_|LaunchError("Cannot initialize backend probe."))?;
+    let health=probe_get(&client,origin,"/health",None)?;
+    if health["engine"]!="rust"||health["status"]!="ok"{return Err(LaunchError("Bundled backend health not verified."))}
+    let anonymous=probe_get(&client,origin,"/api/auth/status",None)?;
+    let authorized=probe_get(&client,origin,"/api/auth/status",Some(key))?;
+    if anonymous["authenticated"]!=false||anonymous["configured"]!=true
+        || authorized["authenticated"]!=true||authorized["configured"]!=true
+        || authorized["rbac_enabled"]!=false||authorized["role"]!="admin" {
+        return Err(LaunchError("Bundled backend authentication not verified."));
+    }
+    Ok(())
+}
+
+fn ready_frame(stdout:impl Read)->Result<String>{
+    let mut bytes=Vec::new();
+    BufReader::new(stdout).take((MAX_READY+2) as u64).read_until(b'\n',&mut bytes)
+        .map_err(|_|LaunchError("Cannot read bundled backend readiness frame."))?;
+    if bytes.pop()!=Some(b'\n'){return Err(LaunchError("Incomplete or oversized backend readiness frame."))}
+    if bytes.last()==Some(&b'\r'){bytes.pop();}
+    parse_ready(&bytes)
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Shutdown{Graceful,Unclean,Forced,AlreadyStopped}
+
+pub struct Backend{
+    child:Option<Child>,
+    origin:String,
+    key:String,
+}
+
+impl Backend{
+    pub fn launch_adjacent(resources:&Path,app_data:&Path)->Result<Self>{
+        let exe=env::current_exe().and_then(fs::canonicalize).map_err(|_|LaunchError("Native executable location unavailable."))?;
+        let dir=exe.parent().ok_or(LaunchError("Native executable directory unavailable."))?;
+        Self::launch_from_dir(dir,resources,app_data)
+    }
+
+    /// Rust-side bundling boundary. The native entry point passes only its
+    /// own executable directory; integration tests use an isolated fixture.
+    /// This function is not exposed to webview IPC or command-line options.
+    pub fn launch_from_dir(bundle:&Path,resources:&Path,app_data:&Path)->Result<Self>{
+        if !bundle.is_absolute()||!resources.is_absolute(){return Err(LaunchError("Bundle paths must be absolute."))}
+        let bundle=bundle.canonicalize().map_err(|_|LaunchError("Bundled executable directory unavailable."))?;
+        let sidecar=regular_file(&bundle.join(if cfg!(windows){"winkterm-rust.exe"}else{"winkterm-rust"}))?;
+        if sidecar.parent()!=Some(bundle.as_path()){return Err(LaunchError("Sidecar must be adjacent to native executable."))}
+        let resources=resources.canonicalize().map_err(|_|LaunchError("Static resources unavailable."))?;
+        let index=regular_file(&resources.join("index.html"))?;
+        if index.parent()!=Some(resources.as_path()){return Err(LaunchError("Static export not verified."))}
+        // Validate the app-local root before creating any descendant; do not
+        // follow a linked app-data root into another application directory.
+        let app_data=validate_private_dir(app_data)?;
+        // Existing old WinkTerm data is never used. Resolve only directory
+        // identity, not contents, if the old path exists.
+        if let Some(old_home)=env::var_os("HOME").or_else(||env::var_os("USERPROFILE")){
+            if let Ok(home)=PathBuf::from(old_home).canonicalize(){
+                let old=home.join(".winkterm");
+                let old=old.canonicalize().unwrap_or(old);
+                if app_data.starts_with(&old){return Err(LaunchError("Legacy WinkTerm state is not a desktop data directory."))}
+            }
+        }
+        let runtime=validate_private_dir(&app_data.join("runtime-v1"))?;
+        if runtime.parent()!=Some(app_data.as_path()){return Err(LaunchError("Runtime path escapes app data root."))}
+        let home=validate_private_dir(&runtime.join("home"))?;
+        let temp=validate_private_dir(&runtime.join("tmp"))?;
+        if home.parent()!=Some(runtime.as_path())||temp.parent()!=Some(runtime.as_path()){
+            return Err(LaunchError("Private directory escapes runtime root."));
+        }
+        let db=runtime.join("winkterm.sqlite3");
+        if let Ok(meta)=fs::symlink_metadata(&db){
+            if !meta.is_file()||meta.file_type().is_symlink(){return Err(LaunchError("App database must be a regular file."))}
+        }
+        let key=key()?;
+        let mut command=Command::new(sidecar);
+        command.env_clear().current_dir(&home)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        // No inherited API/provider tokens, WINKTERM_* or SSH agent. Keep
+        // only OS/runtime essentials; HOME is private and never the old app.
+        for name in ["PATH","LANG","LC_ALL","LC_CTYPE","SHELL","SYSTEMROOT","WINDIR","SYSTEMDRIVE","COMSPEC","PATHEXT"] {
+            if let Some(value)=env::var_os(name){command.env(name,value);}
+        }
+        command.env("HOME",&home).env("USERPROFILE",&home)
+            .env("TMPDIR",&temp).env("TEMP",&temp).env("TMP",&temp)
+            .env("WINKTERM_DESKTOP_READY","1").env("WINKTERM_BIND","127.0.0.1:0")
+            .env("WINKTERM_WEB_ACCESS_KEY",&key).env("WINKTERM_DB_PATH",&db)
+            .env("WINKTERM_STATIC_DIR",&resources);
+        #[cfg(windows)]{
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        let child=command.spawn().map_err(|_|LaunchError("Cannot launch adjacent bundled Rust backend."))?;
+        let mut backend=Self{child:Some(child),origin:String::new(),key};
+        let stdout=backend.child.as_mut().and_then(|child|child.stdout.take())
+            .ok_or(LaunchError("Backend readiness pipe unavailable."))?;
+        let (tx,rx)=mpsc::sync_channel(1);
+        thread::Builder::new().name("winkterm-ready".into()).spawn(move||{let _=tx.send(ready_frame(stdout));})
+            .map_err(|_|LaunchError("Cannot start readiness reader."))?;
+        backend.origin=rx.recv_timeout(READY_TIMEOUT).map_err(|_|LaunchError("Bundled backend readiness timed out."))??;
+        backend.ensure_alive()?;
+        verify_backend(&backend.origin,&backend.key)?;
+        backend.ensure_alive()?;
+        Ok(backend)
+    }
+
+    fn ensure_alive(&mut self)->Result<()>{
+        match self.child.as_mut().map(Child::try_wait){
+            Some(Ok(None))=>Ok(()),
+            _=>Err(LaunchError("Bundled backend exited before desktop startup.")),
+        }
+    }
+
+    pub fn origin(&self)->&str{&self.origin}
+
+    pub fn initialization_script(&self)->Result<String>{
+        let origin=serde_json::to_string(&self.origin).map_err(|_|LaunchError("Cannot create desktop initialization script."))?;
+        let key=serde_json::to_string(&self.key).map_err(|_|LaunchError("Cannot create desktop initialization script."))?;
+        Ok(format!("(()=>{{if(window.top === window && window.location.origin === {origin} && (window.location.pathname==='/' || window.location.pathname==='/index.html')){{localStorage.removeItem('winkterm-backend-url');localStorage.setItem('winkterm-access-key',{key});}}}})();"))
+    }
+
+    pub fn shutdown(&mut self)->Shutdown{
+        let Some(mut child)=self.child.take() else{return Shutdown::AlreadyStopped};
+        // EOF is the only graceful-shutdown channel. Never call an HTTP
+        // endpoint or send a user-controlled input line to the backend.
+        drop(child.stdin.take());
+        let deadline=Instant::now()+SHUTDOWN_TIMEOUT;
+        loop{
+            match child.try_wait(){
+                Ok(Some(status))=>return if status.success(){Shutdown::Graceful}else{Shutdown::Unclean},
+                Ok(None) if Instant::now()<deadline=>thread::sleep(Duration::from_millis(25)),
+                _=>break,
+            }
+        }
+        let _=child.kill();
+        let _=child.wait();
+        Shutdown::Forced
+    }
+}
+impl Drop for Backend { fn drop(&mut self){let _=self.shutdown();} }

@@ -1,0 +1,141 @@
+# WinkTerm Rust desktop (Tauri 2 alpha source)
+
+Source: [Cznorth/winkterm](https://github.com/Cznorth/winkterm). The original
+MITNC-1.0 and prior MIT notices are retained here and staged as bundle resources.
+Existing Python launcher, web runtime and npm CLI remain separate. This Tauri
+wrapper is an opt-in native desktop migration candidate, not a released app.
+
+## What this wrapper does
+
+- Starts the packaged adjacent **winkterm-rust** binary (not a PATH search, shell
+  plugin, downloaded executable or remote backend). The native backend selects
+  a loopback port, returns its single JSON readiness line over stdout, and
+  uses a fresh launcher-generated 256-bit access key.
+- Checks exact loopback origin, public health, anonymous denial and authenticated
+  admin status before creating the WebView. The key is placed in existing
+  frontend storage only by a guarded **top-level same-origin** initialization
+  script, never in the address/query, stdout, or an IPC command.
+- The application loads its existing Next static export served by the verified
+  child, not a dev server. No global Tauri API, plugin permissions, command
+  handlers or remote capabilities are exposed. New windows, external
+  navigations and web permission prompts are denied. Browser data is requested
+  in incognito mode; the ephemeral access key loses validity at process exit.
+- State lives under the OS-specific app-local data directory for
+  `com.winkterm.rustdesktop`, in a private `runtime-v1` subdirectory. The child
+  receives a cleared environment with minimal OS allowlist and private
+  HOME/cwd/temp; it does not load the old `~/.winkterm`, provider keys, SSH
+  agent or inherited WINKTERM credentials. This is intentionally not a
+  filesystem/process sandbox: a terminal user may explicitly navigate or
+  run commands against the files permitted by the OS account. Their ordinary
+  shell startup files are not automatically loaded by this alpha.
+- Closing the native main window exits the app. Backend shutdown closes
+  its private stdin pipe and waits up to ten seconds, then requests force
+  termination as a last resort. A nonzero child exit is reported as unclean,
+  not graceful. No remote shutdown API is introduced.
+  Force kill cannot guarantee a clean shutdown of descendants or storage;
+  the backend's own graceful EOF cleanup is required.
+
+Linux/macOS Unix state-directory permissions are checked for 0700-style private
+access. On Windows the app-local data directory is expected to inherit
+the user's OS ACL; native ACL and WebView incognito behavior need acceptance
+testing. This does not defend against hostile code with the same OS account
+or tampering with an unsigned application bundle. Keep the application
+installed in a trusted path. No account credentials are copied.
+
+## Native build prerequisites
+
+Use the native target OS/CPU (not cross-compilation). See official
+[Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) and
+[sidecar bundling](https://v2.tauri.app/develop/sidecar/).
+
+- **Linux:** compiler, pkg-config, OpenSSL development package for backend,
+  GTK 3 and WebKitGTK 4.1 development packages (e.g. Debian/Ubuntu
+  `libgtk-3-dev libwebkit2gtk-4.1-dev`), other packages listed by Tauri
+  for the package format.
+- **macOS:** Xcode Command Line Tools, native Rust target, Node 24.
+- **Windows:** MSVC Build Tools and Microsoft Edge WebView2 Runtime;
+  build with the x86_64 MSVC Rust target and Node 24.
+
+Use Rust 1.94 or newer compatible with the locked dependency versions,
+Python 3 (staging only) and Node 24 (frontend build only).
+Install the native build tool on the test machine if needed:
+
+```sh
+cargo install tauri-cli --version 2.13.1 --locked
+```
+
+## Build from repository root
+
+Use a clean worktree with no private frontend `.env*` files. Clear any
+`CARGO_TARGET_DIR`, `NEXT_PUBLIC_API_URL` and `NEXT_PUBLIC_WS_URL` overrides
+before building. UNIX shell:
+
+```sh
+TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+cargo build --locked --release --target "$TARGET" --manifest-path backend-rust/Cargo.toml
+npm --prefix frontend ci --ignore-scripts --no-audit --no-fund
+NEXT_TELEMETRY_DISABLED=1 NEXT_PUBLIC_EXPERIMENTAL_RUST_SSH=1 NEXT_PUBLIC_EXPERIMENTAL_RUST_VNC=1 npm --prefix frontend run build
+python3 desktop-rust/prepare.py
+cd desktop-rust
+cargo tauri build --target "$TARGET" -- --locked
+```
+
+PowerShell on Windows:
+
+```powershell
+$target = (rustc -vV | Select-String '^host: ').Line.Substring(6)
+cargo build --locked --release --target $target --manifest-path backend-rust/Cargo.toml
+npm --prefix frontend ci --ignore-scripts --no-audit --no-fund
+$env:NEXT_TELEMETRY_DISABLED='1'
+$env:NEXT_PUBLIC_EXPERIMENTAL_RUST_SSH='1'
+$env:NEXT_PUBLIC_EXPERIMENTAL_RUST_VNC='1'
+npm --prefix frontend run build
+python desktop-rust/prepare.py
+Set-Location desktop-rust
+cargo tauri build --target $target -- --locked
+```
+
+The staging script copies only the native backend build artifact, static
+web export, icons and original notices into generated `src-tauri/{binaries,web,icons,notices}`.
+The external binary filename has the native Tauri target suffix; the
+packager installs it beside the actual executable without that suffix.
+Before restaging, inspect and delete only these generated directories.
+Do not delete app-local state or user files.
+
+The native app requires the backend's desktop-launch readiness contract:
+`WINKTERM_DESKTOP_READY=1`, `WINKTERM_BIND=127.0.0.1:0`, explicit static web
+and database paths, a generated key and stdin EOF shutdown. It must
+create an exact bound-origin allowlist and desktop-only CSP; do not point
+this wrapper at legacy backends or ordinary fixed-port deployments.
+
+## Validation and pending acceptance
+
+```sh
+cargo test --locked --manifest-path desktop-rust/launcher-core/Cargo.toml
+```
+
+The independent launcher tests include a disposable Rust child, strict readiness
+parser, same-origin navigation guard, anonymous/authenticated HTTP verification,
+EOF shutdown, rejection of a bad-auth child and invalid readiness, and Unix
+symlink/insecure-data rejection, linked app-data root rejection, and abnormal
+EOF exit classification. They do not start a real desktop or shell.
+An additional optional integration test exercises an actual compiled Rust
+daemon and static export when both variables are configured:
+
+```sh
+WINKTERM_REAL_SIDECAR="$PWD/backend-rust/target/$TARGET/release/winkterm-rust" WINKTERM_REAL_WEB="$PWD/frontend/out" cargo test --locked --manifest-path desktop-rust/launcher-core/Cargo.toml -- --nocapture
+```
+
+On the Linux cloud test runner, all seven tests passed with the actual
+compiled Rust sidecar and actual frontend export; authenticated startup,
+graceful EOF exit and listener closure were verified. This is not native
+Tauri WebView or installer acceptance.
+
+Native Tauri dependencies are pinned in `src-tauri/Cargo.lock`. The cloud
+test machine lacks GTK/WebKitGTK headers; native compilation, WebView startup,
+actual installer/package verification, OS ACL and incognito verification
+remain pending on native runners. No native CI result or signed release is
+claimed. Test on macOS arm64/x86_64, Windows x86_64, Linux x86_64; verify exact
+bundle resource and adjacent sidecar paths, native startup, credential-free
+stdout, navigation restrictions, real local terminal cleanup on close,
+failure handling, and clean restart before replacing Python desktop.

@@ -53,7 +53,7 @@ Uses loopback port 8001, volume `rust-data`, non-root and read-only runtime. Doc
 | Settings/history | Separate Rust DB/profiles; no automatic legacy migration, remaining original UI/API parity |
 | CLI/MCP/external agent | Read-only health/session CLI and legacy-handshake stdio MCP tools; legacy Node CLI/MCP unchanged; modern stateless and mutation approvals pending |
 | Static web | Rust hosts bounded static export with same-origin auth and no arbitrary path/API fallback |
-| Desktop/mobile | Original Python desktop and Capacitor retained; Tauri installers and Android build/device validation pending |
+| Desktop/mobile | Original Python desktop and Capacitor retained; opt-in Tauri source/launcher core and secure sidecar implemented; native WebView build/install and Android device validation pending |
 
 Prior draft's historical tests are not current branch acceptance. Source restoration after a cloud restart also requires fresh verification.
 
@@ -63,6 +63,6 @@ Prior draft's historical tests are not current branch acceptance. Source restora
 2. Run `cargo test --locked --all-targets --manifest-path backend-rust/Cargo.toml` and `cargo test --locked --manifest-path cli-rust/Cargo.toml`.
 3. Build binaries/static UI; smoke real PTY resize/input/child cleanup, verified SSH/SFTP, VNC and approval boundaries in isolated fixtures.
 4. Build existing Capacitor remote-client APK and test against TLS test service on device.
-5. Complete native Tauri process lifecycle, installers, updater and reversible data/secret migration tests before replacing Python.
+5. Follow [Tauri native desktop source and staging guide](../desktop-rust/README.md) for actual host prerequisites and packaging. Verify native WebView, installer, updater and reversible data/secret migration before replacing Python.
 
 No default switch, main merge, release or deployment until parity and physical platform acceptance.

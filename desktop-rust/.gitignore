@@ -1,0 +1,7 @@
+/launcher-core/target/
+/src-tauri/target/
+/src-tauri/binaries/
+/src-tauri/web/
+/src-tauri/notices/
+/src-tauri/icons/
+/src-tauri/gen/
