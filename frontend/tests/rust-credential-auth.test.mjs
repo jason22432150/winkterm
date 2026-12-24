@@ -69,7 +69,7 @@ test("native backend selection accepts origins and rejects credentials or ambigu
 test("backend selection clears the old credential before saving and reloading", () => {
   const gate = readFileSync(new URL("../src/components/AuthGate/index.tsx", import.meta.url), "utf8");
   const handler = gate.slice(gate.indexOf("const handleSaveServer"), gate.indexOf("const handleSubmit"));
-  assert.match(handler, /normalizeBackendUrl\(server\);[\s\S]*clearAccessKey\(\);\s*setBackendUrl\(next\);[\s\S]*window\.location\.reload\(\)/);
+  assert.match(handler, /normalizeBackendUrl\(server, isRustAndroid\(\)\);[\s\S]*clearAccessKey\(\);\s*setBackendUrl\(next\);[\s\S]*window\.location\.reload\(\)/);
 });
 
 test("terminal diagnostics do not log input, output, raw socket URLs or close reasons", () => {

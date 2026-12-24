@@ -3,6 +3,7 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import axios from "./axios";
 import { getApiBaseUrl } from "./config";
+import { isRustAndroid } from "./backend";
 import { clearAccessKey } from "./auth";
 import { chatApiOrigin, chatEngine, type ChatEngine } from "./chatTransport";
 import { useI18n } from "./i18n";
@@ -36,6 +37,7 @@ export function BackendEngineGate({ children }: { children: ReactNode }) {
         });
         if (!response.ok) throw new Error("Backend unavailable");
         const engine = chatEngine(await response.json());
+        if (isRustAndroid() && engine !== "rust") throw new Error("Rust backend required");
         if (currentOrigin() !== origin) throw new Error("Backend changed");
         if (!abort.signal.aborted) setBackend({ engine, origin });
       } catch {

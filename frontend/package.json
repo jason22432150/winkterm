@@ -6,8 +6,10 @@
     "dev": "next dev",
     "build": "next build",
     "build:desktop": "node scripts/build-desktop.mjs",
-    "build:android": "next build && cap sync android",
-    "android:apk": "next build && cap sync android && cd android && gradlew.bat assembleDebug",
+    "build:android": "node scripts/android-rust.mjs",
+    "android:apk": "node scripts/android-rust.mjs --apk",
+    "build:android:rust": "node scripts/android-rust.mjs --rust",
+    "android:apk:rust": "node scripts/android-rust.mjs --rust --apk",
     "start": "next start",
     "lint": "next lint",
     "gen:api": "orval"

@@ -1,6 +1,7 @@
 import axios from "axios";
 import { getApiBaseUrl } from "./config";
 import { getAccessKey } from "./auth";
+import { isRustAndroid, androidRequestPolicy } from "./backend";
 import { chatApiOrigin } from "./chatTransport";
 
 const axiosInstance = axios.create({
@@ -17,6 +18,9 @@ axiosInstance.interceptors.request.use((config) => {
   // the backend, reject stale requests before attaching the current key.
   if (typeof window !== "undefined") {
     chatApiOrigin(window.location.href, getApiBaseUrl(), config.baseURL || "");
+  }
+  if (isRustAndroid()) {
+    Object.assign(config, androidRequestPolicy(getApiBaseUrl(), config.baseURL || "", config.url || ""));
   }
   const key = getAccessKey();
   if (key) {

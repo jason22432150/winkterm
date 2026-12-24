@@ -3,7 +3,7 @@
 import { useState, useEffect, useCallback, ReactNode } from "react";
 import axios from "@/lib/axios";
 import { setAccessKey, clearAccessKey } from "@/lib/auth";
-import { isNativeApp, getBackendUrl, setBackendUrl, normalizeBackendUrl } from "@/lib/backend";
+import { isNativeApp, getBackendUrl, setBackendUrl, normalizeBackendUrl, isRustAndroid, verifyAndroidBackend } from "@/lib/backend";
 import { useI18n } from "@/lib/i18n";
 
 type Phase = "loading" | "ok" | "setup" | "login" | "neterror" | "server";
@@ -31,11 +31,17 @@ export default function AuthGate({ children }: { children: ReactNode }) {
     }
     setPhase("loading");
     try {
+      if (isRustAndroid()) {
+        const abort = new AbortController();
+        const timer = window.setTimeout(() => abort.abort(), 10000);
+        try { await verifyAndroidBackend(getBackendUrl(), getBackendUrl, abort.signal); }
+        finally { window.clearTimeout(timer); }
+      }
       const res = await axios.get<AuthStatus>("/api/auth/status");
       const { local, configured, authenticated } = res.data;
-      if (local || authenticated) {
+      if ((!isRustAndroid() && local) || authenticated) {
         setPhase("ok");
-      } else if (!configured) {
+      } else if (!configured && !isRustAndroid()) {
         setPhase("setup");
       } else {
         setPhase("login");
@@ -52,13 +58,13 @@ export default function AuthGate({ children }: { children: ReactNode }) {
   const handleSaveServer = () => {
     setError("");
     try {
-      const next = normalizeBackendUrl(server);
+      const next = normalizeBackendUrl(server, isRustAndroid());
       // Never forward the previous backend's stored credential to a new
       // server. Re-enter the key even when selecting the same server.
       clearAccessKey();
       setBackendUrl(next);
     } catch {
-      setError(t("auth.errBadUrl"));
+      setError(t(isRustAndroid() ? "auth.errHttpsUrl" : "auth.errBadUrl"));
       return;
     }
     // Reload so axios baseURL / WS clients re-init against the new backend.
@@ -85,6 +91,13 @@ export default function AuthGate({ children }: { children: ReactNode }) {
     setSubmitting(true);
     try {
       const endpoint = phase === "setup" ? "/api/auth/setup" : "/api/auth/login";
+      if (isRustAndroid()) {
+        const abort = new AbortController();
+        const timer = window.setTimeout(() => abort.abort(), 10000);
+        try { await verifyAndroidBackend(getBackendUrl(), getBackendUrl, abort.signal); }
+        finally { window.clearTimeout(timer); }
+        if (endpoint !== "/api/auth/login") throw new Error("Rust bootstrap is host-only");
+      }
       await axios.post(endpoint, { key: trimmed });
       setAccessKey(trimmed);
       // Reload so HTTP/WebSocket clients re-init with the access key
@@ -110,7 +123,7 @@ export default function AuthGate({ children }: { children: ReactNode }) {
     return (
       <Overlay>
         <div style={titleStyle}>{t("auth.serverTitle")}</div>
-        <div style={descStyle}>{t("auth.serverDesc")}</div>
+        <div style={descStyle}>{t(isRustAndroid() ? "auth.rustAndroidServerDesc" : "auth.serverDesc")}</div>
         <label style={labelStyle}>{t("auth.serverLabel")}</label>
         <input
           type="url"
@@ -135,7 +148,7 @@ export default function AuthGate({ children }: { children: ReactNode }) {
   if (phase === "neterror") {
     return (
       <Overlay>
-        <div style={titleStyle}>{t("auth.errNetwork")}</div>
+        <div style={titleStyle}>{t(isRustAndroid() ? "auth.rustAndroidNetworkError" : "auth.errNetwork")}</div>
         <button style={btnStyle} onClick={checkStatus}>
           {t("auth.retry")}
         </button>
