@@ -166,7 +166,7 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
     <p id="cli-path-hint" className="ai-field-hint">{tr("Selecting a path does not trust or run it. Verify the exact official executable before starting.","選擇路徑不會自動信任或執行；啟動前仍須驗證確切的官方執行檔。")}</p>
     <button className="settings-btn settings-btn-secondary" disabled={disabled || !executable.trim()} onClick={async()=>{
       if (disabled||!await confirm(tr("Run --version on this trusted executable? Only choose the official CLI you installed.", "確認在這個信任的程式執行 --version？請只選你安裝的官方 CLI。"),{title:tr("Verify installed CLI","驗證已安裝 CLI"),detail:labels[provider]+"\n"+executable,confirmLabel:tr("Verify","確認驗證")})) return;
-      void perform(async()=>{ const result=await request<{path:string}>(base+"/discover","POST",{provider,path:executable,confirmed:true});changeExecutable(result.path);await refresh(); });
+      void perform(async()=>{ const result=await request<{path:string}>(base+"/discover","POST",{provider,path:executable,confirmed:true});changeExecutable(result.path);await refresh();window.dispatchEvent(new Event("winkterm:cli-verified")); });
     }}>{tr("Verify installed CLI", "驗證已安裝 CLI")}</button>
     <p>{verified ? tr("Version: ", "版本：")+selected?.version : tr("Selected executable not verified", "所選執行檔尚未驗證")}</p>
     {verified && <button className="settings-btn settings-btn-secondary" disabled={disabled} onClick={()=>void perform(async()=>{

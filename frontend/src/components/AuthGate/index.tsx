@@ -155,7 +155,7 @@ export default function AuthGate({ children }: { children: ReactNode }) {
     }catch{setError(t("auth.errNetwork"));}
   };
   if (phase === "ok") return <>{children}{!desktop&&getAccessKey()&&
-    <div style={{position:"fixed",right:12,bottom:12,zIndex:100,display:"flex",alignItems:"center",gap:6}}>
+    <div data-winkterm-floating-session-control style={{position:"fixed",right:12,bottom:12,zIndex:100,display:"flex",alignItems:"center",gap:6}}>
       {error&&<span role="status" style={errorStyle}>{error}</span>}
       <button type="button" style={{...btnStyle,fontSize:11,padding:"5px 10px"}} onClick={()=>void logout()}>
         {t("auth.logout")}

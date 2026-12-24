@@ -6,6 +6,7 @@ import {getApiBaseUrl} from "@/lib/config";
 import {FieldTag,ActionNeeds} from "./RequiredField";
 import {modelRequirements} from "./requirements";
 
+export class DesktopRequestError extends Error { constructor(readonly status:number){super("Desktop operation failed");} }
 export async function desktopRequest<T>(path:string,method="GET",body?:unknown,signal?:AbortSignal):Promise<T>{
   const origin=window.location.origin;
   const resolved=new URL(getApiBaseUrl()||origin,origin);
@@ -15,7 +16,7 @@ export async function desktopRequest<T>(path:string,method="GET",body?:unknown,s
  const token=getAccessKey();
   const res=await fetch(requestUrl.href,{method,redirect:"error",cache:"no-store",credentials:"same-origin",signal,headers:{"Content-Type":"application/json","X-Access-Key":token},body:body===undefined?undefined:JSON.stringify(body)});
   if(getAccessKey()!==token||new URL(getApiBaseUrl()||origin,origin).origin!==origin)throw new Error("Desktop identity changed");
-  if(!res.ok)throw new Error("Desktop operation failed");
+  if(!res.ok)throw new DesktopRequestError(res.status);
   return await res.json() as T;
 }
 type Profile={id:string;provider:string;model:string;base_url:string;default:boolean;has_key:boolean};

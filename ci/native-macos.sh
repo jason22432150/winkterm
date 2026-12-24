@@ -94,6 +94,7 @@ python3 backend-rust/tests/desktop_ready_live.py "$app/Contents/MacOS/winkterm-r
 # a fresh mode-0700 directory below Darwin's system temp, and removes it.
 # Keep the rest of the build and all archived outputs checkout-local.
 TMPDIR=/private/tmp python3 backend-rust/tests/desktop_ai_live.py "$app/Contents/MacOS/winkterm-rust"
+TMPDIR=/private/tmp python3 backend-rust/tests/desktop_cli_chat_live.py "$app/Contents/MacOS/winkterm-rust"
 python3 "$gate" verify "$app" "$staged_web" "$staged_notices"
 
 # A private test archive is not an installer, notarized product or Developer

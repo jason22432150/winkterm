@@ -26,7 +26,7 @@ type Identity = { authenticated: boolean; role: string; rbac_enabled: boolean };
 const modelValue = (m: { provider: string; model: string }) => JSON.stringify([m.provider, m.model]);
 const policyFor = (mode: string) => mode === "reviewer" ? "read_only" : ["ask", "craft"].includes(mode) ? "ask" : null;
 
-export default function RustAISettings() {
+export default function RustAISettings({localSetup=0}:{localSetup?:number}) {
   const { locale } = useI18n();
   const {confirm}=useAppDialog(locale);
   const zh = locale === "zh";
@@ -209,7 +209,7 @@ export default function RustAISettings() {
       <GeneralPreferences />
       <TerminalAppearance />
       <RustSessionInventory />
-      <DesktopAI zh={zh} onAvailability={setDesktopAvailable} onChanged={()=>{void refresh().catch(()=>{});}}/>
+      <DesktopAI localSetup={localSetup} zh={zh} onAvailability={setDesktopAvailable} onChanged={()=>{void refresh().catch(()=>{});}}/>
       {message && <p role="status" data-rust-ai-message>{message}</p>}
       {inventory && <>
         <p>{tr("Configuration status does not indicate live connectivity.", "配置狀態不代表已連線。")}</p>

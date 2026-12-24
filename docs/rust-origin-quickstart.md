@@ -77,3 +77,7 @@ Prior draft's historical tests are not current branch acceptance. Source restora
 5. Follow [Tauri native desktop source and staging guide](../desktop-rust/README.md) for actual host prerequisites and packaging. Verify native WebView, installer, updater and reversible data/secret migration before replacing Python.
 
 No default switch, main merge, release or deployment until parity and physical platform acceptance.
+
+## 右側 Chat 使用已安裝的 CLI
+
+[設定 Codex CLI 純文字 Chat、其他提供者的適用範圍與常見問題](cli-chat-provider-compatibility.md)。

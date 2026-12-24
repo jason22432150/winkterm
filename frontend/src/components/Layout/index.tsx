@@ -116,6 +116,7 @@ export default function SplitLayout({ aiPanel }: LayoutProps) {
   } = usePanes();
 
   const [activeActivity, setActiveActivity] = useState<ActivityItem>("terminal");
+  const [localSetup,setLocalSetup]=useState(0);
   const [showAI, setShowAI] = useState(true);
   const [aiWidth, setAiWidth] = useState(320);
   const [isDesktop, setIsDesktop] = useState(
@@ -210,10 +211,10 @@ export default function SplitLayout({ aiPanel }: LayoutProps) {
   const renderAIPanel = useCallback((onClose?: () => void) => {
     if (!isValidElement(aiPanel)) return aiPanel;
     return cloneElement(
-      aiPanel as ReactElement<{ onClose?: () => void; toolTargets?: ToolTargetOption[] }>,
-      { onClose, toolTargets },
+      aiPanel as ReactElement<{ onClose?: () => void; toolTargets?: ToolTargetOption[]; visible?:boolean; onLocalSetup?:()=>void }>,
+      { onClose, toolTargets,visible:isCompact?activeActivity==="chat":showAI,onLocalSetup:()=>{setLocalSetup(x=>x+1);setActiveActivity("settings");} },
     );
-  }, [aiPanel, toolTargets]);
+  }, [aiPanel, toolTargets,isCompact,activeActivity,showAI]);
 
   // Backend session events → sync tab bar (agent-created visible terminals auto-add tab)
   const handleSessionCreated = useCallback((s: SessionInfo) => {
@@ -412,10 +413,10 @@ export default function SplitLayout({ aiPanel }: LayoutProps) {
           {activeActivity === "settings" &&
             (isCompact ? (
               <div className="side-panel-overlay">
-                <SettingsPanel />
+                <SettingsPanel localSetup={localSetup} />
               </div>
             ) : (
-              <SettingsPanel />
+              <SettingsPanel localSetup={localSetup} />
             ))}
         </div>
 

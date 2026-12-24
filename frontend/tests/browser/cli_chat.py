@@ -1,0 +1,81 @@
+"""Production static UI through real Chromium, with synthetic desktop HTTP boundary.
+Run: python tests/browser/cli_chat.py out. No agent account or external requests.
+"""
+import json, os, sys, threading, time, uuid
+from pathlib import Path
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from playwright.sync_api import sync_playwright, expect
+
+def run(web):
+    rows = [dict(provider=p, available=True, chat_selection=str(uuid.uuid4()),
+                 chat_capability=v, vendor_aliases=[], recent_models=[]) for p,v in
+            [('codex','text_only'),('cursor','no_tool_boundary'),('claude','official_cli_only')]]
+    tasks, started, stopped, fetched = {}, [], [], []
+    class Server(SimpleHTTPRequestHandler):
+        def __init__(self,*a,**kw):super().__init__(*a,directory=str(web),**kw)
+        def log_message(self,*a):pass
+        def reply(self,data,code=200):
+            b=json.dumps(data).encode();self.send_response(code);self.send_header("Content-Type","application/json")
+            self.send_header("Content-Length",str(len(b)));self.end_headers();self.wfile.write(b)
+        def api(self):
+            p=self.path
+            if p=="/health":return self.reply(dict(engine="rust",status="ok"))
+            if p=="/api/auth/status":return self.reply(dict(authenticated=True,configured=True,local=True,role="admin",session_id="winkterm-session-id-"+"0"*32))
+            if p=="/api/chat/conversations":return self.reply(dict(conversations=[]))
+            if p.startswith('/api/desktop-ai/agents'):
+                if self.headers.get('X-Access-Key')!='winkterm-session-id-'+'0'*32:return self.reply({},401)
+                v=json.loads(self.rfile.read(int(self.headers.get('Content-Length',0))) or b'{}')
+                if p.endswith('/agents'):return self.reply(dict(providers=rows,projects=[],tasks=[]))
+                if p.endswith('/model-catalog'):
+                    fetched.append(v);return self.reply(dict(source='vendor_catalog',models=['fixture-model']))
+                if p.endswith('/chat'):
+                    assert v['selection']==rows[0]['chat_selection'] and v['provider']=='codex' and v['confirmed']
+                    started.append(v);i=str(uuid.uuid4());reply=v['messages'][-1]['content']
+                    tasks[i]=dict(id=i,state='running' if reply.startswith('slow') else 'login_required' if reply=='logout' else 'completed',answer='<b>plain reply</b>',mode='text_chat')
+                    if reply=='slow launch':time.sleep(.65)
+                    return self.reply(dict(id=i,state='running',mode='text_chat'))
+                parts=p.split('/');i=parts[-2] if p.endswith('/cancel') else parts[-1]
+                if i in tasks:
+                    if p.endswith('/cancel'):stopped.append(i);tasks[i]['state']='cancelled'
+                    return self.reply(tasks[i])
+            return self.reply({},404)
+        def do_GET(self):
+            if self.path.startswith(('/api','/health','/ws')):return self.api()
+            return super().do_GET()
+        def do_POST(self):return self.api()
+    srv=ThreadingHTTPServer(('127.0.0.1',0),Server)
+    threading.Thread(target=srv.serve_forever,daemon=True).start();origin='http://127.0.0.1:'+str(srv.server_port)
+    try:
+        with sync_playwright() as pw:
+            browser=pw.chromium.launch(executable_path=os.environ.get('CHROME_PATH','/usr/bin/chromium'),args=['--no-sandbox','--disable-dev-shm-usage'])
+            page=browser.new_page(viewport={'width':int(os.getenv('VIEWPORT_WIDTH','1300')),'height':int(os.getenv('VIEWPORT_HEIGHT','850'))})
+            page.route('**/*',lambda r:r.continue_() if r.request.url.startswith((origin+'/','data:','blob:')) else r.abort())
+            page.add_init_script("localStorage.setItem('winkterm-language','en');localStorage.setItem('winkterm-theme','dark');")
+            page.goto(origin); sources=page.locator('[data-cli-chat-source]:visible');expect(sources).to_be_visible()
+            assert not started and not fetched
+            sources.select_option('cursor');expect(page.get_by_text('This CLI cannot guarantee',exact=False)).to_be_visible()
+            sources.select_option('claude');expect(page.get_by_text('Use the official interactive',exact=False)).to_be_visible()
+            sources.select_option('codex');field=page.get_by_role('textbox',name='CLI message')
+            page.get_by_text('Get models',exact=True).click();page.get_by_label('CLI model').select_option('fixture-model')
+            assert len(fetched)==1 and not started
+            field.fill('first');page.get_by_role('button',name='Send',exact=True).click()
+            expect(page.locator('.cli-chat-bubble p').last).to_have_text('<b>plain reply</b>')
+            assert not page.locator('.cli-chat-bubble p b').count()
+            field.fill('second');field.press('Enter');expect(page.locator('.cli-chat-bubble')).to_have_count(4)
+            assert [m['role'] for m in started[-1]['messages']]==['user','assistant','user']
+            # Changing executable identity also drops a previously completed conversation, without a provider request.
+            rows[0]['chat_selection']=str(uuid.uuid4())
+            page.evaluate("window.dispatchEvent(new Event('winkterm:cli-verified'))")
+            expect(page.get_by_label('CLI model')).to_have_value('__vendor_default__')
+            expect(page.locator('.cli-chat-bubble')).to_have_count(0)
+            field.fill('logout');field.press('Enter');expect(page.get_by_role('status').filter(has_text='Sign in to this CLI')).to_be_visible()
+            field.fill('slow pending');field.press('Enter');expect(page.get_by_role('button',name='Stop',exact=True)).to_be_visible()
+            page.get_by_role('button',name='Stop',exact=True).click();expect(page.get_by_role('status').filter(has_text='Stopped.')).to_be_visible()
+            assert len(stopped)==1
+            field.fill('slow launch');field.press('Enter');expect(page.get_by_role('button',name='Stop',exact=True)).to_be_visible()
+            page.locator('.ai-header-close:visible').click();page.wait_for_timeout(1300)
+            assert len(stopped)==2 and len(set(stopped))==2
+            assert len(started)==5 and all('terminal' not in str(x).lower() for x in started)
+            browser.close();print('PASS: right Chat; API disconnected; three CLI states; explicit catalog; 2-turn plain-text replies; executable identity isolation; login error; stop; close during delayed launch; zero external provider calls.')
+    finally:srv.shutdown();srv.server_close()
+if __name__=='__main__':run(Path(sys.argv[1]).resolve())

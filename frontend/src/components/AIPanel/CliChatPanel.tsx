@@ -1,0 +1,121 @@
+"use client";
+import {useEffect,useRef,useState} from "react";
+import {desktopRequest,DesktopRequestError} from "../DesktopAI/Models";
+import {getAccessKey} from "@/lib/auth";
+import {buildCliMessages,CLI_DEFAULT,modelChoices,type CLIMessage,type CLIRow} from "@/lib/cliChat.mjs";
+
+const base="/api/desktop-ai/agents";
+export const names={codex:"Codex CLI",claude:"Claude Code",cursor:"Cursor CLI"};
+type Job={id:string;mode:string;state:string;answer?:string};
+type Turn={id?:string;cancelled:boolean;cancelRequest?:Promise<unknown>;token:string;origin:string};
+const taskID=(x:unknown):x is string=>typeof x==="string"&&/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(x);
+function sameIdentity(t:Turn){return !!t.token&&t.token===getAccessKey()&&t.origin===location.origin;}
+async function cancelJob(t:Turn){
+  t.cancelled=true;
+  if(!t.id||!sameIdentity(t))return;
+  // Share an in-flight cancellation instead of reporting it as confirmed early.
+  t.cancelRequest??=desktopRequest(base+"/"+t.id+"/cancel","POST");
+  await t.cancelRequest;
+}
+const wait=(ms:number)=>new Promise(r=>setTimeout(r,ms));
+
+export default function CliChatPanel({row,zh,refresh,onSetup}:{row:CLIRow;zh:boolean;refresh:()=>void;onSetup:()=>void}){
+  const tr=(en:string,tw:string)=>zh?tw:en;
+  const [model,setModel]=useState(CLI_DEFAULT),[catalog,setCatalog]=useState<string[]>([]),[loading,setLoading]=useState(false);
+  const [draft,setDraft]=useState(""),[history,setHistory]=useState<CLIMessage[]>([]),[busy,setBusy]=useState(false);
+  const [status,setStatus]=useState(""),[pending,setPending]=useState("");
+  const running=useRef<Turn|null>(null),alive=useRef(true),revision=useRef(0),end=useRef<HTMLDivElement>(null);
+  useEffect(()=>{revision.current++;alive.current=true;return()=>{alive.current=false;const t=running.current;if(t)void cancelJob(t).catch(()=>{});};},[]);
+  useEffect(()=>{end.current?.scrollIntoView({block:"nearest"});},[pending,history,status]);
+  const choices=modelChoices(row,catalog);
+  function reset(m:string){revision.current++;setModel(m);setHistory([]);setDraft("");setStatus("");setPending("");setLoading(false);}
+  async function models(){
+    const epoch=++revision.current;setLoading(true);setStatus("");
+    try{const v=await desktopRequest<{models:string[];source?:string}>(base+"/model-catalog","POST",{provider:row.provider,confirmed:true});
+      if(alive.current&&epoch===revision.current){setCatalog(Array.isArray(v.models)?v.models:[]);if(!v.models?.length)setStatus(tr("No models returned. The CLI default is still available.","未取得模型清單；仍可選擇官方 CLI 預設模型。"));}}
+    catch{if(alive.current&&epoch===revision.current)setStatus(tr("Could not read the model list.","無法讀取模型清單。"));}
+    finally{if(alive.current&&epoch===revision.current)setLoading(false);}
+  }
+  const reasons:Record<string,string>={
+    login_required:tr("Sign in to this CLI from AI workspace → Local agents, then send again.","請至「AI 工作區 → 本機代理」登入這個 CLI，再重新傳送。"),
+    changed:tr("CLI or login changed. Verify it again in Local agents and start a new chat.","CLI 或登入狀態已改變。請至本機代理重新驗證，再開新對話。"),
+    timeout:tr("The CLI timed out. Nothing was retried.","CLI 回應逾時，未自動重送。"),
+    cancelled:tr("Stopped.","已停止。"),failed:tr("CLI did not return a text reply. Check account, model and CLI version.","CLI 未傳回文字回覆。請確認登入、模型及 CLI 版本。")
+  };
+  async function send(){
+    const msgs=buildCliMessages(history,draft.trim());if(!row.usable||!msgs||running.current)return;
+    const t:Turn={cancelled:false,token:getAccessKey(),origin:location.origin};running.current=t;
+    setBusy(true);setPending(msgs[msgs.length-1].content);setDraft("");setStatus(tr("Waiting for a CLI reply…","正在等候 CLI 回覆…"));
+    const valid=()=>alive.current&&running.current===t&&sameIdentity(t);
+    try{
+      // Keep the start response even on unmount: if already accepted, its returned ID must be cancelled.
+      let job=await desktopRequest<Job>(base+"/chat","POST",{provider:row.provider,selection:row.chat_selection,model,messages:msgs,confirmed:true});
+      if(!taskID(job.id)||job.mode!=="text_chat")throw new Error("invalid job");
+      t.id=job.id;
+      const deadline=Date.now()+150000;
+      while(true){
+        if(!valid()){await cancelJob(t);break;}
+        if(Date.now()>deadline)throw new Error("status timeout");
+        if(t.cancelled){
+          await cancelJob(t);
+          const last:Job=await desktopRequest<Job>(base+"/"+t.id);
+          if(!valid())break;
+          if(last.id!==t.id||last.mode!=="text_chat")throw new Error("invalid status");
+          if(last.state==="running"||last.state==="cancelling"){await wait(300);continue;}
+          setStatus(last.state==="cancelled"?reasons.cancelled:last.state==="completed"?
+            tr("Already completed before stop.","這次回覆在停止前已完成。"):reasons[last.state]||reasons.failed);
+          break;
+        }
+        if(job.state==="completed"){
+          if(typeof job.answer!=="string"||!job.answer.trim()||new TextEncoder().encode(job.answer).length>32768)throw new Error("invalid answer");
+          setHistory([...msgs,{role:"assistant",content:job.answer}]);setStatus("");break;
+        }
+        if(job.state!=="running"&&job.state!=="cancelling"){
+          if(job.state==="changed"||job.state==="login_required")setHistory([]);
+          setStatus(reasons[job.state]||reasons.failed);setDraft(msgs[msgs.length-1].content);break;
+        }
+        await wait(300);if(!valid()||t.cancelled)continue;
+        const next:Job=await desktopRequest<Job>(base+"/"+t.id);
+        if(next.id!==t.id||next.mode!=="text_chat")throw new Error("invalid job");
+        job=next;
+      }
+    }catch(e){
+      try{await cancelJob(t);}catch{/* a lost network response never authorizes a retry */}
+      if(valid()&&e instanceof DesktopRequestError&&[401,403,409].includes(e.status)){setHistory([]);setDraft("");setStatus(e.status===409?reasons.changed:reasons.login_required);refresh();}
+      else if(valid()){setStatus(tr("Could not confirm the result. No automatic retry; check Local agents before sending again.","無法確認結果，未自動重送；請先查看本機代理狀態。"));setDraft(msgs[msgs.length-1].content);}
+    }finally{
+      if(alive.current&&running.current===t){setBusy(false);setPending("");if(!sameIdentity(t)){setHistory([]);setDraft("");setStatus(tr("Session changed. Reopen the panel.","登入工作階段已變更，請重新開啟面板。"));}}
+      if(running.current===t)running.current=null;
+    }
+  }
+  async function stop(){
+    const t=running.current;if(!t)return;
+    setStatus(tr("Stopping…","正在停止…"));
+    try{await cancelJob(t);}catch{if(alive.current)setStatus(tr("Could not confirm cancellation.","尚未確認取消結果。"));}
+  }
+  return <section className="cli-chat" aria-label={names[row.provider]+" Chat"}>
+    {!row.usable?<div className="cli-chat-empty"><strong>{names[row.provider]}</strong>
+      <p>{row.chat_capability==="unsupported_platform"?tr("Text chat with this CLI is not supported on this platform.","此平台尚不支援這個 CLI 的純文字對話。"):
+        row.provider==="codex"&&!row.available?tr("Open AI workspace → Local agents to verify the installed Codex CLI, then sign in to its private account. No API key is needed.","請至「AI 工作區 → 本機代理」驗證已安裝的 Codex CLI 並登入專用帳號，不需 API 金鑰。"):
+        row.provider==="codex"&&row.chat_capability!=="text_only"?tr("This build supports tool-free chat with Codex CLI 0.180.0. The verified CLI version is not supported; other versions are not assumed compatible.","此版本的純文字對話支援 Codex CLI 0.180.0；目前已驗證的 CLI 版本不受支援，其他版本不預設相容。"):
+        row.chat_capability==="official_cli_only"?tr("Use the official interactive CLI in Local agents. Subscription chat is not bridged to this panel.","可至本機代理使用官方 CLI 互動介面；本側欄不會代用訂閱帳號傳送訊息。"):
+        row.chat_capability!=="text_only"?tr("This CLI cannot guarantee tool-free chat here. No commands or messages will be sent.","此 CLI 目前無法保證停用所有工具，因此不會發送訊息或執行指令。"):
+        tr("Verify this CLI in AI workspace → Local agents first. No API key is needed.","請先到「AI 工作區 → 本機代理」驗證此 CLI，不必填 API 金鑰。")}</p>
+      <button onClick={onSetup}>{tr("Open Local agents","開啟本機代理")}</button> <button onClick={refresh}>{tr("Refresh status","重新檢查")}</button></div>:<>
+      <div className="cli-chat-controls"><label>{tr("Model","模型")} <select aria-label={tr("CLI model","CLI 模型")} value={model} onChange={e=>reset(e.target.value)} disabled={busy}>
+        {choices.map(x=><option key={x} value={x}>{x===CLI_DEFAULT?tr("CLI default","官方 CLI 預設模型"):x}</option>)}</select></label>
+        <button disabled={busy||loading} onClick={models}>{tr("Get models","讀取模型")}</button>
+        <button disabled={busy||(!history.length&&!draft&&!status)} onClick={()=>reset(model)}>{tr("New chat","新對話")}</button></div>
+      <p className="cli-chat-help">{tr("Only this chat goes to the selected CLI account. No project, terminal, commands, or API key. Changing model or source starts fresh.","只會將本對話送給所選 CLI 帳號，不含專案或終端內容，不執行指令，也不需 API 金鑰。切換模型或來源會開啟新對話。")}</p>
+      <div className="ai-messages" role="log" aria-live="polite">{history.map((m,i)=><div key={i} className="cli-chat-bubble"><b>{m.role==="user"?tr("You","你"):names[row.provider]}</b><p>{m.content}</p></div>)}
+        {pending&&<div className="cli-chat-bubble"><b>{tr("You","你")}</b><p>{pending}</p></div>}
+        {status&&<p role="status">{status}</p>}<div ref={end}/></div>
+      <form className="cli-chat-compose" onSubmit={e=>{e.preventDefault();void send();}}>
+        <textarea placeholder={tr("Message your CLI…","輸入訊息給 CLI…")} aria-label={tr("CLI message","CLI 訊息")} value={draft} disabled={busy} onChange={e=>setDraft(e.target.value)}
+          onKeyDown={e=>{if(e.key==="Enter"&&!e.shiftKey&&!e.nativeEvent.isComposing&&e.nativeEvent.keyCode!==229){e.preventDefault();void send();}}}/>
+        {draft&&!buildCliMessages([],draft.trim())&&draft.trim()&&<small>{tr("Maximum 8,192 UTF-8 bytes per message.","每則訊息最多 8,192 個 UTF-8 位元組。")}</small>}
+        <div><button type="button" onClick={onSetup}>{tr("Account setup","帳號設定")}</button>
+        {busy?<button type="button" onClick={()=>void stop()}>{tr("Stop","停止")}</button>:<button type="submit" disabled={!buildCliMessages([],draft.trim())}>{tr("Send","傳送")}</button>}</div></form>
+    </>}
+  </section>;
+}

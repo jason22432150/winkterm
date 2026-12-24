@@ -1425,3 +1425,21 @@
 .ai-title-actions { flex-shrink: 0; padding: 4px 8px; }
 .ai-title-actions button { color: var(--fg-primary); background: var(--bg-tertiary); border: 1px solid var(--border-default); border-radius: 4px; padding: 4px 8px; cursor: pointer; }
 .ai-title-actions button:disabled { opacity: .5; cursor: default; }
+
+.cli-chat-source,.cli-chat-controls,.cli-chat-compose { padding: 8px 10px; border-bottom: 1px solid var(--border-default); }
+.cli-chat-source,.cli-chat-controls,.cli-chat-compose>div { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+.cli-chat-source select { flex:1; }
+.cli-chat select,.cli-chat-source select,.cli-chat button,.cli-chat textarea { background:var(--bg-tertiary); color:var(--fg-primary); border:1px solid var(--border-default); border-radius:4px; padding:5px; font:inherit; max-width:100%; }
+.cli-chat button:not(:disabled){cursor:pointer}
+.cli-chat button:disabled{opacity:.55}
+.cli-chat { display:flex; flex:1; flex-direction:column; min-height:0; min-width:0; overflow:auto }
+.cli-chat-help,.cli-chat-empty { margin:8px 10px; line-height:1.45; font-size:13px; }
+.cli-chat-bubble p { white-space:pre-wrap; overflow-wrap:anywhere; margin:3px 0 10px; }
+.cli-chat-compose { display:grid; gap:6px; border-top:1px solid var(--border-default); }
+.cli-chat-compose textarea { width:100%; min-height:54px; box-sizing:border-box; resize:vertical; }
+.cli-chat-compose>div { justify-content:space-between; }
+
+/* The optional browser-session Sign out control floats at the lower-right.
+   Give it its own row below the CLI actions, including in narrow sidebars.
+   WKWebView desktop sessions do not have this control; no gap is reserved. */
+body:has([data-winkterm-floating-session-control]) .cli-chat-compose { padding-bottom: calc(3.25rem + env(safe-area-inset-bottom, 0px)); }

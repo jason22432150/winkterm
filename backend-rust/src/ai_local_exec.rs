@@ -571,3 +571,7 @@ mod tests {
         assert_eq!(output.exit_code,Some(0));
     }
 }
+
+#[cfg(unix)]
+#[path = "desktop_codex_rpc.rs"]
+pub(crate) mod desktop_codex_rpc;

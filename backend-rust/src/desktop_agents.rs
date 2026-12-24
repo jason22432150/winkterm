@@ -17,6 +17,8 @@ use uuid::Uuid;
 
 #[path = "desktop_agent_terminal.rs"]
 mod terminal;
+#[path = "desktop_cli_chat.rs"]
+mod cli_chat;
 use axum::extract::Query;
 
 const MAX_RECORDS: usize = 32;
@@ -67,7 +69,7 @@ impl Identity {
     fn valid(&self) -> bool { Self::capture(&self.path,self.file).is_ok_and(|current| current == *self) }
 }
 #[derive(Clone)]
-struct Binary { identity: Identity, version: String }
+struct Binary { identity: Identity, version: String, selection: Uuid, chat_account: Arc<Mutex<Option<[u8;32]>>> }
 #[derive(Clone, Serialize)]
 struct ProjectView { id: Uuid, path: String }
 #[derive(Clone)]
@@ -83,6 +85,7 @@ struct Task {
 }
 #[derive(Default)]
 struct Records {
+    chats: HashMap<Uuid, cli_chat::ChatRecord>,
     projects: HashMap<Uuid, Project>, binaries: HashMap<Provider, Binary>, tasks: HashMap<Uuid, Task>,
 }
 pub struct DesktopAgents {
@@ -174,6 +177,7 @@ async fn context(state: &AppState, headers: &HeaderMap, ext: Ext) -> Result<Arc<
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/desktop-ai/agents", get(list))
+        .route("/api/desktop-ai/agents/chat", post(cli_chat::start))
         .route("/api/desktop-ai/agents/project", post(project))
         .route("/api/desktop-ai/agents/discover", post(discover))
         .route("/api/desktop-ai/agents/pick-path", post(pick_path))
@@ -235,6 +239,7 @@ async fn list(State(state): State<AppState>, headers: HeaderMap, ext: Ext) -> Re
     let providers: Vec<_> = [Provider::Codex,Provider::Cursor,Provider::Claude].into_iter().map(|p| {
         let binary = records.binaries.get(&p).filter(|b| b.identity.valid());
         json!({"provider":p,"names":p.names(),"available":binary.is_some(),
+            "chat_capability":cli_chat::capability(p,binary),"chat_selection":binary.map(|b|b.selection),
             "version":binary.map(|b|&b.version),"path":binary.map(|b|&b.identity.path),"candidates":candidates(p,engine.real_home.as_deref()),
             "recent_models":observed_models(&records,p),"vendor_aliases":vendor_aliases(p),
             "run_supported":p.run_supported(),"mode":p.mode(),"streaming":p.mode()=="interactive"})
@@ -421,7 +426,9 @@ async fn discover(State(state): State<AppState>, headers: HeaderMap, ext: Ext, J
         let output=result.ok().and_then(Result::ok).filter(|o|o.exit_code==Some(0)).ok_or_else(invalid)?;
         let version=std::str::from_utf8(&output.stdout).map_err(|_|invalid())?.trim().to_string();
         if !valid_version(req.provider,&version) || !identity.valid() { return Err(invalid()); }
-        engine.lock().binaries.insert(req.provider,Binary{identity:identity.clone(),version:version.clone()});
+        let mut records=engine.lock();
+        if records.chats.values().any(|t|t.busy()){return Err(conflict())}
+        records.binaries.insert(req.provider,Binary{identity:identity.clone(),version:version.clone(),selection:Uuid::new_v4(),chat_account:Default::default()});
         Ok(Json(json!({"provider":req.provider,"path":identity.path,"version":version,"run_supported":req.provider.run_supported(),"available":true,"mode":req.provider.mode(),"streaming":req.provider.mode()=="interactive"})))
     }
 }
@@ -582,18 +589,21 @@ fn launch(engine:Arc<DesktopAgents>,provider:Provider,project_id:Uuid,model:Stri
         Ok(view)
     }
 }
-async fn status(State(state):State<AppState>,headers:HeaderMap,ext:Ext,RoutePath(id):RoutePath<Uuid>)->Result<Json<TaskView>,Response>{
+async fn status(State(state):State<AppState>,headers:HeaderMap,ext:Ext,RoutePath(id):RoutePath<Uuid>)->Result<Json<Value>,Response>{
     let engine=context(&state,&headers,ext).await?;
-    let result=engine.lock().tasks.get(&id).map(|t|Json(t.view.clone())).ok_or_else(missing);
+    let records=engine.lock();
+    if let Some(chat)=records.chats.get(&id){return Ok(Json(chat.view()))}
+    let result=records.tasks.get(&id).map(|t|Json(json!(t.view))).ok_or_else(missing);
     result
 }
-async fn cancel(State(state):State<AppState>,headers:HeaderMap,ext:Ext,RoutePath(id):RoutePath<Uuid>)->Result<Json<TaskView>,Response>{
+async fn cancel(State(state):State<AppState>,headers:HeaderMap,ext:Ext,RoutePath(id):RoutePath<Uuid>)->Result<Json<Value>,Response>{
     let engine=context(&state,&headers,ext).await?;
     let mut records=engine.lock();
+    if let Some(chat)=records.chats.get_mut(&id){return Ok(Json(chat.stop()))}
     let task=records.tasks.get_mut(&id).ok_or_else(missing)?;
     if let Some(tx)=task.cancel.take(){task.view.state="cancelling";let _=tx.send(());}
     if task.view.state=="running"{if let Some(tui)=&task.terminal{task.view.state="cancelling";tui.cancel();}}
-    Ok(Json(task.view.clone()))
+    Ok(Json(json!(task.view)))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -654,7 +664,7 @@ mod tests {
         {
             let mut r=engine.lock();
             r.projects.insert(id,Project{identity,view:ProjectView{id,path:project.to_string_lossy().into_owned()}});
-            r.binaries.insert(Provider::Codex,Binary{identity:Identity::capture(&path,true).unwrap(),version:"codex-cli 1.0".into()});
+            r.binaries.insert(Provider::Codex,Binary{identity:Identity::capture(&path,true).unwrap(),version:"codex-cli 1.0".into(),selection:Uuid::new_v4(),chat_account:Default::default()});
         }
         let task=launch(engine.clone(),Provider::Codex,id,"test".into(),"test".into(),None,None).map_err(|_|"launch").unwrap();
         tokio::time::timeout(Duration::from_secs(3),async{

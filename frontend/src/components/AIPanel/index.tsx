@@ -12,6 +12,12 @@ import "./AIPanel.css";
 import RustToolPanel, { type ToolTargetOption } from "./RustToolPanel";
 import RustReviewerPanel from "./RustReviewerPanel";
 
+import CliChatPanel,{names as cliNames} from "./CliChatPanel";
+import {desktopRequest} from "../DesktopAI/Models";
+import {cliRows,type CLIRow,type CLIProvider} from "@/lib/cliChat.mjs";
+import {useBackendEngine} from "@/lib/backendEngine";
+import {getAccessKey} from "@/lib/auth";
+
 interface ModelInfo {
   id: string;
   name: string;
@@ -420,10 +426,22 @@ function ConvTabs({
   );
 }
 
-export default function AIPanel({ onClose, toolTargets = [] }: { onClose?: () => void; toolTargets?: ToolTargetOption[] }) {
+export default function AIPanel({ onClose, toolTargets = [], visible=true, onLocalSetup }: { onClose?: () => void; toolTargets?: ToolTargetOption[]; visible?:boolean; onLocalSetup?:()=>void }) {
   const { t, locale } = useI18n();
   const {confirm,prompt}=useAppDialog(locale);
   const chat = useChatWs();
+  const backend=useBackendEngine();
+  const [source,setSource]=useState<"api"|CLIProvider>("api"),[providers,setProviders]=useState<CLIRow[]>([]),[refreshNo,setRefresh]=useState(0);
+  const authGeneration=getAccessKey();
+  useEffect(()=>{
+    if(!visible||backend.engine!=="rust"||!authGeneration)return;
+    const c=new AbortController();let seq=0;
+    const load=()=>{const attempt=++seq;void desktopRequest<{providers:unknown}>("/api/desktop-ai/agents","GET",undefined,c.signal).then(v=>{
+      if(!c.signal.aborted&&attempt===seq)setProviders(cliRows(v.providers));
+    }).catch(()=>{if(!c.signal.aborted&&attempt===seq)setProviders([]);});};
+    load();window.addEventListener("focus",load);window.addEventListener("winkterm:cli-verified",load);return()=>{c.abort();window.removeEventListener("focus",load);window.removeEventListener("winkterm:cli-verified",load);};
+  },[backend.engine,backend.origin,visible,authGeneration,refreshNo]);
+  const cli=providers.find(p=>p.provider===source);
   const [titleBusy, setTitleBusy] = useState(false);
   const titlePending = useRef(false);
   const { rustToolBusy, engine, conversations, activeConvId, messages, isStreaming, isConnected, error, mode, model, inputTokens, outputTokens, maxContext, messageQueue, pendingApproval, sendMessage, stopGeneration, sendToolDecision, interruptAndSend, removeFromQueue, newConversation, switchConversation, deleteConversation, updateConvTitle, switchMode, switchModel, reconnect } = chat;
@@ -584,16 +602,16 @@ export default function AIPanel({ onClose, toolTargets = [] }: { onClose?: () =>
       <div className="ai-header">
         <div className="ai-header-left">
           <span className="ai-header-icon">{MODE_ICONS[mode]}</span>
-          <span className="ai-header-title">{t(modeKeys.label)}</span>
+          <span className="ai-header-title">{source==="api"?t(modeKeys.label):(cliNames[source]+" Chat")}</span>
         </div>
         <div className="ai-header-actions">
-          <div className="ai-status">
+          {source==="api"&&<div className="ai-status">
             <span className={`ai-status-dot ${isConnected ? "" : "disconnected"}`} />
             {isConnected ? t("ai.connected") : t("ai.disconnected")}
-          </div>
+          </div>}
           {onClose && (
             <>
-              <button
+              {source==="api"&&<button
                 type="button"
                 className="ai-header-icon-btn"
                 onClick={newConversation}
@@ -605,7 +623,7 @@ export default function AIPanel({ onClose, toolTargets = [] }: { onClose?: () =>
                   <line x1="12" y1="5" x2="12" y2="19" />
                   <line x1="5" y1="12" x2="19" y2="12" />
                 </svg>
-              </button>
+              </button>}
               <button
                 type="button"
                 className="ai-header-icon-btn ai-header-close"
@@ -619,6 +637,12 @@ export default function AIPanel({ onClose, toolTargets = [] }: { onClose?: () =>
         </div>
       </div>
 
+      {providers.length>0&&<label className="cli-chat-source">{locale==="zh"?"對話來源":"Chat source"}
+        <select data-cli-chat-source value={source} onChange={e=>setSource(e.target.value as typeof source)} disabled={source==="api"&&(isStreaming||rustToolBusy)}>
+          <option value="api">{locale==="zh"?"模型 API／本機模型":"Model API / local model"}</option>
+          {providers.map(p=><option key={p.provider} value={p.provider}>{cliNames[p.provider]}{p.usable?"":locale==="zh"?"（查看狀態）":" (see status)"}</option>)}
+        </select></label>}
+      {source!=="api"?visible&&(cli?<CliChatPanel key={[source,cli.chat_selection,cli.chat_capability,cli.usable,authGeneration].join(":")} row={cli} zh={locale==="zh"} refresh={()=>setRefresh(x=>x+1)} onSetup={()=>onLocalSetup?.()}/>:<p role="status">{locale==="zh"?"本機 CLI 已離線。":"Local CLI unavailable."} <button onClick={()=>setSource("api")}>{locale==="zh"?"返回模型對話":"Back to model chat"}</button></p>):<>
       <ConvTabs
         conversations={conversations}
         activeConvId={activeConvId}
@@ -796,7 +820,7 @@ export default function AIPanel({ onClose, toolTargets = [] }: { onClose?: () =>
             disabled={!isConnected || engine !== "python"}
           >
             {MODE_ICONS[mode]}
-            <span className="ai-mode-btn-text">{t(modeKeys.label)}</span>
+            <span className="ai-mode-btn-text">{source==="api"?t(modeKeys.label):(cliNames[source]+" Chat")}</span>
             <span className="ai-mode-arrow">▼</span>
           </button>
         </div>
@@ -863,6 +887,7 @@ export default function AIPanel({ onClose, toolTargets = [] }: { onClose?: () =>
         </div>
       </div>
       </div>
+      </>}
     </div>
   );
 }
