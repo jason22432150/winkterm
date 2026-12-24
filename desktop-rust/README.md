@@ -139,3 +139,34 @@ claimed. Test on macOS arm64/x86_64, Windows x86_64, Linux x86_64; verify exact
 bundle resource and adjacent sidecar paths, native startup, credential-free
 stdout, navigation restrictions, real local terminal cleanup on close,
 failure handling, and clean restart before replacing Python desktop.
+
+## Private Origin native Linux test gate
+
+The separate `linux-native` job is limited to native/backend/frontend/CI
+changes. It consumes the exact upstream tested Rust debug sidecar and static
+web output; `prepare.py --ci-test` is Linux x86_64-specific and never relabels
+a debug binary as a native release. The pinned Rust 1.100.1 / Debian 13 image
+is verified by public Docker Registry manifest digest
+`sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f`.
+The build uses the signed Debian snapshot dated 2026-12-21 (intentionally
+refresh this fixed snapshot for security updates), exact Cargo locks and
+existing frontend lockfile. No unsigned repositories are used. The isolated
+runner must support installing development packages; the job fails explicitly
+if not root inside that container and never invokes sudo. It does not deploy,
+sign or publish.
+
+The private unsigned **native test archive** uses the actual Tauri binary and
+adjacent Rust sidecar, exact `lib/WinkTerm Rust Desktop/web` and notices layout,
+a SHA-256 manifest and dependency inventory. No GTK/WebKit system libraries
+are included. Cargo package and npm lock metadata provide a useful license
+inventory, not legal clearance or a complete standards-certified SBOM.
+Keep the whole directory together, verify its SHA-256 manifest, and run
+`./bin/winkterm-desktop` on a compatible Debian 13 x86_64 graphical desktop.
+This is not a .deb/AppImage or a signed build, and does not prove Debian 12,
+macOS or Windows compatibility.
+
+Do not confuse a native compile/link check (`ldd` verifies required runtime
+libraries) with actual native UI, login and terminal acceptance. After a real
+package is available, run it on a disposable graphical account and verify the
+first WebView loads, only the private loopback endpoint is used, the local
+terminal works, closing exits its child and restarting opens a new session.
