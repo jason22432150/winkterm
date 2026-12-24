@@ -150,6 +150,29 @@ fn enqueue_tracked_user(queue: &LocalInputQueue, alive: &AtomicBool,
     Ok(receipt)
 }
 
+// Do not hand a newly opened interactive shell the daemon's API, vault,
+// RBAC or model-provider credentials automatically. This is environment
+// hygiene, not an OS sandbox: a trusted administrator shell may still access
+// files/processes that the current OS account can read.
+fn service_env_key(key: &std::ffi::OsStr) -> bool {
+    let key = key.to_string_lossy().to_ascii_uppercase();
+    key.starts_with("WINKTERM_") || matches!(key.as_str(),
+        "OPENAI_API_KEY" | "ANTHROPIC_API_KEY" | "AZURE_OPENAI_API_KEY" |
+        "OLLAMA_API_KEY" | "OPENROUTER_API_KEY" | "MINIMAX_API_KEY" |
+        "GEMINI_API_KEY" | "GOOGLE_API_KEY" | "XAI_API_KEY" |
+        "DEEPSEEK_API_KEY" | "MISTRAL_API_KEY")
+}
+fn strip_service_pty_env(command: &mut CommandBuilder) {
+    // The process environment may contain non-Unicode values; also inspect
+    // the builder's actual inherited environment for native-platform entries.
+    let mut keys: Vec<std::ffi::OsString> = std::env::vars_os()
+        .map(|(key, _)| key).filter(|key| service_env_key(key)).collect();
+    keys.extend(command.iter_full_env_as_str()
+        .filter(|(key, _)| service_env_key(std::ffi::OsStr::new(key)))
+        .map(|(key, _)| std::ffi::OsString::from(key)));
+    for key in keys { command.env_remove(key); }
+}
+
 pub struct Terminal {
     input: Arc<LocalInputQueue>,
     alive: Arc<AtomicBool>,
@@ -169,6 +192,7 @@ impl Terminal {
             pixel_height: 0,
         })?;
         let mut command = CommandBuilder::new_default_prog();
+        strip_service_pty_env(&mut command);
         command.env("TERM", "xterm-256color");
         let mut reader = pair.master.try_clone_reader()?;
         let mut writer = pair.master.take_writer()?;
@@ -1183,5 +1207,21 @@ pub mod input_coordinator {
             assert!(queue.close().is_empty());
             assert_eq!(queue.state(), State::Closed);
         }
+    }
+}
+
+#[cfg(test)]
+mod pty_environment_tests {
+    use super::*;
+    #[test]
+    fn strips_service_and_provider_keys_case_insensitively_preserving_other_env() {
+        let mut cmd=CommandBuilder::new_default_prog();
+        let protected=["WINKTERM_WEB_ACCESS_KEY","WINKTERM_RBAC_USERS_JSON","winkterm_new_key",
+            "OPENAI_API_KEY","Anthropic_Api_Key","GEMINI_API_KEY"];
+        for key in protected { cmd.env(key,"synthetic"); }
+        cmd.env("APP_VISIBLE_TEST_FIXTURE","preserve");
+        strip_service_pty_env(&mut cmd);
+        for key in protected { assert!(cmd.get_env(key).is_none()); }
+        assert_eq!(cmd.get_env("APP_VISIBLE_TEST_FIXTURE"), Some(std::ffi::OsStr::new("preserve")));
     }
 }

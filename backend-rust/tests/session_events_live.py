@@ -4,16 +4,20 @@ import json, os, secrets, socket, subprocess, sys, tempfile, time
 from pathlib import Path
 from ws_live import http, issue, upgrade
 
-def status(port, path, token=None):
+def status(port, path, token=None, extra=None):
     conn = http_client.HTTPConnection("127.0.0.1", port, timeout=4)
-    conn.request("GET", path, headers=({"X-Access-Key": token} if token else {}))
+    headers=dict(extra or {})
+    if token: headers["X-Access-Key"]=token
+    conn.request("GET", path, headers=headers)
     response = conn.getresponse(); code = response.status; response.close(); conn.close(); return code
 
 def stream(port, token):
     conn = http_client.HTTPConnection("127.0.0.1", port, timeout=6)
     conn.request("GET", "/api/session-events", headers={"X-Access-Key": token, "Accept":"text/event-stream"})
     res = conn.getresponse()
-    assert res.status == 200, f"Session feed status {res.status}"
+    if res.status != 200:
+        code = res.status; res.close(); conn.close()
+        raise AssertionError(f"Session feed status {code}")
     assert res.getheader("Content-Type").startswith("text/event-stream")
     assert res.getheader("Cache-Control") == "no-store"
     return conn, res
@@ -68,9 +72,24 @@ def main(binary):
             assert status(port,"/api/session-events")==401
             assert status(port,"/api/session-events?key="+admin)==401
             assert status(port,"/api/session-events",viewer)==403
+            assert status(port,"/api/session-events",extra={"Authorization":"Bearer "+admin})==401
+            assert status(port,"/api/session-events?key="+admin,admin)==400
+            assert status(port,"/api/session-events",admin,{"Origin":"https://untrusted.invalid"})==403
+            assert status(port,"/api/session-events","invalid-key")==401
             c,r=stream(port,admin);opened.append(c);snapshot(r,set())
             c2,r2=stream(port,admin);opened.append(c2);snapshot(r2,set())
             assert status(port,"/api/session-events",admin)==429
+            r2.close();c2.close()
+            # Socket closure can be noticed at the next heartbeat; do not
+            # require an instantaneous OS-level disconnect.
+            for _ in range(15):
+                try:
+                    c2,r2=stream(port,admin)
+                    break
+                except AssertionError:
+                    time.sleep(.5)
+            else:raise AssertionError("Closed feed did not reclaim capacity")
+            opened.append(c2);snapshot(r2,set())
             co,ro=stream(port,op);opened.append(co);snapshot(ro,set())
             sid="events"
             state,term=upgrade(port,issue(port,admin,sid),session=sid);assert state==101

@@ -17,7 +17,7 @@ export WINKTERM_STATIC_DIR="$PWD/web"
 ./winkterm-rust
 ```
 
-Open `http://127.0.0.1:8001` and enter the newly generated key in the UI. Keep it local; don't put it in Git. Original Python configuration/chat history under `~/.winkterm` is untouched. AI is off unless configured; local/SSH command dispatch defaults to off. VNC experimental opt-in: `WINKTERM_VNC_EXPERIMENTAL=1`.
+Open `http://127.0.0.1:8001` and enter the newly generated key in the UI. Keep it local; don't put it in Git. Original Python configuration/chat history under `~/.winkterm` is untouched. AI is off unless configured; local/SSH command dispatch defaults to off. New interactive PTYs exclude inherited WINKTERM_* and common model API credential variables while retaining ordinary environment. This is not an OS sandbox; a local administrator terminal runs as the daemon user and can access that account’s permitted files/processes. VNC experimental opt-in: `WINKTERM_VNC_EXPERIMENTAL=1`.
 
 In another terminal use `WINKTERM_BASE_URL=http://127.0.0.1:8001`, set `WINKTERM_ACCESS_KEY` to your local test server key, and run `./winkterm-rust-cli health` or `./winkterm-rust-cli sessions list`. These are read-only operations; the legacy-handshake stdio Rust MCP adapter is now available as `./winkterm-rust-cli mcp` with `winkterm_health` and `winkterm_sessions_list`. No Rust MCP mutation server, newer stateless MCP protocol or legacy backend fallback. See [CLI MCP setup](../cli-rust/README.md).
 
