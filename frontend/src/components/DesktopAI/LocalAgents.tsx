@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import axios from "@/lib/axios";
+import { desktopRequest } from "./Models";
+import { getAccessKey } from "@/lib/auth";
 import { Terminal as XTerm } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 
@@ -17,10 +18,12 @@ export function manualLoginCommand(login: Login): string {
     Object.entries(login.env).map(([key, value]) => quote(key + "=" + value)).join(" ") +
     " " + [login.executable, ...login.args].map(quote).join(" ");
 }
+type Request = <T>(path: string, method?: string, body?: unknown, signal?: AbortSignal) => Promise<T>;
+type BoundIdentity = { origin: string; token: string };
 type Frame = { offset: number; next: number; data: string; active: boolean; outcome: string };
 /** True vendor PTY. Render with xterm, not HTML, no link/clipboard addons,
  * no automated permission answers. Only a user's terminal keystrokes enter. */
-function VendorTerminal({ id, zh }: { id: string; zh: boolean }) {
+function VendorTerminal({ id, zh, request }: { id: string; zh: boolean; request: Request }) {
   const mount = useRef<HTMLDivElement>(null);
   const [error,setError] = useState(false);
   useEffect(() => {
@@ -29,6 +32,7 @@ function VendorTerminal({ id, zh }: { id: string; zh: boolean }) {
     term.open(mount.current);
     term.focus();
     let alive=true, active=true, offset=0;
+    const controller=new AbortController();
     let timeout: ReturnType<typeof setTimeout>;
     let pending=Promise.resolve();
     let queued=0;
@@ -39,15 +43,14 @@ function VendorTerminal({ id, zh }: { id: string; zh: boolean }) {
       queued++;
       pending=pending.then(async()=>{
         if (!alive || !active) return;
-        try { await axios.post(base+"/"+id+"/input",{text}); if (alive) setError(false); }
+        try { await request(base+"/"+encodeURIComponent(id)+"/input","POST",{text},controller.signal); if (alive) setError(false); }
         catch { if (alive) setError(true); }
       }).finally(()=>{queued--;});
     });
     const poll=async()=>{
       try {
-        const response=await axios.get<Frame>(base+"/"+id+"/terminal",{params:{offset}});
+        const frame=await request<Frame>(base+"/"+encodeURIComponent(id)+"/terminal?offset="+offset,"GET",undefined,controller.signal);
         if (!alive)return;
-        const frame=response.data;
         if (frame.offset>offset) { term.reset(); term.writeln("[Earlier terminal output expired]"); }
         const bytes=Uint8Array.from(atob(frame.data), c=>c.charCodeAt(0));
         if (bytes.length) term.write(bytes);
@@ -59,8 +62,8 @@ function VendorTerminal({ id, zh }: { id: string; zh: boolean }) {
       if (alive)timeout=setTimeout(poll,250);
     };
     void poll();
-    return()=>{alive=false;active=false;clearTimeout(timeout);data.dispose();term.dispose();};
-  },[id]);
+    return()=>{alive=false;active=false;controller.abort();clearTimeout(timeout);data.dispose();term.dispose();};
+  },[id,request]);
   return <div className="space-y-2">
     <p>{zh?"這是真實的官方 CLI 終端機。請等到輸入提示出現才貼上任務。登入、信任、寫入與指令核准都由你直接在官方介面確認；WinkTerm 不會代答。":"This is the real vendor CLI terminal. Paste your task only at its prompt. Sign-in, trust, writes and command approvals remain in your hands; WinkTerm never answers them automatically."}</p>
     <div ref={mount} className="overflow-x-auto border rounded" aria-label={zh?"官方 Agent 互動終端機":"Official interactive agent terminal"}/>
@@ -69,6 +72,14 @@ function VendorTerminal({ id, zh }: { id: string; zh: boolean }) {
 }
 export default function LocalAgents({ zh }: { zh: boolean }) {
   const tr = (english: string, chinese: string) => zh ? chinese : english;
+  const identity=useRef<BoundIdentity|null>(null);
+  const request=useCallback(async function<T>(path:string,method="GET",body?:unknown,signal?:AbortSignal):Promise<T> {
+    const expected=identity.current;
+    if (!expected || !expected.token || window.location.origin!==expected.origin || getAccessKey()!==expected.token) throw new Error("Desktop identity changed");
+    const result=await desktopRequest<T>(path,method,body,signal);
+    if (identity.current!==expected || getAccessKey()!==expected.token || window.location.origin!==expected.origin) throw new Error("Desktop identity changed");
+    return result;
+  },[]);
   const [inventory, setInventory] = useState<Inventory | null>(null);
   const [provider, setProvider] = useState<Provider>("codex");
   const [executable, setExecutable] = useState("");
@@ -83,22 +94,28 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
   const [pollError, setPollError] = useState(false);
   const selected = inventory?.providers.find(p => p.provider === provider);
   const running = task?.state === "running" || task?.state === "cancelling";
-  const refresh = useCallback(async () => { const response=await axios.get<Inventory>(base); setInventory(response.data); }, []);
-  useEffect(() => { void refresh().catch(() => setError(true)); }, [refresh]);
+  const refresh = useCallback(async (signal?:AbortSignal) => { const data=await request<Inventory>(base,"GET",undefined,signal); if (!signal?.aborted) setInventory(data); }, [request]);
+  useEffect(() => {
+    const controller=new AbortController();
+    identity.current={origin:window.location.origin,token:getAccessKey()};
+    void refresh(controller.signal).catch(() => {if(!controller.signal.aborted)setError(true);});
+    return()=>{identity.current=null;controller.abort();};
+  }, [refresh]);
   useEffect(() => {
     if (!task?.id || !running) return;
     let active = true;
+    const controller=new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       try {
-        const response=await axios.get<Task>(base + "/" + task.id);
-        if (active) { setPollError(false); setTask(response.data); }
+        const response=await request<Task>(base + "/" + encodeURIComponent(task.id),"GET",undefined,controller.signal);
+        if (active) { setPollError(false); setTask(response); }
       } catch { if (active) setPollError(true); }
       if (active) timer=setTimeout(poll, 1000);
     };
     timer=setTimeout(poll, 1000);
-    return () => { active=false;clearTimeout(timer); };
-  }, [task?.id, running]);
+    return () => { active=false;controller.abort();clearTimeout(timer); };
+  }, [task?.id, running,request]);
   async function perform(fn: () => Promise<void>) {
     if (busy) return;
     setBusy(true); setError(false);
@@ -120,11 +137,11 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
     </label>
     <button className="border rounded p-2" disabled={disabled || !executable.trim()} onClick={()=>{
       if (!window.confirm(tr("Run --version on this trusted executable? Only choose the official CLI you installed.", "確認在這個信任的程式執行 --version？請只選你安裝的官方 CLI。"))) return;
-      void perform(async()=>{ await axios.post(base+"/discover",{provider,path:executable,confirmed:true}); await refresh();setLogin(null); });
+      void perform(async()=>{ await request(base+"/discover","POST",{provider,path:executable,confirmed:true}); await refresh();setLogin(null); });
     }}>{tr("Verify installed CLI", "驗證已安裝 CLI")}</button>
     <p>{selected?.available ? tr("Version: ", "版本：")+selected.version : tr("Not verified", "尚未驗證")}</p>
     {selected?.available && <button className="border rounded p-2" disabled={disabled} onClick={()=>void perform(async()=>{
-      const response=await axios.post<Login>(base+"/login",{provider});setLogin(response.data);
+      const response=await request<Login>(base+"/login","POST",{provider});setLogin(response);
     })}>{tr("Show isolated manual login", "顯示獨立帳戶手動登入指令")}</button>}
     {login && <div>
       <p>{tr("Run this in your trusted local terminal if you want to sign in. This keeps credentials in the app-specific home. WinkTerm never reads the login files. Vendor keychain behavior may vary.", "若要登入，請自行在信任的本機終端執行以下指令。它使用 App 專用家目錄，WinkTerm 不會讀取登入檔案；各廠商鑰匙圈行為可能不同。")}</p>
@@ -137,7 +154,7 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
     </label>
     <button className="border rounded p-2" disabled={disabled || !directory.trim()} onClick={()=>{
       if (!window.confirm(tr("Allow the selected official read-only agent to inspect this project's contents? Model requests may send project content to the provider.", "允許所選的官方唯讀 Agent 檢視此專案內容？模型請求可能傳送專案內容至提供者。"))) return;
-      void perform(async()=>{const response=await axios.post<Project>(base+"/project",{path:directory,confirmed:true});setProject(response.data.id);await refresh();});
+      void perform(async()=>{const response=await request<Project>(base+"/project","POST",{path:directory,confirmed:true});setProject(response.id);await refresh();});
     }}>{tr("Select project", "選擇專案")}</button>
     <label className="block">{tr("Selected project", "已選取專案")}
       <select className="block w-full border rounded p-2 bg-transparent" disabled={disabled} value={project} onChange={event=>setProject(event.target.value)}>
@@ -156,7 +173,7 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
         tr("Open the genuine vendor terminal in Ask/plan mode? The CLI may request permission to execute commands or modify files. You must review each prompt yourself. Usage may incur cost.",
           "開啟官方 CLI 的 Ask／plan 模式？CLI 可能要求執行指令或修改檔案。你必須自行審核每個提示，且可能產生用量費用。") :
         tr("Start this read-only vendor model request? This can use your provider quota.", "開始這次唯讀模型請求？可能消耗提供者用量。"))) return;
-      void perform(async()=>{const response=await axios.post<Task>(base+"/start",{provider,project_id:project,model,prompt,mode:selected?.mode || "read_only",confirmed:true});setTask(response.data);await refresh();});
+      void perform(async()=>{const response=await request<Task>(base+"/start","POST",{provider,project_id:project,model,prompt,mode:selected?.mode || "read_only",confirmed:true});setTask(response);await refresh();});
     }}>{selected?.mode==="interactive"?tr("Open official terminal","開啟官方終端機"):tr("Start read-only task","開始唯讀任務")}</button>
     {!!inventory?.tasks.length && <label className="block">{tr("Recent tasks", "近期任務")}
       <select className="block w-full border rounded p-2 bg-transparent" value={task?.id || ""} disabled={disabled} onChange={event=>{
@@ -166,16 +183,16 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
     {task && <div aria-live="polite" className="space-y-2">
       <p>{tr("Task status: ", "任務狀態：")}{({running:tr("Running","進行中"),cancelling:tr("Stopping","停止中"),cancelled:tr("Cancelled","已取消"),completed:tr("Completed","已完成"),failed:tr("Failed","失敗"),cleanup_failed:tr("Cleanup could not be verified","未能驗證程序清理"),disconnected:tr("Disconnected, stopped","已斷線停止"),timeout:tr("Timed out","已逾時")} as Record<string,string>)[task.state] || task.state}</p>
       {pollError && <p role="alert">{tr("Status unavailable; retrying. This does not mean the task has stopped.","暫時無法讀取狀態，正在重試。這不代表任務已停止。")}</p>}
-      {running && <button className="border rounded p-2" disabled={busy || task.state==="cancelling"} onClick={()=>void perform(async()=>{const response=await axios.post<Task>(base+"/"+task.id+"/cancel");setTask(response.data);})}>{tr("Cancel", "取消")}</button>}
+      {running && <button className="border rounded p-2" disabled={busy || task.state==="cancelling"} onClick={()=>void perform(async()=>{const response=await request<Task>(base+"/"+encodeURIComponent(task.id)+"/cancel","POST");setTask(response);})}>{tr("Cancel", "取消")}</button>}
       {task.mode==="interactive" && <>
         <button className="border rounded p-2" disabled={!prompt.trim()} onClick={()=>void perform(async()=>{await navigator.clipboard.writeText(prompt);})}>{tr("Copy task for manual paste","複製任務以手動貼上")}</button>
-        <VendorTerminal key={task.id} id={task.id} zh={zh}/>
+        <VendorTerminal key={task.id} id={task.id} zh={zh} request={request}/>
         {task.provider==="cursor" && <p>{tr("Use the vendor's own /resume picker within this terminal when needed. WinkTerm does not guess a Cursor chat ID.", "需要時請在官方終端機使用 /resume 選單；WinkTerm 不會猜測 Cursor 對話 ID。")}</p>}
       </>}
       {task.answer && <pre className="whitespace-pre-wrap break-words border rounded p-2 select-text">{task.answer}</pre>}
       {task.can_resume && <button className="border rounded p-2" disabled={disabled || !prompt.trim()} onClick={()=>{
         if (!window.confirm(tr("Resume the same project, model and approved CLI? Interactive tasks require manual input in the vendor terminal.", "以相同專案、模型與已驗證 CLI 繼續？互動式任務仍須在官方終端機手動輸入。"))) return;
-        void perform(async()=>{const response=await axios.post<Task>(base+"/"+task.id+"/resume",{prompt,confirmed:true});setTask(response.data);await refresh();});
+        void perform(async()=>{const response=await request<Task>(base+"/"+encodeURIComponent(task.id)+"/resume","POST",{prompt,confirmed:true});setTask(response);await refresh();});
       }}>{tr("Resume with task above", "以上方任務內容繼續")}</button>}
       {task.state==="failed" && <p>{tr("No complete safe result returned. Check your official CLI version, manual login, supported model and sandbox, or output/time limits.", "未收到完整結果。請檢查官方 CLI 版本、手動登入、支援的模型和沙箱，以及輸出／時間限制。")}</p>}
     </div>}

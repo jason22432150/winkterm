@@ -47,7 +47,6 @@ impl Tui {
         let data:Vec<u8>=b.output.iter().skip((offset-b.offset)as usize).copied().collect();
         Frame{offset,next,data:base64::engine::general_purpose::STANDARD.encode(data),active:b.active,outcome:b.outcome}
     }
-    pub(super) fn outcome(&self)->&'static str{self.lock().outcome}
     fn push(&self,bytes:&[u8]){
         let mut b=self.lock();
         b.output.extend(bytes);
@@ -75,6 +74,7 @@ pub(super) fn launch(
     let mut command=CommandBuilder::new(binary);
     command.args(args);command.cwd(cwd);command.env_clear();
     command.env("PATH","/usr/bin:/bin:/usr/sbin:/sbin");
+    command.env("SHELL","/bin/sh");command.umask(Some(0o077));
     command.env("TERM","xterm-256color");
     command.env("HOME",dir.join("home"));
     command.env("CODEX_HOME",dir.join("codex"));

@@ -81,8 +81,8 @@ remain under vendor/administrator control.
 Output is polled as bounded raw PTY bytes and displayed in xterm, with no raw
 HTML, persisted log, clipboard addon or automatic action parser. It may include
 private vendor messages visible to the user just as in a local terminal. The
-input queue is bounded and accepts user terminal keystrokes only. Closing or
-hiding the terminal stops renewing its 20-second lease; the supervisor stops
+input queue is bounded and accepts user terminal keystrokes only. Closing, unmounting or
+disconnecting the terminal stops renewing its 20-second lease; the supervisor stops
 the task on expiration. There is a 30-minute maximum lease duration. Cancellation
 waits for the same process group to be verified cleaned before reporting
 cancelled; an unverifiable failure blocks another task in this app session.
