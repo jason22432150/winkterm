@@ -95,3 +95,5 @@ binding, model and provider. Cursor's native `/resume` picker is available
 manually inside its vendor terminal; no automatic unbound last-chat lookup.
 Windows native PTY and current vendor login/paid model acceptance remain
 unverified. No remote agent is automatically started.
+
+WinkTerm lists only matching official executable names from absolute PATH entries and standard installation locations. This is a non-executing hint, not binary attestation; select an intended path and explicitly authorize its version probe. Custom or unsupported binaries require manual confirmation and may reject unsupported flags.

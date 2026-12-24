@@ -182,13 +182,33 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/desktop-ai/agents/{id}/input", post(terminal_input))
         .layer(DefaultBodyLimit::max(16 * 1024))
 }
+// Listing checks only named executable files in explicit absolute PATH entries.
+ // It never executes a candidate until the user confirms its displayed path.
+fn candidates(provider:Provider)->Vec<String>{
+    if !provider.run_supported(){return Vec::new()}
+    let mut dirs=vec![PathBuf::from("/opt/homebrew/bin"),PathBuf::from("/usr/local/bin"),PathBuf::from("/usr/bin")];
+    if let Some(path)=std::env::var_os("PATH"){dirs.extend(std::env::split_paths(&path).take(48).filter(|p|p.is_absolute()));}
+    let mut out=Vec::new();
+    for dir in dirs{
+        for name in provider.names(){
+            let path=dir.join(name);
+            if let Ok(id)=Identity::capture(&path,true){
+                if id.path.file_name().and_then(|n|n.to_str()).is_some_and(|n|provider.names().contains(&n)){
+                    let text=path.to_string_lossy().into_owned();if !out.contains(&text){out.push(text);}
+                    if out.len()>=8{return out}
+                }
+            }
+        }
+    }
+    out
+}
 async fn list(State(state): State<AppState>, headers: HeaderMap, ext: Ext) -> Result<Json<Value>, Response> {
     let engine = context(&state,&headers,ext).await?;
     let records = engine.lock();
     let providers: Vec<_> = [Provider::Codex,Provider::Cursor,Provider::Claude].into_iter().map(|p| {
         let binary = records.binaries.get(&p).filter(|b| b.identity.valid());
         json!({"provider":p,"names":p.names(),"available":binary.is_some(),
-            "version":binary.map(|b|&b.version),"path":binary.map(|b|&b.identity.path),
+            "version":binary.map(|b|&b.version),"path":binary.map(|b|&b.identity.path),"candidates":candidates(p),
             "run_supported":p.run_supported(),"mode":p.mode(),"streaming":p.mode()=="interactive"})
     }).collect();
     Ok(Json(json!({"providers":providers,"projects":records.projects.values().map(|p|&p.view).collect::<Vec<_>>(),

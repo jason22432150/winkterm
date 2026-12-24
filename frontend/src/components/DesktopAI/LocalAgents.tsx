@@ -5,7 +5,7 @@ import { Terminal as XTerm } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 
 type Provider = "codex" | "cursor" | "claude";
-type ProviderInfo = { provider: Provider; names: string[]; available: boolean; version?: string; path?: string; run_supported: boolean; mode: "read_only" | "interactive" };
+type ProviderInfo = { provider: Provider; names: string[]; candidates?:string[]; available: boolean; version?: string; path?: string; run_supported: boolean; mode: "read_only" | "interactive" };
 type Project = { id: string; path: string };
 type Task = { id: string; provider: Provider; project_id: string; model: string; state: string; answer?: string; can_resume: boolean; mode: "read_only" | "interactive" };
 type Inventory = { providers: ProviderInfo[]; projects: Project[]; tasks: Task[] };
@@ -135,6 +135,12 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
       <input className="block w-full border rounded p-2 bg-transparent" value={executable} disabled={disabled}
         placeholder={selected?.path || "/path/to/" + (selected?.names[0] || provider)} onChange={event=>setExecutable(event.target.value)} />
     </label>
+    {!!selected?.candidates?.length && <label>{tr("Detected executable paths (verify before use)", "偵測到的執行檔（使用前驗證）")}
+      <select className="settings-select" value={selected.candidates.includes(executable)?executable:""} onChange={e=>setExecutable(e.target.value)} disabled={disabled}>
+        <option value="">{tr("Choose a path", "選擇路徑")}</option>
+        {selected.candidates.map(path=><option key={path}>{path}</option>)}
+      </select>
+    </label>}
     <button className="border rounded p-2" disabled={disabled || !executable.trim()} onClick={()=>{
       if (!window.confirm(tr("Run --version on this trusted executable? Only choose the official CLI you installed.", "確認在這個信任的程式執行 --version？請只選你安裝的官方 CLI。"))) return;
       void perform(async()=>{ await request(base+"/discover","POST",{provider,path:executable,confirmed:true}); await refresh();setLogin(null); });
