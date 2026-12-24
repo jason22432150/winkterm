@@ -15,9 +15,9 @@ function current():Scope{
   if(url.origin!==location.origin||url.hostname!=="127.0.0.1"||url.protocol!=="http:"||url.username||url.password||url.pathname!=="/"||url.search||url.hash)throw Error("desktop_only");
   const key=getAccessKey();if(!key)throw Error("desktop_only");return {origin:url.origin,key};
 }
-const known=["invalid_input","provider_response","provider_unreachable","provider_denied","provider_not_found","provider_conflict","provider_rate_limit","preview_expired","credential_store","busy","missing_key","desktop_only"];
+const known=["browser_unavailable","invalid_input","provider_response","provider_unreachable","provider_denied","provider_not_found","provider_conflict","provider_rate_limit","preview_expired","credential_store","busy","missing_key","desktop_only"];
 const errors:Record<string,[string,string]>={
- invalid_input:["Invalid selection or input.","選擇或輸入格式不正確。"],provider_response:["Unexpected provider response. Check the task list before retrying a launch.","供應商回應異常。如果剛送出任務，請先查看任務清單，避免重複計費。"],
+ browser_unavailable:["Browser unavailable. Copy the task URL below instead.","無法開啟預設瀏覽器，請複製下方任務網址。"],invalid_input:["Invalid selection or input.","選擇或輸入格式不正確。"],provider_response:["Unexpected provider response. Check the task list before retrying a launch.","供應商回應異常。如果剛送出任務，請先查看任務清單，避免重複計費。"],
  provider_unreachable:["Provider unavailable. If you just launched, check the list before trying again.","無法確認供應商回應。如果剛啟動任務，請先更新清單，避免重複計費。"],provider_denied:["Check your Cursor API key and repository permissions.","請檢查 Cursor API 金鑰與儲存庫權限。"],provider_not_found:["Task not found.","找不到任務。"],provider_conflict:["Task state changed. Refresh before trying again.","任務狀態已變更，請重新整理。"],provider_rate_limit:["Rate limit reached. Wait before refreshing.","已達供應商頻率限制，請稍後重試。"],preview_expired:["Preview expired or already used. Review again before starting.","預覽已失效或已使用，請重新核對。"],credential_store:["System credential store unavailable; no plaintext fallback.","系統安全儲存服務無法使用；不會改用明文儲存。"],busy:["Too many requests. Try again shortly.","請求過多，請稍後再試。"],missing_key:["Save a Cursor Cloud API key first.","請先儲存 Cursor Cloud API 金鑰。"],desktop_only:["Requires an authorized local desktop session.","僅限已授權的本機桌面版。"]
 };
 const row="flex flex-wrap items-center gap-2";
@@ -27,7 +27,7 @@ export default function CloudAgents({zh}:{zh:boolean}){
  const t=(en:string,zhText:string)=>zh?zhText:en;
  const [token,setToken]=useState(""),[configured,config]=useState(false),[busy,setBusy]=useState(false),[error,err]=useState(""),[note,info]=useState("");
  const [repo,setRepo]=useState(""),[branch,setBranch]=useState("main"),[prompt,setPrompt]=useState(""),[model,setModel]=useState(""),[repos,setRepos]=useState<string[]>([]),[models,setModels]=useState<string[]>([]);
- const [preview,setPreview]=useState<Preview|null>(null),[agents,setAgents]=useState<Agent[]>([]),[selection,select]=useState(""),[runs,setRuns]=useState<Run[]>([]),[usage,setUsage]=useState<Usage|null>(null),[live,setLive]=useState(false);
+ const [preview,setPreview]=useState<Preview|null>(null),[agents,setAgents]=useState<Agent[]>([]),[selection,select]=useState(""),[runs,setRuns]=useState<Run[]>([]),[usage,setUsage]=useState<Usage|null>(null),[live,setLive]=useState(false),[stopping,stop]=useState("");
  const scope=useRef<Scope|null>(null), lock=useRef(false), control=useRef<AbortController|null>(null);
  const api=useCallback(async<T,>(action:string,data:unknown={}):Promise<T>=>{
    const captured=scope.current;
@@ -45,8 +45,8 @@ export default function CloudAgents({zh}:{zh:boolean}){
    window.addEventListener("storage",changed);return()=>{scope.current=null;control.current?.abort();window.removeEventListener("storage",changed)};
  },[api,work]);
  useEffect(()=>{if(!live||!selection)return;const id=window.setInterval(()=>{if(document.hidden)return;void work(async()=>{const result=await api<{items:Run[]}>("runs",{agent:selection});setRuns(result.items);if(result.items.length&&!result.items.some(r=>active(r.status)))setLive(false);});},8000);return()=>clearInterval(id);},[api,live,selection,work]);
- const clearAccount=()=>{setAgents([]);select("");setRuns([]);setUsage(null);setRepos([]);setModels([]);setPreview(null);setLive(false);setRepo("");setModel("");setPrompt("");};
- const inspect=async(a:string)=>{select(a);setLive(false);setRuns([]);setUsage(null);if(a)setRuns((await api<{items:Run[]}>("runs",{agent:a})).items);};
+ const clearAccount=()=>{stop("");setAgents([]);select("");setRuns([]);setUsage(null);setRepos([]);setModels([]);setPreview(null);setLive(false);setRepo("");setModel("");setPrompt("");};
+ const inspect=async(a:string)=>{stop("");select(a);setLive(false);setRuns([]);setUsage(null);if(a)setRuns((await api<{items:Run[]}>("runs",{agent:a})).items);};
  const refresh=async()=>{setAgents((await api<{items:Agent[]}>("agents")).items);};
  const change=(f:()=>void)=>{setPreview(null);f();};
  const disabled=busy||!configured;
@@ -68,14 +68,14 @@ export default function CloudAgents({zh}:{zh:boolean}){
  <fieldset className="space-y-2 rounded border border-slate-500 p-2" disabled={disabled}><legend>{t("Track tasks","追蹤任務")}</legend>
  <div className={row}><button className={button} onClick={()=>void work(refresh)}>{t("List recent tasks","取得近期任務")}</button>
  <label>{t("Agent","任務")} <select className={field} value={selection} onChange={e=>{const a=e.target.value;void work(()=>inspect(a));}}><option value="">{t("Select a task","選擇任務")}</option>{agents.map(a=><option key={a.id} value={a.id}>{a.name||a.id} · {a.status}</option>)}</select></label></div>
- {selection&&<><div className={row}><a className="underline" href={"https://cursor.com/agents/"+encodeURIComponent(selection)} target="_blank" rel="noopener noreferrer">{t("Open original task","開啟原始工作頁面")}</a><button className={button} onClick={()=>void work(()=>inspect(selection))}>{t("Refresh runs","更新執行狀態")}</button>
+ {selection&&<><div className={row}><button className={button} onClick={()=>void work(async()=>{await api("open-task",{agent:selection});})}>{t("Open original task","開啟原始工作頁面")}</button><input className={field} readOnly aria-label={t("Task URL","任務網址")} value={"https://cursor.com/agents/"+encodeURIComponent(selection)} onFocus={e=>e.target.select()}/><button className={button} onClick={()=>void work(()=>inspect(selection))}>{t("Refresh runs","更新執行狀態")}</button>
  <label><input type="checkbox" checked={live} onChange={e=>setLive(e.target.checked)}/> {t("Poll every 8 seconds","每 8 秒更新")}</label>
  <button className={button} onClick={()=>void work(async()=>setUsage(await api<Usage>("usage",{agent:selection})))}>{t("Token usage","查詢 Token 用量")}</button></div>
  {usage&&<p>{t("Total tokens","Token 總數")}：{usage.totalTokens.toLocaleString()} · {t("Input","輸入")} {usage.inputTokens??"?"} · {t("Output","輸出")} {usage.outputTokens??"?"}</p>}
  {runs.length===0&&<p>{t("No runs listed.","沒有執行紀錄。")}</p>}
  <ul>{runs.map(r=><li key={r.id} className={row}><code>{r.id.slice(0,12)}</code><span>{r.status}</span>{r.durationMs!==null&&<span>{Math.round(r.durationMs/1000)} s</span>}
- {active(r.status)&&<button className={button} onClick={()=>{if(!window.confirm(t("Cancel this run permanently? Work and charges already incurred are not undone.","確定停止這次執行？已完成的工作與已產生的費用不會撤銷。")))return;void work(async()=>{await api("cancel",{agent:selection,run:r.id,confirm:true});await inspect(selection);});}}>{t("Cancel run","停止執行")}</button>}</li>)}</ul></>}
+ {active(r.status)&&(stopping!==r.id?<button className={button} onClick={()=>stop(r.id)}>{t("Cancel run","停止執行")}</button>:<span className={row} role="group" aria-label={t("Confirm stop","確認停止")}><span>{t("Work or charges already incurred are not undone.","已完成的工作與已產生的費用不會撤銷。")}</span><button className={button} onClick={()=>void work(async()=>{stop("");await api("cancel",{agent:selection,run:r.id,confirm:true});await inspect(selection);})}>{t("Confirm stop","確認停止")}</button><button className={button} onClick={()=>stop("")}>{t("Keep running","繼續執行")}</button></span>)}</li>)}</ul></>}
  </fieldset>
  {error&&<p role="alert">{(errors[error]||errors.provider_response)[zh?1:0]}</p>}{note&&<p role="status">{note}</p>}
- <p className="text-sm">{t("Codex and Claude local CLIs are separate. This cloud panel does not reuse their login cookies or impersonate a web session.","Codex 與 Claude 本機 CLI 在另一區操作。雲端面板不會讀取登入 Cookie 或模擬網頁帳戶。")}</p></section>;
+ <p className="text-sm">{t("Cloud management here supports Cursor only. Use the local Agent tab for Codex or Claude; this panel does not access their web sessions.","此雲端管理面板只支援 Cursor。Codex 與 Claude 請使用本機 Agent 頁籤；不會讀取它們的網頁登入狀態。")}</p></section>;
 }

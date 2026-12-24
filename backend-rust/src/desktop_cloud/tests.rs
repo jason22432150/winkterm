@@ -114,3 +114,62 @@ async fn provider_mock_launch_and_cancel_only_with_explicit_confirmation() {
     );
     server.abort();
 }
+
+#[test]
+fn task_opener_has_only_one_canonical_destination() {
+    let id = "bc-00000000-0000-0000-0000-000000000001";
+    assert_eq!(
+        task_url(id).unwrap(),
+        format!("https://cursor.com/agents/{id}")
+    );
+    for bad in [
+        "https://example.invalid",
+        "bc-../../abc",
+        "bc-ABCD?x",
+        "file:///etc/hosts",
+        "--help",
+    ] {
+        assert!(task_url(bad).is_err());
+    }
+}
+
+#[tokio::test]
+async fn cloud_routes_reject_wrong_origin_before_secret_store() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let state = AppState {
+        config: Arc::new(crate::config::Config {
+            bind: "127.0.0.1:6780".parse().unwrap(),
+            access_key: "synthetic-32-bytes-or-more-local-test-token".into(),
+            allowed_origins: vec!["http://127.0.0.1:6780".into()],
+            database_path: ":memory:".into(),
+            rbac_accounts: None,
+        }),
+        store: Arc::new(crate::storage::Store::in_memory().unwrap()),
+        sessions: Default::default(),
+        ssh_sessions: Default::default(),
+        upload_sessions: Default::default(),
+        tickets: Default::default(),
+    };
+    let cloud = DesktopCloud::new(Arc::new(DesktopSecrets::new(std::path::Path::new(
+        "unused",
+    ))));
+    let res = routes()
+        .layer(Extension(Arc::new(cloud)))
+        .with_state(state)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/desktop-ai/cloud/key-status")
+                .header("host", "example.invalid")
+                .header("origin", "https://example.invalid")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        res.status(),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+    ));
+}

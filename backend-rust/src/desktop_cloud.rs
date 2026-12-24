@@ -97,6 +97,98 @@ fn clean(s: &str, max: usize) -> String {
         .take(max)
         .collect()
 }
+fn task_url(id: &str) -> Out<String> {
+    if !safe_id(id, "bc-") {
+        return Err(BAD);
+    }
+    Ok(format!("https://cursor.com/agents/{id}"))
+}
+// Navigation in the privileged webview remains locked to loopback. Never
+// accept a URL/command/path from a caller; explicitly open the user's browser.
+async fn open_task(id: &str) -> Out<Value> {
+    let url = task_url(id)?;
+    let unavailable = (StatusCode::SERVICE_UNAVAILABLE, "browser_unavailable");
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        #[cfg(target_os = "macos")]
+        let bin = "/usr/bin/open";
+        #[cfg(target_os = "linux")]
+        let bin = "/usr/bin/xdg-open";
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.env_clear().env("PATH", "/usr/bin:/bin");
+        for k in [
+            "HOME",
+            "USER",
+            "LANG",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "XDG_CURRENT_DESKTOP",
+            "XAUTHORITY",
+        ] {
+            if let Some(v) = std::env::var_os(k) {
+                cmd.env(k, v);
+            }
+        }
+        let status = tokio::time::timeout(
+            Duration::from_secs(6),
+            cmd.arg(url)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await
+        .map_err(|_| unavailable)?
+        .map_err(|_| unavailable)?;
+        if !status.success() {
+            return Err(unavailable);
+        }
+    }
+    #[cfg(windows)]
+    {
+        // No shell or PATH lookup: pass a constant verb and fixed HTTPS URL to ShellExecuteW.
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                op: *const u16,
+                file: *const u16,
+                params: *const u16,
+                dir: *const u16,
+                show: i32,
+            ) -> isize;
+        }
+        let ok = tokio::task::spawn_blocking(move || {
+            let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
+            let target: Vec<u16> = url.encode_utf16().chain([0]).collect();
+            unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    verb.as_ptr(),
+                    target.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                ) > 32
+            }
+        })
+        .await
+        .map_err(|_| unavailable)?;
+        if !ok {
+            return Err(unavailable);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = url;
+        return Err(unavailable);
+    }
+    #[allow(unreachable_code)]
+    Ok(json!({"opened":true}))
+}
 impl Launch {
     fn valid(&self) -> bool {
         repo_ok(&self.repo)
@@ -212,6 +304,14 @@ impl DesktopCloud {
     }
     async fn dispatch(&self, op: &str, b: &[u8]) -> Out<Value> {
         let _permit = self.slots.try_acquire().map_err(|_| BUSY)?;
+        if op == "open-task" {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Open {
+                agent: String,
+            }
+            return open_task(&serde_json::from_slice::<Open>(b).map_err(|_| BAD)?.agent).await;
+        }
         if op == "save-key" {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
