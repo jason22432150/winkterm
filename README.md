@@ -1,3 +1,5 @@
+> **Upstream:** [Cznorth/winkterm](https://github.com/Cznorth/winkterm). This Cursor Origin copy is not the official upstream repository.
+
 <div align="center">
 
 [中文版本](README.zh-CN.md)
