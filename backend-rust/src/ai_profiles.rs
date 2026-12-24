@@ -79,6 +79,7 @@ pub(crate) struct ConfiguredModel {
     pub(crate) model: String,
     client: Option<Arc<ModelClient>>,
     vault: Option<crate::vault::AiKeyInfo>,
+    desktop: Option<(Arc<crate::desktop_secrets::DesktopSecrets>,Option<String>,String,Arc<std::sync::atomic::AtomicI64>,i64)>,
 }
 
 impl ConfiguredModel {
@@ -88,19 +89,28 @@ impl ConfiguredModel {
             return Err("Invalid AI model name");
         }
         if base.len() > 2048 { return Err("Invalid model base URL"); }
-        Ok(Self { kind, model: model.to_owned(), client: Some(Arc::new(ModelClient::new(kind, base, key)?)), vault: None })
+        Ok(Self { kind, model: model.to_owned(), client: Some(Arc::new(ModelClient::new(kind, base, key)?)), vault: None, desktop: None })
     }
     fn with_vault(kind: ProviderKind, base: &str, model: &str, id: String) -> Result<Self, &'static str> {
         let uuid = uuid::Uuid::parse_str(&id).map_err(|_| "Invalid AI vault UUID")?;
         if uuid.to_string() != id { return Err("AI vault UUID must be canonical"); }
         let info = crate::vault::AiKeyInfo { id, provider: kind.name().into(), model: model.into(), base_url: base.into() };
         info.validate().map_err(|_| "Invalid AI vault profile metadata")?;
-        Ok(Self { kind, model: model.into(), client: None, vault: Some(info) })
+        Ok(Self { kind, model: model.into(), client: None, vault: Some(info), desktop: None })
     }
 
     pub(crate) fn client_for(&self, store: &crate::storage::Store, lease: &crate::auth::ApiLease)
         -> anyhow::Result<Arc<ModelClient>>
     {
+        if let Some((secrets,id,base,revision,expected))=&self.desktop{
+            use std::sync::atomic::Ordering;
+            lease.check()?;
+            anyhow::ensure!(revision.load(Ordering::Acquire)==*expected,"Desktop model configuration changed");
+            let key=id.as_ref().map(|id|secrets.get(id).map_err(anyhow::Error::msg)?.ok_or_else(||anyhow::anyhow!("Secure model credential missing"))).transpose()?;
+            anyhow::ensure!(revision.load(Ordering::Acquire)==*expected,"Desktop model configuration changed");
+            crate::desktop_ai::validate_base(base,key.is_some()).map_err(anyhow::Error::msg)?;
+            return Ok(Arc::new(ModelClient::new(self.kind,base,key.as_ref().map(|k|k.as_str())).map_err(anyhow::Error::msg)?))
+        }
         if let Some(client) = &self.client { return Ok(client.clone()); }
         let info = self.vault.as_ref().ok_or_else(|| anyhow::anyhow!("AI credential unavailable"))?;
         let secret = store.load_ai_key_checked(info, lease)?
@@ -203,6 +213,16 @@ pub(crate) struct ManagedProfile {
 }
 
 impl ModelProfiles {
+    pub(crate) fn desktop(specs:&[crate::desktop_ai::DesktopProfile],secrets:Arc<crate::desktop_secrets::DesktopSecrets>,revision:Arc<std::sync::atomic::AtomicI64>,expected:i64)->Result<Option<Self>,&'static str>{
+        if specs.is_empty(){return Ok(None)}
+        let entries=specs.iter().map(|p|{
+            let kind=ProviderKind::parse(&p.provider)?;
+            Ok(Arc::new(ConfiguredModel{kind,model:p.model.clone(),client:None,vault:None,desktop:Some((secrets.clone(),p.credential_id.clone(),p.base_url.clone(),revision.clone(),expected))}))
+        }).collect::<Result<Vec<_>,&'static str>>()?;
+        let default=specs.iter().position(|p|p.default).ok_or("No desktop model default")?;
+        Ok(Some(Self{entries,default}))
+    }
+
     pub(crate) fn managed(specs: &[ManagedProfile]) -> Result<Option<Self>, &'static str> {
         if specs.is_empty() { return Ok(None); }
         for spec in specs {

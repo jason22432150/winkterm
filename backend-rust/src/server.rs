@@ -121,7 +121,7 @@ pub fn router_with_chat_and_vnc(state: AppState, chat: Option<Arc<crate::ai_ws::
     let identity_admission = crate::rate_limit::IdentityAdmission::new(
         state.config.clone(), state.store.clone(),
     );
-    let routes = Router::new()
+    let routes = Router::new().merge(crate::desktop_ai::routes())
         .route("/", get(root))
         .route("/health", get(health))
         .route("/api/auth/status", get(auth_status))

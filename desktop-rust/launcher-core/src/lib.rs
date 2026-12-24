@@ -175,7 +175,7 @@ impl Backend{
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         // No inherited API/provider tokens, WINKTERM_* or SSH agent. Keep
         // only OS/runtime essentials; HOME is private and never the old app.
-        for name in ["PATH","LANG","LC_ALL","LC_CTYPE","SHELL","SYSTEMROOT","WINDIR","SYSTEMDRIVE","COMSPEC","PATHEXT"] {
+        for name in ["PATH","LANG","LC_ALL","LC_CTYPE","SHELL","SYSTEMROOT","WINDIR","SYSTEMDRIVE","COMSPEC","PATHEXT","DBUS_SESSION_BUS_ADDRESS","XDG_RUNTIME_DIR"] {
             if let Some(value)=env::var_os(name){command.env(name,value);}
         }
         command.env("HOME",&home).env("USERPROFILE",&home)

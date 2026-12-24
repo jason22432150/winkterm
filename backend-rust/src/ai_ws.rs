@@ -26,6 +26,7 @@ pub struct ChatRuntime {
     reviewer_epoch: uuid::Uuid,
     // None represents explicitly enabled database-managed mode.
     profiles: Option<ModelProfiles>,
+    desktop: Option<Arc<crate::desktop_ai::DesktopModels>>,
     slots: Arc<Semaphore>,
     local_execution: Option<LocalExecutionPolicy>,
     local_executor: LocalExecutor,
@@ -35,15 +36,23 @@ pub struct ChatRuntime {
 
 impl ChatRuntime {
     pub fn requires_vault(&self) -> bool {
-        self.profiles.as_ref().is_none_or(|profiles| !profiles.vault_infos().is_empty())
+        self.desktop.is_none() && self.profiles.as_ref().is_none_or(|profiles| !profiles.vault_infos().is_empty())
     }
 
-    pub(crate) fn is_managed(&self) -> bool { self.profiles.is_none() }
+    pub(crate) fn is_managed(&self) -> bool { self.desktop.is_none() && self.profiles.is_none() }
 
     fn profiles_for(&self, store: &Store) -> anyhow::Result<Option<ModelProfiles>> {
-        if let Some(profiles) = &self.profiles { return Ok(Some(profiles.clone())); }
-        let (_, specs) = store.managed_profiles()?;
-        ModelProfiles::managed(&specs).map_err(anyhow::Error::msg)
+        self.registry_snapshot(store).map(|(p,_)|p)
+    }
+    fn registry_snapshot(&self,store:&Store)->anyhow::Result<(Option<ModelProfiles>,Option<i64>)>{
+        if let Some(models)=&self.desktop{return models.snapshot()}
+        if let Some(profiles)=&self.profiles{return Ok((Some(profiles.clone()),None))}
+        let (revision,specs)=store.managed_profiles()?;
+        Ok((ModelProfiles::managed(&specs).map_err(anyhow::Error::msg)?,Some(revision)))
+    }
+    fn matches_revision(&self,store:&Store,revision:Option<i64>)->bool{
+        if let Some(models)=&self.desktop{return models.revision()==revision}
+        match revision{Some(rev)=>self.is_managed()&&store.managed_profiles().is_ok_and(|(r,_)|r==rev),None=>self.profiles.is_some()}
     }
 
     pub fn validate_startup(&self, store: &Store) -> anyhow::Result<()> {
@@ -58,12 +67,7 @@ impl ChatRuntime {
     pub(crate) fn inventory(&self, store: &Store, routes: &[crate::storage::ModelRoute])
         -> anyhow::Result<crate::ai_profiles::ModelInventory>
     {
-        let (profiles, revision) = if let Some(profiles) = &self.profiles {
-            (Some(profiles.clone()), None)
-        } else {
-            let (revision, specs) = store.managed_profiles()?;
-            (ModelProfiles::managed(&specs).map_err(anyhow::Error::msg)?, Some(revision))
-        };
+        let (profiles, revision) = self.registry_snapshot(store)?;
         let mut inventory = crate::ai_profiles::inventory(profiles.as_ref(), routes);
         inventory.reviewer_revision = profiles.as_ref().map(|_| self.reviewer_revision(revision));
         Ok(inventory)
@@ -185,8 +189,12 @@ impl ChatRuntime {
     }
 
     pub fn with_provider(kind: ProviderKind, base: &str, key: Option<&str>, model: &str) -> Result<Self, &'static str> {
-        Ok(Self { reviewer_epoch: uuid::Uuid::new_v4(), profiles: Some(ModelProfiles::single(kind, base, key, model)?),
+        Ok(Self { reviewer_epoch: uuid::Uuid::new_v4(), profiles: Some(ModelProfiles::single(kind, base, key, model)?), desktop:None,
             slots: Arc::new(Semaphore::new(4)), local_execution: None, local_executor: LocalExecutor::default(), ssh_execution: false, ssh_executor: SshExecutor::default() })
+    }
+
+    pub fn desktop(models:Arc<crate::desktop_ai::DesktopModels>)->Arc<Self>{
+        Arc::new(Self{reviewer_epoch:uuid::Uuid::new_v4(),profiles:None,desktop:Some(models),slots:Arc::new(Semaphore::new(4)),local_execution:None,local_executor:LocalExecutor::default(),ssh_execution:false,ssh_executor:SshExecutor::default()})
     }
 
     pub fn from_env() -> anyhow::Result<Option<Arc<Self>>> {
@@ -203,7 +211,7 @@ impl ChatRuntime {
                     || !matches!(env::var("WINKTERM_AI_PROFILES_JSON"), Err(env::VarError::NotPresent)) {
                     anyhow::bail!("Managed AI profiles cannot be mixed with startup model configuration");
                 }
-                return Ok(Some(Arc::new(Self { reviewer_epoch: uuid::Uuid::new_v4(), profiles: None, slots: Arc::new(Semaphore::new(4)), local_execution, local_executor: LocalExecutor::default(), ssh_execution, ssh_executor: SshExecutor::default() })));
+                return Ok(Some(Arc::new(Self { reviewer_epoch: uuid::Uuid::new_v4(), profiles: None, desktop:None, slots: Arc::new(Semaphore::new(4)), local_execution, local_executor: LocalExecutor::default(), ssh_execution, ssh_executor: SshExecutor::default() })));
             }
             Err(env::VarError::NotPresent) => {}
             _ => anyhow::bail!("Set WINKTERM_AI_MANAGED=1 or leave it unset"),
@@ -216,7 +224,7 @@ impl ChatRuntime {
                 let profiles = ModelProfiles::parse(&encoded, |name| {
                     env::var(name).map(zeroize::Zeroizing::new).map_err(|_| "Missing AI profile key")
                 }).map_err(anyhow::Error::msg)?;
-                return Ok(Some(Arc::new(Self { reviewer_epoch: uuid::Uuid::new_v4(), profiles: Some(profiles), slots: Arc::new(Semaphore::new(4)), local_execution, local_executor: LocalExecutor::default(), ssh_execution, ssh_executor: SshExecutor::default() })));
+                return Ok(Some(Arc::new(Self { reviewer_epoch: uuid::Uuid::new_v4(), profiles: Some(profiles), desktop:None, slots: Arc::new(Semaphore::new(4)), local_execution, local_executor: LocalExecutor::default(), ssh_execution, ssh_executor: SshExecutor::default() })));
             }
             Err(env::VarError::NotPresent) => {}
             Err(_) => anyhow::bail!("Invalid AI profile configuration"),
@@ -366,12 +374,7 @@ async fn selected_title_model(runtime: &Arc<ChatRuntime>, store: &Arc<Store>)
     let runtime = runtime.clone();
     history_job(store, move || {
         let route = db.get_route("chat")?;
-        let (profiles, registry_revision) = if let Some(profiles) = &runtime.profiles {
-            (Some(profiles.clone()), None)
-        } else {
-            let (revision, specs) = db.managed_profiles()?;
-            (ModelProfiles::managed(&specs).map_err(anyhow::Error::msg)?, Some(revision))
-        };
+        let (profiles,registry_revision)=runtime.registry_snapshot(&db)?;
         Ok(match profiles {
             Some(profiles) => profiles.select("chat", route.as_ref())
                 .map(|selected| (selected, TitleRouteStamp { route, registry_revision })),
@@ -395,12 +398,7 @@ async fn selected_task(runtime: &Arc<ChatRuntime>, store: &Arc<Store>, mode: &st
     let mode = mode.to_owned();
     history_job(store, move || {
         let route = db.get_route(&mode)?;
-        let (profiles, registry_revision) = if let Some(profiles) = &runtime.profiles {
-            (Some(profiles.clone()), None)
-        } else {
-            let (revision, specs) = db.managed_profiles()?;
-            (ModelProfiles::managed(&specs).map_err(anyhow::Error::msg)?, Some(revision))
-        };
+        let (profiles,registry_revision)=runtime.registry_snapshot(&db)?;
         Ok(match (profiles, route) {
             (Some(profiles), Some(route)) if route.approval == policy => {
                 profiles.select(&mode, Some(&route)).map(|selected| (selected, RouteStamp { route, registry_revision }))
@@ -419,11 +417,7 @@ fn execution_route_matches(runtime: &ChatRuntime, store: &Store, stamp: &RouteSt
         !store.get_route(&stamp.route.mode).is_ok_and(|route| route.as_ref() == Some(&stamp.route)) {
         return false;
     }
-    match stamp.registry_revision {
-        Some(revision) => runtime.profiles.is_none() &&
-            store.managed_profiles().is_ok_and(|(current, _)| current == revision),
-        None => runtime.profiles.is_some(),
-    }
+    runtime.matches_revision(store,stamp.registry_revision)
 }
 
 fn execution_cwd_matches(runtime: &ChatRuntime, approval: &PendingApproval) -> bool {

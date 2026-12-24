@@ -61,7 +61,10 @@ async fn main() -> Result<()> {
         config.bind = actual;
         config.allowed_origins = vec![origin.clone()];
     }
-    let chat = winkterm_rust::ai_ws::ChatRuntime::from_env()?;
+    let desktop_models=if desktop{
+        Some(Arc::new(winkterm_rust::desktop_ai::DesktopModels::new(config.database_path.parent().ok_or_else(||anyhow::anyhow!("Desktop data directory unavailable"))?)?))
+    }else{None};
+    let chat=match desktop_models.as_ref(){Some(models)=>Some(winkterm_rust::ai_ws::ChatRuntime::desktop(models.clone())),None=>winkterm_rust::ai_ws::ChatRuntime::from_env()?};
     // Hold the process lock until the listener and all state are dropped.
     let _database_lock = winkterm_rust::vault_maintenance::DatabaseLock::acquire(&config.database_path)?;
     let store = Arc::new(Store::open(&config.database_path)?);
@@ -117,6 +120,7 @@ async fn main() -> Result<()> {
     let vnc = std::env::var("WINKTERM_VNC_EXPERIMENTAL").ok().as_deref() == Some("1");
     if vnc { info!("Experimental VNC WebSocket enabled"); }
     let mut router = router_with_chat_and_vnc(state, chat, vnc);
+    if let Some(models)=desktop_models{router=router.layer(axum::Extension(models));}
     if let Some(web) = web {
         router = router.layer(axum::Extension(Arc::new(web)));
         info!("Static Rust web export loaded");

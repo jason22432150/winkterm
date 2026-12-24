@@ -12,6 +12,7 @@ import "./RustAISettings.css";
 import RustSessionInventory from "./RustSessionInventory";
 import GeneralPreferences from "./GeneralPreferences";
 import TerminalAppearance from "./TerminalAppearance";
+import DesktopAI from "@/components/DesktopAI";
 import ManagedProfilesEditor, { type ManagedRegistry, type ManagedProfile } from "./ManagedProfilesEditor";
 
 type Model = { provider: string; model: string; is_default: boolean };
@@ -205,6 +206,7 @@ export default function RustAISettings() {
       <GeneralPreferences />
       <TerminalAppearance />
       <RustSessionInventory />
+      <DesktopAI zh={zh} onChanged={()=>{void refresh().catch(()=>{});}}/>
       {message && <p role="status" data-rust-ai-message>{message}</p>}
       {inventory && <>
         <p>{tr("Configuration status does not indicate live connectivity.", "配置狀態不代表已連線。")}</p>

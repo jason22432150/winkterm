@@ -99,3 +99,6 @@ pub mod worker_pipe;
 pub mod worker_native;
 
 pub mod static_web;
+
+pub mod desktop_ai;
+pub mod desktop_secrets;
