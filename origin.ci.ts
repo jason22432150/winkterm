@@ -1,6 +1,6 @@
 import { origin } from '@origin/ci';
 origin({
-  on: { push: { branches: ['rewrite/rust', 'main'] }, pull_request: { branches: ['main'] } },
+  on: { push: { branches: ['rewrite/rust', 'main', 'feat/desktop-ai-workspace'] }, pull_request: { branches: ['main'] } },
   jobs: {
     'rust-core': {
       name: 'Rust core and CLI (Linux x86_64)',
