@@ -1,12 +1,37 @@
-"""Linux disposable native-shell sidecar contract: exact readiness, auth, EOF cleanup."""
+"""POSIX disposable native-shell sidecar contract: exact readiness, auth, EOF cleanup."""
 import json, os, re, secrets, select, socket, subprocess, sys, tempfile, time
 from pathlib import Path
 from http.client import HTTPConnection
 from urllib.parse import urlsplit
 from ws_live import http, issue, upgrade, send_frame, send_control, recv_frame
 
+def pid_present(pid):
+    """Signal zero checks existence without sending a signal to the process.
+
+    Permission denial does not prove absence. On Darwin confirm ESRCH using
+    the process table too, so an unreaped zombie is not mistaken for cleanup.
+    A recycled PID is conservatively treated as present, never killed.
+    """
+    assert pid > 1, "Invalid fixture shell PID"
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except ProcessLookupError:
+        if sys.platform == "darwin":
+            result = subprocess.run(
+                ["/bin/ps", "-p", str(pid), "-o", "pid="],
+                capture_output=True, text=True, timeout=2,
+                env={**os.environ, "LC_ALL": "C"})
+            if result.returncode == 0 and result.stdout.split() == [str(pid)] and not result.stderr.strip():
+                return True
+            assert result.returncode == 1 and not result.stdout.strip() and not result.stderr.strip(), "Cannot verify Darwin fixture process absence"
+        return False
+    return True
+
+
 def test(binary):
-    if os.name!="posix":raise SystemExit("Positive process/PID fixture currently Linux only")
+    if os.name!="posix":raise SystemExit("Positive process/PID fixture requires POSIX")
     with tempfile.TemporaryDirectory(prefix="winkterm-desktop-sidecar-") as directory:
         root=Path(directory);web=root/"web";web.mkdir();(web/"index.html").write_text("<title>Desktop test</title>")
         key=secrets.token_hex(32)
@@ -55,13 +80,13 @@ def test(binary):
                         recd.extend(data);assert len(recd)<1024*1024
                         match=re.search(rb"PTY_PID_(\d+)",recd)
                 shell_pid=int(match.group(1))
-                assert Path("/proc",str(shell_pid)).exists(),"Fixture shell PID missing before exit"
+                assert pid_present(shell_pid),"Fixture shell PID missing before exit"
                 assert sid in {row["id"] for row in http(port,"/api/sessions",key)["sessions"]}
                 proc.stdin.close()
                 assert proc.wait(timeout=10)==0,"Private stdin EOF did not cleanly exit backend"
                 term.close();term=None
                 for _ in range(40):
-                    if not Path("/proc",str(shell_pid)).exists():break
+                    if not pid_present(shell_pid):break
                     time.sleep(.1)
                 else:raise AssertionError("Desktop PTY shell remained after shutdown")
                 assert not select.select([proc.stdout],[],[],0)[0] or proc.stdout.read()==b""

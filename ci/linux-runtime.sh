@@ -9,6 +9,7 @@ python3 backend-rust/tests/static_web_live.py "$binary" "$cli"
 python3 backend-rust/tests/ws_live.py "$binary" --smoke
 python3 backend-rust/tests/session_events_live.py "$binary"
 python3 backend-rust/tests/pty_secrets_live.py "$binary"
+python3 backend-rust/tests/desktop_ready_process_test.py
 python3 backend-rust/tests/desktop_ready_live.py "$binary"
 python3 backend-rust/tests/desktop_ai_live.py "$binary"
 python3 backend-rust/tests/chat_live.py "$binary"
