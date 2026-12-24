@@ -264,3 +264,53 @@ quarantine attributes, disable Gatekeeper, or install/deploy automatically.
 Actual macOS WebView/terminal/window-close and platform permissions remain
 separate operator-approved tests. This build script does not launch the
 GUI, notarize, install, deploy, merge or publicly release anything.
+
+
+## AI workspace: choose paths and models
+
+Open Settings → AI workspace.
+
+- **Models:** choose a saved/default endpoint or enter a custom URL. Select
+  the credential action, then use **Get models from endpoint** and explicitly
+  confirm the exact endpoint. This lists actual provider model IDs before
+  saving any profile and sends no inference prompt. Select an ID or use
+  Custom model ID. Retained credentials are restricted to their previously
+  saved provider and endpoint; changing a credential-bound configuration
+  still requires the existing replace/remove confirmation.
+- **Local agents:** choose Codex, Cursor or Claude, then select a detected
+  executable or rescan. Detection checks named executable metadata in fixed
+  system and operator-home bin locations only; it doesn't run the CLI or
+  read login/config contents. On macOS use **Browse executable…** or
+  **Browse project folder…** for the native single-choice OS dialogs. Cancel
+  preserves the previous value. Other platforms retain the detected-path
+  dropdown and manual path fallback. An executable must still be explicitly
+  verified, and a selected project separately approved. Hidden/configuration
+  roots and existing unsafe project startup configurations remain excluded.
+  Selecting a new path does not switch the verified executable until
+  verification succeeds. Login remains manual in the isolated official CLI
+  environment. Npm wrappers whose resolved filename is not the official
+  CLI name are not treated as a trusted executable automatically.
+- **Local model:** select vendor default (the CLI resolves it), previously
+  completed model IDs, or the official catalogue when available. Codex uses
+  its documented app-server model/list handshake; Cursor uses its official
+  --list-models command with strict format validation; Claude exposes its
+  documented sonnet/opus/haiku aliases. Catalogue retrieval is explicitly
+  confirmed and can contact the vendor account service but does not create
+  a model turn; a catalog is not proof of account entitlement. If the
+  installed CLI cannot return a recognized listing, select its default or
+  enter a known exact custom ID. No model names are guessed.
+- **Cloud agents:** request Cursor's official model catalogue, select an
+  ID or choose the account default/custom known ID. The existing explicit
+  preview and paid launch confirmation remain mandatory.
+
+Native picker acceptance on macOS: in the actual signed test app, open each
+Browse button, cancel once and verify the current field did not change; use
+a disposable fixture executable/project to demonstrate selection and separate
+verification/project consent. Do not open a real account or start a paid
+task for acceptance. The Linux browser regression simulates the native
+picker return only and separately tests real backend verification and model
+catalogue; it is not proof that the macOS OS dialog renders correctly.
+
+Official catalog references: https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server
+, https://cursor.com/changelog/cli-jan-08-2026 and
+https://code.claude.com/docs/en/cli-reference .

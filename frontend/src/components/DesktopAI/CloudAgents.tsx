@@ -54,8 +54,8 @@ export default function CloudAgents({zh}:{zh:boolean}){
  const refresh=async()=>{setAgents((await api<{items:Agent[]}>("agents")).items);};
  const change=(f:()=>void)=>{setPreview(null);f();};
  const disabled=busy||!configured;
- const missing=cloudRequirements(configured,repo,branch,prompt);
- const needs:Record<string,string>={cloudKey:t("save the Cloud API key first","先儲存雲端 API 金鑰"),repo:t("enter the repository HTTPS URL","輸入儲存庫 HTTPS 網址"),branch:t("enter the starting branch","輸入起始分支"),prompt:t("enter the task","輸入任務內容")};
+ const missing=cloudRequirements(configured,repo,branch,prompt);if(customModel&&!model.trim())missing.push("model");
+ const needs:Record<string,string>={cloudKey:t("save the Cloud API key first","先儲存雲端 API 金鑰"),repo:t("enter the repository HTTPS URL","輸入儲存庫 HTTPS 網址"),branch:t("enter the starting branch","輸入起始分支"),prompt:t("enter the task","輸入任務內容"),model:t("enter the custom model ID","輸入自訂模型 ID")};
  return <section aria-label="Cursor Cloud Agents" className="ai-required-panel ai-cloud-agent-panel">
  <h3 className="font-semibold">Cursor Cloud Agents</h3>
  <p className="text-sm">{t("Run tasks in Cursor’s hosted environment. Only the repository, starting branch, model choice and prompt you approve are sent.", "任務在 Cursor 雲端執行。建立時只提交你核對的儲存庫、起始分支、模型選擇和提示詞。")}</p>

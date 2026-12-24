@@ -32,7 +32,7 @@ class MockModel(http.server.BaseHTTPRequestHandler):
 
 def test(binary):
     with tempfile.TemporaryDirectory(prefix="winkterm-desktop-ai-") as temp:
-        root=Path(temp); app=root/"app-data";app.mkdir();operator=root/"operator";operator.mkdir();bin_dir=operator/".local"/"bin";bin_dir.mkdir(parents=True);project=root/"project";project.mkdir(); web=root/"web"; web.mkdir(); (web/"index.html").write_text("<title>Desktop AI fixture</title>")
+        root=Path(temp).resolve(); app=root/"app-data";app.mkdir();operator=root/"operator";operator.mkdir();bin_dir=operator/".local"/"bin";bin_dir.mkdir(parents=True);project=root/"project";project.mkdir(); web=root/"web"; web.mkdir(); (web/"index.html").write_text("<title>Desktop AI fixture</title>")
         model=http.server.ThreadingHTTPServer(("127.0.0.1",0),MockModel)
         thread=threading.Thread(target=model.serve_forever,daemon=True);thread.start()
         key=secrets.token_hex(32)
@@ -58,6 +58,7 @@ if [ "$1 $2 $3" = "app-server --listen stdio://" ]; then
   exit 0
 fi
 for arg; do [ "$arg" = "--model" ] && exit 72; done
+IFS= read -r line || :
 printf '%s\n' '{"type":"thread.started","thread_id":"11111111-1111-1111-1111-111111111111"}' '{"type":"item.completed","item":{"type":"agent_message","text":"Default model fixture"}}' '{"type":"turn.completed"}'
 """);codex.chmod(0o700)
         cursor=bin_dir/"agent"
@@ -142,6 +143,8 @@ if [ "$1" = --version ]; then printf 'cursor 1.2.3\n'; else printf 'Available mo
             profiles=req("GET",path)[1]["profiles"];assert len(profiles)==1 and "credential_id" not in profiles[0]
             pid=profiles[0]["id"]
             assert req("POST",path+"/"+pid+"/discover")== (200,{"models":["fixture"]})
+            assert req("POST",path+"/discover-draft",{**draft,"profile_id":pid,"revision":1,"base_url":draft["base_url"]+"/","secret_action":"retain"})==(200,{"models":["fixture"]})
+            assert req("GET",path)[1]["revision"]==1
             inv=req("GET","/api/ai/models")[1];assert inv["enabled"] and inv["models"]==[{"provider":"openai","model":"fixture","is_default":True}]
             assert req("POST","/api/ai/models/probe",{"provider":"openai","model":"fixture"})[0]==200
             assert req("GET","/api/desktop-ai/agents",auth=False)[0]==401

@@ -678,7 +678,7 @@ async fn discover_draft(
                     let r=model.registry.lock().map_err(|_|"Registry unavailable")?;
                     if r.revision!=expected{return Err("Registry changed; reload")}
                     let p=r.profiles.iter().find(|p|p.id==id).ok_or("Model not found")?;
-                    if p.provider!=exact_provider||p.base_url!=exact_base{return Err("Changed endpoint requires explicit replacement/removal")}
+                    if p.credential_id.is_some()&&(p.provider!=exact_provider||p.base_url!=exact_base){return Err("Changed endpoint requires explicit replacement/removal")}
                     p.credential_id.as_ref().map(|id|model.secrets.get(id).and_then(|k|k.ok_or("Secure credential missing"))).transpose()
                 }).await;
                 match result{Ok(Ok(k))=>k,_=>return response(StatusCode::BAD_REQUEST,"Retained credential or endpoint unavailable")}

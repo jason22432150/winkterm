@@ -264,7 +264,8 @@ enum PickKind{Executable,Project}
 struct PickRequest{kind:PickKind,provider:Option<Provider>,confirmed:bool}
 #[cfg(any(target_os="macos",test))]
 fn selected_path(engine:&DesktopAgents,kind:&PickKind,provider:Option<Provider>,raw:&[u8])->Result<String,Response>{
-    let value=std::str::from_utf8(raw).map_err(|_|invalid())?.trim_end_matches(['\r','\n']);
+    let raw=std::str::from_utf8(raw).map_err(|_|invalid())?;
+    let value=raw.strip_suffix("\r\n").or_else(||raw.strip_suffix("\n")).unwrap_or(raw);
     if value.is_empty()||value.len()>4096||value.chars().any(char::is_control){return Err(invalid())}
     let path=Path::new(value);
     let identity=match kind{
@@ -335,6 +336,8 @@ fn cursor_models(bytes:&[u8])->Option<Vec<String>>{
         let line=line.strip_prefix("- ").unwrap_or(line);
         if let Some((id,label))=line.split_once(" - "){
             if valid_model(id)&&!label.trim().is_empty()&&!label.chars().any(char::is_control)&&!out.iter().any(|x|x==id){out.push(id.into())}
+        }else if (raw.starts_with("  ")||raw.starts_with("- "))&&valid_model(line)&&!out.iter().any(|x|x==line){
+            out.push(line.into());
         }
         if out.len()>=100{break}
     }
@@ -692,8 +695,10 @@ mod selector_tests {
         let cli=bin.join("codex");std::fs::write(&cli,"fixture").unwrap();std::fs::set_permissions(&cli,std::fs::Permissions::from_mode(0o700)).unwrap();
         let wrong=bin.join("agent");symlink(&cli,&wrong).unwrap();
         let none=Vec::<PathBuf>::new();assert!(candidates_in(Provider::Codex,none).is_empty());
-        let list=candidates_in(Provider::Codex,[bin.clone(),bin.clone()]);
-        assert_eq!(list,vec![cli.canonicalize().unwrap().to_str().unwrap().to_string()]);
+        let second=root.join("other-bin");std::fs::create_dir(&second).unwrap();
+        let second_cli=second.join("codex");std::fs::write(&second_cli,"fixture 2").unwrap();std::fs::set_permissions(&second_cli,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let list=candidates_in(Provider::Codex,[bin.clone(),bin.clone(),second]);
+        assert_eq!(list,vec![cli.canonicalize().unwrap().to_str().unwrap().to_string(),second_cli.canonicalize().unwrap().to_str().unwrap().to_string()]);
         assert!(candidates_in(Provider::Cursor,[bin.clone()]).is_empty());
         assert!(selected_path(&engine,&PickKind::Executable,Some(Provider::Codex),cli.to_str().unwrap().as_bytes()).is_ok());
         assert!(selected_path(&engine,&PickKind::Executable,Some(Provider::Cursor),wrong.to_str().unwrap().as_bytes()).is_err());

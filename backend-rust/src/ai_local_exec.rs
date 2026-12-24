@@ -359,18 +359,18 @@ pub(crate) async fn supervise_codex_catalog(mut group:GroupChild,mut tx:tokio::s
     use serde_json::json;
     let work=async {
         let mut input=group.child.stdin.take().ok_or("Catalog input unavailable")?;
-        let mut output=group.child.stdout.take().ok_or("Catalog output unavailable")?;
+        let mut output=tokio::io::BufReader::new(group.child.stdout.take().ok_or("Catalog output unavailable")?);
         async fn send(input:&mut tokio::process::ChildStdin,value:serde_json::Value)->Result<(),&'static str>{
             let text=format!("{}\n",value);
             input.write_all(text.as_bytes()).await.map_err(|_|"Catalog request failed")?;
             input.flush().await.map_err(|_|"Catalog request failed")
         }
-        async fn receive(output:&mut tokio::process::ChildStdout,id:u64,used:&mut usize)->Result<serde_json::Value,&'static str>{
+        async fn receive(output:&mut tokio::io::BufReader<tokio::process::ChildStdout>,id:u64,used:&mut usize)->Result<serde_json::Value,&'static str>{
             let mut line=Vec::new();
             loop{
                 let byte=output.read_u8().await.map_err(|_|"Catalog response unavailable")?;
                 *used+=1;
-                if *used>MAX_PIPE_BYTES{return Err("Catalog output limit exceeded")}
+                if *used>256*1024{return Err("Catalog output limit exceeded")}
                 if byte==b'\n'{
                     let value:serde_json::Value=serde_json::from_slice(&line).map_err(|_|"Invalid catalog response")?;
                     line.clear();
