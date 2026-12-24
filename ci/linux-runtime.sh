@@ -19,6 +19,8 @@ cp "$binary" ci-out/package/winkterm-linux/winkterm-rust
 cp "$cli" ci-out/package/winkterm-linux/winkterm-rust-cli
 tar -xf ci-out/web/winkterm-web.tar.gz -C ci-out/package/winkterm-linux/web
 test -s ci-out/package/winkterm-linux/web/index.html
+# Exercise the same production export before packaging, in this Python-pinned job.
+python3 backend-rust/tests/web_session_live.py "$binary" ci-out/package/winkterm-linux/web
 cp LICENSE ci-out/package/winkterm-linux/
 cp -r LICENSES ci-out/package/winkterm-linux/
 cp docs/rust-origin-quickstart.md ci-out/package/winkterm-linux/SETUP.md
