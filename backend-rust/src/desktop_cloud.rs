@@ -134,7 +134,7 @@ impl Pending {
         Ok(x)
     }
 }
-pub(crate) struct DesktopCloud {
+pub struct DesktopCloud {
     secrets: Arc<DesktopSecrets>,
     client: Option<Client>,
     pending: Mutex<Pending>,

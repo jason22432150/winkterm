@@ -5,22 +5,41 @@ use std::path::Path;
 use zeroize::Zeroizing;
 
 const UNAVAILABLE: &str = "Native credential store unavailable";
-pub struct DesktopSecrets { service: String }
+pub struct DesktopSecrets { service: String,
+    #[cfg(test)] fixture:Option<std::sync::Mutex<std::collections::HashMap<String,Zeroizing<String>>>>,
+    #[cfg(test)] unavailable:std::sync::atomic::AtomicBool,
+}
 impl DesktopSecrets {
     pub fn new(root: &Path) -> Self {
         let hash=Sha256::digest(root.as_os_str().to_string_lossy().as_bytes());
-        Self { service: format!("org.winkterm.desktop.ai.{:x}",hash) }
+        Self { service: format!("org.winkterm.desktop.ai.{:x}",hash),
+    #[cfg(test)] fixture:None, #[cfg(test)] unavailable:std::sync::atomic::AtomicBool::new(false) }
     }
+    #[cfg(test)] pub(crate) fn fixture()->Self{
+        Self{service:"test-fixture".into(),fixture:Some(Default::default()),unavailable:std::sync::atomic::AtomicBool::new(false)}
+    }
+    #[cfg(test)] pub(crate) fn fail(&self,fail:bool){self.unavailable.store(fail,std::sync::atomic::Ordering::Release);}
     fn valid_id(id:&str)->Result<(), &'static str>{
         if id.is_empty()||id.len()>100||!id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'){return Err("Invalid credential reference")} Ok(())
     }
-    pub fn get(&self,id:&str)->Result<Option<Zeroizing<String>>, &'static str>{Self::valid_id(id)?; platform::get(&self.service,id)}
+    pub fn get(&self,id:&str)->Result<Option<Zeroizing<String>>, &'static str>{Self::valid_id(id)?;
+        #[cfg(test)] if let Some(fixture)=&self.fixture{
+            if self.unavailable.load(std::sync::atomic::Ordering::Acquire){return Err(UNAVAILABLE)}
+            return Ok(fixture.lock().map_err(|_|UNAVAILABLE)?.get(id).cloned())
+        } platform::get(&self.service,id)}
     pub fn set(&self,id:&str,value:&str)->Result<(), &'static str>{
         Self::valid_id(id)?;
         if value.is_empty()||value.len()>4096||!value.bytes().all(|b|(33..=126).contains(&b)){return Err("Invalid credential")}
-        platform::set(&self.service,id,value)
+        #[cfg(test)] if let Some(fixture)=&self.fixture{
+            if self.unavailable.load(std::sync::atomic::Ordering::Acquire){return Err(UNAVAILABLE)}
+            fixture.lock().map_err(|_|UNAVAILABLE)?.insert(id.to_owned(),Zeroizing::new(value.to_owned()));return Ok(())
+        } platform::set(&self.service,id,value)
     }
-    pub fn delete(&self,id:&str)->Result<(), &'static str>{Self::valid_id(id)?;platform::delete(&self.service,id)}
+    pub fn delete(&self,id:&str)->Result<(), &'static str>{Self::valid_id(id)?;
+        #[cfg(test)] if let Some(fixture)=&self.fixture{
+            if self.unavailable.load(std::sync::atomic::Ordering::Acquire){return Err(UNAVAILABLE)}
+            fixture.lock().map_err(|_|UNAVAILABLE)?.remove(id);return Ok(())
+        } platform::delete(&self.service,id)}
 }
 
 #[cfg(target_os="macos")]

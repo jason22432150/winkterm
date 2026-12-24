@@ -11,3 +11,5 @@
 .rust-managed-row { min-width: 0; margin: 8px 0; padding: 10px; border: 1px solid var(--border-default); }
 .rust-managed-row input[type="checkbox"], .rust-managed-row input[type="radio"] { width: auto; }
 .rust-managed-editor .settings-inline-actions { flex-wrap: wrap; }
+
+.desktop-ai-workspace{border:1px solid var(--border-color,#545b67);border-radius:8px;padding:14px;margin:14px 0}.desktop-ai-workspace>h2{font-size:16px;margin:0 0 12px}.desktop-ai-workspace [role=tablist]{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;border-bottom:1px solid var(--border-color,#545b67);padding-bottom:8px}.desktop-ai-workspace [role=tab][aria-selected=true]{border:2px solid var(--accent-color,#518dff);font-weight:bold}.desktop-ai-workspace label{display:block;margin:6px 0}.desktop-ai-workspace pre{white-space:pre-wrap;overflow-wrap:anywhere}.desktop-ai-workspace .rust-ai-content{padding:0}

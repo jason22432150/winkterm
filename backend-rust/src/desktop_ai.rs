@@ -25,16 +25,18 @@ const MAX:usize=16;
 const CONFIG_LIMIT:usize=65536;
 fn response(code:StatusCode,detail:&str)->Response{(code,[(header::CACHE_CONTROL,"no-store")],Json(json!({"detail":detail}))).into_response()}
 fn ok(v:Value)->Response{([(header::CACHE_CONTROL,"no-store")],Json(v)).into_response()}
+fn desktop_scope(headers:&HeaderMap,c:&crate::config::Config,desktop:bool)->bool{
+    let origin=format!("http://{}",c.bind);
+    desktop && c.rbac_accounts.is_none() && c.access_key.len()>=32 &&
+    c.bind.ip()==IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) && c.bind.port()!=0 &&
+    c.allowed_origins==vec![origin] &&
+    headers.get(header::HOST).and_then(|h|h.to_str().ok())==Some(c.bind.to_string().as_str()) &&
+    crate::auth::origin_allowed(headers,c) &&
+    headers.get("sec-fetch-site").is_none_or(|h|h=="same-origin"||h=="none")
+}
 pub(crate) async fn authorize(headers:&HeaderMap,state:&AppState)->Result<(),Response>{
     let c=&state.config;
-    let origin=format!("http://{}",c.bind);
-    if std::env::var("WINKTERM_DESKTOP_READY").as_deref()!=Ok("1") ||
-       c.rbac_accounts.is_some() || c.access_key.len()<32 ||
-       c.bind.ip()!=IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) ||
-       c.bind.port()==0 || c.allowed_origins!=vec![origin.clone()] ||
-       headers.get(header::HOST).and_then(|h|h.to_str().ok())!=Some(c.bind.to_string().as_str()) ||
-       !crate::auth::origin_allowed(headers,c) ||
-       headers.get("sec-fetch-site").is_some_and(|h|h!="same-origin"&&h!="none"){
+    if !desktop_scope(headers,c,std::env::var("WINKTERM_DESKTOP_READY").as_deref()==Ok("1")){
         return Err(response(StatusCode::NOT_FOUND,"Desktop AI unavailable"))
     }
     match crate::auth::live_principal_async(headers,c,&state.store).await{
@@ -211,3 +213,5 @@ pub(crate) fn routes()->Router<AppState>{
       .route("/api/desktop-ai/models/{id}",put(update).delete(remove))
       .route("/api/desktop-ai/models/{id}/discover",post(discover)).layer(DefaultBodyLimit::max(16384))
 }
+
+#[cfg(test)] #[path="desktop_model_tests.rs"] mod security_tests;

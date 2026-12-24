@@ -7,8 +7,10 @@ export async function desktopRequest<T>(path:string,method="GET",body?:unknown,s
   const origin=window.location.origin;
   const resolved=new URL(getApiBaseUrl()||origin,origin);
   if(window.location.protocol!=="http:"||window.location.hostname!=="127.0.0.1"||resolved.origin!==origin||resolved.pathname!=="/"||!getAccessKey()||!/^\/api\/(desktop-ai\/|ai\/)/.test(path)||path.includes("\\")||path.includes(".."))throw new Error("Desktop only");
-  const token=getAccessKey();
-  const res=await fetch(origin+path,{method,redirect:"error",cache:"no-store",credentials:"omit",signal,headers:{"Content-Type":"application/json","X-Access-Key":token},body:body===undefined?undefined:JSON.stringify(body)});
+  const requestUrl=new URL(path,origin);
+ if(requestUrl.origin!==origin||!/^\/api\/(desktop-ai\/|ai\/)/.test(requestUrl.pathname)||resolved.username||resolved.password||resolved.search||resolved.hash)throw new Error("Desktop route invalid");
+ const token=getAccessKey();
+  const res=await fetch(requestUrl.href,{method,redirect:"error",cache:"no-store",credentials:"omit",signal,headers:{"Content-Type":"application/json","X-Access-Key":token},body:body===undefined?undefined:JSON.stringify(body)});
   if(getAccessKey()!==token||new URL(getApiBaseUrl()||origin,origin).origin!==origin)throw new Error("Desktop identity changed");
   if(!res.ok)throw new Error("Desktop operation failed");
   return await res.json() as T;

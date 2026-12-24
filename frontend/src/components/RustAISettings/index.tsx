@@ -31,6 +31,7 @@ export default function RustAISettings() {
   const tr = (en: string, tw: string) => zh ? tw : en;
   const [inventory, setInventory] = useState<Inventory | null>(null);
   const [admin, setAdmin] = useState(false);
+  const [desktopAvailable,setDesktopAvailable]=useState(false);
   const [keys, setKeys] = useState<Key[] | null>(null);
   const [registry, setRegistry] = useState<ManagedRegistry | null>(null);
   const [busy, setBusy] = useState(true);
@@ -206,11 +207,11 @@ export default function RustAISettings() {
       <GeneralPreferences />
       <TerminalAppearance />
       <RustSessionInventory />
-      <DesktopAI zh={zh} onChanged={()=>{void refresh().catch(()=>{});}}/>
+      <DesktopAI zh={zh} onAvailability={setDesktopAvailable} onChanged={()=>{void refresh().catch(()=>{});}}/>
       {message && <p role="status" data-rust-ai-message>{message}</p>}
       {inventory && <>
         <p>{tr("Configuration status does not indicate live connectivity.", "配置狀態不代表已連線。")}</p>
-        {registry ? <ManagedProfilesEditor key={registry.revision} registry={registry} busy={busy} zh={zh} onSave={saveProfiles} /> : admin && <p>{tr("Model profiles are startup-managed or the managed registry is unavailable. Enable WINKTERM_AI_MANAGED=1 with RBAC and vault to edit profiles.", "模型由啟動設定管理，或管理模式無法使用。啟用 WINKTERM_AI_MANAGED=1、RBAC 及 Vault 後即可編輯。")}</p>}
+        {registry ? <ManagedProfilesEditor key={registry.revision} registry={registry} busy={busy} zh={zh} onSave={saveProfiles} /> : admin && !desktopAvailable && <p>{tr("Model profiles are startup-managed or the managed registry is unavailable. Enable WINKTERM_AI_MANAGED=1 with RBAC and vault to edit profiles.", "模型由啟動設定管理，或管理模式無法使用。啟用 WINKTERM_AI_MANAGED=1、RBAC 及 Vault 後即可編輯。")}</p>}
         {!admin && <p>{tr("Read only", "唯讀")}</p>}
         {!inventory.enabled && <p>{tr("AI is disabled.", "AI 尚未啟用。")}</p>}
         <h3>{tr("Models", "模型清單")}</h3>
@@ -246,8 +247,8 @@ export default function RustAISettings() {
             </>}
           </div>;
         })}
-        <h3>{tr("Encrypted API keys", "加密 API Key")}</h3>
-        {keys === null ? <p>{tr("Key management requires an administrator and enabled vault.", "金鑰管理需要管理員及已啟用的 Vault。")}</p>
+        {!desktopAvailable && <h3>{tr("Encrypted API keys", "加密 API Key")}</h3>}
+        {keys === null ? !desktopAvailable && <p>{tr("Key management requires an administrator and enabled vault.", "金鑰管理需要管理員及已啟用的 Vault。")}</p>
           : keys.length === 0 ? <p>{tr("No vault-backed profiles.", "沒有使用 Vault 的模型。")}</p>
           : keys.map(item => <div className="rust-ai-row" key={item.id} data-key-id={item.id}>
             <span>{item.provider} / {item.model} — <span className="rust-key-status">{statusLabel(item.status)}</span></span>
