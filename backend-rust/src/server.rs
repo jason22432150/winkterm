@@ -20,7 +20,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, Query, State,
     },
-    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{get, post, put},
     Extension, Json, Router, extract::DefaultBodyLimit,
@@ -170,7 +170,7 @@ pub fn router_with_chat_and_vnc(state: AppState, chat: Option<Arc<crate::ai_ws::
         .route("/ws/terminal/{id}", get(terminal_ws))
         .route("/ws/chat", get(chat_ws));
     let routes = if vnc { routes.route("/ws/vnc/{id}", get(vnc_ws)) } else { routes };
-    routes.with_state(state)
+    routes.fallback(static_fallback).with_state(state)
         .layer(Extension(chat))
         .layer(Extension(Arc::new(WorkLimiter::default())))
         .layer(Extension(Arc::new(crate::vnc_limit::VncLimiter::default())))
@@ -188,9 +188,22 @@ pub fn router_with_chat_and_vnc(state: AppState, chat: Option<Arc<crate::ai_ws::
         .layer(cors)
 }
 
-async fn root() -> Json<Value> {
+async fn root(web: Option<Extension<Arc<crate::static_web::StaticWeb>>>, method: Method) -> Response {
+    if let Some(Extension(web)) = web { return web.response(&method, "/"); }
     Json(json!({"name":"WinkTerm Rust migration", "status":"alpha",
-        "note":"Legacy Python backend remains the default until API/SSH/AI parity passes."}))
+        "note":"Legacy Python backend remains the default until API/SSH/AI parity passes."})).into_response()
+}
+
+async fn static_fallback(web: Option<Extension<Arc<crate::static_web::StaticWeb>>>,
+    method: Method, uri: Uri) -> Response {
+    let path = uri.path();
+    if path == "/api" || path == "/ws" || path.starts_with("/api/") || path.starts_with("/ws/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match web {
+        Some(Extension(web)) => web.response(&method, path),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn health() -> Json<Value> {
