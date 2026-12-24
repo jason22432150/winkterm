@@ -1,0 +1,65 @@
+# Local agent CLI workspace (restricted first phase)
+
+This feature belongs to the single-user desktop loopback sidecar only, not a
+public Web/Docker/Android endpoint. It requires the live desktop administrator
+credential and host/origin checks, plus an app-local registry.
+
+1. Install the official CLI yourself: [Codex](https://developers.openai.com/codex/cli/),
+   [Cursor CLI](https://cursor.com/docs/cli/overview), or
+   [Claude Code](https://code.claude.com/docs/en/overview).
+2. Select a provider and type the absolute executable path (not a command or
+   argument list). Confirm that you trust the installed executable. Verify
+   runs its fixed `--version` only, in a private HOME with a cleared environment.
+   Matching name/version is a compatibility check, **not** a vendor signature.
+   Some package-manager wrappers require additional runtimes on PATH; if the
+   fixed system PATH is insufficient, use the official standalone install.
+3. Select **Show isolated manual login**. If needed, copy the generated
+   command into your trusted terminal. It uses `env -i`, app-specific HOME,
+   CODEX_HOME, XDG dirs and TMPDIR. Login remains an explicit vendor-controlled
+   interactive flow. The app does not read, copy, or return authentication files
+   and does not attempt to inspect the OS keychain. Vendor credential storage
+   outside HOME is controlled by the vendor. Never paste keys into the task.
+4. Explicitly select one project directory and acknowledge that the provider
+   may receive its contents. Root, home, hidden, app-data and project startup
+   hook/config roots are rejected. No filesystem enumeration. Selection is
+   bound to a canonical path and Unix directory identity, rechecked on launch.
+5. Enter an exact supported model ID and prompt; confirm the model request
+   (provider quotas/costs may apply). Codex uses fixed argv with
+   `--ask-for-approval never exec --ignore-user-config --json --sandbox read-only
+   --skip-git-repo-check --model MODEL -`. The prompt is stdin, not shell text.
+   The vendor's read-only sandbox is the enforcement boundary; environment
+   separation and process groups do not provide independent filesystem
+   confinement. The known executable and selected project are trusted.
+6. The UI polls status, then displays only completed `agent_message` fields,
+   not raw logs, stderr, reasoning or tool events. Max 32 KiB per output pipe,
+   8 KiB prompt/answer, 120 seconds, one active task, 32 task/project records per
+   app launch. Cancel stops the supervised process group and waits for cleanup.
+   A task can finish while the UI is hidden; reopen and select it from Recent
+   tasks. No approval prompt may be bypassed: a CLI failure or unavailable
+   sandbox is a failed task.
+7. Resume requires the **same** bound project, model, verified executable and
+   recorded thread UUID. It uses the explicit session ID, never "last session".
+   Unsupported flag combinations fail closed. The UI registry is memory-only;
+   restarting WinkTerm clears the selection/history (vendor session storage
+   may persist in app-private folders). To start a fresh turn, select Start.
+
+## Capability and validation limits
+
+- Unix (Linux/macOS): Codex restricted read-only adapter. Actual vendor login
+  and paid model requests require manual real-device verification. No automatic
+  CLI installation, credentials migration, write-enabled modes, unattended
+  approval, raw JSONL streaming or remote shell command insertion.
+- Cursor and Claude: version discovery and isolated manual login guidance;
+  unattended execution intentionally **unsupported** until their complete
+  project configuration / command-approval boundaries are verified.
+  Official alternatives: [Cursor Ask mode](https://cursor.com/changelog/cli-jan-16-2026)
+  and [Claude Code CLI permissions](https://code.claude.com/docs/en/cli-reference).
+- Windows execution/version discovery is unsupported in this first phase.
+- An authenticated local user can inspect the selected project; read-only
+  does not guarantee that no other readable system resources are accessible.
+  Do not select a project containing secrets. Never rely on this feature as an
+  untrusted executable sandbox. No programmatic tool approval is offered.
+- Official [Codex CLI flags](https://developers.openai.com/codex/cli/reference/).
+  The actual installed CLI must support the restrictive flags, or it fails.
+  Tests use only a fake executable and synthetic JSONL; no external account,
+  paid API, or real project execution is exercised.
