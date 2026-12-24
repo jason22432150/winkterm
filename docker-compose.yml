@@ -6,8 +6,8 @@ services:
       context: .
       dockerfile: Dockerfile
     ports:
-      - "3000:3000"
-      - "8000:8000"
+      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:8000:8000"
     environment:
       # --- LLM Provider ---
       # Use one of these:

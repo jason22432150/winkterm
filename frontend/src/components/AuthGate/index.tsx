@@ -4,10 +4,11 @@ import { useState, useEffect, useCallback, ReactNode } from "react";
 import axios from "@/lib/axios";
 import { setAccessKey, clearAccessKey, getAccessKey, discardLegacyAccessKey, browserSessionMarker, bearerSession } from "@/lib/auth";
 import { isNativeApp, getBackendUrl, setBackendUrl, normalizeBackendUrl, isRustAndroid, verifyAndroidBackend } from "@/lib/backend";
+import { chatEngine } from "@/lib/chatTransport";
 import { getApiBaseUrl } from "@/lib/config";
 import { useI18n } from "@/lib/i18n";
 
-type Phase = "loading" | "ok" | "setup" | "login" | "neterror" | "server";
+type Phase = "loading" | "ok" | "login" | "neterror" | "server" | "legacy" | "https" | "desktop-expired";
 
 interface AuthStatus {
   local: boolean;
@@ -20,7 +21,6 @@ export default function AuthGate({ children }: { children: ReactNode }) {
   const { t } = useI18n();
   const [phase, setPhase] = useState<Phase>("loading");
   const [key, setKey] = useState("");
-  const [confirm, setConfirm] = useState("");
   const [server, setServer] = useState("");
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -28,13 +28,13 @@ export default function AuthGate({ children }: { children: ReactNode }) {
   const [desktop, setDesktop] = useState(false);
 
   const checkStatus = useCallback(async () => {
+    discardLegacyAccessKey();
     // Native app with no backend chosen yet: ask for the server first.
     if (isNativeApp() && !getBackendUrl()) {
       setPhase("server");
       return;
     }
     setPhase("loading");
-    discardLegacyAccessKey();
     try {
       if (isRustAndroid()) {
         const abort = new AbortController();
@@ -47,18 +47,25 @@ export default function AuthGate({ children }: { children: ReactNode }) {
       const origin = new URL(getApiBaseUrl() || window.location.origin, window.location.origin).origin;
       const health=await fetch(new URL("/health",origin),{credentials:"omit",redirect:"error",cache:"no-store"});
       if(!health.ok)throw new Error("Backend unavailable");
-      const engine=(await health.json()).engine==="rust";
+      const identity=chatEngine(await health.json());
+      const engine=identity==="rust";
       setRust(engine);
+      const localHttp=(url:URL)=>url.protocol==="http:"&&["127.0.0.1","localhost","[::1]"].includes(url.hostname);
+      const target=new URL(origin);
+      // Explicitly retire remote access via Python. Its local-peer bypass and
+      // query credential transport cannot provide the Rust session boundary.
+      if(!engine&&(!localHttp(target)||!localHttp(new URL(window.location.origin))||isNativeApp())){
+        clearAccessKey();setPhase("legacy");return;
+      }
+      if(engine&&target.protocol!=="https:"&&!localHttp(target)){setPhase("https");return;}
       const res = await axios.get<AuthStatus>("/api/auth/status");
-      const { local, configured, authenticated } = res.data;
+      const { local, authenticated } = res.data;
       if ((!engine && !isRustAndroid() && local) || authenticated) {
         if(engine && !getAccessKey() && browserSessionMarker(res.data.session_id))setAccessKey(res.data.session_id);
         if(engine && !getAccessKey())throw new Error("Missing session identity");
         setPhase("ok");
-      } else if (!configured && !engine && !isRustAndroid()) {
-        setPhase("setup");
       } else {
-        setPhase("login");
+        setPhase(!engine?"legacy":bootstrap?"desktop-expired":"login");
       }
     } catch(e:unknown) {
       if((e as {response?:{status?:number}})?.response?.status===401){clearAccessKey();setPhase("login");return;}
@@ -89,52 +96,35 @@ export default function AuthGate({ children }: { children: ReactNode }) {
   const handleSubmit = async () => {
     setError("");
     const trimmed = key.trim();
-    if (phase === "setup") {
-      if (trimmed.length < 4) {
-        setError(t("auth.errKeyShort"));
-        return;
-      }
-      if (trimmed !== confirm.trim()) {
-        setError(t("auth.errMismatch"));
-        return;
-      }
-    } else if (!trimmed) {
+    if(submitting||!rust||phase!=="login")return;
+    if (!trimmed) {
       setError(t("auth.errWrongKey"));
       return;
     }
 
     setSubmitting(true);
     try {
-      const endpoint = phase === "setup" ? "/api/auth/setup" : "/api/auth/login";
+      const endpoint = "/api/auth/login";
       if (isRustAndroid()) {
         const abort = new AbortController();
         const timer = window.setTimeout(() => abort.abort(), 10000);
         try { await verifyAndroidBackend(getBackendUrl(), getBackendUrl, abort.signal); }
         finally { window.clearTimeout(timer); }
-        if (endpoint !== "/api/auth/login") throw new Error("Rust bootstrap is host-only");
       }
-      const sameOrigin=new URL(getApiBaseUrl()||window.location.origin,window.location.origin).origin===window.location.origin;
-      if(rust){
-        const result=await axios.post(endpoint,{key:trimmed},{headers:{"X-Winkterm-Session":sameOrigin?"browser":"bearer"}});
-        const session=sameOrigin?result.data?.session_id:result.data?.session_token;
-        if(!(sameOrigin?browserSessionMarker(session):bearerSession(session)))throw new Error("Invalid session response");
-        setAccessKey(session);
-      }else{
-        // Legacy Python has no session exchange; keep its key only in
-        // memory for this loaded tab, with no automatic login on reload.
-        await axios.post(endpoint,{key:trimmed});
-        setAccessKey(trimmed);
-      }
-      setKey("");setConfirm("");setSubmitting(false);
+      const origin=new URL(getApiBaseUrl()||window.location.origin,window.location.origin).origin;
+      const sameOrigin=origin===window.location.origin;
+      const result=await axios.post(endpoint,{key:trimmed},{
+        adapter:"fetch",fetchOptions:{redirect:"error",cache:"no-store"},
+        headers:{"X-Winkterm-Session":sameOrigin?"browser":"bearer"}
+      });
+      const session=sameOrigin?result.data?.session_id:result.data?.session_token;
+      if(!(sameOrigin?browserSessionMarker(session):bearerSession(session)))throw new Error("Invalid session response");
+      setAccessKey(session);
+      setKey("");setSubmitting(false);
       await checkStatus();
     } catch (e: unknown) {
       const err = e as { response?: { status?: number; data?: { detail?: string } } };
-      const detail = err.response?.data?.detail;
-      if (phase === "login") {
-        setError(t("auth.errWrongKey"));
-      } else {
-        setError(detail || t("auth.errNetwork"));
-      }
+      setError(t(err.response?.status===401?"auth.errWrongKey":"auth.errNetwork"));
       setSubmitting(false);
     }
   };
@@ -146,17 +136,17 @@ export default function AuthGate({ children }: { children: ReactNode }) {
       const captured=getAccessKey();
       try{
         const res=await axios.get<AuthStatus>("/api/auth/status",{timeout:5000});
-        if(!closed&&captured===getAccessKey()&&!res.data.authenticated){clearAccessKey();setPhase("login");}
+        if(!closed&&captured===getAccessKey()&&!res.data.authenticated){clearAccessKey();setPhase(desktop?"desktop-expired":"login");}
       }catch(e:unknown){
         if(!closed&&captured===getAccessKey()&&(e as {response?:{status?:number}})?.response?.status===401){
-          clearAccessKey();setPhase("login");
+          clearAccessKey();setPhase(desktop?"desktop-expired":"login");
         }
       }
     };
     const timer=window.setInterval(()=>void verify(),15000);
     window.addEventListener("focus",verify);
     return ()=>{closed=true;window.clearInterval(timer);window.removeEventListener("focus",verify)};
-  },[phase,rust]);
+  },[phase,rust,desktop]);
   const logout=async()=>{
     setError("");
     try{
@@ -217,12 +207,16 @@ export default function AuthGate({ children }: { children: ReactNode }) {
     );
   }
 
-  const isSetup = phase === "setup";
+  if(phase==="legacy"||phase==="https"||phase==="desktop-expired")return <Overlay>
+    <div style={titleStyle}>{t(phase==="legacy"?"auth.legacyUnsupported":phase==="https"?"auth.httpsRequired":"auth.sessionExpired")}</div>
+    {phase==="desktop-expired"?<button style={btnStyle} onClick={()=>window.location.reload()}>{t("auth.retry")}</button>:
+      isNativeApp()?<button style={btnStyle} onClick={()=>setPhase("server")}>{t("auth.changeServer")}</button>:null}
+  </Overlay>;
 
   return (
     <Overlay>
-      <div style={titleStyle}>{isSetup ? t("auth.setupTitle") : t("auth.loginTitle")}</div>
-      <div style={descStyle}>{isSetup ? t("auth.setupDesc") : t("auth.loginDesc")}</div>
+      <div style={titleStyle}>{t("auth.loginTitle")}</div>
+      <div style={descStyle}>{t("auth.loginDesc")}</div>
 
       <label style={labelStyle}>{t("auth.keyLabel")}</label>
       <input
@@ -233,30 +227,14 @@ export default function AuthGate({ children }: { children: ReactNode }) {
         placeholder={t("auth.keyPlaceholder")}
         onChange={(e) => setKey(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && !isSetup) handleSubmit();
+          if (e.key === "Enter") handleSubmit();
         }}
       />
-
-      {isSetup && (
-        <>
-          <label style={labelStyle}>{t("auth.confirmLabel")}</label>
-          <input
-            type="password"
-            style={inputStyle}
-            value={confirm}
-            placeholder={t("auth.confirmPlaceholder")}
-            onChange={(e) => setConfirm(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") handleSubmit();
-            }}
-          />
-        </>
-      )}
 
       {error && <div style={errorStyle}>{error}</div>}
 
       <button style={btnStyle} onClick={handleSubmit} disabled={submitting}>
-        {submitting ? "..." : isSetup ? t("auth.submitSetup") : t("auth.submitLogin")}
+        {submitting ? "..." : t("auth.submitLogin")}
       </button>
 
       {isNativeApp() && (

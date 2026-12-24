@@ -80,7 +80,7 @@ The AI writes directly into your terminal's input line. You stay in control — 
 - **Streaming Queue & Suggestions** — Queue follow-up messages while the AI is responding (interrupt or drop queued items anytime), and get one-click follow-up suggestion chips after each answer.
 - **External Agent API** — An authenticated HTTP interface lets external agents drive your terminal, SSH, and file transfers via an installable skill (see Agent API highlights below).
 - **Agent Terminals in Your Tabs** — Agent-created sessions appear as normal terminal tabs (no separate monitor panel). `GET /api/sessions/stream` keeps the UI in sync; WebSocket disconnect no longer kills PTY sessions — refresh replays buffered output.
-- **Remote Access Auth** — Web access is protected by an access key; the local desktop client needs no authentication.
+- **Remote Access Auth** — Rust Web access uses a short-lived session after access-key sign-in; the Rust desktop bootstraps a private loopback session.
 - **SSH Remote Connections** — Connect to remote servers with built-in file transfer. Editing a connection without re-entering the password keeps the saved credential.
 - **Settings Export & Secret-safe Saves** — Export `config.json` from Settings (`GET /api/settings/export`). Blank password or API key fields on save do not wipe stored secrets.
 - **Reliable Terminals** — Debounced PTY sizing fixes truncated PowerShell prompts; agent multi-tab creation no longer leaves empty panes; WebSocket reconnect is silent (no disconnect banner that breaks PSReadLine).
@@ -191,10 +191,25 @@ A real incident write-up: user said only "the 107.173 server's load is high," an
 
 ## 🚀 Quick Start
 
-### Docker (easiest)
+### Rust Web / Docker (recommended)
+Use this repository's Rust backend and static frontend for authenticated Web access.
+Generate a strong random access key and keep it outside Git:
 
 ```bash
-docker run -p 3000:3000 -p 8000:8000 \
+export WINKTERM_WEB_ACCESS_KEY="$(openssl rand -hex 32)"
+docker compose -f docker-compose.rust.yml up -d --build
+```
+
+Open **http://127.0.0.1:8001** for local use. For remote access, keep the backend loopback-bound behind a TLS reverse proxy, preserve the public Host header, configure the exact HTTPS Origin in `WINKTERM_ALLOWED_ORIGINS`, and forward WebSocket upgrades. Browser sign-in requires HTTPS except local loopback. See [Rust setup](docs/rust-origin-quickstart.md).
+
+The Rust Web access key is exchanged for a 30-minute server session; browsers store only the HttpOnly cookie, use a non-secret session marker for API request scoping, and never persist the key or token in Web storage. Sign out revokes the session server-side. After expiry sign in again; the desktop app offers reconnect. Direct CLI API keys remain supported; rotate any previously exposed key. Native cross-origin clients receive a short-lived in-memory bearer and must sign in again after app reload. Static pages have hashed inline scripts, no inline script execution permission or eval, and retain inline styles for React/xterm rendering.
+
+### Legacy Python (local development only, not security-hardened for remote access)
+
+The original implementation has localhost peer trust and legacy query-key transports. This branch's updated frontend refuses remote Python access. Do not publish the legacy Docker ports or use a reverse proxy to make Python public. Use the Rust service above instead. The upstream image and instructions below are retained as historical local-only options.
+
+```bash
+docker run -p 127.0.0.1:3000:3000 -p 127.0.0.1:8000:8000 \
   -e ANTHROPIC_API_KEY=*** \
   ghcr.io/cznorth/winkterm:latest
 ```
@@ -211,7 +226,7 @@ docker compose up -d
 
 The compose file mounts a `winkterm-data` volume at `/root/.winkterm`, so config, chat history, and SSH credentials survive container rebuilds. The image also bundles the installable agent skill (no 404 on `skill.md` fetch).
 
-Then open **http://localhost:3000**
+For legacy local source development, use **http://localhost:3000**. A container client not recognized as local by the Python backend may need migration to the Rust service.
 
 ### Desktop App
 

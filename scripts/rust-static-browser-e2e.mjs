@@ -58,7 +58,8 @@ try {
   const page=await browser.newPage();page.setDefaultTimeout(20000);
   // Reproduce the native WKWebView failure: JS confirm calls are silently
   // refused. Real app-rendered dialogs must still work.
-  await page.evaluateOnNewDocument(()=>{ window.confirm=()=>false; window.prompt=()=>null; });
+  await page.evaluateOnNewDocument(()=>{ window.confirm=()=>false; window.prompt=()=>null;
+    localStorage.setItem("winkterm-access-key","obsolete-key-must-not-survive"); });
   const requests=[];
   page.on("request",request=>{const u=new URL(request.url());if(u.protocol==="http:"||u.protocol==="https:")requests.push({origin:u.origin,path:u.pathname,method:request.method()})});
   const sockets=[]; const cdp=await page.createCDPSession();
@@ -68,11 +69,24 @@ try {
   });
   await page.goto(origin,{waitUntil:"domcontentloaded"});
   const login=await page.waitForSelector('input[type="password"]',{visible:true});
+  assert.equal(await page.evaluate(()=>localStorage.getItem("winkterm-access-key")),null);
   await login.type(key); await login.press("Enter");
   await page.waitForSelector(".language-selector-overlay",{visible:true});
   const english=await page.waitForFunction(()=>[...document.querySelectorAll(".language-selector-option")].find(b=>b.textContent.includes("English")));
   await english.asElement().click();
   await page.waitForSelector(".terminal-container .xterm",{visible:true});
+  const cookies=await page.cookies();
+  const sessionCookie=cookies.find(c=>c.name.startsWith("winkterm_session_"));
+  assert.ok(sessionCookie?.httpOnly && sessionCookie.sameSite==="Strict","Actual HttpOnly cookie");
+  assert.equal(await page.evaluate(()=>document.cookie.includes("winkterm_session_")),false);
+  const noStorageSecret=await page.evaluate(secret=>!JSON.stringify(localStorage).includes(secret)&&!JSON.stringify(sessionStorage).includes(secret),key);
+  assert.ok(noStorageSecret,"No original access key in browser storage");
+  const blocked=await page.evaluate(()=>{
+    const script=document.createElement("script");script.textContent="window.__untrustedInlineRan=true";document.body.append(script);
+    const btn=document.createElement("button");btn.setAttribute("onclick","window.__untrustedEventRan=true");document.body.append(btn);btn.click();btn.remove();script.remove();
+    return !window.__untrustedInlineRan&&!window.__untrustedEventRan;
+  });
+  assert.ok(blocked,"Content security policy blocks unapproved inline script and handler");
   for(let i=0;!sockets.length&&i<100;i++)await new Promise(r=>setTimeout(r,100));
   assert.ok(sockets.length>0,"Rust terminal connected");
   assert.ok(sockets.every(s=>s.host===new URL(origin).host&&s.ticket&&!s.key),"Only scoped same-origin ticket");
@@ -142,7 +156,18 @@ try {
   }
   assert.ok(requests.every(r=>r.origin===origin),"No external HTTP requests");
   assert.ok(!requests.some(r=>/^\/api\/(settings(?:\/|$)|app\/update\/|ssh\/connections(?:\/|$)|sessions\/stream$|codex\/|agent(?:\/|$))/.test(r.path)),"No Python-only fallback");
-  console.log("Real browser: Rust sign-in, language UI, xterm shared PTY, scoped same-origin WebSocket, isolated command and live session inventory passed");
+  // Reload must restore only the server cookie, discard old browser storage
+  // and preserve the authenticated xterm without silently reusing the key.
+  await page.reload({waitUntil:"domcontentloaded"});
+  await page.waitForSelector(".terminal-container .xterm",{visible:true});
+  assert.equal(await page.evaluate(()=>localStorage.getItem("winkterm-access-key")),null);
+  const signOut=await page.waitForFunction(()=>[...document.querySelectorAll("button")].find(b=>b.textContent.trim()==="Sign out"));
+  await signOut.asElement().click();
+  await page.waitForSelector('input[type="password"]',{visible:true});
+  assert.ok(!(await page.cookies()).some(c=>c.name===sessionCookie.name));
+  const replay=await fetch(origin+"/api/auth/status",{headers:{Cookie:sessionCookie.name+"="+sessionCookie.value}});
+  assert.equal((await replay.json()).authenticated,false);
+  console.log("Real browser: Rust sign-in, CSP, HttpOnly session, storage cleanup, xterm PTY, scoped WebSocket, live inventory, reload and logout passed");
 } finally {
   if(browser)await browser.close();
   if(desktop)child.stdin.end();else child.kill("SIGTERM");

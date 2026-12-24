@@ -1,3 +1,26 @@
+## Web sessions and static content security
+
+The supported Rust Web frontend exchanges the existing access key for a
+30-minute, process-local session. An HTTPS same-origin browser receives a
+host-only HttpOnly, SameSite=Strict, Secure cookie and a nonsecret generation
+marker; only loopback HTTP is exempt from Secure for local development and
+the embedded desktop. The proxy must preserve Host and configure the exact
+public HTTPS origin in WINKTERM_ALLOWED_ORIGINS. Do not expose plain HTTP
+to remote clients. Sign-out and replacement login revoke the old session;
+expiry, parent-key rotation and restart invalidate it. Existing ticket,
+lease and stream authorization verifies the session generation live.
+The CLI X-Access-Key contract stays intact. Cross-origin native clients
+exchange the key for a short-lived bearer kept only in current page memory.
+Old localStorage credentials are discarded, not silently migrated; rotate
+previously exposed keys. Legacy Python remote mode is not supported by
+this frontend and should not be published.
+
+The production static server hashes inline scripts in its immutable startup
+snapshot rather than allowing arbitrary inline scripts, prohibits inline
+event handlers and JavaScript eval, limits connecting origins and frames,
+and retains inline CSS for React/xterm layouts. Keep the static export tree
+trusted and read-only. This is defense in depth and not an XSS sanitizer.
+
 > Origin migration: upstream [Cznorth/winkterm](https://github.com/Cznorth/winkterm) and prior [Rust draft PR #1](https://github.com/jason22432150/winkterm/pull/1) at `9854de1ca042499bcc241cdf29e19742ece16151`. The historical CI and milestone records below refer to the old draft, not acceptance of this Origin branch. Preserve the repository LICENSE and prior MIT notices.
 
 # WinkTerm Rust backend — experimental Alpha

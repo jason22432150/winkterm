@@ -12,5 +12,6 @@ tar -xf ci-out/web/winkterm-web.tar.gz -C "$web"
 CHROME_PATH="${CHROME_PATH:-$(find /ms-playwright -type f -name chrome-headless-shell -print -quit)}"
 test -n "$CHROME_PATH" && test -x "$CHROME_PATH"
 export CHROME_PATH
+python3 backend-rust/tests/web_session_live.py "$binary" "$web"
 node scripts/rust-static-browser-e2e.mjs "$binary" "$web"
 node scripts/rust-static-browser-e2e.mjs "$binary" "$web" --desktop

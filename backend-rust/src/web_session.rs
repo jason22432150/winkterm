@@ -1,6 +1,6 @@
 //! Process-local, fixed-lifetime session credentials. Only token hashes are
 //! retained, never authentication keys or cookie contents.
-use crate::{auth::Principal, config::Config, server::AppState};
+use crate::{config::Config, server::AppState};
 use axum::{extract::{Request, State}, http::{header, HeaderMap, HeaderValue, Method, StatusCode}, middleware::Next, response::{IntoResponse, Response}};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::Mutex, time::{Instant, Duration}};
@@ -77,12 +77,16 @@ fn cookie_name(headers:&HeaderMap)->String {
     format!("winkterm_session_{port}")
 }
 pub fn cookie_token(headers:&HeaderMap)->Option<String> {
-    let name=cookie_name(headers);
+    let base=cookie_name(headers);
+    let secure=format!("__Host-{base}");
+    let local=headers.get(header::HOST).and_then(|v|v.to_str().ok())
+        .and_then(|host|reqwest::Url::parse(&format!("http://{host}")).ok())
+        .is_some_and(|url|loopback_http(&url));
     let mut found=None;
     for header in headers.get_all(header::COOKIE).iter(){
         for pair in header.to_str().ok()?.split(';'){
             if let Some((k,v))=pair.trim().split_once('='){
-                if k==name {
+                if k==secure || (local && k==base) {
                     if found.is_some() || !v.starts_with(TOKEN_PREFIX) || v.len()!=TOKEN_PREFIX.len()+64
                         || !v[TOKEN_PREFIX.len()..].bytes().all(|b|b.is_ascii_hexdigit()){return None}
                     found=Some(v.to_string());
@@ -93,7 +97,7 @@ pub fn cookie_token(headers:&HeaderMap)->Option<String> {
     found
 }
 pub fn set_cookie(headers:&HeaderMap,origin:&reqwest::Url,token:&str,seconds:u64)->HeaderValue{
-    HeaderValue::from_str(&format!("{}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={seconds}{}",cookie_name(headers),
+    HeaderValue::from_str(&format!("{}{}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={seconds}{}",if origin.scheme()=="https"{"__Host-"}else{""},cookie_name(headers),
         if origin.scheme()=="https"{"; Secure"}else{""})).expect("fixed cookie syntax")
 }
 pub fn mode(headers:&HeaderMap)->Option<&str>{headers.get(MODE_HEADER)?.to_str().ok()}
@@ -105,12 +109,6 @@ pub fn status_fields(headers:&HeaderMap,store:&crate::storage::Store)->Option<St
     let digest=crate::auth::token_digest_from_header(headers)?;
     store.web_sessions.get(&digest).map(|s|s.marker)
 }
-pub fn original_login_key(key:&str,cfg:&Config,store:&crate::storage::Store)->Option<Principal>{
-    // Sessions cannot mint new sessions even if a client extracts a bearer.
-    if key.starts_with(TOKEN_PREFIX)||key.starts_with(MARKER_PREFIX){return None}
-    crate::auth::principal_for_key_live(key,cfg,store)
-}
-
 pub async fn enforce(State(state):State<AppState>,mut request:Request,next:Next)->Response {
     let path=request.uri().path();
     if !path.starts_with("/api/"){return next.run(request).await}
