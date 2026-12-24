@@ -383,3 +383,7 @@ We welcome contributions! See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
     <a href="https://twitter.com/intent/tweet?text=WinkTerm%20-%20AI%20that%20shares%20your%20terminal%20session&url=https://github.com/Cznorth/winkterm">Share on Twitter</a>
   </p>
 </div>
+
+### Native AI workspace
+
+[Desktop AI workspace / 桌面 AI 工作區](docs/desktop-ai-workspace.md): app-local models, official local and cloud agents.

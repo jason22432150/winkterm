@@ -87,6 +87,7 @@ python3 "$gate" sign "$app" "$staged_web" "$staged_notices"
 WINKTERM_REAL_SIDECAR="$app/Contents/MacOS/winkterm-rust" \
 WINKTERM_REAL_WEB="$app/Contents/Resources/web" \
   cargo test --locked --manifest-path desktop-rust/launcher-core/Cargo.toml
+python3 backend-rust/tests/desktop_ai_live.py "$app/Contents/MacOS/winkterm-rust"
 python3 "$gate" verify "$app" "$staged_web" "$staged_notices"
 
 # A private test archive is not an installer, notarized product or Developer
