@@ -68,3 +68,6 @@ gen_demo.py
 # Android build outputs (APKs copied to repo root)
 *.apk
 .promo/
+
+# Native Origin CI generated artifacts
+/ci-out/

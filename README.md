@@ -1,5 +1,7 @@
 > **Upstream:** [Cznorth/winkterm](https://github.com/Cznorth/winkterm). This Cursor Origin copy is not the official upstream repository.
 
+> **Rust migration (experimental):** The `rewrite/rust` branch adds the Rust core, static web host, safe CLI starter and native Origin CI while retaining the original Python fallback. See [Rust setup and verification](docs/rust-origin-quickstart.md). This is not yet a full feature-parity release.
+
 <div align="center">
 
 [中文版本](README.zh-CN.md)

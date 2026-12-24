@@ -7,7 +7,7 @@
 > not be exposed directly to the public Internet or merged until it reaches
 > feature parity and passes a security review.
 
-Branch: `rewrite/rust-backend-modernization`  
+Branch: `rewrite/rust-backend-modernization`
 Draft PR: https://github.com/jason22432150/winkterm/pull/1
 
 ## What works

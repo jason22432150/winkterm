@@ -11,6 +11,8 @@ services:
       # Environment passthrough: omitted when unset; never provide a default user token.
       WINKTERM_RBAC_USERS_JSON:
       WINKTERM_DB_PATH: /data/winkterm.sqlite3
+      WINKTERM_STATIC_DIR: /srv/winkterm-web
+      WINKTERM_VNC_EXPERIMENTAL: ${WINKTERM_VNC_EXPERIMENTAL:-0}
       # Opt-in SSH credential vault. Supply a restricted read-only key
       # file through an uncommitted local Compose override.
       # WINKTERM_VAULT_KEY_FILE: /run/secrets/winkterm_vault_key

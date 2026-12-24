@@ -1,0 +1,32 @@
+# Deny the context by default. No local .env, node_modules, targets, database,
+# credentials, Git internals, unrelated files or native build output.
+**
+!Dockerfile.rust
+!Dockerfile.rust.dockerignore
+!LICENSE
+!LICENSES/
+!LICENSES/**
+!frontend/
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/next.config.mjs
+!frontend/babel.config.js
+!frontend/tsconfig.json
+!frontend/next-env.d.ts
+!frontend/.eslintrc.json
+!frontend/src/
+!frontend/src/**
+!frontend/public/
+!frontend/public/**
+!backend-rust/
+!backend-rust/Cargo.toml
+!backend-rust/Cargo.lock
+!backend-rust/src/
+!backend-rust/src/**
+**/.env*
+**/*.pem
+**/*.key
+**/*.sqlite*
+**/node_modules
+**/target
+**/.next*

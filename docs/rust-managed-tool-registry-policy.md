@@ -1,8 +1,8 @@
 # Managed Tool Registry and Policy Engine — M3.2d.4e
 
-**Status:** design contract; documentation only  
-**Revision:** R01  
-**Date:** 2026-12-06  
+**Status:** design contract; documentation only
+**Revision:** R01
+**Date:** 2026-12-06
 **Depends on:** Agent Worker Protocol v1 and [Worker process supervision design](rust-agent-worker-sandbox.md)
 
 This document defines how WinkTerm exposes its managed capabilities to

@@ -1,7 +1,7 @@
 # WinkTerm Rust rewrite — delivery roadmap
 
-Branch: `rewrite/rust-backend-modernization`  
-Source: `master` @ `5ce85168d6a04863193c9de872cdc2c601bbcdc4`  
+Branch: `rewrite/rust-backend-modernization`
+Source: `master` @ `5ce85168d6a04863193c9de872cdc2c601bbcdc4`
 Merge policy: **Draft PR until the intended personal-use feature set and platform validation are complete.**
 
 ## Personal-use delivery scope (2026-11-29)

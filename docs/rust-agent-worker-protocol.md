@@ -1,8 +1,8 @@
 # Agent Worker Protocol — M3.2d.4c
 
-**Status:** design contract; documentation only  
-**Revision:** v1 draft for implementation planning  
-**Date:** 2026-12-06  
+**Status:** design contract; documentation only
+**Revision:** v1 draft for implementation planning
+**Date:** 2026-12-06
 **Related scope:** [rust-external-agent-scope.md](rust-external-agent-scope.md)
 
 This document defines the first versioned boundary between the Rust

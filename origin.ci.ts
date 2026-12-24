@@ -1,0 +1,47 @@
+import { origin } from '@origin/ci';
+origin({
+  on: { push: { branches: ['rewrite/rust', 'main'] }, pull_request: { branches: ['main'] } },
+  jobs: {
+    'rust-core': {
+      name: 'Rust core and CLI (Linux x86_64)',
+      image: 'rust@sha256:6ae102bdbf528294bc79ad6e1fae682f6f7c2a6e6621506ba959f9685b308a55',
+      platform: { cpu: 4, memory: '8Gi', disk: '48Gi' },
+      egress: { allow: ['index.crates.io', 'static.crates.io', 'crates.io'] },
+      timeout: '45m',
+      steps: ['bash ci/rust-core.sh'],
+      outputs: ['ci-out/rust/winkterm-rust', 'ci-out/rust/winkterm-rust-cli'],
+    },
+    'web-ui': {
+      name: 'React terminal contract and static Rust UI build',
+      image: 'node@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f',
+      platform: { cpu: 4, memory: '8Gi', disk: '32Gi' },
+      egress: { allow: ['registry.npmjs.org'] },
+      timeout: '30m',
+      steps: ['bash ci/web-ui.sh'],
+      outputs: ['ci-out/web/winkterm-web.tar.gz'],
+    },
+    'browser-e2e': {
+      name: 'Chromium real Rust terminal UI (Linux)',
+      image: 'mcr.microsoft.com/playwright@sha256:34fd38488e4367bb217f88795119f8f07eb2822ee8684d7f24d3430945319bbe',
+      platform: { cpu: 2, memory: '4Gi', disk: '32Gi' },
+      selectOn: ['**'],
+      inputs: ['ci/browser.sh', 'scripts/package*.json', 'scripts/rust-static-browser-e2e.mjs',
+        { from: 'rust-core' }, { from: 'web-ui' }],
+      egress: { allow: ['registry.npmjs.org'] },
+      timeout: '15m',
+      steps: ['bash ci/browser.sh'],
+    },
+    'linux-runtime': {
+      name: 'Rust real binary, static UI and isolated fixtures',
+      image: 'python@sha256:1881c05f01b230414fa4b1fc23f0ac4890a34d1ebdfddbf8e06324dc0bf02ff3',
+      platform: { cpu: 2, memory: '4Gi', disk: '32Gi' },
+      selectOn: ['**'],
+      inputs: ['ci/**', 'backend-rust/tests/**', 'LICENSE', 'LICENSES/**',
+        'docs/rust-origin-quickstart.md', { from: 'rust-core' }, { from: 'web-ui' }],
+      egress: { allow: [] },
+      timeout: '15m',
+      steps: ['bash ci/linux-runtime.sh'],
+      outputs: ['ci-out/package/winkterm-rust-linux-x86_64-test.tar.gz', 'ci-out/package/winkterm-rust-linux-x86_64-test.tar.gz.sha256'],
+    },
+  },
+});

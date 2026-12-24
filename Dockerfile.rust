@@ -1,21 +1,33 @@
-# Experimental Rust-only service: does not replace the existing Dockerfile.
-FROM rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS build
-RUN apt-get update && apt-get install -y --no-install-recommends     pkg-config libssl-dev     && rm -rf /var/lib/apt/lists/*
-WORKDIR /work
+FROM node@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f AS web-build
+WORKDIR /ui
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --ignore-scripts --no-audit --no-fund
+COPY frontend/next.config.mjs frontend/babel.config.js frontend/tsconfig.json frontend/next-env.d.ts frontend/.eslintrc.json ./
+COPY frontend/src ./src
+COPY frontend/public ./public
+ENV NEXT_TELEMETRY_DISABLED=1
+ENV NEXT_PUBLIC_EXPERIMENTAL_RUST_SSH=1
+ENV NEXT_PUBLIC_EXPERIMENTAL_RUST_VNC=1
+RUN npm run build
+
+FROM rust@sha256:6ae102bdbf528294bc79ad6e1fae682f6f7c2a6e6621506ba959f9685b308a55 AS rust-build
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
+WORKDIR /source/backend-rust
 COPY backend-rust/Cargo.toml backend-rust/Cargo.lock ./
 COPY backend-rust/src ./src
+COPY LICENSE /source/LICENSE
 RUN cargo build --locked --release
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
-RUN apt-get update && apt-get install -y --no-install-recommends     libssl3 ca-certificates     && rm -rf /var/lib/apt/lists/*
-RUN useradd --system --uid 10001 --home-dir /data --shell /bin/sh winkterm \
+RUN apt-get update && apt-get install -y --no-install-recommends libssl3 ca-certificates && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --home-dir /data --shell /bin/sh winkterm \
     && mkdir -p /data && chown 10001:10001 /data
-COPY --from=build /work/target/release/winkterm-rust /usr/local/bin/winkterm-rust
+COPY --from=rust-build /source/backend-rust/target/release/winkterm-rust /usr/local/bin/winkterm-rust
+COPY --from=web-build /ui/out /srv/winkterm-web
+COPY LICENSE /usr/share/licenses/winkterm/LICENSE
+COPY LICENSES /usr/share/licenses/winkterm/LICENSES
 USER 10001:10001
-ENV SHELL=/bin/sh
-ENV HOME=/data
-ENV WINKTERM_BIND=0.0.0.0:8000
-ENV WINKTERM_DB_PATH=/data/winkterm.sqlite3
+ENV SHELL=/bin/sh HOME=/data WINKTERM_BIND=0.0.0.0:8000 WINKTERM_DB_PATH=/data/winkterm.sqlite3 WINKTERM_STATIC_DIR=/srv/winkterm-web
 EXPOSE 8000
 WORKDIR /data
 ENTRYPOINT ["/usr/local/bin/winkterm-rust"]
