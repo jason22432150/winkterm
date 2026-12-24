@@ -25,7 +25,7 @@ origin({
       image: 'mcr.microsoft.com/playwright@sha256:34fd38488e4367bb217f88795119f8f07eb2822ee8684d7f24d3430945319bbe',
       platform: { cpu: 2, memory: '4Gi', disk: '32Gi' },
       selectOn: ['**'],
-      inputs: ['ci/browser.sh', 'ci/check-lock-registry.py', 'scripts/package*.json', 'scripts/rust-static-browser-e2e.mjs',
+      inputs: ['ci/browser.sh', 'ci/check-lock-registry.mjs', 'ci/check-lock-registry.test.mjs', 'scripts/package*.json', 'scripts/rust-static-browser-e2e.mjs',
         { from: 'rust-core' }, { from: 'web-ui' }],
       egress: { allow: ['registry.npmjs.org'] },
       timeout: '15m',
