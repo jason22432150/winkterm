@@ -2,8 +2,9 @@
 
 import { useState, useEffect, useCallback, ReactNode } from "react";
 import axios from "@/lib/axios";
-import { setAccessKey, clearAccessKey } from "@/lib/auth";
+import { setAccessKey, clearAccessKey, getAccessKey, discardLegacyAccessKey, browserSessionMarker, bearerSession } from "@/lib/auth";
 import { isNativeApp, getBackendUrl, setBackendUrl, normalizeBackendUrl, isRustAndroid, verifyAndroidBackend } from "@/lib/backend";
+import { getApiBaseUrl } from "@/lib/config";
 import { useI18n } from "@/lib/i18n";
 
 type Phase = "loading" | "ok" | "setup" | "login" | "neterror" | "server";
@@ -12,6 +13,7 @@ interface AuthStatus {
   local: boolean;
   configured: boolean;
   authenticated: boolean;
+  session_id?: string;
 }
 
 export default function AuthGate({ children }: { children: ReactNode }) {
@@ -22,6 +24,8 @@ export default function AuthGate({ children }: { children: ReactNode }) {
   const [server, setServer] = useState("");
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [rust, setRust] = useState(false);
+  const [desktop, setDesktop] = useState(false);
 
   const checkStatus = useCallback(async () => {
     // Native app with no backend chosen yet: ask for the server first.
@@ -30,6 +34,7 @@ export default function AuthGate({ children }: { children: ReactNode }) {
       return;
     }
     setPhase("loading");
+    discardLegacyAccessKey();
     try {
       if (isRustAndroid()) {
         const abort = new AbortController();
@@ -37,16 +42,26 @@ export default function AuthGate({ children }: { children: ReactNode }) {
         try { await verifyAndroidBackend(getBackendUrl(), getBackendUrl, abort.signal); }
         finally { window.clearTimeout(timer); }
       }
+      const bootstrap = (window as Window & { __winktermDesktopReady?: Promise<unknown> }).__winktermDesktopReady;
+      if (bootstrap) { setDesktop(true); await bootstrap; }
+      const origin = new URL(getApiBaseUrl() || window.location.origin, window.location.origin).origin;
+      const health=await fetch(new URL("/health",origin),{credentials:"omit",redirect:"error",cache:"no-store"});
+      if(!health.ok)throw new Error("Backend unavailable");
+      const engine=(await health.json()).engine==="rust";
+      setRust(engine);
       const res = await axios.get<AuthStatus>("/api/auth/status");
       const { local, configured, authenticated } = res.data;
-      if ((!isRustAndroid() && local) || authenticated) {
+      if ((!engine && !isRustAndroid() && local) || authenticated) {
+        if(engine && !getAccessKey() && browserSessionMarker(res.data.session_id))setAccessKey(res.data.session_id);
+        if(engine && !getAccessKey())throw new Error("Missing session identity");
         setPhase("ok");
-      } else if (!configured && !isRustAndroid()) {
+      } else if (!configured && !engine && !isRustAndroid()) {
         setPhase("setup");
       } else {
         setPhase("login");
       }
-    } catch {
+    } catch(e:unknown) {
+      if((e as {response?:{status?:number}})?.response?.status===401){clearAccessKey();setPhase("login");return;}
       setPhase("neterror");
     }
   }, []);
@@ -98,10 +113,20 @@ export default function AuthGate({ children }: { children: ReactNode }) {
         finally { window.clearTimeout(timer); }
         if (endpoint !== "/api/auth/login") throw new Error("Rust bootstrap is host-only");
       }
-      await axios.post(endpoint, { key: trimmed });
-      setAccessKey(trimmed);
-      // Reload so HTTP/WebSocket clients re-init with the access key
-      window.location.reload();
+      const sameOrigin=new URL(getApiBaseUrl()||window.location.origin,window.location.origin).origin===window.location.origin;
+      if(rust){
+        const result=await axios.post(endpoint,{key:trimmed},{headers:{"X-Winkterm-Session":sameOrigin?"browser":"bearer"}});
+        const session=sameOrigin?result.data?.session_id:result.data?.session_token;
+        if(!(sameOrigin?browserSessionMarker(session):bearerSession(session)))throw new Error("Invalid session response");
+        setAccessKey(session);
+      }else{
+        // Legacy Python has no session exchange; keep its key only in
+        // memory for this loaded tab, with no automatic login on reload.
+        await axios.post(endpoint,{key:trimmed});
+        setAccessKey(trimmed);
+      }
+      setKey("");setConfirm("");setSubmitting(false);
+      await checkStatus();
     } catch (e: unknown) {
       const err = e as { response?: { status?: number; data?: { detail?: string } } };
       const detail = err.response?.data?.detail;
@@ -114,7 +139,38 @@ export default function AuthGate({ children }: { children: ReactNode }) {
     }
   };
 
-  if (phase === "ok") return <>{children}</>;
+  useEffect(()=>{
+    if(phase!=="ok"||!rust)return;
+    let closed=false;
+    const verify=async()=>{
+      const captured=getAccessKey();
+      try{
+        const res=await axios.get<AuthStatus>("/api/auth/status",{timeout:5000});
+        if(!closed&&captured===getAccessKey()&&!res.data.authenticated){clearAccessKey();setPhase("login");}
+      }catch(e:unknown){
+        if(!closed&&captured===getAccessKey()&&(e as {response?:{status?:number}})?.response?.status===401){
+          clearAccessKey();setPhase("login");
+        }
+      }
+    };
+    const timer=window.setInterval(()=>void verify(),15000);
+    window.addEventListener("focus",verify);
+    return ()=>{closed=true;window.clearInterval(timer);window.removeEventListener("focus",verify)};
+  },[phase,rust]);
+  const logout=async()=>{
+    setError("");
+    try{
+      if(rust)await axios.post("/api/auth/logout",{});
+      clearAccessKey();setKey("");setPhase("login");
+    }catch{setError(t("auth.errNetwork"));}
+  };
+  if (phase === "ok") return <>{children}{!desktop&&getAccessKey()&&
+    <div style={{position:"fixed",right:12,bottom:12,zIndex:100,display:"flex",alignItems:"center",gap:6}}>
+      {error&&<span role="status" style={errorStyle}>{error}</span>}
+      <button type="button" style={{...btnStyle,fontSize:11,padding:"5px 10px"}} onClick={()=>void logout()}>
+        {t("auth.logout")}
+      </button>
+    </div>}</>;
   if (phase === "loading") {
     return <div style={overlayStyle} aria-busy="true" />;
   }

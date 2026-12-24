@@ -116,7 +116,7 @@ export class TerminalWebSocket {
       if (this.backend.engine === "rust") {
         if (!this.accessKey) throw new Error("Terminal access key required");
         const response = await fetch(new URL("/api/auth/ws-ticket", origin), {
-          method:"POST", signal:abort.signal, credentials:"omit", redirect:"error", cache:"no-store",
+          method:"POST", signal:abort.signal, credentials:"same-origin", redirect:"error", cache:"no-store",
           headers:{"X-Access-Key":this.accessKey,"Content-Type":"application/json"},
           body:JSON.stringify({session_id:this.sessionId,terminal_type:this.terminalType,
             connection_id:this.terminalType==="ssh"?this.sshConnectionId:null}),

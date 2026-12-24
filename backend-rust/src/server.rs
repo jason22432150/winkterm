@@ -116,6 +116,7 @@ pub fn router_with_chat_and_vnc(state: AppState, chat: Option<Arc<crate::ai_ws::
             header::CONTENT_TYPE,
             HeaderName::from_static("x-access-key"),
             HeaderName::from_static("x-ssh-connection-id"),
+            HeaderName::from_static("x-winkterm-session"),
         ])
         .expose_headers([header::RETRY_AFTER]);
     let identity_admission = crate::rate_limit::IdentityAdmission::new(
@@ -126,6 +127,7 @@ pub fn router_with_chat_and_vnc(state: AppState, chat: Option<Arc<crate::ai_ws::
         .route("/health", get(health))
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/logout", post(auth_logout))
         .route("/api/auth/ws-ticket", post(issue_ws_ticket))
         .route("/api/auth/vnc-ticket", post(issue_vnc_ticket).layer(DefaultBodyLimit::max(2048)))
         .route("/api/auth/setup", post(auth_setup_disabled))
@@ -170,6 +172,7 @@ pub fn router_with_chat_and_vnc(state: AppState, chat: Option<Arc<crate::ai_ws::
         .route("/api/ai/routes/{mode}", put(save_route).delete(delete_route))
         .route("/ws/terminal/{id}", get(terminal_ws))
         .route("/ws/chat", get(chat_ws));
+    let session_state=state.clone();
     let routes = if vnc { routes.route("/ws/vnc/{id}", get(vnc_ws)) } else { routes };
     routes.fallback(static_fallback).with_state(state)
         .layer(Extension(chat))
@@ -187,6 +190,7 @@ pub fn router_with_chat_and_vnc(state: AppState, chat: Option<Arc<crate::ai_ws::
             Arc::new(crate::rate_limit::RequestLimiter::default()),
             crate::rate_limit::limit_requests,
         ))
+        .layer(axum::middleware::from_fn_with_state(session_state, crate::web_session::enforce))
         .layer(cors)
 }
 
@@ -221,19 +225,44 @@ async fn auth_status(State(state): State<AppState>, headers: HeaderMap) -> Respo
         "local":false, "configured":true, "authenticated":caller.is_some(),
         "rbac_enabled":state.config.rbac_accounts.is_some(),
         "user_id":caller.as_ref().map(|p| p.id.as_str()),
-        "role":caller.map(|p| p.role.as_str()),
+        "role":caller.as_ref().map(|p| p.role.as_str()),
+        "session_id":caller.as_ref().and_then(|_| crate::web_session::status_fields(&headers,&state.store)),
     })).into_response()
 }
 
-async fn auth_login(
-    State(state): State<AppState>,
-    Json(body): Json<KeyRequest>,
-) -> Response {
-    match principal_for_key_async(&body.key, &state.config, &state.store).await {
-        Ok(Some(p)) => Json(json!({"success":true,"user_id":p.id,"role":p.role.as_str()})).into_response(),
-        Ok(None) => unauthorized(),
-        Err(_) => auth_unavailable_response(),
+async fn auth_login(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<KeyRequest>) -> Response {
+    use crate::web_session as ws;
+    let mode=ws::mode(&headers);
+    let origin=if mode==Some("browser"){
+        match ws::browser_origin(&headers,&state.config){Some(url)=>Some(url),None=>return ws::deny()}
+    }else{None};
+    if !matches!(mode,None|Some("browser"|"bearer")) || (mode==Some("bearer") && !origin_allowed(&headers,&state.config)){
+        return ws::deny();
     }
+    // Only the original access key may mint a fresh session. Preserve the
+    // stateless login probe for non-browser legacy CLI consumers.
+    if body.key.starts_with("winkterm-session-token-") || body.key.starts_with("winkterm-session-id-"){return unauthorized()}
+    let caller=match principal_for_key_async(&body.key,&state.config,&state.store).await{
+        Ok(Some(p))=>p, Ok(None)=>return unauthorized(), Err(_)=>return auth_unavailable_response()
+    };
+    if mode.is_none(){return ws::no_store(Json(json!({"success":true,"user_id":caller.id,"role":caller.role.as_str()})).into_response())}
+    if let Some(old)=ws::cookie_token(&headers){state.store.web_sessions.revoke(&ws::hash(&old));}
+    let Some((token,session))=state.store.web_sessions.create(ws::hash(&body.key),origin.is_some())else{return auth_unavailable_response()};
+    let token=Zeroizing::new(token);
+    let mut response=Json(json!({"success":true,"user_id":caller.id,"role":caller.role.as_str(),"session_id":session.marker,
+        "expires_in_seconds":ws::TTL.as_secs(),"session_token":if origin.is_none(){Some(token.as_str())}else{None}})).into_response();
+    if let Some(url)=origin{response.headers_mut().insert(header::SET_COOKIE,ws::set_cookie(&headers,&url,&token,ws::TTL.as_secs()));}
+    ws::no_store(response)
+}
+async fn auth_logout(State(state): State<AppState>,headers:HeaderMap)->Response {
+    use crate::web_session as ws;
+    let Some(digest)=token_digest_from_header(&headers)else{return unauthorized()};
+    let Some(session)=state.store.web_sessions.get(&digest)else{return unauthorized()};
+    let origin=if session.browser{match ws::browser_origin(&headers,&state.config){Some(url)=>Some(url),None=>return ws::deny()}}else{None};
+    state.store.web_sessions.revoke(&digest);
+    let mut response=Json(json!({"success":true})).into_response();
+    if let Some(url)=origin{response.headers_mut().insert(header::SET_COOKIE,ws::set_cookie(&headers,&url,"",0));}
+    ws::no_store(response)
 }
 
 #[derive(Deserialize)]

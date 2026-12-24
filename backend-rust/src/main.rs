@@ -127,24 +127,18 @@ async fn main() -> Result<()> {
         router=router.layer(axum::Extension(models)).layer(axum::Extension(agents)).layer(axum::Extension(cloud));
     }
     if let Some(web) = web {
-        router = router.layer(axum::Extension(Arc::new(web)));
-        info!("Static Rust web export loaded");
-    }
-    if let Some(origin) = desktop_origin {
-        use axum::http::{HeaderName, HeaderValue};
-        // Next's trusted production export includes inline hydration/CSS.
-        // Constrain remote fetches, frames, form submission and navigation
-        // primitives; never grant arbitrary webview IPC.
-        let policy = HeaderValue::from_str(&format!(
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://{actual}; img-src 'self' data: blob:; font-src 'self' data:; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'"
-        ))?;
-        router = router.layer(axum::middleware::map_response(move |mut response: axum::response::Response| {
-            let policy = policy.clone();
+        let policy=web.content_security_policy(&config.allowed_origins)?;
+        router=router.layer(axum::Extension(Arc::new(web)));
+        router=router.layer(axum::middleware::map_response(move |mut response:axum::response::Response|{
+            let policy=policy.clone();
             async move {
-                response.headers_mut().insert(HeaderName::from_static("content-security-policy"), policy);
+                response.headers_mut().insert(axum::http::header::CONTENT_SECURITY_POLICY,policy);
                 response
             }
         }));
+        info!("Static Rust web export loaded");
+    }
+    if let Some(origin) = desktop_origin {
         let (closed, eof) = tokio::sync::oneshot::channel();
         // The parent owns a private stdin pipe; only EOF is interpreted.
         // Do not use spawn_blocking: a broken server must not hang runtime

@@ -13,7 +13,7 @@ export async function desktopRequest<T>(path:string,method="GET",body?:unknown,s
   const requestUrl=new URL(path,origin);
  if(requestUrl.origin!==origin||!/^\/api\/(desktop-ai\/|ai\/)/.test(requestUrl.pathname)||resolved.username||resolved.password||resolved.search||resolved.hash)throw new Error("Desktop route invalid");
  const token=getAccessKey();
-  const res=await fetch(requestUrl.href,{method,redirect:"error",cache:"no-store",credentials:"omit",signal,headers:{"Content-Type":"application/json","X-Access-Key":token},body:body===undefined?undefined:JSON.stringify(body)});
+  const res=await fetch(requestUrl.href,{method,redirect:"error",cache:"no-store",credentials:"same-origin",signal,headers:{"Content-Type":"application/json","X-Access-Key":token},body:body===undefined?undefined:JSON.stringify(body)});
   if(getAccessKey()!==token||new URL(getApiBaseUrl()||origin,origin).origin!==origin)throw new Error("Desktop identity changed");
   if(!res.ok)throw new Error("Desktop operation failed");
   return await res.json() as T;

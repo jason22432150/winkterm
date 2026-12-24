@@ -213,7 +213,7 @@ impl Backend{
     pub fn initialization_script(&self)->Result<String>{
         let origin=serde_json::to_string(&self.origin).map_err(|_|LaunchError("Cannot create desktop initialization script."))?;
         let key=serde_json::to_string(&self.key).map_err(|_|LaunchError("Cannot create desktop initialization script."))?;
-        Ok(format!("(()=>{{if(window.top === window && window.location.origin === {origin} && (window.location.pathname==='/' || window.location.pathname==='/index.html')){{localStorage.removeItem('winkterm-backend-url');localStorage.setItem('winkterm-access-key',{key});}}}})();"))
+        Ok(format!("(()=>{{if(window.top === window && window.location.origin === {origin} && (window.location.pathname==='/' || window.location.pathname==='/index.html')){{try{{localStorage.removeItem('winkterm-backend-url');localStorage.removeItem('winkterm-access-key');}}catch{{}}window.__winktermDesktopReady=(async()=>{{const status=await fetch('/api/auth/status',{{credentials:'same-origin',redirect:'error',cache:'no-store'}});if(!status.ok)throw Error('Desktop session unavailable');const current=await status.json();if(current.authenticated&&current.session_id)return;const result=await fetch('/api/auth/login',{{method:'POST',credentials:'same-origin',redirect:'error',cache:'no-store',headers:{{'Content-Type':'application/json','X-Winkterm-Session':'browser'}},body:JSON.stringify({{key:{key}}})}});if(!result.ok)throw Error('Desktop session unavailable');}})();}}}})();"))
     }
 
     pub fn shutdown(&mut self)->Shutdown{

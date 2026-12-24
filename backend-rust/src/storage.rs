@@ -135,6 +135,7 @@ pub struct Store {
     // Independent from the SSH/SFTP work budget: blocking operations can
     // themselves perform synchronous live authorization.
     pub(crate) auth_slots: Arc<tokio::sync::Semaphore>,
+    pub(crate) web_sessions: crate::web_session::Registry,
     pub(crate) storage_slots: Arc<tokio::sync::Semaphore>,
 }
 
@@ -274,6 +275,7 @@ impl Store {
         }
         Ok(Self { db: Mutex::new(db), vault: Mutex::new(None),
             auth_slots: Arc::new(tokio::sync::Semaphore::new(64)),
+            web_sessions: crate::web_session::Registry::default(),
             storage_slots: Arc::new(tokio::sync::Semaphore::new(8)) })
     }
 
@@ -713,7 +715,7 @@ impl Store {
         let overrides = Self::read_api_token_overrides(&tx)?;
         if let Some((owner, digest)) = actor {
             if (recovered && (!has_vault || !cfg.access_key.is_empty()))
-                || !crate::auth::rbac_principal_for_digest(digest, cfg, &overrides, recovered)
+                || !crate::auth::rbac_principal_for_digest(&self.web_sessions.origin_digest(digest), cfg, &overrides, recovered)
                     .is_some_and(|p| p.id == owner && p.role == Role::Admin)
             {
                 return Err(StaleAdminAuthorization.into());

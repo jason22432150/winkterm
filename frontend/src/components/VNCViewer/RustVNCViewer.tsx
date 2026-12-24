@@ -83,7 +83,7 @@ export default function RustVNCViewer({ sessionId, credentialId, port, isActive,
       const response = await fetch(endpoints.ticketUrl, {
         method: "POST", headers: { "Content-Type": "application/json", "X-Access-Key": key },
         body: JSON.stringify(scope), signal: abort.signal,
-        cache: "no-store", credentials: "omit", redirect: "error",
+        cache: "no-store", credentials: "same-origin", redirect: "error",
       });
       if (!live()) return;
       if (!response.ok) throw new Error("Ticket unavailable");

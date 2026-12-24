@@ -527,6 +527,7 @@ const translations = {
   "auth.errWrongKey": { zh: "访问密钥错误", en: "Incorrect access key", fr: "Clé d'accès incorrecte" },
   "auth.errNetwork": { zh: "无法连接到服务", en: "Cannot connect to the server", fr: "Impossible de se connecter au serveur" },
   "auth.retry": { zh: "重试", en: "Retry", fr: "Réessayer" },
+  "auth.logout": { zh: "登出", en: "Sign out", fr: "Déconnexion" },
   "auth.serverTitle": { zh: "连接服务器", en: "Connect to Server", fr: "Se connecter au serveur" },
   "auth.serverDesc": {
     zh: "输入 WinkTerm 后端地址（建议使用 https/wss）。",

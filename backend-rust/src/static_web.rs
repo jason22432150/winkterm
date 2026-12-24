@@ -22,13 +22,14 @@ struct Asset {
 pub struct StaticWeb {
     assets: HashMap<String, Asset>,
     total: usize,
+    scripts: Vec<String>,
 }
 
 impl StaticWeb {
     pub fn load(root: &Path) -> Result<Self> {
         let root = root.canonicalize().context("Static export directory unavailable")?;
         if !root.is_dir() { bail!("Static export must be a directory"); }
-        let mut web = Self { assets: HashMap::new(), total: 0 };
+        let mut web = Self { assets: HashMap::new(), total: 0, scripts: vec![] };
         // Do not serve arbitrary files at the root (including configuration,
         // database or credentials accidentally placed alongside an export).
         for name in ["index.html", "index.txt", "404.html", "404.txt",
@@ -88,9 +89,28 @@ impl StaticWeb {
             || self.total.saturating_add(data.len()) > MAX_TOTAL {
             bail!("Static export exceeds resource limits");
         }
+        if mime.starts_with("text/html;") {
+            self.scripts.extend(inline_script_hashes(&data)?);
+            self.scripts.sort();self.scripts.dedup();
+        }
         self.total += data.len();
         self.assets.insert(url.to_owned(), Asset { bytes: Bytes::from(data), mime, immutable });
         Ok(())
+    }
+
+    pub fn content_security_policy(&self, origins:&[String])->Result<axum::http::HeaderValue> {
+        let mut sockets=Vec::new();
+        for origin in origins {
+            let Ok(url)=reqwest::Url::parse(origin) else{continue};
+            if url.origin().ascii_serialization()!=*origin || !matches!(url.scheme(),"http"|"https"){continue}
+            let ws=if url.scheme()=="http"{"ws"}else{"wss"};
+            sockets.push(format!("{ws}://{}",origin.split_once("://").expect("valid origin").1));
+        }
+        let scripts=self.scripts.iter().map(|s|format!(" '{s}'")).collect::<String>();
+        let connect=sockets.iter().map(|s|format!(" {s}")).collect::<String>();
+        // React inline style properties and xterm-created styles require
+        // inline styles; inline *scripts* are exact trusted content hashes.
+        Ok(axum::http::HeaderValue::from_str(&format!("default-src 'self'; script-src 'self'{scripts}; script-src-attr 'none'; style-src 'self' 'unsafe-inline'; connect-src 'self'{connect}; img-src 'self' data: blob:; font-src 'self' data:; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'"))?)
     }
 
     pub fn response(&self, method: &Method, path: &str) -> Response {
@@ -111,6 +131,35 @@ impl StaticWeb {
             .body(body)
             .expect("static response metadata is validated")
     }
+}
+/// Next static export emits literal lowercase script tags. Refuse malformed
+/// markup and hash exact parser text (HTML CRLF normalization). No runtime
+/// or request content may alter the approved hashes.
+fn inline_script_hashes(bytes:&[u8])->Result<Vec<String>>{
+    use sha2::{Sha256,Digest};
+    use base64::{Engine as _,engine::general_purpose::STANDARD};
+    let html=std::str::from_utf8(bytes)?.replace("\r\n","\n").replace('\r',"\n");
+    let lower=html.to_ascii_lowercase();
+    let mut pos=0;let mut result=Vec::new();
+    while let Some(offset)=lower[pos..].find("<script"){
+        let start=pos+offset;
+        if !lower.as_bytes().get(start+7).is_some_and(|b|b.is_ascii_whitespace()||*b==b'>'){pos=start+7;continue}
+        let mut quote=None;let mut end=None;
+        for (index,b) in html.as_bytes().iter().enumerate().skip(start+7){
+            if let Some(q)=quote{if *b==q{quote=None}}
+            else if matches!(*b,b'\''|b'"'){quote=Some(*b)}
+            else if *b==b'>'{end=Some(index);break}
+        }
+        let end=end.context("Malformed static script tag")?;
+        let content=end+1;
+        let close=lower[content..].find("</script>").context("Unclosed static script tag")?+content;
+        if close>content {
+            if result.len()>=128{bail!("Static inline script count exceeds bound")}
+            result.push(format!("sha256-{}",STANDARD.encode(Sha256::digest(&html.as_bytes()[content..close]))));
+        }
+        pos=close+9;
+    }
+    Ok(result)
 }
 fn content_type(path: &Path) -> Option<&'static str> {
     match path.extension()?.to_str()? {

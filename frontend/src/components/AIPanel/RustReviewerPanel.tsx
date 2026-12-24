@@ -25,7 +25,7 @@ async function request(scope: Scope,path: string,signal: AbortSignal,body?: unkn
   const response = await fetch(scope.origin + path,{
     method:body === undefined ? "GET" : "POST",
     headers:{"X-Access-Key":scope.token,"Content-Type":"application/json"},
-    cache:"no-store",credentials:"omit",redirect:"error",signal,
+    cache:"no-store",credentials:"same-origin",redirect:"error",signal,
     ...(body === undefined ? {} : {body:JSON.stringify(body)}),
   });
   checkScope(scope);

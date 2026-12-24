@@ -38,7 +38,7 @@ export default function CloudAgents({zh}:{zh:boolean}){
    function guard(){const next=current();if(!captured||scope.current!==captured||captured.origin!==next.origin||captured.key!==next.key)throw Error("desktop_only");}
    guard();
    const ctrl=new AbortController();control.current=ctrl;const timer=window.setTimeout(()=>ctrl.abort(),41000);
-   try{const res=await fetch(new URL("/api/desktop-ai/cloud/"+action,captured!.origin),{method:"POST",headers:{"Content-Type":"application/json","X-Access-Key":captured!.key},credentials:"omit",cache:"no-store",redirect:"error",signal:ctrl.signal,body:JSON.stringify(data)});
+   try{const res=await fetch(new URL("/api/desktop-ai/cloud/"+action,captured!.origin),{method:"POST",headers:{"Content-Type":"application/json","X-Access-Key":captured!.key},credentials:"same-origin",cache:"no-store",redirect:"error",signal:ctrl.signal,body:JSON.stringify(data)});
      guard();const out=await res.json().catch(()=>null);guard();if(!res.ok)throw Error(known.includes(out?.code)?out.code:(res.status===401||res.status===403||res.status===404?"desktop_only":"provider_response"));return out as T;
    }finally{window.clearTimeout(timer);if(control.current===ctrl)control.current=null;}
  },[]);

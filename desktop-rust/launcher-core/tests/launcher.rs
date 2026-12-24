@@ -45,7 +45,9 @@ fn child_handshake_health_auth_navigation_and_eof_cleanup() {
     let script=backend.initialization_script().unwrap();
     assert!(script.contains("window.top === window"));
     assert!(script.contains(backend.origin()));
-    assert!(script.contains("winkterm-access-key"));
+    assert!(script.contains("localStorage.removeItem('winkterm-access-key')"));
+    assert!(!script.contains("localStorage.setItem"));
+    assert!(script.contains("X-Winkterm-Session"));
     assert!(script.contains("removeItem('winkterm-backend-url')"));
     assert!(!backend.origin().contains('?'));
     assert!(navigation_allowed(backend.origin(),&format!("{}/",backend.origin())));

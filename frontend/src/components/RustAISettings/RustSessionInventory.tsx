@@ -67,7 +67,7 @@ export default function RustSessionInventory() {
       if (!health.ok || chatEngine(await health.json()) !== "rust") throw new Error("Backend unavailable");
       guard();
       const response = await fetch(new URL("/api/sessions", backend.origin), {
-        signal: controller.signal, credentials: "omit", redirect: "error", cache: "no-store",
+        signal: controller.signal, credentials: "same-origin", redirect: "error", cache: "no-store",
         headers: captured?.key ? { "X-Access-Key": captured.key } : {},
       });
       guard();
@@ -131,7 +131,7 @@ export default function RustSessionInventory() {
         if(!health.ok || chatEngine(await health.json())!=="rust")throw new Error("Backend unavailable");
         guard();
         const response=await fetch(new URL("/api/session-events",backend.origin),{
-          signal:controller.signal,credentials:"omit",redirect:"error",cache:"no-store",
+          signal:controller.signal,credentials:"same-origin",redirect:"error",cache:"no-store",
           headers:captured.key?{"X-Access-Key":captured.key,"Accept":"text/event-stream"}:{"Accept":"text/event-stream"},
         });
         guard();

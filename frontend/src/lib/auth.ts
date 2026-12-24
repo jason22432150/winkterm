@@ -1,23 +1,23 @@
-/**
- * Local storage for the web remote access key.
- *
- * Desktop clients come from localhost; the backend skips auth, so an empty key is fine.
- * For remote browser access, the key is sent via HTTP headers / WebSocket query params.
- */
-
-const ACCESS_KEY_STORAGE = "winkterm-access-key";
-
-export function getAccessKey(): string {
-  if (typeof window === "undefined") return "";
-  return localStorage.getItem(ACCESS_KEY_STORAGE) || "";
+/** Browser cookie sessions expose only a non-secret generation marker.
+ * Cross-origin native clients use an in-memory short-lived session bearer.
+ * No credential is persisted in localStorage/sessionStorage. */
+const OLD_STORAGE = "winkterm-access-key";
+let current = "";
+export function discardLegacyAccessKey():void {
+  if(typeof window!=="undefined")try { localStorage.removeItem(OLD_STORAGE); }catch{}
 }
-
-export function setAccessKey(key: string): void {
-  if (typeof window === "undefined") return;
-  localStorage.setItem(ACCESS_KEY_STORAGE, key);
+export function getAccessKey():string { return current; }
+export function setAccessKey(value:string):void {
+  discardLegacyAccessKey();
+  current=value;
 }
-
-export function clearAccessKey(): void {
-  if (typeof window === "undefined") return;
-  localStorage.removeItem(ACCESS_KEY_STORAGE);
+export function clearAccessKey():void {
+  discardLegacyAccessKey();
+  current="";
+}
+export function browserSessionMarker(value:unknown):value is string {
+  return typeof value==="string" && /^winkterm-session-id-[0-9a-f]{32}$/.test(value);
+}
+export function bearerSession(value:unknown):value is string {
+  return typeof value==="string" && /^winkterm-session-token-[0-9a-f]{64}$/.test(value);
 }
