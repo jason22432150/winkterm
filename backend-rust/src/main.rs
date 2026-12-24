@@ -120,7 +120,12 @@ async fn main() -> Result<()> {
     let vnc = std::env::var("WINKTERM_VNC_EXPERIMENTAL").ok().as_deref() == Some("1");
     if vnc { info!("Experimental VNC WebSocket enabled"); }
     let mut router = router_with_chat_and_vnc(state, chat, vnc);
-    if let Some(models)=desktop_models{router=router.layer(axum::Extension(models));}
+    if let Some(models)=desktop_models{
+        let root=config.database_path.parent().ok_or_else(||anyhow::anyhow!("Desktop data directory unavailable"))?;
+        let agents=Arc::new(winkterm_rust::desktop_agents::DesktopAgents::new(root)?);
+        let cloud=Arc::new(winkterm_rust::desktop_cloud::DesktopCloud::new(models.secrets.clone()));
+        router=router.layer(axum::Extension(models)).layer(axum::Extension(agents)).layer(axum::Extension(cloud));
+    }
     if let Some(web) = web {
         router = router.layer(axum::Extension(Arc::new(web)));
         info!("Static Rust web export loaded");

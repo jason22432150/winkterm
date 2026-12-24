@@ -145,7 +145,7 @@ pub(crate) struct DesktopCloud {
     mock_root: Option<String>,
 }
 impl DesktopCloud {
-    pub(crate) fn new(secrets: Arc<DesktopSecrets>) -> Self {
+    pub fn new(secrets: Arc<DesktopSecrets>) -> Self {
         Self {
             secrets,
             client: Client::builder()

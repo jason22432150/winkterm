@@ -102,3 +102,5 @@ pub mod static_web;
 
 pub mod desktop_ai;
 pub mod desktop_secrets;
+pub mod desktop_agents;
+pub mod desktop_cloud;
