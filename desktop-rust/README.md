@@ -186,3 +186,54 @@ libraries) with actual native UI, login and terminal acceptance. After a real
 package is available, run it on a disposable graphical account and verify the
 first WebView loads, only the private loopback endpoint is used, the local
 terminal works, closing exits its child and restarting opens a new session.
+
+## Separate managed macOS Apple Silicon build runner
+
+Origin CI currently runs Linux amd64 only. Do not add a fictional macOS image
+to `origin.ci.ts`. An authorized native Mac runner (including an eligible
+managed macOS cloud-agent environment) can clone the same private Origin
+repository and test the exact `rewrite/rust` commit independently. Do not
+publish or transfer this private source to a different public repository.
+
+Run in a clean disposable Apple Silicon/macOS checkout, not Rosetta.
+Prerequisites on that runner: native Xcode Command Line Tools, Rust 1.100.1
+for consistency with the Linux native job (minimum locked MSRV 1.94),
+Node 24, Python 3, OpenSSL 3, pkg-config, and Tauri CLI 2.13.1. Install under
+the disposable runner's own account only; for example, if its provisioning
+instructions permit Homebrew and rustup:
+
+```sh
+uname -m                       # must print arm64
+xcode-select -p
+rustup toolchain install 1.100.1 --profile minimal
+rustup default 1.100.1          # on the disposable runner, not a shared machine
+brew install openssl@3 pkg-config
+export OPENSSL_DIR="$(brew --prefix openssl@3)"
+export PATH="$OPENSSL_DIR/bin:$PATH"
+cargo install tauri-cli --version 2.13.1 --locked
+node --version                 # must be v24.x
+rustc -vV                      # host: aarch64-apple-darwin
+cargo tauri --version          # tauri-cli 2.13.1
+```
+
+Then, after the operator has selected the exact private Origin commit and
+authorized a build:
+
+```sh
+git rev-parse HEAD
+bash ci/native-macos.sh
+```
+
+The script refuses Linux/Rosetta/non-ARM64, private frontend env files, a
+dirty checkout, and release-signing credentials. It runs Rust and web
+contracts, builds the actual native backend and React export, stages the Tauri
+bundle, builds an **.app**, checks both Mach-O architectures, verifies its
+static resources and original notices, then runs the same real packaged
+sidecar readiness/auth/EOF test against disposable state. The native .app
+test ZIP and SHA-256 are written to `ci-out/macos/`. It does not launch
+the GUI, notarize, install, deploy, merge, or publish a release. Actual macOS
+WebView startup/terminal/window-close and platform-permission acceptance
+are separate operator-approved tests.
+
+This script has been syntax-checked and verified to reject Linux; native
+macOS execution and artifact generation have **not** been tested here.
