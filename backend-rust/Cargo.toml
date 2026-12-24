@@ -31,6 +31,11 @@ aes-gcm = "0.10"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Mac private portable bundle must not link to a build agent's Homebrew
+# libssl/libcrypto dylibs. Already lock-pinned openssl-src is used on Windows.
+[target.'cfg(target_os = "macos")'.dependencies]
+ssh2 = { version = "0.9", features = ["vendored-openssl"] }
+
 [target.'cfg(windows)'.dependencies]
 ssh2 = { version = "0.9", features = ["vendored-openssl", "openssl-on-win32"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Pipes", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_SystemInformation"] }

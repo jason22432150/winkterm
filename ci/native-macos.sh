@@ -18,9 +18,12 @@ test "$(node -p 'process.versions.node.split(".")[0]')" = 24
 xcode-select -p >/dev/null
 xcrun --sdk macosx --show-sdk-path >/dev/null
 cargo tauri --version | grep -Eq '^tauri-cli 2\.13\.1$'
-python3 --version
-# OpenSSL 3 is needed for the real TLS redirect fixtures and native SSH.
+python3 -c 'import sys; assert sys.version_info >= (3, 11), "Python 3.11+ required"'
+# The OpenSSL CLI (only) is needed for TLS redirect fixtures. Native SSH
+# links the Cargo.lock-pinned vendored library, not Homebrew.
 openssl version | grep -Eq '^OpenSSL 3\.'
+command -v perl >/dev/null
+command -v make >/dev/null
 test -z "$(git status --porcelain)"
 if find frontend -maxdepth 1 -name '.env*' ! -name '.env.example' -print -quit | grep -q .; then
   echo 'Use a fresh build checkout without private frontend .env files.' >&2
@@ -37,6 +40,14 @@ for name in APPLE_SIGNING_IDENTITY APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD 
   fi
 done
 unset CARGO_TARGET_DIR NEXT_PUBLIC_API_URL NEXT_PUBLIC_WS_URL NEXT_PUBLIC_RUST_ANDROID
+# Prevent a runner's Homebrew/vcpkg/pkg-config override from choosing dynamic
+# OpenSSL or system libssh2. The executable gate also checks the final link.
+unset LIBSSH2_SYS_USE_PKG_CONFIG
+for name in OPENSSL_DIR OPENSSL_LIB_DIR OPENSSL_INCLUDE_DIR OPENSSL_LIBS OPENSSL_CONFIG_DIR OPENSSL_NO_VENDOR OPENSSL_STATIC; do
+  unset "$name" "AARCH64_APPLE_DARWIN_$name"
+done
+export OPENSSL_NO_VENDOR=0 AARCH64_APPLE_DARWIN_OPENSSL_NO_VENDOR=0
+export OPENSSL_STATIC=1 AARCH64_APPLE_DARWIN_OPENSSL_STATIC=1 LIBZ_SYS_STATIC=1
 export NEXT_TELEMETRY_DISABLED=1 NEXT_PUBLIC_EXPERIMENTAL_RUST_SSH=1 NEXT_PUBLIC_EXPERIMENTAL_RUST_VNC=1
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 RUST_TEST_THREADS=4
 # Private state and test temp, never legacy/user application data.
@@ -44,12 +55,18 @@ mkdir -p ci-out/macos
 tmp="$(mktemp -d "$PWD/ci-out/macos/tmp.XXXXXXXX")"
 chmod 700 "$tmp"
 export TMPDIR="$tmp"
+cargo tree --locked --manifest-path backend-rust/Cargo.toml --target "$target" -e features -i openssl-sys > ci-out/macos/openssl-features.txt
+grep -F 'openssl-sys feature "vendored"' ci-out/macos/openssl-features.txt
+python3 -B -m unittest discover -s desktop-rust/tests -v
 cargo test --locked --all-targets --manifest-path backend-rust/Cargo.toml
 cargo test --locked --manifest-path cli-rust/Cargo.toml
 npm --prefix frontend ci --ignore-scripts --no-audit --no-fund
 node --experimental-strip-types --test frontend/tests/*.test.mjs
 npm --prefix frontend run build
 cargo build --locked --release --target "$target" --manifest-path backend-rust/Cargo.toml --bin winkterm-rust
+# Fail before app staging if the raw sidecar still references Homebrew (or
+# another non-system library), regardless of Cargo feature flags.
+python3 desktop-rust/macos_portability.py binary "$PWD/backend-rust/target/$target/release/winkterm-rust"
 python3 desktop-rust/prepare.py
 (
  cd desktop-rust
@@ -57,27 +74,43 @@ python3 desktop-rust/prepare.py
 )
 app="$PWD/desktop-rust/src-tauri/target/$target/release/bundle/macos/WinkTerm Rust Desktop.app"
 test -d "$app"
-for bin in "$app/Contents/MacOS/winkterm-desktop" "$app/Contents/MacOS/winkterm-rust"; do
-  test -x "$bin"
-  test "$(lipo -archs "$bin")" = arm64
-  file "$bin"
-  otool -L "$bin"
-done
-cmp "$app/Contents/Resources/web/index.html" frontend/out/index.html
-cmp "$app/Contents/Resources/notices/LICENSE" LICENSE
-cmp "$app/Contents/Resources/notices/MIT-prior-contributions.txt" LICENSES/MIT-prior-contributions.txt
+staged_web="$PWD/desktop-rust/src-tauri/web"
+staged_notices="$PWD/desktop-rust/src-tauri/notices"
+gate="$PWD/desktop-rust/macos_portability.py"
+
+# Check every Mach-O and all web/notice bytes before signing. Explicitly sign
+# the sidecar first, then the app (which signs its designated main executable
+# and seals its resources). Strict verification is a mandatory gate.
+python3 "$gate" sign "$app" "$staged_web" "$staged_notices"
+
 # Actual packaged-sidecar readiness/auth/exit with disposable fixture data.
 WINKTERM_REAL_SIDECAR="$app/Contents/MacOS/winkterm-rust" \
 WINKTERM_REAL_WEB="$app/Contents/Resources/web" \
   cargo test --locked --manifest-path desktop-rust/launcher-core/Cargo.toml
-# This logs the actual signature status only, never signs or notarizes.
-if codesign --verify --deep --strict "$app"; then
-  echo 'Local code-signature verification passed; this is not notarization.'
-else
-  echo 'Local code-signature verification unavailable; private test build only.' >&2
-fi
+python3 "$gate" verify "$app" "$staged_web" "$staged_notices"
+
+# A private test archive is not an installer, notarized product or Developer
+# ID release. Verify the copied/extracted/mounted app unchanged and signed.
 archive="$PWD/ci-out/macos/winkterm-native-macos-arm64-test.zip"
-test ! -e "$archive"
+dmg="$PWD/ci-out/macos/winkterm-native-macos-arm64-test.dmg"
+test ! -e "$archive" && test ! -e "$dmg"
 ditto -c -k --sequesterRsrc --keepParent "$app" "$archive"
+zip_check="$(mktemp -d "$tmp/zip-check.XXXXXXXX")"
+ditto -x -k "$archive" "$zip_check"
+python3 "$gate" verify "$zip_check/WinkTerm Rust Desktop.app" "$staged_web" "$staged_notices"
+
+image_stage="$(mktemp -d "$tmp/dmg-stage.XXXXXXXX")"
+ditto "$app" "$image_stage/WinkTerm Rust Desktop.app"
+python3 "$gate" verify "$image_stage/WinkTerm Rust Desktop.app" "$staged_web" "$staged_notices"
+hdiutil create -format UDZO -fs HFS+ -volname "WinkTerm Rust Desktop Test" -srcfolder "$image_stage" "$dmg"
+hdiutil verify "$dmg"
+mountpoint="$(mktemp -d "$tmp/dmg-mount.XXXXXXXX")"
+mounted=1
+trap 'if [[ "$mounted" == 1 ]]; then hdiutil detach "$mountpoint" >/dev/null 2>&1 || true; fi' EXIT
+hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mountpoint" "$dmg"
+python3 "$gate" verify "$mountpoint/WinkTerm Rust Desktop.app" "$staged_web" "$staged_notices"
+hdiutil detach "$mountpoint"
+mounted=0
 (cd ci-out/macos && shasum -a 256 "$(basename "$archive")" > "$(basename "$archive").sha256")
-echo 'Packaged test candidate only: actual GUI startup, window close, macOS permission and signing acceptance remain manual.'
+(cd ci-out/macos && shasum -a 256 "$(basename "$dmg")" > "$(basename "$dmg").sha256")
+echo 'Verified ad-hoc private test package only; no notarization, Gatekeeper changes, installation or release. Verify actual GUI on a supported separate Mac account.'

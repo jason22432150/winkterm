@@ -30,6 +30,10 @@ class NativeStage(unittest.TestCase):
             "frontend/assets/icon-only.png": b"png",
             "assets/logo.ico": b"ico",
             "assets/logo.icns": b"icns",
+            "desktop-rust/vendor-notices/macos/openssl-3.6.3-LICENSE.txt": b"openssl-3.6.3-LICENSE.txt",
+            "desktop-rust/vendor-notices/macos/libssh2-COPYING.txt": b"libssh2-COPYING.txt",
+            "desktop-rust/vendor-notices/macos/zlib-LICENSE.txt": b"zlib-LICENSE.txt",
+            "desktop-rust/vendor-notices/macos/PROVENANCE.md": b"PROVENANCE.md",
         }.items():
             self.write(path, data)
 
@@ -39,8 +43,9 @@ class NativeStage(unittest.TestCase):
         target.write_bytes(data)
         return target
 
-    def run_stage(self, *args):
+    def run_stage(self, *args, env_override=None):
         env = dict(os.environ)
+        if env_override: env.update(env_override)
         env.pop("CARGO_TARGET_DIR", None)
         return subprocess.run([sys.executable, str(self.script), *args],
                               capture_output=True, text=True, env=env)
@@ -65,6 +70,17 @@ class NativeStage(unittest.TestCase):
         result = self.run_stage()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.output/"binaries"/f"winkterm-rust-{self.host}{suffix}").read_bytes(), b"release")
+
+    @unittest.skipIf(sys.platform == "win32", "fixture uses a POSIX shim")
+    def test_macos_adds_only_locked_vendored_crypto_notices(self):
+        compiler = self.write("tool-bin/rustc", b"#!/bin/sh\nprintf 'host: aarch64-apple-darwin\\n'\n")
+        compiler.chmod(0o755)
+        self.write("backend-rust/target/aarch64-apple-darwin/release/winkterm-rust", b"release")
+        names = ("openssl-3.6.3-LICENSE.txt", "libssh2-COPYING.txt", "zlib-LICENSE.txt", "PROVENANCE.md")
+        result = self.run_stage(env_override={"PATH": str(compiler.parent)+os.pathsep+os.environ["PATH"]})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in names:
+            self.assertEqual((self.output/"notices"/name).read_bytes(), name.encode())
 
     @unittest.skipUnless(sys.platform.startswith("linux") and platform.machine() == "x86_64", "Origin is Linux x86_64")
     def test_ci_linked_sidecar_rejected_before_stage(self):

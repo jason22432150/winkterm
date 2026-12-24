@@ -66,6 +66,9 @@ cargo install tauri-cli --version 2.13.1 --locked
 
 ## Build from repository root
 
+For the portable Apple Silicon DMG/ZIP, use the dedicated private test
+runner workflow below (`ci/native-macos.sh`), not a bare Tauri bundle.
+
 Use a clean worktree with no private frontend `.env*` files. Clear any
 `CARGO_TARGET_DIR`, `NEXT_PUBLIC_API_URL` and `NEXT_PUBLIC_WS_URL` overrides
 before building. UNIX shell:
@@ -198,7 +201,8 @@ publish or transfer this private source to a different public repository.
 Run in a clean disposable Apple Silicon/macOS checkout, not Rosetta.
 Prerequisites on that runner: native Xcode Command Line Tools, Rust 1.100.1
 for consistency with the Linux native job (minimum locked MSRV 1.94),
-Node 24, Python 3, OpenSSL 3, pkg-config, and Tauri CLI 2.13.1. Install under
+Node 24, Python 3.11+, OpenSSL 3 CLI, Perl, make, pkg-config, and Tauri CLI 2.13.1.
+The OpenSSL CLI is for the TLS fixture, not the linked libraries. Install under
 the disposable runner's own account only; for example, if its provisioning
 instructions permit Homebrew and rustup:
 
@@ -208,8 +212,7 @@ xcode-select -p
 rustup toolchain install 1.100.1 --profile minimal
 rustup default 1.100.1          # on the disposable runner, not a shared machine
 brew install openssl@3 pkg-config
-export OPENSSL_DIR="$(brew --prefix openssl@3)"
-export PATH="$OPENSSL_DIR/bin:$PATH"
+export PATH="$(brew --prefix openssl@3)/bin:$PATH"
 cargo install tauri-cli --version 2.13.1 --locked
 node --version                 # must be v24.x
 rustc -vV                      # host: aarch64-apple-darwin
@@ -227,13 +230,37 @@ bash ci/native-macos.sh
 The script refuses Linux/Rosetta/non-ARM64, private frontend env files, a
 dirty checkout, and release-signing credentials. It runs Rust and web
 contracts, builds the actual native backend and React export, stages the Tauri
-bundle, builds an **.app**, checks both Mach-O architectures, verifies its
-static resources and original notices, then runs the same real packaged
-sidecar readiness/auth/EOF test against disposable state. The native .app
-test ZIP and SHA-256 are written to `ci-out/macos/`. It does not launch
-the GUI, notarize, install, deploy, merge, or publish a release. Actual macOS
-WebView startup/terminal/window-close and platform-permission acceptance
-are separate operator-approved tests.
+bundle, builds an **.app**, checks every Mach-O architecture, dependency,
+RPATH and all staged static resource/notice bytes, then explicitly signs
+inside-out using local ad-hoc signing (sidecar then app). It requires
+strict/deep signature verification and a valid resource seal; it never
+treats a linker-only signature or a failed verification as success.
 
-This script has been syntax-checked and verified to reject Linux; native
-macOS execution and artifact generation have **not** been tested here.
+The same real packaged sidecar readiness/auth/EOF fixture runs against
+disposable state. The ZIP and compressed DMG are each independently
+verified after extraction/copy/read-only mounting, then SHA-256 receipts
+are written to `ci-out/macos/`. The app must not require a Homebrew
+installation on the recipient; the current gate permits only system
+dylibs and system or within-bundle RPATH entries. It rejects any unexpected
+Mach-O or linked resource. The locked OpenSSL 3.6.3 (SSH) build is explicitly
+vendored on Mac only, and the runner selects static zlib, disables the
+system libssh2 pkg-config override, and includes the original license text
+for all three native C libraries alongside the original project notices.
+
+A previous managed Apple Silicon cloud build of `cfc245b` compiled,
+passed the packaged launcher tests and showed the real GUI, but its
+sidecar referenced Homebrew libssl/libcrypto and its app failed strict
+resource-seal verification. That previous DMG is not a portable candidate.
+The corrected source has been syntax-checked, the target dependency graph
+and local policy/staging regressions verified; a fresh managed Mac build
+of the corrected commit is required before claiming actual portable DMG
+success.
+
+This is a private **ad-hoc-signed** test artifact, not a Developer ID signed
+or notarized release. Strict signature verification proves the local
+resource seal and embedded code integrity, not Gatekeeper trust on a
+different machine. Preserve the OS security policy; do not remove
+quarantine attributes, disable Gatekeeper, or install/deploy automatically.
+Actual macOS WebView/terminal/window-close and platform permissions remain
+separate operator-approved tests. This build script does not launch the
+GUI, notarize, install, deploy, merge or publicly release anything.

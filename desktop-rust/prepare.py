@@ -69,6 +69,9 @@ def main():
     notices=stage("notices")
     file(REPO/"LICENSE",notices/"LICENSE")
     file(REPO/"LICENSES"/"MIT-prior-contributions.txt",notices/"MIT-prior-contributions.txt")
+    if target.endswith("-apple-darwin"):
+        for name in ("openssl-3.6.3-LICENSE.txt", "libssh2-COPYING.txt", "zlib-LICENSE.txt", "PROVENANCE.md"):
+            file(HERE/"vendor-notices"/"macos"/name, notices/name)
     icons=stage("icons")
     file(REPO/"frontend"/"assets"/"icon-only.png",icons/"icon.png")
     file(REPO/"assets"/"logo.ico",icons/"icon.ico")
