@@ -1,5 +1,6 @@
 "use client";
 
+import { rustHistoryBlock } from "@/lib/historyControls";
 import { useState, useRef, useEffect, useCallback } from "react";
 import { useChatWs, ChatMessage, ChatMode, ToolCall, ContentBlock, Conversation } from "@/lib/chatWs";
 import axios from "@/lib/axios";
@@ -248,6 +249,7 @@ function ConvTabs({
   onRegenerateTitle,
   rustMode = false,
   busy = false,
+  busyReason,
 }: {
   conversations: Conversation[];
   activeConvId: string;
@@ -257,6 +259,7 @@ function ConvTabs({
   onRegenerateTitle: (id: string) => void;
   rustMode?: boolean;
   busy?: boolean;
+  busyReason?: string;
 }) {
   const { t, locale } = useI18n();
   const [query, setQuery] = useState("");
@@ -329,6 +332,7 @@ function ConvTabs({
       {query && <button type="button" onClick={() => setQuery("")}>{tr("Clear", "清除", "Effacer")}</button>}
       <span role="status">{visible.length}/{conversations.length} {tr("conversations", "筆對話", "conversations")}</span>
     </div>}
+    {rustMode && busy && busyReason && <p className="ai-history-blocked" role="status" id="ai-history-blocked">{busyReason}</p>}
     <div className="ai-tabs">
       {canScrollLeft && (
         <button className="ai-tabs-scroll-btn" onClick={() => scroll("left")}>
@@ -376,7 +380,9 @@ function ConvTabs({
             {(rustMode || conversations.length > 1) && (
               <button
                 className="ai-tab-close"
-                aria-label={rustMode ? tr("Delete conversation", "刪除對話", "Supprimer la conversation") : undefined}
+                aria-label={rustMode ? tr("Delete conversation", "刪除對話", "Supprimer la conversation") : tr("Close conversation", "關閉對話", "Fermer la conversation")}
+                title={rustMode ? tr("Permanently delete this conversation", "永久刪除此對話", "Supprimer définitivement cette conversation") : tr("Close conversation", "關閉對話", "Fermer la conversation")}
+                aria-describedby={busy&&busyReason?"ai-history-blocked":undefined}
                 disabled={busy}
                 onClick={(e) => {
                   e.stopPropagation();
@@ -557,6 +563,12 @@ export default function AIPanel({ onClose, toolTargets = [] }: { onClose?: () =>
   };
 
   const modeKeys = MODE_KEYS[mode];
+  const historyBlock=rustHistoryBlock({engine,isConnected,isStreaming,rustToolBusy,titleBusy});
+  const historyMessages={
+    disconnected: locale==="zh"?"尚未連線。重新連線後才能管理對話；仍可關閉右側面板。":locale==="fr"?"Reconnectez-vous pour gérer les conversations. Vous pouvez toujours fermer le panneau.":"Reconnect before managing conversations. You can still close the panel.",
+    working: locale==="zh"?"有回覆或工具正在執行／等待核准。請等待完成或自行停止，再管理對話；仍可關閉右側面板。":locale==="fr"?"Une réponse ou un outil est en cours ou attend votre accord. Attendez ou arrêtez-le avant de gérer les conversations. Vous pouvez fermer le panneau.":"A reply or tool is running or awaiting approval. Wait or stop it yourself before managing conversations. You can still close the panel.",
+    title: locale==="zh"?"正在處理 AI 標題，完成後即可管理對話。":locale==="fr"?"Le titre est en cours de création. Attendez pour gérer les conversations.":"Wait for the title operation to finish before managing conversations.",
+  };
   const currentModelName = model ? (models.find(m => m.id === model)?.name || model) : null;
 
   return (
@@ -607,7 +619,8 @@ export default function AIPanel({ onClose, toolTargets = [] }: { onClose?: () =>
         onDelete={deleteConversation}
         onRegenerateTitle={handleRegenerateTitle}
         rustMode={engine === "rust"}
-        busy={engine === "rust" && (isStreaming || rustToolBusy || !isConnected || titleBusy)}
+        busy={!!historyBlock}
+        busyReason={historyBlock?historyMessages[historyBlock]:undefined}
       />
       {engine === "rust" && <div className="ai-title-actions">
         <button type="button" data-ai-suggest-title disabled={titleBusy || isStreaming || rustToolBusy || !isConnected || !messages.length}
