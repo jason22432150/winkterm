@@ -103,21 +103,29 @@ pub(crate) struct GroupChild {
 #[cfg(unix)]
 impl GroupChild {
     fn signal_group(&self) -> Result<(), &'static str> {
+        signal_pinned_group(self.pgid)
+    }
+}
+/// Only call with a known, unreaped process-group leader spawned by us.
+#[cfg(unix)]
+fn signal_pinned_group(pgid: libc::pid_t) -> Result<(), &'static str> {
+    if pgid <= 1 { return Err("Invalid local process group"); }
+
         // SAFETY: pgid is the positive PID of our newly spawned group leader.
         // The leader is not reaped until after signaling; its PID cannot be
         // reused while it remains our unreaped child.
-        let result = unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
+        let result = unsafe { libc::kill(-pgid, libc::SIGKILL) };
         if result == 0 { return Ok(()); }
         let errno = std::io::Error::last_os_error().raw_os_error();
         if errno == Some(libc::ESRCH) { return Ok(()); }
         // Darwin can report EPERM for a group containing only an exited,
         // unreaped leader. Do not treat EPERM itself as successful cleanup.
         #[cfg(target_os = "macos")]
-        if errno == Some(libc::EPERM) && darwin_only_exited_leader(self.pgid) {
+        if errno == Some(libc::EPERM) && darwin_only_exited_leader(pgid) {
             return Ok(());
         }
         Err("Local process group cleanup failed")
-    }
+
 }
 /// XNU proc_listpids with PROC_PGRP_ONLY includes live and zombie PIDs.
 /// A positive, exact single-PID result is required; zero, errors, other
@@ -168,7 +176,7 @@ pub(crate) fn spawn_group(mut command_builder: tokio::process::Command) -> std::
 /// Query the OS synchronously. The native siginfo_t is not Send and must
 /// never be retained across an async suspension point.
 #[cfg(unix)]
-fn poll_unreaped(pid: libc::pid_t) -> Result<bool, &'static str> {
+pub(crate) fn poll_unreaped(pid: libc::pid_t) -> Result<bool, &'static str> {
     loop {
         // SAFETY: zeroed siginfo_t is writable output storage for waitid.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -244,6 +252,14 @@ fn linux_only_exited_leader(pgid: libc::pid_t) -> bool {
 
 #[cfg(unix)]
 async fn cleanup_group(group: &GroupChild) -> Result<(), &'static str> {
+    cleanup_pinned_group(group.pgid).await
+}
+/// Shared by the pipe and real PTY supervisors. Caller must retain the
+/// unreaped, positively identified leader until this completes.
+#[cfg(unix)]
+pub(crate) async fn cleanup_pinned_group(pgid: libc::pid_t) -> Result<(), &'static str> {
+    if pgid <= 1 { return Err("Invalid local process group"); }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         // Keep the leader unreaped so its PID/PGID cannot be recycled while
@@ -253,11 +269,11 @@ async fn cleanup_group(group: &GroupChild) -> Result<(), &'static str> {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         let mut alone = false;
         loop {
-            let signalled = group.signal_group().is_ok();
+            let signalled = signal_pinned_group(pgid).is_ok();
             #[cfg(target_os = "macos")]
-            let observed = signalled && darwin_only_exited_leader(group.pgid);
+            let observed = signalled && darwin_only_exited_leader(pgid);
             #[cfg(target_os = "linux")]
-            let observed = signalled && linux_only_exited_leader(group.pgid);
+            let observed = signalled && linux_only_exited_leader(pgid);
             if observed && alone { return Ok(()); }
             alone = observed;
             if tokio::time::Instant::now() >= deadline {
@@ -267,7 +283,8 @@ async fn cleanup_group(group: &GroupChild) -> Result<(), &'static str> {
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    group.signal_group()
+    signal_pinned_group(pgid)
+
 }
 
 #[cfg(unix)]
@@ -278,8 +295,17 @@ async fn supervise_unix(group: GroupChild, deadline: std::time::Duration,
 }
 
 #[cfg(unix)]
-pub(crate) async fn supervise_group(mut group: GroupChild, deadline: std::time::Duration,
-    mut tx: tokio::sync::oneshot::Sender<Result<LocalOutput, &'static str>>, input: Option<Vec<u8>>)
+pub(crate) async fn supervise_group(group: GroupChild, deadline: std::time::Duration,
+    tx: tokio::sync::oneshot::Sender<Result<LocalOutput, &'static str>>, input: Option<Vec<u8>>)
+{
+    supervise_group_with_cancel(group,deadline,tx,input,None).await;
+}
+/// Unlike dropping a receiver, an explicit cancel channel leaves the result
+/// path available until verified same-group cleanup and child reaping.
+#[cfg(unix)]
+pub(crate) async fn supervise_group_with_cancel(mut group: GroupChild, deadline: std::time::Duration,
+    mut tx: tokio::sync::oneshot::Sender<Result<LocalOutput, &'static str>>, input: Option<Vec<u8>>,
+    mut cancel: Option<tokio::sync::oneshot::Receiver<()>>)
 {
     let stdin = group.child.stdin.take();
     let result = match (group.child.stdout.take(), group.child.stderr.take()) {
@@ -300,6 +326,7 @@ pub(crate) async fn supervise_group(mut group: GroupChild, deadline: std::time::
             tokio::select! {
                 biased;
                 _ = tx.closed() => Err("Local command cancelled"),
+                _ = async { match &mut cancel { Some(rx) => { let _ = rx.await; }, None => std::future::pending::<()>().await } } => Err("Local command cancelled"),
                 result = tokio::time::timeout(deadline, work) => match result {
                     Ok(result) => result,
                     Err(_) => Err("Local command timed out"),
