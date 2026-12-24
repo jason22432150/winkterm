@@ -25,3 +25,17 @@
 .desktop-ai-workspace label{max-width:100%;overflow-wrap:anywhere}
 .desktop-ai-workspace label input:not([type="checkbox"]):not([type="radio"]),.desktop-ai-workspace label select,.desktop-ai-workspace label textarea{display:block;width:100%;max-width:100%;min-width:0}
 .desktop-ai-workspace .rust-ai-row input[type="checkbox"]{width:auto}
+
+/* Match the native settings controls in the two existing agent forms. */
+.desktop-ai-workspace .ai-required-panel{display:grid;gap:8px;font-size:13px;line-height:1.5;min-width:0;overflow-wrap:anywhere}
+.desktop-ai-workspace .ai-required-panel>button{justify-self:start;max-width:100%;white-space:normal}
+.desktop-ai-workspace .ai-required-panel label{margin:4px 0}
+.desktop-ai-workspace .ai-required-panel .ai-task-textarea{resize:vertical}
+.desktop-ai-workspace .ai-field-row{display:flex;align-items:flex-end;flex-wrap:wrap;gap:8px;min-width:0}
+.desktop-ai-workspace .ai-field-row>label{flex:1 1 220px;min-width:0}
+.desktop-ai-workspace .ai-cloud-group{display:grid;gap:8px;border:1px solid var(--border-default);border-radius:6px;padding:10px;margin:0}
+.desktop-ai-workspace .ai-cloud-group>button{justify-self:start}
+.desktop-ai-workspace .ai-cloud-group:disabled>legend{opacity:0.8}
+.desktop-ai-workspace .ai-cloud-group legend{padding:0 5px;font-weight:600}
+.desktop-ai-workspace .ai-cloud-preview{display:grid;gap:6px;border:1px solid var(--warning);border-radius:6px;padding:10px}
+.desktop-ai-workspace .ai-cloud-preview>button{justify-self:start;white-space:normal;max-width:100%}
