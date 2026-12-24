@@ -2,6 +2,8 @@
 import React,{useState,useEffect,useRef} from "react";
 import {getAccessKey} from "@/lib/auth";
 import {getApiBaseUrl} from "@/lib/config";
+import {FieldTag,ActionNeeds} from "./RequiredField";
+import {modelRequirements} from "./requirements";
 
 export async function desktopRequest<T>(path:string,method="GET",body?:unknown,signal?:AbortSignal):Promise<T>{
   const origin=window.location.origin;
@@ -28,7 +30,10 @@ export default function Models({zh,onChanged}:{zh:boolean;onChanged?:()=>void}){
  useEffect(()=>{const c=new AbortController();mounted.current=true;void refresh(c.signal).catch(()=>{if(!c.signal.aborted)setStatus(t("Registry unavailable","模型管理無法使用"));});return()=>{mounted.current=false;c.abort();};},[]);// eslint-disable-line react-hooks/exhaustive-deps
  async function run(task:()=>Promise<void>){if(running.current)return;running.current=true;setBusy(true);setStatus("");try{await task();}catch{if(mounted.current)setStatus(t("Operation failed. Refresh before retrying; check the endpoint and native credential store.","操作失敗。請重新整理再試，並確認端點與系統憑證儲存。"));}finally{running.current=false;if(mounted.current)setBusy(false);}}
  function edit(p?:Profile){setDraft(p?{...p}:{...blank});setAction(p?"retain":"remove");setSecret("");setAvailable([]);}
- function save(){if(!registry||!window.confirm(t("Save this model and endpoint? Future Chat context may be sent to the chosen model.","儲存模型與端點？之後對話內容可能傳給所選模型。")))return;
+ const original=registry?.profiles.find(p=>p.id===draft.id);
+ const missing=modelRequirements(draft,original,action,secret);
+ const needs:Record<string,string>={base:t("enter the base URL","輸入服務端點"),model:t("enter the model ID","輸入模型 ID"),rebind:t("an endpoint, provider or model changed; explicitly replace or remove its existing key","模型服務、端點或模型已變更，請明確更換或移除原金鑰"),anthropicKey:t("Anthropic requires an API key; select Set new native key","Anthropic 需要 API 金鑰，請選擇設定新系統金鑰"),newKey:t("enter the new API key","輸入新 API 金鑰")};
+ function save(){if(!registry||missing.length||!window.confirm(t("Save this model and endpoint? Future Chat context may be sent to the chosen model.","儲存模型與端點？之後對話內容可能傳給所選模型。")))return;
  const value={revision:registry.revision,provider:draft.provider,model:draft.model,base_url:draft.base_url,default:draft.default,secret_action:action,api_key:action==="replace"?secret:null};
  setSecret("");
  void run(async()=>{const r=await desktopRequest<{credential_cleanup:boolean}>("/api/desktop-ai/models"+(draft.id?"/"+encodeURIComponent(draft.id):""),draft.id?"PUT":"POST",value);await refresh();edit();onChanged?.();setStatus(r.credential_cleanup?t("Saved","已儲存"):t("Saved. The obsolete native credential may require manual cleanup.","已儲存；舊的系統憑證可能需要手動清除。"));});
@@ -50,15 +55,17 @@ export default function Models({zh,onChanged}:{zh:boolean;onChanged?:()=>void}){
  <button className="settings-btn" disabled={busy} onClick={()=>remove(p)}>{t("Delete","刪除")}</button></div></div>)}
  <form className="rust-ai-row" onSubmit={e=>{e.preventDefault();save();}}>
  <h4>{draft.id?t("Edit model","編輯模型"):t("Add model","新增模型")}</h4>
- <label>{t("Provider","模型服務")}<select className="settings-select" value={draft.provider} onChange={e=>{const provider=e.target.value;setDraft({...draft,provider,base_url:provider==="ollama"?"http://127.0.0.1:11434":provider==="anthropic"?"https://api.anthropic.com/v1":"http://127.0.0.1:8080/v1"});setAvailable([]);}}>
+ <label>{t("Provider","模型服務")}<FieldTag zh={zh}/><select aria-required="true" className="settings-select" value={draft.provider} onChange={e=>{const provider=e.target.value;setDraft({...draft,provider,base_url:provider==="ollama"?"http://127.0.0.1:11434":provider==="anthropic"?"https://api.anthropic.com/v1":"http://127.0.0.1:8080/v1"});setAvailable([]);}}>
  <option value="openai">llama.cpp / OpenAI-compatible</option><option value="ollama">Ollama</option><option value="anthropic">Anthropic</option></select></label>
- <label>{t("Base URL","服務端點")}<input className="settings-input" value={draft.base_url} onChange={e=>setDraft({...draft,base_url:e.target.value})} required maxLength={2048}/></label>
- <label>{t("Model ID","模型 ID")}<input className="settings-input" value={draft.model} onChange={e=>setDraft({...draft,model:e.target.value})} required maxLength={160}/></label>
- {available.length>0&&<label>{t("Available models","可用模型")}<select className="settings-select" value={available.includes(draft.model)?draft.model:""} onChange={e=>setDraft({...draft,model:e.target.value})}><option value="">{t("Select","選擇")}</option>{available.map(m=><option key={m}>{m}</option>)}</select></label>}
- <label><input type="checkbox" checked={draft.default} onChange={e=>setDraft({...draft,default:e.target.checked})}/>{t("Default model (Chat uses this unless an explicit route is selected)","預設模型（Chat 有明確路由時以其為準）")}</label>
- <label>{t("Credential","金鑰")}<select className="settings-select" value={action} onChange={e=>{setAction(e.target.value);setSecret("");}}><option value="retain">{t("Keep existing or none","保留現有或無金鑰")}</option><option value="remove">{t("No key / remove","不使用／移除金鑰")}</option><option value="replace">{t("Set new native key","設定新系統金鑰")}</option></select></label>
- {action==="replace"&&<label>API key<input className="settings-input" type="password" autoComplete="off" spellCheck={false} value={secret} onChange={e=>setSecret(e.target.value)} required maxLength={4096}/></label>}
- <div><button className="settings-btn settings-btn-primary" type="submit" disabled={busy}>{t("Save","儲存")}</button> <button className="settings-btn" type="button" disabled={busy} onClick={()=>edit()}>{t("New / reset","新增／清除表單")}</button></div>
+ <label>{t("Base URL","服務端點")}<FieldTag zh={zh}/><input className="settings-input" value={draft.base_url} onChange={e=>setDraft({...draft,base_url:e.target.value})} required maxLength={2048}/></label>
+ <label>{t("Model ID","模型 ID")}<FieldTag zh={zh}/><input className="settings-input" value={draft.model} onChange={e=>setDraft({...draft,model:e.target.value})} required maxLength={160}/></label>
+ {available.length>0&&<label>{t("Available models","可用模型")}<FieldTag zh={zh} kind="optional"/><select className="settings-select" value={available.includes(draft.model)?draft.model:""} onChange={e=>setDraft({...draft,model:e.target.value})}><option value="">{t("Select","選擇")}</option>{available.map(m=><option key={m}>{m}</option>)}</select></label>}
+ <label><input type="checkbox" checked={draft.default} onChange={e=>setDraft({...draft,default:e.target.checked})}/>{t("Default model (Chat uses this unless an explicit route is selected)","預設模型（Chat 有明確路由時以其為準）")}<FieldTag zh={zh} kind="optional"/></label>
+ <label>{t("Credential","金鑰")}<FieldTag zh={zh} kind={draft.provider==="anthropic"||missing.includes("rebind")?"required":"optional"}/><select aria-describedby="model-auth-hint" className="settings-select" value={action} onChange={e=>{setAction(e.target.value);setSecret("");}}><option value="retain">{t("Keep existing or none","保留現有或無金鑰")}</option><option value="remove">{t("No key / remove","不使用／移除金鑰")}</option><option value="replace">{t("Set new native key","設定新系統金鑰")}</option></select></label>
+ <p id="model-auth-hint" className="ai-field-hint">{draft.provider==="anthropic"?t("Anthropic needs a key. Keep a previously saved key only if its provider, endpoint and model are unchanged.","Anthropic 需要金鑰。只有模型服務、端點與模型都未變更時，才能保留原有金鑰。"):t("For llama.cpp, OpenAI-compatible or Ollama, a key is only needed if your server requires authentication.","llama.cpp、OpenAI 相容或 Ollama 只有在你的伺服器要求驗證時才需要金鑰。")}</p>
+ {action==="replace"&&<label>API key<FieldTag zh={zh}/><input className="settings-input" type="password" autoComplete="off" spellCheck={false} value={secret} onChange={e=>setSecret(e.target.value)} required maxLength={4096}/></label>}
+ <ActionNeeds zh={zh} action={t("save","儲存")} id="model-save-needs" items={missing.map(k=>needs[k])}/>
+ <div><button className="settings-btn settings-btn-primary" type="submit" aria-describedby={missing.length?"model-save-needs":undefined} disabled={busy||!!missing.length}>{t("Save","儲存")}</button> <button className="settings-btn" type="button" disabled={busy} onClick={()=>edit()}>{t("New / reset","新增／清除表單")}</button></div>
  </form></>}
  </div>;
 }

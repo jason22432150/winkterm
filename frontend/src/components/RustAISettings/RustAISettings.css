@@ -13,3 +13,15 @@
 .rust-managed-editor .settings-inline-actions { flex-wrap: wrap; }
 
 .desktop-ai-workspace{border:1px solid var(--border-color,#545b67);border-radius:8px;padding:14px;margin:14px 0}.desktop-ai-workspace>h2{font-size:16px;margin:0 0 12px}.desktop-ai-workspace [role=tablist]{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;border-bottom:1px solid var(--border-color,#545b67);padding-bottom:8px}.desktop-ai-workspace [role=tab][aria-selected=true]{border:2px solid var(--accent-color,#518dff);font-weight:bold}.desktop-ai-workspace label{display:block;margin:6px 0}.desktop-ai-workspace pre{white-space:pre-wrap;overflow-wrap:anywhere}.desktop-ai-workspace .rust-ai-content{padding:0}
+
+/* Scope requirement affordances to the desktop AI workspace. Text (not color)
+   communicates required/optional and remains legible in both themes. */
+.desktop-ai-workspace .ai-field-tag{display:inline-block;max-width:100%;margin-inline-start:8px;padding:1px 6px;border:1px solid currentColor;border-radius:4px;font-size:11px;font-weight:600;line-height:1.5;white-space:normal}
+.desktop-ai-workspace .ai-field-required{color:var(--fg-primary);border-style:solid;background:var(--bg-hover)}
+.desktop-ai-workspace .ai-field-optional{color:var(--fg-secondary,var(--fg-primary));border-style:dashed;font-weight:400}
+.desktop-ai-workspace .ai-field-hint{font-size:12px;line-height:1.5;color:var(--fg-secondary,var(--fg-primary));overflow-wrap:anywhere}
+.desktop-ai-workspace .ai-field-needs{font-size:12px;line-height:1.55;padding:8px 10px;border-inline-start:3px solid var(--accent-light,var(--fg-primary));background:var(--bg-secondary);color:var(--fg-primary);overflow-wrap:anywhere}
+.desktop-ai-workspace fieldset{min-inline-size:0}
+.desktop-ai-workspace label{max-width:100%;overflow-wrap:anywhere}
+.desktop-ai-workspace label input:not([type="checkbox"]):not([type="radio"]),.desktop-ai-workspace label select,.desktop-ai-workspace label textarea{display:block;width:100%;max-width:100%;min-width:0}
+.desktop-ai-workspace .rust-ai-row input[type="checkbox"]{width:auto}
