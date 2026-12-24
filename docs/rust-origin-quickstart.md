@@ -19,7 +19,7 @@ export WINKTERM_STATIC_DIR="$PWD/web"
 
 Open `http://127.0.0.1:8001` and enter the newly generated key in the UI. Keep it local; don't put it in Git. Original Python configuration/chat history under `~/.winkterm` is untouched. AI is off unless configured; local/SSH command dispatch defaults to off. VNC experimental opt-in: `WINKTERM_VNC_EXPERIMENTAL=1`.
 
-In another terminal use `WINKTERM_BASE_URL=http://127.0.0.1:8001`, set `WINKTERM_ACCESS_KEY` to your local test server key, and run `./winkterm-rust-cli health` or `./winkterm-rust-cli sessions list`. Only these read-only operations exist; no Rust MCP mutation server or legacy fallback.
+In another terminal use `WINKTERM_BASE_URL=http://127.0.0.1:8001`, set `WINKTERM_ACCESS_KEY` to your local test server key, and run `./winkterm-rust-cli health` or `./winkterm-rust-cli sessions list`. These are read-only operations; the legacy-handshake stdio Rust MCP adapter is now available as `./winkterm-rust-cli mcp` with `winkterm_health` and `winkterm_sessions_list`. No Rust MCP mutation server, newer stateless MCP protocol or legacy backend fallback. See [CLI MCP setup](../cli-rust/README.md).
 
 ## Build from source / Docker
 
@@ -45,13 +45,13 @@ Uses loopback port 8001, volume `rust-data`, non-root and read-only runtime. Doc
 ## Implemented and pending
 | Area | Status |
 | --- | --- |
-| Local PTY/reconnect/resize/shared UI | Prior Rust foundations; isolated Linux fixture and browser gates |
+| Local PTY/reconnect/resize/shared UI | Prior Rust foundations; opt-in owner-filtered live inventory (no auto-attachment); isolated Linux fixture and browser gates |
 | SSH/SFTP | Verified-host/owner-bound sessions/vault, bounded and resumable transfer; real OpenSSH parity and original import/runbooks/native picker still pending |
 | VNC | Prior opt-in relay and noVNC adapter; positive native/device acceptance pending |
 | Chat/AI | Experimental Chat/Craft/Ask, mock-provider streaming and explicit bounded approval; no live provider/credentials |
 | Codex | CLI diagnostics only; real account inference separately gated, no token extraction |
 | Settings/history | Separate Rust DB/profiles; no automatic legacy migration, remaining original UI/API parity |
-| CLI/MCP/external agent | Read-only health/session CLI; legacy Node CLI/MCP unchanged; Rust MCP and mutation approvals pending |
+| CLI/MCP/external agent | Read-only health/session CLI and legacy-handshake stdio MCP tools; legacy Node CLI/MCP unchanged; modern stateless and mutation approvals pending |
 | Static web | Rust hosts bounded static export with same-origin auth and no arbitrary path/API fallback |
 | Desktop/mobile | Original Python desktop and Capacitor retained; Tauri installers and Android build/device validation pending |
 

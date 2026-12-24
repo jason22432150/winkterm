@@ -21,7 +21,7 @@ use axum::{
         Path, Query, State,
     },
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Response, sse::{Event, Sse}},
     routing::{get, post, put},
     Extension, Json, Router, extract::DefaultBodyLimit,
 };
@@ -133,6 +133,7 @@ pub fn router_with_chat_and_vnc(state: AppState, chat: Option<Arc<crate::ai_ws::
         .route("/api/admin/accounts/{id}/rotate", post(rotate_api_account))
         .route("/api/admin/accounts/{id}/revoke", post(revoke_api_account))
         .route("/api/sessions", get(list_sessions))
+        .route("/api/sessions/events", get(session_events))
         .route("/api/sessions/{id}", axum::routing::delete(close_session))
         .route("/api/ai/routes", get(list_routes))
         .route("/api/ai/models", get(model_inventory))
@@ -173,6 +174,7 @@ pub fn router_with_chat_and_vnc(state: AppState, chat: Option<Arc<crate::ai_ws::
     routes.fallback(static_fallback).with_state(state)
         .layer(Extension(chat))
         .layer(Extension(Arc::new(WorkLimiter::default())))
+        .layer(Extension(SessionFeedLimiter::default()))
         .layer(Extension(Arc::new(crate::vnc_limit::VncLimiter::default())))
         .layer(Extension(Arc::new(SocketLimiter::default())))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
@@ -1582,28 +1584,28 @@ async fn chunk_upload(
     }
 }
 
+/// Shared redacted and deterministic inventory for REST and the live feed.
+fn visible_sessions(state: &AppState, caller: &Principal) -> anyhow::Result<Vec<Value>> {
+    let ids = if caller.role == Role::Admin { state.sessions.list_ids()? } else { Vec::new() };
+    let mut sessions = ids.into_iter().map(|id|
+        json!({"session_id":id,"id":id,"type":"local","user_visible":true})
+    ).collect::<Vec<_>>();
+    // Operators see only their own SSH sessions; administrators see all.
+    // Never expose SSH attachment capabilities.
+    sessions.extend(state.ssh_sessions.list_visible(&caller.id, caller.role == Role::Admin)
+        .into_iter().map(|(id, _)| json!({"session_id":id,"id":id,"type":"ssh","user_visible":true})));
+    sessions.sort_by(|a,b| a["type"].as_str().cmp(&b["type"].as_str())
+        .then(a["id"].as_str().cmp(&b["id"].as_str())));
+    Ok(sessions)
+}
+
 async fn list_sessions(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let caller = match require_role(&headers, &state, Role::Operator).await {
         Ok(p) => p,
         Err(response) => return response,
     };
-    let visible_local = if caller.role == Role::Admin {
-        state.sessions.list_ids()
-    } else {
-        Ok(Vec::new())
-    };
-    match visible_local {
-        Ok(ids) => {
-            let mut sessions = ids.into_iter().map(|id| {
-                json!({"session_id":id,"id":id,"type":"local","user_visible":true})
-            }).collect::<Vec<_>>();
-            // Operators see only their own SSH sessions; administrators see all.
-            // Do not expose any SSH attachment capability.
-            sessions.extend(state.ssh_sessions.list_visible(
-                &caller.id, caller.role == Role::Admin
-            ).into_iter().map(|(id, _)| {
-                json!({"session_id":id,"id":id,"type":"ssh","user_visible":true})
-            }));
+    match visible_sessions(&state, &caller) {
+        Ok(sessions) => {
             let mut response = Json(json!({"sessions":sessions})).into_response();
             response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             response
@@ -1611,6 +1613,72 @@ async fn list_sessions(State(state): State<AppState>, headers: HeaderMap) -> Res
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
+
+// Separate admission pool from SSH/SFTP and interactive WebSockets. Each
+// connected feed holds a permit until the stream future/body is dropped.
+#[derive(Clone, Default)]
+struct SessionFeedLimiter(Arc<WorkLimiter>);
+
+struct SessionFeed {
+    state: AppState,
+    caller: Principal,
+    lease: ApiLease,
+    _permit: crate::work_limit::WorkPermit,
+    last: Option<Vec<Value>>,
+    tick: tokio::time::Interval,
+    sent: std::time::Instant,
+}
+
+async fn session_events(
+    State(state): State<AppState>,
+    Extension(limiter): Extension<SessionFeedLimiter>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if !origin_allowed(&headers, &state.config) {
+        return forbidden("Unexpected session stream origin");
+    }
+    let (caller, lease) = match require_transfer_lease(&headers, &state).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    // Header-only auth; do not recreate the legacy query-string secret.
+    if uri.query().is_some() { return StatusCode::BAD_REQUEST.into_response(); }
+    let permit = match limiter.0.acquire(&caller.id) {
+        Ok(permit) => permit,
+        Err(response) => return response,
+    };
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let feed = SessionFeed { state, caller, lease, _permit: permit, last: None,
+        tick, sent: std::time::Instant::now() };
+    // No background task/queue; backpressure bounds memory to one roster.
+    // Every emitted event checks the original credential and captured role.
+    let stream = futures_util::stream::unfold(feed, |mut feed| async move {
+        loop {
+            feed.tick.tick().await;
+            if feed.lease.check_role_async(feed.caller.role).await.is_err() { return None; }
+            let rows = visible_sessions(&feed.state, &feed.caller).ok()?;
+            if feed.lease.check_role_async(feed.caller.role).await.is_err() { return None; }
+            let event = if feed.last.as_ref() != Some(&rows) {
+                let data = serde_json::to_string(&json!({"sessions":rows})).ok()?;
+                feed.last = Some(rows);
+                Some(Event::default().event("snapshot").data(data))
+            } else if feed.sent.elapsed() >= std::time::Duration::from_secs(4) {
+                Some(Event::default().event("heartbeat").data("{}"))
+            } else { None };
+            if let Some(event) = event {
+                feed.sent = std::time::Instant::now();
+                return Some((Ok::<_, std::convert::Infallible>(event), feed));
+            }
+        }
+    });
+    let mut response = Sse::new(stream).into_response();
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(HeaderName::from_static("x-accel-buffering"), HeaderValue::from_static("no"));
+    response
+}
+
 
 async fn close_session(
     State(state): State<AppState>,

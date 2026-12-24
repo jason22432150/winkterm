@@ -10,10 +10,12 @@ use std::{
     time::Duration,
 };
 
+mod mcp;
+
 const MAX_RESPONSE: usize = 1024 * 1024;
 const DEFAULT_BASE: &str = "http://127.0.0.1:8000";
 const HELP: &str = "winkterm-rust-cli (read-only alpha)\n\
-Usage: winkterm-rust-cli health | sessions list | list\n\
+Usage: winkterm-rust-cli health | sessions list | list | mcp\n\
 Environment: WINKTERM_BASE_URL (default http://127.0.0.1:8000),\n\
              WINKTERM_ACCESS_KEY (required for sessions list)\n\
 This alpha supports only the Rust backend. No legacy fallback or mutation.";
@@ -23,6 +25,12 @@ type CliResult<T> = Result<T, &'static str>;
 #[derive(Clone, Copy)]
 enum Action {
     Help,
+    Read(ReadAction),
+    Mcp,
+}
+
+#[derive(Clone, Copy)]
+enum ReadAction {
     Health,
     Sessions,
 }
@@ -35,9 +43,10 @@ fn action() -> CliResult<Action> {
     match args.as_slice() {
         [] => Ok(Action::Help),
         [arg] if matches!(arg.as_str(), "help" | "--help" | "-h") => Ok(Action::Help),
-        [arg] if arg == "health" => Ok(Action::Health),
-        [arg] if arg == "list" => Ok(Action::Sessions),
-        [a, b] if a == "sessions" && b == "list" => Ok(Action::Sessions),
+        [arg] if arg == "health" => Ok(Action::Read(ReadAction::Health)),
+        [arg] if arg == "mcp" => Ok(Action::Mcp),
+        [arg] if arg == "list" => Ok(Action::Read(ReadAction::Sessions)),
+        [a, b] if a == "sessions" && b == "list" => Ok(Action::Read(ReadAction::Sessions)),
         _ => Err("Unsupported command. See --help; mutating and legacy commands are not implemented."),
     }
 }
@@ -178,16 +187,13 @@ fn reflects_key(value: &Value, key: &str) -> bool {
     }
 }
 
-async fn run() -> CliResult<()> {
-    let action = action()?;
-    if matches!(action, Action::Help) {
-        writeln!(io::stdout().lock(), "{HELP}").map_err(|_| "Unable to write output.")?;
-        return Ok(());
-    }
+// The CLI and MCP share the same typed, read-only HTTP boundary. There is
+// no generic request or endpoint string accepted from either entry point.
+async fn read_result(action: ReadAction) -> CliResult<Value> {
     let base = base_url(&env_optional("WINKTERM_BASE_URL")?.unwrap_or_else(|| DEFAULT_BASE.into()))?;
     let key = env_optional("WINKTERM_ACCESS_KEY")?;
     let mut access_header = None;
-    if matches!(action, Action::Sessions) {
+    if matches!(action, ReadAction::Sessions) {
         let secret = key.as_deref().filter(|s| !s.trim().is_empty())
             .ok_or("WINKTERM_ACCESS_KEY is required for sessions list.")?;
         let mut header = HeaderValue::from_str(secret).map_err(|_| "Invalid WINKTERM_ACCESS_KEY.")?;
@@ -204,7 +210,7 @@ async fn run() -> CliResult<()> {
         .build()
         .map_err(|_| "Unable to initialize HTTP client.")?;
     let health = checked_health(get_json(&client, &base, "health", None).await?)?;
-    let output = if matches!(action, Action::Sessions) {
+    let output = if matches!(action, ReadAction::Sessions) {
         checked_sessions(get_json(&client, &base, "api/sessions", access_header.as_ref()).await?)?
     } else {
         health
@@ -214,8 +220,19 @@ async fn run() -> CliResult<()> {
     if key.as_deref().is_some_and(|secret| !secret.is_empty() && reflects_key(&output, secret)) {
         return Err("Unsafe backend response rejected.");
     }
-    let encoded = serde_json::to_string(&output).map_err(|_| "Unable to encode JSON result.")?;
-    writeln!(io::stdout().lock(), "{encoded}").map_err(|_| "Unable to write output.")
+    Ok(output)
+}
+
+async fn run() -> CliResult<()> {
+    match action()? {
+        Action::Help => writeln!(io::stdout().lock(), "{HELP}").map_err(|_| "Unable to write output."),
+        Action::Read(action) => {
+            let value = read_result(action).await?;
+            let encoded = serde_json::to_string(&value).map_err(|_| "Unable to encode JSON result.")?;
+            writeln!(io::stdout().lock(), "{encoded}").map_err(|_| "Unable to write output.")
+        }
+        Action::Mcp => mcp::serve().await,
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]

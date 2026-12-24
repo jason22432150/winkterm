@@ -54,9 +54,26 @@ try {
   await page.waitForFunction(()=>[...document.querySelectorAll(".terminal-container .xterm-rows > div")].some(r=>r.textContent.trim()==="WINKTERM_STATIC_BROWSER_OK"));
   const sessions=await fetch(origin+"/api/sessions",{headers:{"X-Access-Key":key}});
   assert.equal(sessions.status,200);assert.ok((await sessions.json()).sessions?.length>0,"Server session inventory");
+  // Opt-in live Rust inventory uses a single header-authenticated stream,
+  // never a permanent URL key or the legacy Python polling endpoint.
+  await page.click('.activity-item[title="Settings"]');
+  const inventory='[data-rust-session-inventory]';
+  await page.waitForSelector(inventory,{visible:true});
+  const eventResponse=page.waitForResponse(r=>r.url()===origin+"/api/sessions/events");
+  await page.click(inventory+" [data-session-auto-refresh]");
+  const live=await eventResponse;
+  assert.equal(live.status(),200);
+  assert.equal(new URL(live.url()).search,"");
+  assert.ok(live.request().headers()["x-access-key"]);
+  assert.ok(live.headers()["content-type"].startsWith("text/event-stream"));
+  await page.waitForSelector(inventory+'[data-status="ready"]');
+  const visible=await page.$$eval(inventory+" [data-session-id]",rows=>rows.map(r=>r.getAttribute("data-session-id")));
+  assert.ok(visible.length>0,"Live Rust inventory rendered");
+  await page.click(inventory+" [data-session-auto-refresh]");
+  assert.equal(await page.$eval(inventory+" [data-session-auto-refresh]",el=>el.checked),false);
   assert.ok(requests.every(r=>r.origin===origin),"No external HTTP requests");
   assert.ok(!requests.some(r=>/^\/api\/(settings(?:\/|$)|app\/update\/|ssh\/connections(?:\/|$)|sessions\/stream$|codex\/|agent(?:\/|$))/.test(r.path)),"No Python-only fallback");
-  console.log("Real browser: Rust sign-in, language UI, xterm shared PTY, scoped same-origin WebSocket and isolated command passed");
+  console.log("Real browser: Rust sign-in, language UI, xterm shared PTY, scoped same-origin WebSocket, isolated command and live session inventory passed");
 } finally {
   if(browser)await browser.close();child.kill("SIGTERM");
   await new Promise(ok=>{if(child.exitCode!==null||child.signalCode!==null)return ok();child.once("exit",ok);setTimeout(()=>{child.kill("SIGKILL");ok()},3000).unref()});

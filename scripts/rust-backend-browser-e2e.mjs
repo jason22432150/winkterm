@@ -185,27 +185,27 @@ try{
   await first.page.click(inventory + " button");
   assert.equal((await refreshed).status(), 200);
   await first.page.waitForSelector(inventory + '[data-status="ready"]');
-  step("session inventory: opt-in automatic refresh");
+  step("session inventory: opt-in live authenticated stream");
   const auto = inventory + " [data-session-auto-refresh]";
-  const autoResponse = () => first.page.waitForResponse(r =>
-    r.url() === rust + "/api/sessions" && r.request().method() === "GET", {timeout:15000});
-  const initialAuto = autoResponse();
+  const eventResponse = first.page.waitForResponse(r =>
+    r.url() === rust + "/api/sessions/events" && r.request().method() === "GET");
   await first.page.click(auto);
-  assert.equal((await initialAuto).status(), 200);
-  await first.page.waitForSelector(inventory + '[data-status="ready"]');
-  const nextAuto = await autoResponse();
-  assert.equal(nextAuto.status(), 200);
+  const live = await eventResponse;
+  assert.equal(live.status(),200);
+  assert.equal(new URL(live.url()).search,"");
+  assert.ok(live.request().headers()["x-access-key"]);
+  assert.ok(live.headers()["content-type"].startsWith("text/event-stream"));
   await first.page.waitForSelector(inventory + '[data-status="ready"]');
   await first.page.click(auto);
-  assert.equal(await first.page.$eval(auto, el => el.checked), false);
-  let requestsAfterStop = 0;
-  const countSession = req => {
-    if (req.url() === rust + "/api/sessions" && req.method() === "GET") requestsAfterStop++;
+  assert.equal(await first.page.$eval(auto,el=>el.checked),false);
+  let requestsAfterStop=0;
+  const countSession=req=>{
+    if (req.url()===rust+"/api/sessions/events" && req.method()==="GET") requestsAfterStop++;
   };
-  first.page.on("request", countSession);
-  await new Promise(resolve => setTimeout(resolve, 5500));
-  first.page.off("request", countSession);
-  assert.equal(requestsAfterStop, 0, "Disabled polling continued");
+  first.page.on("request",countSession);
+  await new Promise(resolve=>setTimeout(resolve,5500));
+  first.page.off("request",countSession);
+  assert.equal(requestsAfterStop,0,"Disabled stream opened again");
   assert.deepEqual(first.legacyCalls, []);
   step("Rust terminal appearance applies and resets");
   // The xterm DOM renderer exposes real row font metrics. Wait for the
