@@ -21,6 +21,17 @@ Open `http://127.0.0.1:8001` and enter the newly generated key in the UI. Keep i
 
 In another terminal use `WINKTERM_BASE_URL=http://127.0.0.1:8001`, set `WINKTERM_ACCESS_KEY` to your local test server key, and run `./winkterm-rust-cli health` or `./winkterm-rust-cli sessions list`. These are read-only operations; the legacy-handshake stdio Rust MCP adapter is now available as `./winkterm-rust-cli mcp` with `winkterm_health` and `winkterm_sessions_list`. No Rust MCP mutation server, newer stateless MCP protocol or legacy backend fallback. See [CLI MCP setup](../cli-rust/README.md).
 
+## Native Linux desktop test
+
+The separate Linux x86_64 Tauri test package can run on a compatible Debian
+13 graphical desktop with system GTK/WebKit libraries. The native wrapper
+creates a new private loopback sidecar and fresh access key; no manual key,
+remote server, legacy account data, or Python is required for local use.
+Follow [native test archive and prerequisites](../desktop-rust/README.md).
+A local native ELF compile/link and portable archive verification have
+passed; real graphical startup and physical/native Windows/macOS/Android
+acceptance are still outstanding.
+
 ## Build from source / Docker
 
 Prerequisites: Rust 1.94.0, Node 24 for static build, compiler/OpenSSL headers.
@@ -53,7 +64,7 @@ Uses loopback port 8001, volume `rust-data`, non-root and read-only runtime. Doc
 | Settings/history | Separate Rust DB/profiles; no automatic legacy migration, remaining original UI/API parity |
 | CLI/MCP/external agent | Read-only health/session CLI and legacy-handshake stdio MCP tools; legacy Node CLI/MCP unchanged; modern stateless and mutation approvals pending |
 | Static web | Rust hosts bounded static export with same-origin auth and no arbitrary path/API fallback |
-| Desktop/mobile | Original Python desktop and Capacitor retained; opt-in Tauri source/launcher core and secure sidecar implemented; native WebView build/install and Android device validation pending |
+| Desktop/mobile | Original Python desktop and Capacitor retained; opt-in Tauri source/launcher core and secure sidecar implemented; Linux native compile/link and package integrity verified; actual WebView startup/install and Android device validation pending |
 
 Prior draft's historical tests are not current branch acceptance. Source restoration after a cloud restart also requires fresh verification.
 

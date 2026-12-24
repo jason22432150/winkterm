@@ -131,14 +131,20 @@ compiled Rust sidecar and actual frontend export; authenticated startup,
 graceful EOF exit and listener closure were verified. This is not native
 Tauri WebView or installer acceptance.
 
-Native Tauri dependencies are pinned in `src-tauri/Cargo.lock`. The cloud
-test machine lacks GTK/WebKitGTK headers; native compilation, WebView startup,
-actual installer/package verification, OS ACL and incognito verification
-remain pending on native runners. No native CI result or signed release is
-claimed. Test on macOS arm64/x86_64, Windows x86_64, Linux x86_64; verify exact
-bundle resource and adjacent sidecar paths, native startup, credential-free
-stdout, navigation restrictions, real local terminal cleanup on close,
-failure handling, and clean restart before replacing Python desktop.
+Native Tauri dependencies are pinned in `src-tauri/Cargo.lock`. A native
+Linux x86_64 build has now compiled and linked on Debian 13 using Rust
+1.100.1 and an unprivileged, signed Debian snapshot sysroot (GLib 2.84.4,
+GTK 3.24.49, WebKitGTK/JavaScriptCoreGTK 2.54.3). Both ELF binaries resolve
+all dynamic libraries, and the portable test archive passed provenance,
+resource and SHA-256 checks. No system packages or user's computer were
+changed. The cloud runner rejects Unix sockets (AF_UNIX EPERM), so an
+authenticated virtual X11 display could not start: actual WebView startup,
+UI/PTY interaction, window-close lifecycle, OS ACL, incognito behavior,
+and installer packaging remain pending on supported native runners. No
+signed release is claimed. Test on macOS arm64/x86_64, Windows x86_64 and
+Linux x86_64; verify native startup, credential-free stdout, navigation
+restrictions, real local terminal cleanup on close, failure handling and
+clean restart before replacing Python desktop.
 
 ## Private Origin native Linux test gate
 
@@ -161,7 +167,17 @@ a SHA-256 manifest and dependency inventory. No GTK/WebKit system libraries
 are included. Cargo package and npm lock metadata provide a useful license
 inventory, not legal clearance or a complete standards-certified SBOM.
 Keep the whole directory together, verify its SHA-256 manifest, and run
-`./bin/winkterm-desktop` on a compatible Debian 13 x86_64 graphical desktop.
+`./bin/winkterm-desktop` on a compatible Debian 13 x86_64 graphical desktop. The runtime dependencies
+can be installed by the operator from the system's signed package sources:
+
+```sh
+sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0t64 libglib2.0-0t64 libjavascriptcoregtk-4.1-0 libssl3t64
+sha256sum -c SHA256SUMS
+./bin/winkterm-desktop
+```
+
+Run the application as your ordinary user, never as root. Keep the package
+private; third-party inventory is not a public redistribution clearance.
 This is not a .deb/AppImage or a signed build, and does not prove Debian 12,
 macOS or Windows compatibility.
 
