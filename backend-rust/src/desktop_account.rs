@@ -166,12 +166,20 @@ pub(super) async fn status(
     r.account = Some(Attempt {
         id,
         selection: b.selection,
-        state: result,
+        state: if result == "cleanup_failed" {
+            "failed"
+        } else {
+            result
+        },
         updated: Instant::now(),
         stop: None,
-        active: false,
+        active: result == "cleanup_failed",
     });
-    Ok(view(result))
+    Ok(view(if result == "cleanup_failed" {
+        "failed"
+    } else {
+        result
+    }))
 }
 pub(super) async fn start(
     State(state): State<AppState>,
@@ -215,8 +223,16 @@ pub(super) async fn start(
             .unwrap_or_else(|s| s);
         let mut r = e.lock();
         if let Some(a) = r.account.as_mut().filter(|a| a.id == id) {
-            a.state = if a.stop.is_none() { "cancelled" } else { v };
-            a.active = false;
+            a.state = if v == "cleanup_failed" {
+                "failed"
+            } else if a.stop.is_none() {
+                "cancelled"
+            } else {
+                v
+            };
+            // A child that did not confirm containment cleanup blocks new auth/chat
+            // until desktop restart. Do not silently launch a second callback listener.
+            a.active = v == "cleanup_failed";
             a.updated = Instant::now();
             a.stop = None;
         }

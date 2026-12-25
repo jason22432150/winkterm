@@ -249,6 +249,12 @@ fn candidates(provider:Provider,home:Option<&Path>)->Vec<String>{
         let mut dirs=Vec::new();
         if let Some(home)=home{
             for name in [".local/bin","bin",".cargo/bin","AppData/Local/Programs/Codex","AppData/Local/Microsoft/WinGet/Links",
+                "AppData/Roaming/npm/node_modules/@openai/codex/vendor/x86_64-pc-windows-msvc/bin",
+                "AppData/Roaming/npm/node_modules/@openai/codex/vendor/aarch64-pc-windows-msvc/bin",
+                "AppData/Roaming/npm/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin",
+                "AppData/Roaming/npm/node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc/bin",
+                "AppData/Roaming/npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin",
+                "AppData/Roaming/npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc/bin",
                 "AppData/Roaming/npm/node_modules/@openai/codex/vendor/x86_64-pc-windows-msvc/codex",
                 "AppData/Roaming/npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/codex",
                 "AppData/Roaming/npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc/codex"]{

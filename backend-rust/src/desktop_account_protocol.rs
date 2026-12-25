@@ -264,7 +264,7 @@ where
         let _ = g.child.start_kill();
     }
     if g.child.wait().await.is_err() || killed.is_err() {
-        Err("failed")
+        Err("cleanup_failed")
     } else {
         result
     }
@@ -285,14 +285,21 @@ where
     Fut: std::future::Future<Output = super::R<()>>,
 {
     let result = match child.take_pipes() {
-        Some((i, o, _stderr)) => tokio::select! {biased;
+        Some((i, o, stderr)) => tokio::select! {biased;
           _=&mut stop=>Err("cancelled"),
+          err=async move {
+            use tokio::io::AsyncReadExt;
+            let limit=super::super::MAX_PIPE_BYTES as u64;
+            let n=tokio::io::copy(&mut stderr.take(limit+1),&mut tokio::io::sink()).await.map_err(|_|"failed")?;
+            if n>limit { return Err("failed") }
+            std::future::pending::<super::R<&'static str>>().await
+          }=>err,
           r=tokio::time::timeout(deadline(start),exchange(i,o,start,&binding,open))=>r.unwrap_or(Err("expired")),
         },
         None => Err("failed"),
     };
     if child.cleanup().await.is_err() {
-        Err("failed")
+        Err("cleanup_failed")
     } else {
         result
     }
