@@ -1,0 +1,73 @@
+name: Windows native CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-native-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-native:
+    name: Windows x64 / native tests and portable package
+    runs-on: windows-2025
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out event revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 24 (x64)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          architecture: x64
+          package-manager-cache: false
+
+      - name: Run existing native Windows gate (including packaged desktop smoke)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $rev = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $rev -ne $env:GITHUB_SHA) {
+            throw 'Checkout does not match the event commit.'
+          }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vs) { throw 'Missing Visual Studio x64 build tools.' }
+          & (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          Get-Command cl.exe, nmake.exe, perl.exe, python.exe, rustc.exe -ErrorAction Stop | Select-Object Name, Source
+          Set-Location -LiteralPath $env:GITHUB_WORKSPACE
+          & .\ci\native-windows.ps1
+
+      - name: Verify portable package and print checksum
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Get-Item -LiteralPath 'ci-out/windows/winkterm-native-windows-x64-test.zip'
+          $expected = (Get-Content -LiteralPath "$($zip.FullName).sha256" -Raw).Trim()
+          $hash = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($expected -cne "$hash  $($zip.Name)") { throw 'Native ZIP checksum mismatch.' }
+          Write-Host "Verified $($zip.Length) bytes; SHA256 $hash"
+
+      # Artifacts on a public repository can be downloaded by signed-in readers.
+      # Keep unsigned test binaries private unless explicitly enabled for main.
+      - name: Attach verified unsigned ZIP and checksum (opt-in)
+        if: success() && github.event_name == 'push' && vars.WINKTERM_SHARE_WINDOWS_TEST_ARTIFACT == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: winkterm-windows-x64-test-${{ github.sha }}
+          path: |
+            ci-out/windows/winkterm-native-windows-x64-test.zip
+            ci-out/windows/winkterm-native-windows-x64-test.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
