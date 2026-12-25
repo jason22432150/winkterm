@@ -41,7 +41,11 @@ def test(binary, fixture, web):
             WINKTERM_WEB_ACCESS_KEY=key)
         paths=[]
         for i in range(2):
-            dir=root/f"fixture-{i}";dir.mkdir(mode=0o700)
+            # Mirror the official Windows desktop Codex installation inside
+            # the synthetic operator home; the second CLI stays unlisted.
+            dir=(home/"AppData"/"Local"/"Programs"/"OpenAI"/"Codex"/"bin"
+                 if os.name=="nt" and i==0 else root/f"fixture-{i}")
+            dir.mkdir(mode=0o700,parents=True)
             codex=dir/("codex.exe" if os.name=="nt" else "codex")
             shutil.copy2(fixture,codex)
             codex.chmod(0o700)
@@ -98,6 +102,15 @@ def test(binary, fixture, web):
                         time.sleep(.1)
                     raise AssertionError("Native fixture did not reach account/read")
                 one,two=paths
+                if os.name=="nt":
+                    status,inv=req("GET",BASE)
+                    assert status==200
+                    row=next(p for p in inv["providers"] if p["provider"]=="codex")
+                    assert len(row["candidates"])==1 and Path(row["candidates"][0]).samefile(one), (
+                        "official Windows Codex install not discovered",row["candidates"])
+                    assert row["available"] is False and row["chat_selection"] is None
+                    assert not events(one) and not events(two),"Discovery must not execute a CLI"
+                    print("PASS: official Windows Codex path discovered without selecting or executing the CLI")
                 pin=select(one)
                 assert account("status",pin,auth=False)[0]>=400
                 assert account("status",pin,source="https://fixture.invalid")[0]>=400
