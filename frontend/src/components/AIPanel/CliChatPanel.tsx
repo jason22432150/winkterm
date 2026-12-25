@@ -1,6 +1,7 @@
 "use client";
 import {useEffect,useRef,useState,useMemo} from "react";
 import {desktopRequest,DesktopRequestError} from "../DesktopAI/Models";
+import {CodexAccountPanel,useCodexAccount} from "../DesktopAI/CodexAccount";
 import {getAccessKey} from "@/lib/auth";
 import {buildCliMessages,CLI_DEFAULT,modelChoices,type CLIMessage,type CLIRow} from "@/lib/cliChat.mjs";
 
@@ -28,11 +29,19 @@ export default function CliChatPanel({row,zh,refresh,onSetup,targets=[]}:{row:CL
   const [model,setModel]=useState(CLI_DEFAULT),[catalog,setCatalog]=useState<string[]>([]),[loading,setLoading]=useState(false);
   const [draft,setDraft]=useState(""),[history,setHistory]=useState<CLIMessage[]>([]),[busy,setBusy]=useState(false);
   const [status,setStatus]=useState(""),[pending,setPending]=useState("");
+  const account=useCodexAccount(row.usable&&row.provider==="codex"?row.chat_selection:undefined);
+  const connected=account.state==="connected";
   const running=useRef<Turn|null>(null),alive=useRef(true),revision=useRef(0),end=useRef<HTMLDivElement>(null);
   const [sharedAnswer,setSharedAnswer]=useState<{id:string;text:string}|null>(null),[chatEpoch,setChatEpoch]=useState(0);
   const sharedScope=useMemo(()=>newChatId(),[model,chatEpoch,row.provider,row.chat_selection,row.chat_capability]);
   useEffect(()=>{revision.current++;alive.current=true;return()=>{alive.current=false;const t=running.current;if(t)void cancelJob(t).catch(()=>{});};},[]);
   useEffect(()=>{end.current?.scrollIntoView({block:"nearest"});},[pending,history,status]);
+  useEffect(()=>{
+    if(!["checking","connected","waiting"].includes(account.state)){
+      setHistory([]);setSharedAnswer(null);setChatEpoch(x=>x+1);
+      const t=running.current;if(t)void cancelJob(t).catch(()=>{});
+    }
+  },[account.state]);
   const choices=modelChoices(row,catalog);
   function reset(m:string){revision.current++;setChatEpoch(x=>x+1);setSharedAnswer(null);setModel(m);setHistory([]);setDraft("");setStatus("");setPending("");setLoading(false);}
   async function models(){
@@ -43,13 +52,13 @@ export default function CliChatPanel({row,zh,refresh,onSetup,targets=[]}:{row:CL
     finally{if(alive.current&&epoch===revision.current)setLoading(false);}
   }
   const reasons:Record<string,string>={
-    login_required:tr("Sign in to this CLI from AI workspace → Local agents, then send again.","請至「AI 工作區 → 本機代理」登入這個 CLI，再重新傳送。"),
+    login_required:tr("Sign in to this CLI here, then send again.","請在此登入這個 CLI，再重新傳送。"),
     changed:tr("CLI or login changed. Verify it again in Local agents and start a new chat.","CLI 或登入狀態已改變。請至本機代理重新驗證，再開新對話。"),
     timeout:tr("The CLI timed out. Nothing was retried.","CLI 回應逾時，未自動重送。"),
     cancelled:tr("Stopped.","已停止。"),failed:tr("CLI did not return a text reply. Check account, model and CLI version.","CLI 未傳回文字回覆。請確認登入、模型及 CLI 版本。")
   };
   async function send(shared?:{id:string;prompt:string}){
-    const msgs=buildCliMessages(shared?[]:history,shared?shared.prompt:draft.trim());if(!row.usable||!msgs||running.current)return;
+    const msgs=buildCliMessages(shared?[]:history,shared?shared.prompt:draft.trim());if(!row.usable||!connected||!msgs||running.current)return;
     const t:Turn={cancelled:false,token:getAccessKey(),origin:location.origin};running.current=t;
     setSharedAnswer(null);
     setBusy(true);if(!shared){setPending(msgs[msgs.length-1].content);setDraft("");}setStatus(tr("Waiting for a CLI reply…","正在等候 CLI 回覆…"));
@@ -80,7 +89,7 @@ export default function CliChatPanel({row,zh,refresh,onSetup,targets=[]}:{row:CL
           setStatus("");break;
         }
         if(job.state!=="running"&&job.state!=="cancelling"){
-          if(job.state==="changed"||job.state==="login_required")setHistory([]);
+          if(job.state==="changed"||job.state==="login_required"){setHistory([]);setSharedAnswer(null);account.check();}
           setStatus(reasons[job.state]||reasons.failed);if(!shared)setDraft(msgs[msgs.length-1].content);break;
         }
         await wait(300);if(!valid()||t.cancelled)continue;
@@ -90,7 +99,7 @@ export default function CliChatPanel({row,zh,refresh,onSetup,targets=[]}:{row:CL
       }
     }catch(e){
       try{await cancelJob(t);}catch{/* a lost network response never authorizes a retry */}
-      if(valid()&&e instanceof DesktopRequestError&&[401,403,409].includes(e.status)){setHistory([]);setDraft("");setStatus(e.status===409?reasons.changed:reasons.login_required);refresh();}
+      if(valid()&&e instanceof DesktopRequestError&&[401,403,409].includes(e.status)){setHistory([]);setDraft("");setStatus(e.status===409?reasons.changed:reasons.login_required);refresh();account.check();}
       else if(valid()){setStatus(tr("Could not confirm the result. No automatic retry; check Local agents before sending again.","無法確認結果，未自動重送；請先查看本機代理狀態。"));if(!shared)setDraft(msgs[msgs.length-1].content);}
     }finally{
       if(alive.current&&running.current===t){setBusy(false);setPending("");if(!sameIdentity(t)){setHistory([]);setDraft("");setStatus(tr("Session changed. Reopen the panel.","登入工作階段已變更，請重新開啟面板。"));}}
@@ -112,27 +121,28 @@ export default function CliChatPanel({row,zh,refresh,onSetup,targets=[]}:{row:CL
         row.chat_capability!=="text_only"?tr("This CLI cannot guarantee tool-free chat here. No commands or messages will be sent.","此 CLI 目前無法保證停用所有工具，因此不會發送訊息或執行指令。"):
         tr("Verify this CLI in AI workspace → Local agents first. No API key is needed.","請先到「AI 工作區 → 本機代理」驗證此 CLI，不必填 API 金鑰。")}</p>
       <button onClick={onSetup}>{tr("Open Local agents","開啟本機代理")}</button> <button onClick={refresh}>{tr("Refresh status","重新檢查")}</button></div>:<>
+      <CodexAccountPanel account={account} zh={zh} disabled={busy}/>
       <div className="cli-chat-controls"><label>{tr("Model","模型")} <select aria-label={tr("CLI model","CLI 模型")} value={model} onChange={e=>reset(e.target.value)} disabled={busy}>
         {choices.map(x=><option key={x} value={x}>{x===CLI_DEFAULT?tr("CLI default","官方 CLI 預設模型"):x}</option>)}</select></label>
-        <button disabled={busy||loading} onClick={models}>{tr("Get models","讀取模型")}</button>
+        <button disabled={busy||loading||!connected} onClick={models}>{tr("Get models","讀取模型")}</button>
         <button disabled={busy||(!history.length&&!draft&&!status)} onClick={()=>reset(model)}>{tr("New chat","新對話")}</button></div>
-      <SharedPtyPanel key={sharedScope} scope={sharedScope} targets={targets} zh={zh}
+      {connected&&<SharedPtyPanel key={sharedScope} scope={sharedScope} targets={targets} zh={zh}
         source={names[row.provider]+" / "+(model===CLI_DEFAULT?tr("CLI default","CLI 預設"):model)}
         busy={busy||loading} answer={sharedAnswer}
         onRequest={(prompt,id)=>{
-          if(busy||loading||running.current||!row.usable||!buildCliMessages([],prompt))return false;
+          if(busy||loading||running.current||!row.usable||!connected||!buildCliMessages([],prompt))return false;
           void send({id,prompt});return true;
-        }}/>
+        }}/>}
       <p className="cli-chat-help">{tr("Ordinary Chat does not share the terminal. Shared terminal sends only your question or the excerpt you review, to this selected CLI account. Changing the source or model starts fresh.","一般對話不會分享終端內容。「共用終端機」只會將問題或你檢查過的摘錄送到所選 CLI 帳號。切換模型或來源會開啟新對話。")}</p>
       <div className="ai-messages" role="log" aria-live="polite">{history.map((m,i)=><div key={i} className="cli-chat-bubble"><b>{m.role==="user"?tr("You","你"):names[row.provider]}</b><p>{m.content}</p></div>)}
         {pending&&<div className="cli-chat-bubble"><b>{tr("You","你")}</b><p>{pending}</p></div>}
         {status&&<p role="status">{status}</p>}<div ref={end}/></div>
       <form className="cli-chat-compose" onSubmit={e=>{e.preventDefault();void send();}}>
-        <textarea placeholder={tr("Message your CLI…","輸入訊息給 CLI…")} aria-label={tr("CLI message","CLI 訊息")} value={draft} disabled={busy} onChange={e=>setDraft(e.target.value)}
+        <textarea placeholder={tr("Message your CLI…","輸入訊息給 CLI…")} aria-label={tr("CLI message","CLI 訊息")} value={draft} disabled={busy||!connected} onChange={e=>setDraft(e.target.value)}
           onKeyDown={e=>{if(e.key==="Enter"&&!e.shiftKey&&!e.nativeEvent.isComposing&&e.nativeEvent.keyCode!==229){e.preventDefault();void send();}}}/>
         {draft&&!buildCliMessages([],draft.trim())&&draft.trim()&&<small>{tr("Maximum 8,192 UTF-8 bytes per message.","每則訊息最多 8,192 個 UTF-8 位元組。")}</small>}
         <div><button type="button" onClick={onSetup}>{tr("Account setup","帳號設定")}</button>
-        {busy?<button type="button" onClick={()=>void stop()}>{tr("Stop","停止")}</button>:<button type="submit" disabled={!buildCliMessages([],draft.trim())}>{tr("Send","傳送")}</button>}</div></form>
+        {busy?<button type="button" onClick={()=>void stop()}>{tr("Stop","停止")}</button>:<button type="submit" disabled={!connected||!buildCliMessages([],draft.trim())}>{tr("Send","傳送")}</button>}</div></form>
     </>}
   </section>;
 }

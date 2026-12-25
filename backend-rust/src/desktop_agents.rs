@@ -17,6 +17,8 @@ use uuid::Uuid;
 
 #[path = "desktop_agent_terminal.rs"]
 mod terminal;
+#[path = "desktop_account.rs"]
+mod account;
 #[path = "desktop_cli_chat.rs"]
 mod cli_chat;
 use axum::extract::Query;
@@ -30,11 +32,16 @@ const DEADLINE: Duration = Duration::from_secs(120);
 enum Provider { Codex, Cursor, Claude }
 impl Provider {
     fn names(self) -> &'static [&'static str] {
+        #[cfg(windows)]
+        if self==Self::Codex {return &["codex.exe","codex-x86_64-pc-windows-msvc.exe","codex-aarch64-pc-windows-msvc.exe"]}
         match self { Self::Codex => &["codex"], Self::Cursor => &["cursor-agent", "agent"], Self::Claude => &["claude"] }
     }
     fn key(self) -> &'static str { match self { Self::Codex => "codex", Self::Cursor => "cursor", Self::Claude => "claude" } }
     fn run_supported(self) -> bool {
         cfg!(any(target_os="linux",target_os="macos"))
+    }
+    fn chat_supported(self) -> bool {
+        self.run_supported() || (cfg!(windows) && self==Self::Codex)
     }
     fn mode(self)->&'static str { if self==Self::Codex {"read_only"} else {"interactive"} }
     fn login_args(self) -> &'static [&'static str] {
@@ -85,12 +92,14 @@ struct Task {
 }
 #[derive(Default)]
 struct Records {
+    account: Option<account::Attempt>,
     chats: HashMap<Uuid, cli_chat::ChatRecord>,
     projects: HashMap<Uuid, Project>, binaries: HashMap<Provider, Binary>, tasks: HashMap<Uuid, Task>,
 }
 pub struct DesktopAgents {
     root: PathBuf,
     real_home: Option<PathBuf>,
+    account_check: tokio::sync::Mutex<()>,
     selector_slot: Arc<tokio::sync::Semaphore>,
     records: Mutex<Records>,
 }
@@ -120,19 +129,35 @@ impl DesktopAgents {
             .or_else(||std::env::var_os("HOME")).or_else(||std::env::var_os("USERPROFILE"))
             .map(PathBuf::from).filter(|p|p.is_absolute()).and_then(|p|p.canonicalize().ok())
             .filter(|p|p.is_dir()&&p.parent().is_some());
-        Ok(Self { root, real_home, selector_slot:Arc::new(tokio::sync::Semaphore::new(1)), records: Mutex::new(Records::default()) })
+        Ok(Self { root, real_home, account_check:Default::default(), selector_slot:Arc::new(tokio::sync::Semaphore::new(1)), records: Mutex::new(Records::default()) })
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, Records> {
         self.records.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn provider_dir(&self, provider: Provider) -> anyhow::Result<PathBuf> {
-        anyhow::ensure!(cfg!(unix), "Native CLI bridge unavailable");
-        private_dir(&self.root)?;
-        let dir = self.root.join(provider.key());
-        private_dir(&dir)?;
-        for child in ["home", "config", "cache", "data", "tmp", "codex"] { private_dir(&dir.join(child))?; }
-        if provider==Provider::Claude { private_dir(&dir.join("config").join("claude"))?; }
-        Ok(dir)
+        #[cfg(windows)]
+        {
+            // Windows project-mode adapters remain disabled. Only the
+            // verified Codex Chat binary receives its private ACL root.
+            anyhow::ensure!(provider==Provider::Codex,"Native CLI bridge unavailable");
+            use crate::ai_windows_exec::{prepare_codex_root,verify_codex_root};
+            let root=self.root.with_file_name("codex-chat-win-v1");
+            return Ok(match std::fs::symlink_metadata(&root) {
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>prepare_codex_root(&root)?,
+                Ok(_)=>verify_codex_root(&root)?,
+                Err(e)=>return Err(e.into()),
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            anyhow::ensure!(cfg!(unix), "Native CLI bridge unavailable");
+            private_dir(&self.root)?;
+            let dir = self.root.join(provider.key());
+            private_dir(&dir)?;
+            for child in ["home", "config", "cache", "data", "tmp", "codex"] { private_dir(&dir.join(child))?; }
+            if provider==Provider::Claude { private_dir(&dir.join("config").join("claude"))?; }
+            Ok(dir)
+        }
     }
     fn project_identity(&self, path: &Path) -> anyhow::Result<Identity> {
         let id = Identity::capture(path, false)?;
@@ -182,6 +207,9 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/desktop-ai/agents/discover", post(discover))
         .route("/api/desktop-ai/agents/pick-path", post(pick_path))
         .route("/api/desktop-ai/agents/model-catalog", post(model_catalog))
+        .route("/api/desktop-ai/agents/account/status", post(account::status))
+        .route("/api/desktop-ai/agents/account/start", post(account::start))
+        .route("/api/desktop-ai/agents/account/cancel", post(account::cancel))
         .route("/api/desktop-ai/agents/login", post(login))
         .route("/api/desktop-ai/agents/start", post(start))
         .route("/api/desktop-ai/agents/{id}", get(status))
@@ -215,12 +243,29 @@ fn candidates_in(provider:Provider,dirs:impl IntoIterator<Item=PathBuf>)->Vec<St
     out
 }
 fn candidates(provider:Provider,home:Option<&Path>)->Vec<String>{
-    if !provider.run_supported(){return Vec::new()}
+    if !provider.chat_supported(){return Vec::new()}
+    #[cfg(windows)]
+    {
+        let mut dirs=Vec::new();
+        if let Some(home)=home{
+            for name in [".local/bin","bin",".cargo/bin","AppData/Local/Programs/Codex","AppData/Local/Microsoft/WinGet/Links",
+                "AppData/Roaming/npm/node_modules/@openai/codex/vendor/x86_64-pc-windows-msvc/codex",
+                "AppData/Roaming/npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/codex",
+                "AppData/Roaming/npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc/codex"]{
+                dirs.push(home.join(name));
+            }
+        }
+        return candidates_in(provider,dirs);
+    }
+    #[cfg(not(windows))]
     let mut dirs=vec![PathBuf::from("/opt/homebrew/bin"),PathBuf::from("/usr/local/bin"),PathBuf::from("/usr/bin")];
+    #[cfg(not(windows))]
+    {
     if let Some(home)=home{
         for name in [".local/bin","bin",".npm-global/bin",".cargo/bin"]{dirs.push(home.join(name))}
     }
     candidates_in(provider,dirs)
+    }
 }
 const VENDOR_DEFAULT:&str="__vendor_default__";
 fn observed_models(records:&Records,provider:Provider)->Vec<String>{
@@ -410,8 +455,29 @@ fn command(binary: &Path, dir:&Path, cwd:&Path) -> tokio::process::Command {
 }
 async fn discover(State(state): State<AppState>, headers: HeaderMap, ext: Ext, Json(req): Json<DiscoverRequest>) -> Result<Json<Value>,Response> {
     let engine=context(&state,&headers,ext).await?;
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix,windows)))]
     { let _=(engine,req); Err(unsupported()) }
+    #[cfg(windows)]
+    {
+        if !req.confirmed||req.provider!=Provider::Codex{return Err(invalid())}
+        let permit=engine.selector_slot.clone().try_acquire_owned().map_err(|_|conflict())?;
+        let identity=binary_identity(req.provider,&req.path).map_err(|_|invalid())?;
+        let dir=engine.provider_dir(req.provider).map_err(|_|invalid())?;
+        let group=crate::ai_windows_exec::spawn_codex_probe(&identity.path,&dir,false).map_err(|_|invalid())?;
+        let (tx,rx)=oneshot::channel();
+        let worker=tokio::spawn(async move{let _permit=permit;crate::ai_windows_exec::supervise(group,Duration::from_secs(10),tx).await});
+        let result=rx.await;let _=worker.await;
+        let output=result.ok().and_then(Result::ok).filter(|o|o.exit_code==Some(0)).ok_or_else(invalid)?;
+        let version=std::str::from_utf8(&output.stdout).map_err(|_|invalid())?.trim().to_string();
+        if !valid_version(req.provider,&version)||!identity.valid(){return Err(invalid())}
+        crate::desktop_ai::authorize(&headers,&state).await?;
+        let mut records=engine.lock();
+        if records.chats.values().any(|t|t.busy())||records.account.as_ref().is_some_and(|a|a.active()){return Err(conflict())}
+        // Deliberate, explicitly confirmed re-verification may reset the
+        // account binding; background status never changes the selection.
+        records.binaries.insert(req.provider,Binary{identity:identity.clone(),version:version.clone(),selection:Uuid::new_v4(),chat_account:Default::default()});
+        Ok(Json(json!({"provider":req.provider,"path":identity.path,"version":version,"run_supported":false,"available":true,"mode":req.provider.mode(),"streaming":false})))
+    }
     #[cfg(unix)] {
         if !req.confirmed{return Err(invalid())}
         let identity=binary_identity(req.provider,&req.path).map_err(|_|invalid())?;
@@ -427,7 +493,7 @@ async fn discover(State(state): State<AppState>, headers: HeaderMap, ext: Ext, J
         let version=std::str::from_utf8(&output.stdout).map_err(|_|invalid())?.trim().to_string();
         if !valid_version(req.provider,&version) || !identity.valid() { return Err(invalid()); }
         let mut records=engine.lock();
-        if records.chats.values().any(|t|t.busy()){return Err(conflict())}
+        if records.chats.values().any(|t|t.busy())||records.account.as_ref().is_some_and(|a|a.active()){return Err(conflict())}
         records.binaries.insert(req.provider,Binary{identity:identity.clone(),version:version.clone(),selection:Uuid::new_v4(),chat_account:Default::default()});
         Ok(Json(json!({"provider":req.provider,"path":identity.path,"version":version,"run_supported":req.provider.run_supported(),"available":true,"mode":req.provider.mode(),"streaming":req.provider.mode()=="interactive"})))
     }
@@ -437,13 +503,17 @@ async fn discover(State(state): State<AppState>, headers: HeaderMap, ext: Ext, J
 struct LoginRequest { provider: Provider }
 async fn login(State(state): State<AppState>, headers: HeaderMap, ext: Ext, Json(req): Json<LoginRequest>) -> Result<Json<Value>,Response> {
     let engine=context(&state,&headers,ext).await?;
-    let binary=engine.lock().binaries.get(&req.provider).filter(|b|b.identity.valid()).cloned().ok_or_else(missing)?;
-    let dir=engine.provider_dir(req.provider).map_err(|_|unsupported())?;
-    // Login is deliberately manual in a trusted terminal; no tokens/status,
-    // no auto-opening browser, no inherited home or credentials.
-    Ok(Json(json!({"manual":true,"executable":binary.identity.path,"args":req.provider.login_args(),"cwd":dir,
-        "env":{"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","HOME":dir.join("home"),"CODEX_HOME":dir.join("codex"),
-            "XDG_CONFIG_HOME":dir.join("config"),"XDG_CACHE_HOME":dir.join("cache"),"XDG_DATA_HOME":dir.join("data"),"TMPDIR":dir.join("tmp"),"CLAUDE_CONFIG_DIR":dir.join("config").join("claude")}})))
+    #[cfg(not(unix))]
+    { let _=(engine,req); Err(unsupported()) }
+    #[cfg(unix)]
+    {
+        let binary=engine.lock().binaries.get(&req.provider).filter(|b|b.identity.valid()).cloned().ok_or_else(missing)?;
+        let dir=engine.provider_dir(req.provider).map_err(|_|unsupported())?;
+        // Advanced fallback only. Native ChatGPT authorization is preferred.
+        Ok(Json(json!({"manual":true,"executable":binary.identity.path,"args":req.provider.login_args(),"cwd":dir,
+            "env":{"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","HOME":dir.join("home"),"CODEX_HOME":dir.join("codex"),
+                "XDG_CONFIG_HOME":dir.join("config"),"XDG_CACHE_HOME":dir.join("cache"),"XDG_DATA_HOME":dir.join("data"),"TMPDIR":dir.join("tmp"),"CLAUDE_CONFIG_DIR":dir.join("config").join("claude")}})))
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

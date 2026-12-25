@@ -8,9 +8,10 @@ from playwright.sync_api import sync_playwright, expect
 
 def run(web):
     rows = [dict(provider=p, available=True, chat_selection=str(uuid.uuid4()),
-                 chat_capability=v, vendor_aliases=[], recent_models=[]) for p,v in
+                 chat_capability=v, vendor_aliases=[], recent_models=[], names=[p], path="/fixture/"+p, run_supported=False, mode="read_only") for p,v in
             [('codex','text_only'),('cursor','no_tool_boundary'),('claude','official_cli_only')]]
     tasks, started, stopped, fetched = {}, [], [], []
+    account = {'state':'not_connected', 'starts':0, 'cancels':0, 'checks':0}
     class Server(SimpleHTTPRequestHandler):
         def __init__(self,*a,**kw):super().__init__(*a,directory=str(web),**kw)
         def log_message(self,*a):pass
@@ -22,15 +23,32 @@ def run(web):
             if p=="/health":return self.reply(dict(engine="rust",status="ok"))
             if p=="/api/auth/status":return self.reply(dict(authenticated=True,configured=True,local=True,role="admin",session_id="winkterm-session-id-"+"0"*32))
             if p=="/api/chat/conversations":return self.reply(dict(conversations=[]))
+            if p=="/api/desktop-ai/models":return self.reply(dict(revision=0,profiles=[]))
+            if p=="/api/ai/models":return self.reply(dict(enabled=False,models=[],routes=[]))
             if p.startswith('/api/desktop-ai/agents'):
                 if self.headers.get('X-Access-Key')!='winkterm-session-id-'+'0'*32:return self.reply({},401)
                 v=json.loads(self.rfile.read(int(self.headers.get('Content-Length',0))) or b'{}')
                 if p.endswith('/agents'):return self.reply(dict(providers=rows,projects=[],tasks=[]))
+                if '/account/' in p:
+                    if v['selection']!=rows[0]['chat_selection']:return self.reply({'state':'changed'})
+                    if p.endswith('/start'):
+                        assert v['confirmed'] is True
+                        account['starts']+=1
+                        account['state']='waiting'
+                    elif p.endswith('/cancel'):
+                        assert v['confirmed'] is True
+                        account['cancels']+=1
+                        account['state']='cancelled'
+                    elif p.endswith('/status'):
+                        account['checks']+=1
+                    else: return self.reply({},404)
+                    return self.reply({'state':account['state']})
                 if p.endswith('/model-catalog'):
                     fetched.append(v);return self.reply(dict(source='vendor_catalog',models=['fixture-model']))
                 if p.endswith('/chat'):
                     assert v['selection']==rows[0]['chat_selection'] and v['provider']=='codex' and v['confirmed']
                     started.append(v);i=str(uuid.uuid4());reply=v['messages'][-1]['content']
+                    if reply=='logout':account['state']='not_connected'
                     tasks[i]=dict(id=i,state='running' if reply.startswith('slow') else 'login_required' if reply=='logout' else 'completed',answer='<b>plain reply</b>',mode='text_chat')
                     if reply=='slow launch':time.sleep(.65)
                     return self.reply(dict(id=i,state='running',mode='text_chat'))
@@ -56,6 +74,28 @@ def run(web):
             sources.select_option('cursor');expect(page.get_by_text('This CLI cannot guarantee',exact=False)).to_be_visible()
             sources.select_option('claude');expect(page.get_by_text('Use the official interactive',exact=False)).to_be_visible()
             sources.select_option('codex');field=page.get_by_role('textbox',name='CLI message')
+            chat=page.locator('.cli-chat [data-codex-account]')
+            expect(chat.get_by_text('Not connected',exact=True)).to_be_visible()
+            assert account['starts']==0 and not started and not fetched
+            # A verified CLI is not equivalent to a connected account.
+            expect(field).to_be_disabled()
+            chat.get_by_role('button',name='Sign in with ChatGPT',exact=True).click()
+            expect(chat.get_by_text('Waiting for browser authorization',exact=True)).to_be_visible()
+            assert account['starts']==1 and not started and not fetched
+            chat.get_by_role('button',name='Cancel sign-in',exact=True).click()
+            expect(chat.get_by_text('Sign-in cancelled',exact=True)).to_be_visible()
+            assert account['cancels']==1 and not started
+            page.get_by_role('button',name='Account setup',exact=True).click()
+            local=page.locator('[data-desktop-ai-workspace] [data-codex-account]')
+            expect(local).to_be_visible()
+            # POSIX advanced command must be absent on a Windows-like unsupported project adapter.
+            assert not page.get_by_text("Show isolated manual login",exact=True).count()
+            expect(local.get_by_text('Sign-in cancelled',exact=True)).to_be_visible()
+            local.get_by_role('button',name='Sign in with ChatGPT',exact=True).click()
+            expect(local.get_by_text('Waiting for browser authorization',exact=True)).to_be_visible()
+            account['state']='connected'
+            expect(chat.get_by_text('Connected to Codex',exact=True)).to_be_visible(timeout=10000)
+            expect(field).to_be_enabled()
             page.get_by_text('Get models',exact=True).click();page.get_by_label('CLI model').select_option('fixture-model')
             assert len(fetched)==1 and not started
             field.fill('first');page.get_by_role('button',name='Send',exact=True).click()
@@ -69,6 +109,12 @@ def run(web):
             expect(page.get_by_label('CLI model')).to_have_value('__vendor_default__')
             expect(page.locator('.cli-chat-bubble')).to_have_count(0)
             field.fill('logout');field.press('Enter');expect(page.get_by_role('status').filter(has_text='Sign in to this CLI')).to_be_visible()
+            # Expiry on focus is detected and clears access; reauthorization is explicit.
+            account['state']='expired';page.evaluate("window.dispatchEvent(new Event('focus'))")
+            expect(chat.get_by_text('Sign-in expired',exact=True)).to_be_visible()
+            expect(field).to_be_disabled()
+            account['state']='connected';page.evaluate("window.dispatchEvent(new Event('focus'))")
+            expect(field).to_be_enabled()
             field.fill('slow pending');field.press('Enter');expect(page.get_by_role('button',name='Stop',exact=True)).to_be_visible()
             page.get_by_role('button',name='Stop',exact=True).click();expect(page.get_by_role('status').filter(has_text='Stopped.')).to_be_visible()
             assert len(stopped)==1

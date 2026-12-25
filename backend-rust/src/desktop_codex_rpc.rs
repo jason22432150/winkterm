@@ -10,6 +10,8 @@ const MAX_TOTAL: usize = 1024 * 1024;
 const MAX_EVENTS: usize = 4096;
 const MAX_ANSWER: usize = 8192;
 type R<T> = Result<T, &'static str>;
+#[path = "desktop_account_protocol.rs"]
+pub(crate) mod account;
 
 fn start_params(model: Option<&str>) -> Value {
     let mut v = json!({
@@ -366,6 +368,7 @@ async fn conversation<I: AsyncWrite + Unpin, O: AsyncRead + Unpin>(
     }
 }
 
+#[cfg(unix)]
 pub(crate) async fn chat_process(
     mut group: super::GroupChild,
     model: Option<String>,
@@ -409,6 +412,32 @@ pub(crate) async fn chat_process(
     } else {
         result
     }
+}
+#[cfg(windows)]
+pub(crate) async fn chat_process(
+    mut group: crate::ai_windows_exec::WindowsCodexChild,
+    model: Option<String>,
+    transcript: String,
+    mut cancel: tokio::sync::oneshot::Receiver<()>,
+    binding: Binding,
+) -> R<String> {
+    let result = match group.take_pipes() {
+        Some((input,out,stderr)) => {
+            let bounded_stderr = async move {
+                let mut limited=stderr.take((super::MAX_PIPE_BYTES+1) as u64);
+                let n=tokio::io::copy(&mut limited,&mut tokio::io::sink()).await.map_err(|_|BAD)?;
+                if n > super::MAX_PIPE_BYTES as u64 {return Err(BAD)}
+                std::future::pending::<R<String>>().await
+            };
+            tokio::select! {biased;
+                _=&mut cancel=>Err("cancelled"),
+                v=bounded_stderr=>v,
+                v=tokio::time::timeout(Duration::from_secs(120),conversation(input,out,model.as_deref(),transcript,&binding))=>v.unwrap_or(Err("timeout"))
+            }
+        }
+        None=>Err(BAD),
+    };
+    if group.cleanup().await.is_err() {Err("cleanup_failed")} else {result}
 }
 #[cfg(test)]
 mod tests {

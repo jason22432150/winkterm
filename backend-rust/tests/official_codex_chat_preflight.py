@@ -1,5 +1,6 @@
 """Offline 0.180.0 protocol check, no credentials and never sends a turn."""
 import json, os, select, subprocess, sys, tempfile, time
+from urllib.parse import urlsplit, parse_qs
 from pathlib import Path
 
 def check(binary):
@@ -28,6 +29,18 @@ def check(binary):
                 send("initialize",{"clientInfo":{"name":"winkterm","version":"0.5.0"},"capabilities":{"experimentalApi":True}},1);response(1);send("initialized",{})
                 send("account/read",{"refreshToken":False},2);account=response(2);assert account.get('account') is None
                 print("PASS: official Codex reported no account in fresh isolated HOME.")
+                # Exercise the actual sign-in protocol anonymously. Generate the official URL,
+                # verify its shape in memory, and cancel immediately. No browser or authorization.
+                send("account/read",{"refreshToken":True},5);refreshed=response(5)
+                assert refreshed.get('requiresOpenaiAuth') is True and refreshed.get('account') is None
+                send("account/login/start",{"type":"chatgpt"},6);login=response(6)
+                assert login.get("type")=="chatgpt" and login.get("loginId")
+                u=urlsplit(login["authUrl"]);assert (u.scheme,u.netloc,u.path)==("https","auth.openai.com","/oauth/authorize")
+                q=parse_qs(u.query); cb=urlsplit(q["redirect_uri"][0])
+                assert cb.hostname in ("localhost","127.0.0.1") and cb.scheme=="http" and cb.path=="/auth/callback"
+                assert q["code_challenge_method"]==["S256"] and len(q["code_challenge"][0])==43
+                send("account/login/cancel",{"loginId":login["loginId"]},7);assert response(7).get("status")=="canceled"
+                print("PASS: actual signed-out account refresh, official loopback PKCE login URL and cancel; URL never opened or displayed.")
                 # Probe the host-side isolation acknowledgment using no user message.
                 send("thread/start",dict(ephemeral=True,isolatedDynamicTools=True,environments=[],selectedCapabilityRoots=[],useSearchMcp=False,allowProviderModelFallback=False,dynamicTools=[],baseInstructions="Respond with text only.",developerInstructions="Only answer the user's conversation.",modelProvider="openai",sandbox="read-only",approvalPolicy="never"),3)
                 r=response(3)

@@ -4,7 +4,7 @@ use serde::Serialize;
 use std::time::Instant;
 
 pub(super) fn capability(provider: Provider, binary: Option<&Binary>) -> &'static str {
-    if !provider.run_supported() {
+    if !provider.chat_supported() {
         return "unsupported_platform";
     }
     match provider {
@@ -81,8 +81,8 @@ fn active(state: &str) -> bool {
     matches!(state, "running" | "cancelling" | "cleanup_failed")
 }
 
-#[cfg(unix)]
-fn disposable_cwd(dir: &Path) -> anyhow::Result<PathBuf> {
+#[cfg(any(unix,windows))]
+pub(super) fn disposable_cwd(dir: &Path) -> anyhow::Result<PathBuf> {
     // Login was deliberately staged by the operator, but local overrides
     // must not redirect a provider or install startup hooks. Inspect only
     // presence of known configuration paths; do not inspect any secret.
@@ -101,9 +101,14 @@ fn disposable_cwd(dir: &Path) -> anyhow::Result<PathBuf> {
         );
     }
     let cwd = dir.join("tmp").join(format!("chat-{}", Uuid::new_v4()));
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new().mode(0o700).create(&cwd)?;
-    Ok(cwd)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&cwd)?;
+        Ok(cwd)
+    }
+    #[cfg(windows)]
+    { Ok(crate::ai_windows_exec::prepare_private_directory(&cwd)?) }
 }
 
 pub(super) async fn start(
@@ -117,15 +122,15 @@ pub(super) async fn start(
         return Err(invalid());
     }
     let text = transcript(&req.messages).ok_or_else(invalid)?;
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix,windows)))]
     {
         let _ = (engine, text);
         Err(unsupported())
     }
-    #[cfg(unix)]
+    #[cfg(any(unix,windows))]
     {
         let mut r = engine.lock();
-        if !req.provider.run_supported() || req.provider != Provider::Codex {
+        if !req.provider.chat_supported() || req.provider != Provider::Codex {
             return Err(unsupported());
         }
         let b = r
@@ -137,7 +142,7 @@ pub(super) async fn start(
         if capability(req.provider, Some(&b)) != "text_only" {
             return Err(unsupported());
         }
-        if r.chats.values().any(|t| active(t.state)) {
+        if r.account.as_ref().is_some_and(|a|a.active()) || r.chats.values().any(|t| active(t.state)) {
             return Err(conflict());
         }
         if r.chats.len() >= MAX_RECORDS {
@@ -151,6 +156,8 @@ pub(super) async fn start(
         }
         let dir = engine.provider_dir(req.provider).map_err(|_| invalid())?;
         let cwd = disposable_cwd(&dir).map_err(|_| conflict())?;
+        #[cfg(unix)]
+        let group = {
         let mut cmd = command(&b.identity.path, &dir, &cwd);
         cmd.args([
             "app-server",
@@ -162,14 +169,21 @@ pub(super) async fn start(
             "analytics.enabled=false",
             "-c",
             "model_provider=\"openai\"",
+            "-c",
+            "cli_auth_credentials_store=\"file\"",
         ])
         .stderr(std::process::Stdio::null());
-        let group = match crate::ai_local_exec::spawn_group(cmd) {
+        match crate::ai_local_exec::spawn_group(cmd) {
             Ok(g) => g,
             Err(_) => {
                 let _ = std::fs::remove_dir(&cwd);
                 return Err(conflict());
             }
+        }};
+        #[cfg(windows)]
+        let group=match crate::ai_windows_exec::spawn_codex_app_server(&b.identity.path,&dir,&cwd) {
+            Ok(g)=>g,
+            Err(_)=>{let _=std::fs::remove_dir(&cwd);return Err(conflict())}
         };
         if !b.identity.valid() {
             drop(group);
@@ -205,6 +219,10 @@ pub(super) async fn start(
                 && r.binaries
                     .get(&Provider::Codex)
                     .is_some_and(|v| v.selection == b.selection);
+            // A definitive account failure invalidates the short UI status cache.
+            // The next focus or sidebar request must perform a fresh official read.
+            if valid && matches!(&outcome, Err("changed"|"login_required"))
+                && !r.account.as_ref().is_some_and(|a|a.active()) { r.account = None; }
             if let Some(chat) = r.chats.get_mut(&id) {
                 chat.cancel = None;
                 match outcome {

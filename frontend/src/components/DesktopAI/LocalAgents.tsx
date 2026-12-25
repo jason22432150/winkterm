@@ -1,6 +1,7 @@
 import {useAppDialog} from "@/lib/appConfirmation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { desktopRequest } from "./Models";
+import { CodexAccountPanel,useCodexAccount } from "./CodexAccount";
 import {FieldTag,ActionNeeds} from "./RequiredField";
 import {localRequirements} from "./requirements";
 import { getAccessKey } from "@/lib/auth";
@@ -8,7 +9,7 @@ import { Terminal as XTerm } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 
 type Provider = "codex" | "cursor" | "claude";
-type ProviderInfo = { provider: Provider; names: string[]; candidates?:string[]; recent_models?:string[]; vendor_aliases?:string[]; available: boolean; version?: string; path?: string; run_supported: boolean; mode: "read_only" | "interactive" };
+type ProviderInfo = { provider: Provider; chat_selection?:string|null;chat_capability?:string; names: string[]; candidates?:string[]; recent_models?:string[]; vendor_aliases?:string[]; available: boolean; version?: string; path?: string; run_supported: boolean; mode: "read_only" | "interactive" };
 type Project = { id: string; path: string };
 type Task = { id: string; provider: Provider; project_id: string; model: string; state: string; answer?: string; can_resume: boolean; mode: "read_only" | "interactive" };
 type Inventory = { native_picker?:boolean; providers: ProviderInfo[]; projects: Project[]; tasks: Task[] };
@@ -102,6 +103,8 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
   const [pollError, setPollError] = useState(false);
   const selected = inventory?.providers.find(p => p.provider === provider);
   const verified=!!selected?.available&&(!executable||executable===selected.path);
+  const account=useCodexAccount(provider==="codex"&&verified&&selected?.chat_capability==="text_only"?selected.chat_selection:undefined);
+  const accountConnected=provider!=="codex"||selected?.chat_capability!=="text_only"||account.state==="connected";
   const paths=[...new Set([...(selected?.path?[selected.path]:[]),...(selected?.candidates||[])])];
   const choices=[...new Set([...(selected?.vendor_aliases||[]),...catalog,...(selected?.recent_models||[])])];
   const modelLabel=(id:string)=>id===vendorDefault?tr("Vendor default (chosen by CLI)","使用官方 CLI 預設模型"):id;
@@ -137,10 +140,11 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
   }
   const disabled = busy || running;
   const missing=localRequirements(selected?{...selected,available:verified}:undefined,project,model,prompt);
-  const needs:Record<string,string>={verified:tr("verify the installed CLI","驗證已安裝的 CLI"),unsupported:tr("choose a supported provider","選擇此平台支援的提供者"),project:tr("select an approved project","選取已授權的專案"),model:tr("select a model or enter a custom ID","選取模型或輸入自訂模型 ID"),prompt:tr("enter the task","輸入任務內容")};
+  if(verified&&!accountConnected)missing.push("account");
+  const needs:Record<string,string>={account:tr("connect to Codex","連接 Codex 帳號"),verified:tr("verify the installed CLI","驗證已安裝的 CLI"),unsupported:tr("choose a supported provider","選擇此平台支援的提供者"),project:tr("select an approved project","選取已授權的專案"),model:tr("select a model or enter a custom ID","選取模型或輸入自訂模型 ID"),prompt:tr("enter the task","輸入任務內容")};
   return <section className="ai-required-panel ai-local-agent-panel">
     <h3 className="font-semibold">{tr("Official local agent CLI", "本機官方 Agent CLI")}</h3>
-    <p>{tr("Only inside the desktop app. Explicit project/model. Codex uses read-only sandbox and final-result polling; Cursor and Claude use their real interactive terminal, with vendor permissions. No automatic installation, login or approvals.", "僅桌面版可使用。須選擇專案與模型。Codex 使用唯讀沙箱與結果輪詢；Cursor、Claude 使用真實官方互動終端機及其權限機制。不會自動安裝、登入或核准。")}</p>
+    <p>{tr("Only inside the desktop app. Explicit project/model. Codex uses read-only sandbox and final-result polling; Cursor and Claude use their real interactive terminal, with vendor permissions. Sign-in requires your explicit action; installation and approvals are never automated.", "僅桌面版可使用。須選擇專案與模型。Codex 使用唯讀沙箱與結果輪詢；Cursor、Claude 使用真實官方互動終端機及其權限機制。登入需由你明確操作；不會自動安裝或核准。")}</p>
     <label className="block">{tr("Provider", "提供者")}<FieldTag zh={zh}/>
       <select className="settings-select" value={provider} aria-required="true" disabled={disabled}
         onChange={event => { setProvider(event.target.value as Provider);changeExecutable(""); }}>
@@ -169,14 +173,18 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
       void perform(async()=>{ const result=await request<{path:string}>(base+"/discover","POST",{provider,path:executable,confirmed:true});changeExecutable(result.path);await refresh();window.dispatchEvent(new Event("winkterm:cli-verified")); });
     }}>{tr("Verify installed CLI", "驗證已安裝 CLI")}</button>
     <p>{verified ? tr("Version: ", "版本：")+selected?.version : tr("Selected executable not verified", "所選執行檔尚未驗證")}</p>
-    {verified && <button className="settings-btn settings-btn-secondary" disabled={disabled} onClick={()=>void perform(async()=>{
-      const response=await request<Login>(base+"/login","POST",{provider});setLogin(response);
-    })}>{tr("Show isolated manual login", "顯示獨立帳戶手動登入指令")}</button>}
+    {provider==="codex"&&verified&&selected?.chat_capability==="text_only"&&<CodexAccountPanel account={account} zh={zh} disabled={disabled}/>}
+    {verified && selected?.run_supported && <details>
+      <summary>{tr("Advanced login options","進階登入選項")}</summary>
+      <button type="button" className="settings-btn settings-btn-secondary" disabled={disabled} onClick={()=>void perform(async()=>{
+        const response=await request<Login>(base+"/login","POST",{provider});setLogin(response);
+      })}>{tr("Show isolated manual login", "顯示獨立帳戶手動登入指令")}</button>
     {login && <div>
       <p>{tr("Run this in your trusted local terminal if you want to sign in. This keeps credentials in the app-specific home. WinkTerm never reads the login files. Vendor keychain behavior may vary.", "若要登入，請自行在信任的本機終端執行以下指令。它使用 App 專用家目錄，WinkTerm 不會讀取登入檔案；各廠商鑰匙圈行為可能不同。")}</p>
       <pre className="whitespace-pre-wrap break-all border rounded p-2 select-text">{manualLoginCommand(login)}</pre>
       <button className="settings-btn settings-btn-secondary" onClick={()=>void perform(async()=>{await navigator.clipboard.writeText(manualLoginCommand(login));})}>{tr("Copy command", "複製指令")}</button>
     </div>}
+    </details>}
     {selected && !selected.run_supported && <p role="status">{tr("This platform does not support starting this native adapter.", "此平台暫不支援啟動這個本機 Agent。")}</p>}
     <label className="block">{tr("Approved project", "已授權專案")}<FieldTag zh={zh}/>
       <select data-project-select className="settings-select" aria-required="true" disabled={disabled} value={project} onChange={event=>setProject(event.target.value)}>
@@ -205,7 +213,7 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
       </select>
     </label>
     {customModel&&<label>{tr("Exact custom model ID","確切自訂模型 ID")}<input data-custom-model className="settings-input" maxLength={128} aria-required="true" disabled={disabled} value={model} onChange={event=>setModel(event.target.value)}/></label>}
-    <button type="button" className="settings-btn settings-btn-secondary" data-load-cli-models disabled={disabled||!verified} onClick={async()=>{
+    <button type="button" className="settings-btn settings-btn-secondary" data-load-cli-models disabled={disabled||!verified||!accountConnected} onClick={async()=>{
       if(!await confirm(tr("Ask this verified official CLI for its model catalog? The vendor may contact its account service; no inference task will be submitted.","向已驗證官方 CLI 查詢模型清單？官方程式可能連線至帳戶服務，不會送出推理任務。"),{title:tr("Load model catalog","取得模型清單"),detail:labels[provider],confirmLabel:tr("Load models","確認取得模型")}))return;
       void perform(async()=>{const response=await request<{models:string[];source:string}>(base+"/model-catalog","POST",{provider,confirmed:true});setCatalog(response.models);setCatalogNote(response.models.length?tr("Model catalog received. Access may depend on your account; select an ID.","已取得模型清單；實際可用性仍依帳戶權限，請選取 ID。"):tr("No confirmed model list available. Use vendor default or enter an exact custom ID.","未取得可確認的模型清單；可選官方預設或輸入確切自訂 ID。"));if(!customModel&&model!==vendorDefault&&!response.models.includes(model)&&!selected?.vendor_aliases?.includes(model)&&!selected?.recent_models?.includes(model))setModel("");});
     }}>{tr("Load official CLI models","取得官方 CLI 模型")}</button>

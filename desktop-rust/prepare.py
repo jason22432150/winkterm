@@ -69,9 +69,12 @@ def main():
     notices=stage("notices")
     file(REPO/"LICENSE",notices/"LICENSE")
     file(REPO/"LICENSES"/"MIT-prior-contributions.txt",notices/"MIT-prior-contributions.txt")
-    if target.endswith("-apple-darwin"):
-        for name in ("openssl-3.6.3-LICENSE.txt", "libssh2-COPYING.txt", "zlib-LICENSE.txt", "PROVENANCE.md"):
+    if target.endswith("-apple-darwin") or target.endswith("-windows-msvc"):
+        # Both native targets link these same Cargo.lock-pinned vendored C libraries.
+        for name in ("openssl-3.6.3-LICENSE.txt", "libssh2-COPYING.txt", "zlib-LICENSE.txt"):
             file(HERE/"vendor-notices"/"macos"/name, notices/name)
+        platform = "windows" if target.endswith("-windows-msvc") else "macos"
+        file(HERE/"vendor-notices"/platform/"PROVENANCE.md", notices/"PROVENANCE.md")
     icons=stage("icons")
     file(REPO/"frontend"/"assets"/"icon-only.png",icons/"icon.png")
     file(REPO/"assets"/"logo.ico",icons/"icon.ico")

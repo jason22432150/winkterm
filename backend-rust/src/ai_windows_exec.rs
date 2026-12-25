@@ -199,8 +199,13 @@ fn spawn_inner(command: &str, cwd: &Path) -> io::Result<WindowsChild> {
     spawn_native(application, cwd, env, line, None)
 }
 
-fn spawn_native(application: Vec<u16>, cwd: Vec<u16>, mut env: Vec<u16>,
-    mut line: Vec<u16>, input: Option<&[u8]>) -> io::Result<WindowsChild> {
+fn spawn_native(application: Vec<u16>, cwd: Vec<u16>, env: Vec<u16>,
+    line: Vec<u16>, input: Option<&[u8]>) -> io::Result<WindowsChild> {
+    spawn_native_inner(application,cwd,env,line,input,false).map(|(child,_)| child)
+}
+
+fn spawn_native_inner(application: Vec<u16>, cwd: Vec<u16>, mut env: Vec<u16>,
+    mut line: Vec<u16>, input: Option<&[u8]>, keep_stdin: bool) -> io::Result<(WindowsChild,Option<OwnedHandle>)> {
     let job = Job::new()?;
     let (stdin, stdin_parent) = pipe(true)?;
     if let Some(input) = input {
@@ -216,7 +221,7 @@ fn spawn_native(application: Vec<u16>, cwd: Vec<u16>, mut env: Vec<u16>,
             return Err(io::Error::other("Fixture stdin write failed"));
         }
     }
-    drop(stdin_parent);
+    let stdin_parent = keep_stdin.then_some(stdin_parent);
     let (stdout, stdout_child) = pipe(false)?;
     let (stderr, stderr_child) = pipe(false)?;
     // The explicit handle list admits only these three inheritable handles.
@@ -246,21 +251,25 @@ fn spawn_native(application: Vec<u16>, cwd: Vec<u16>, mut env: Vec<u16>,
     // Closing the stdin writer produces EOF; close all parent copies of
     // child pipe ends so output EOF reflects the child/job lifetime.
     drop((stdin, stdout_child, stderr_child));
-    Ok(WindowsChild { job, process, stdout: OutputPipe::new(stdout), stderr: OutputPipe::new(stderr) })
+    Ok((WindowsChild { job, process, stdout: OutputPipe::new(stdout), stderr: OutputPipe::new(stderr) },stdin_parent))
 }
 
 // Create a fresh directory with a protected DACL for the current token
 // user; never modify ACLs on an existing path. Read back owner and DACL
 // before using it. A trusted local parent and binary remain prerequisites.
 pub(crate) fn prepare_codex_root(root: &Path) -> io::Result<PathBuf> {
-    codex_root(root, true)
+    codex_root(root, true, true)
 }
 
 pub(crate) fn verify_codex_root(root: &Path) -> io::Result<PathBuf> {
-    codex_root(root, false)
+    codex_root(root, false, true)
 }
 
-fn codex_root(root: &Path, create: bool) -> io::Result<PathBuf> {
+pub(crate) fn prepare_private_directory(root: &Path) -> io::Result<PathBuf> {
+    codex_root(root, true, false)
+}
+
+fn codex_root(root: &Path, create: bool, children: bool) -> io::Result<PathBuf> {
     use std::{ffi::c_void, os::windows::fs::MetadataExt};
     use windows_sys::Win32::{
         Foundation::{LocalFree, ERROR_INSUFFICIENT_BUFFER},
@@ -365,7 +374,7 @@ fn codex_root(root: &Path, create: bool) -> io::Result<PathBuf> {
         Ok(())
     };
     create_private(&root)?;
-    for name in ["home", "codex", "work", "tmp"] { create_private(&root.join(name))?; }
+    if children { for name in ["home", "codex", "work", "tmp"] { create_private(&root.join(name))?; } }
     Ok(root)
 }
 
@@ -387,6 +396,71 @@ pub(crate) fn spawn_codex_probe(binary: &Path, root: &Path, login_status: bool) 
     let line = (if login_status { "codex login status" } else { "codex --version" })
         .encode_utf16().chain(Some(0)).collect();
     spawn_native(wide(binary)?, wide(&work)?, env, line, None)
+}
+
+/// A single bounded RPC server's duplex pipes and owned creation-time Job.
+/// Blocking Windows pipe I/O is offloaded by Tokio; dropping the future does
+/// not cancel blocking pipe operations, so terminate and verify the entire
+/// private Job before releasing the per-account operation lease.
+pub(crate) struct WindowsCodexChild {
+    process: WindowsChild,
+    pipes: Option<(tokio::fs::File,tokio::fs::File,tokio::fs::File)>,
+}
+impl WindowsCodexChild {
+    pub(crate) fn take_pipes(&mut self) -> Option<(tokio::fs::File,tokio::fs::File,tokio::fs::File)> {
+        self.pipes.take()
+    }
+    pub(crate) async fn cleanup(self) -> Result<(), &'static str> {
+        self.process.terminate_remaining()?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.process.job.active_processes().map_err(|_|"Local job accounting failed")? != 0 {
+                tokio::time::sleep(POLL).await;
+            }
+            self.process.wait_for_direct_exit().await
+        }).await.map_err(|_|"Local job cleanup unconfirmed")?
+    }
+}
+
+pub(crate) fn spawn_codex_app_server(binary: &Path, root: &Path, cwd: &Path) -> io::Result<WindowsCodexChild> {
+    use std::os::windows::fs::MetadataExt;
+    let root=verify_codex_root(root)?;
+    // Verify the original path's ACL and reparse attribute before use,
+    // not merely the canonicalized target of a replacement symlink.
+    let m=std::fs::symlink_metadata(cwd)?;
+    if !m.is_dir() || m.file_attributes() & 0x400 != 0 {
+        return Err(io::Error::other("Invalid Codex app-server cwd"));
+    }
+    let cwd=codex_root(cwd,false,false)?;
+    if cwd.parent()!=Some(root.join("tmp").as_path()) ||
+        std::fs::read_dir(&cwd)?.next().is_some() {
+        return Err(io::Error::other("Invalid Codex app-server cwd"));
+    }
+    if !binary.is_absolute() || !binary.is_file() ||
+        !binary.extension().and_then(|e|e.to_str()).is_some_and(|v|v.eq_ignore_ascii_case("exe")) {
+        return Err(io::Error::other("Invalid native Codex binary"));
+    }
+    let system=system_directory(false)?;
+    let windows=system_directory(true)?;
+    let home=root.join("home");
+    let codex=root.join("codex");
+    let temp=root.join("tmp");
+    let mut env=Vec::new();
+    for (key,value) in [("APPDATA",&home),("CODEX_HOME",&codex),("HOME",&home),
+        ("LOCALAPPDATA",&home),("PATH",&system),("SystemRoot",&windows),("TEMP",&temp),
+        ("TMP",&temp),("USERPROFILE",&home),("WINDIR",&windows)] {
+        env.extend(key.encode_utf16());env.push(b'=' as u16);env.extend(wide(value)?);
+    }
+    env.push(0);
+    // Windows argv escaping: literal quotes inside config assignment values.
+    // Exact executable chosen through lpApplicationName, no shell/URL/user args.
+    let line=r#"codex app-server --listen stdio:// --disable hooks -c analytics.enabled=false -c model_provider=\"openai\" -c cli_auth_credentials_store=\"file\""#;
+    let (process,stdin)=spawn_native_inner(wide(binary)?,wide(&cwd)?,env,line.encode_utf16().chain(Some(0)).collect(),None,true)?;
+    // Duplicate inherited parent read handles by ownership conversion, keeping
+    // originals in the process guard until the whole Job is terminated.
+    let stdin=tokio::fs::File::from_std(std::fs::File::from(stdin.ok_or_else(||io::Error::other("Codex stdin unavailable"))?));
+    let stdout=tokio::fs::File::from_std(std::fs::File::from(process.stdout.handle.try_clone()?));
+    let stderr=tokio::fs::File::from_std(std::fs::File::from(process.stderr.handle.try_clone()?));
+    Ok(WindowsCodexChild {process,pipes:Some((stdin,stdout,stderr))})
 }
 
 // Test-only native process path. No shell, arbitrary browser arguments or

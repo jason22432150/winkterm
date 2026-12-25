@@ -34,6 +34,7 @@ class NativeStage(unittest.TestCase):
             "desktop-rust/vendor-notices/macos/libssh2-COPYING.txt": b"libssh2-COPYING.txt",
             "desktop-rust/vendor-notices/macos/zlib-LICENSE.txt": b"zlib-LICENSE.txt",
             "desktop-rust/vendor-notices/macos/PROVENANCE.md": b"PROVENANCE.md",
+            "desktop-rust/vendor-notices/windows/PROVENANCE.md": b"WINDOWS-PROVENANCE.md",
         }.items():
             self.write(path, data)
 
@@ -70,6 +71,10 @@ class NativeStage(unittest.TestCase):
         result = self.run_stage()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.output/"binaries"/f"winkterm-rust-{self.host}{suffix}").read_bytes(), b"release")
+        if suffix:
+            self.assertEqual((self.output/"notices"/"PROVENANCE.md").read_bytes(), b"WINDOWS-PROVENANCE.md")
+            for name in ("openssl-3.6.3-LICENSE.txt", "libssh2-COPYING.txt", "zlib-LICENSE.txt"):
+                self.assertEqual((self.output/"notices"/name).read_bytes(), name.encode())
 
     @unittest.skipIf(sys.platform == "win32", "fixture uses a POSIX shim")
     def test_macos_adds_only_locked_vendored_crypto_notices(self):

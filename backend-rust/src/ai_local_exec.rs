@@ -572,6 +572,6 @@ mod tests {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix,windows))]
 #[path = "desktop_codex_rpc.rs"]
 pub(crate) mod desktop_codex_rpc;

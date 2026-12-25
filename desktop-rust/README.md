@@ -314,3 +314,30 @@ catalogue; it is not proof that the macOS OS dialog renders correctly.
 Official catalog references: https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server
 , https://cursor.com/changelog/cli-jan-08-2026 and
 https://code.claude.com/docs/en/cli-reference .
+
+## Separate managed Windows AMD64 build runner
+
+For a private Windows native candidate, run `ci/native-windows.ps1` on a clean,
+disposable native Windows AMD64 cloud worker. It is separate from the Linux-only
+Origin CI and must never run on a user's personal computer without authorization.
+Use native MSVC Build Tools, Node 24 x64, Python 3.11+, Perl (for locked vendored
+OpenSSL), Rust 1.100.1 MSVC x64, and WebView2 Runtime for subsequent GUI testing.
+The script never installs system prerequisites, signs, opens a real account,
+runs real inference, pushes, or deploys. All Rust and frontend lockfiles are
+used as-is. Original native vendored C notices are included for Windows.
+
+```powershell
+git rev-parse HEAD
+.\ci\native-windows.ps1
+```
+
+On success, `ci-out/windows/winkterm-native-windows-x64-test.zip` and its
+SHA-256 receipt contain the actual native Windows x64 Tauri desktop, exact
+adjacent compiled backend, static UI, notices and dependency inventory. The
+archive is verified by extraction, and the actual extracted sidecar and web
+output pass the native launcher's readiness, auth and private EOF tests.
+Keep both EXEs and resource folders together when extracting. This is an
+unsigned portable test candidate, not an installer or a public release, and
+does not itself prove GUI, external browser OAuth, or Windows WebView2
+acceptance on a supported graphical account. Use ordinary Windows security
+protections; do not disable SmartScreen or other security mechanisms.

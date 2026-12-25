@@ -107,6 +107,10 @@ fn task_url(id: &str) -> Out<String> {
 // accept a URL/command/path from a caller; explicitly open the user's browser.
 async fn open_task(id: &str) -> Out<Value> {
     let url = task_url(id)?;
+    open_native_browser(url).await
+}
+// Private callers provide their own strict URL validators; not an HTTP URL opener.
+pub(crate) async fn open_native_browser(url: String) -> Out<Value> {
     let unavailable = (StatusCode::SERVICE_UNAVAILABLE, "browser_unavailable");
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {

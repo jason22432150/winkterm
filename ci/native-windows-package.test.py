@@ -1,0 +1,100 @@
+import importlib.util
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+import zipfile
+
+spec = importlib.util.spec_from_file_location("native_windows_package", Path(__file__).with_name("native-windows-package.py"))
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+class WindowsGateTests(unittest.TestCase):
+    def test_architecture_rejects_non_pe_non_native_and_dll(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "candidate.exe"
+            for machine, magic, flags, success in ((0x8664,0x20b,2,True),
+                                                 (0x14c,0x10b,2,False),
+                                                 (0xaa64,0x20b,2,False),
+                                                 (0x8664,0x20b,0x2002,False)):
+                # Synthetic PE header only, never executed.
+                header = b"MZ"+bytes(0x3a)+struct.pack("<I",0x40)+b"PE\0\0"
+                header += struct.pack("<HHIIIHHH",machine,1,0,0,0,0xf0,flags,magic)
+                path.write_bytes(header)
+                if success:
+                    m.verify_pe(path)
+                else:
+                    with self.assertRaises(ValueError):
+                        m.verify_pe(path)
+            path.write_bytes(b"not a PE")
+            with self.assertRaises(ValueError):
+                m.verify_pe(path)
+
+    def test_resources_reject_changed_omitted_and_extra_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            a = Path(temp) / "a"
+            b = Path(temp) / "b"
+            a.mkdir(); b.mkdir()
+            (a/"index.html").write_bytes(b"expected")
+            (b/"index.html").write_bytes(b"expected")
+            m.assert_same_tree(a,b)
+            (b/"index.html").write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                m.assert_same_tree(a,b)
+            (b/"index.html").unlink()
+            with self.assertRaises(ValueError):
+                m.assert_same_tree(a,b)
+            (b/"index.html").write_bytes(b"expected")
+            (b/"extra").write_bytes(b"unknown")
+            with self.assertRaises(ValueError):
+                m.assert_same_tree(a,b)
+    def test_portable_assembly_preserves_exact_files_and_rejects_rebuild(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            target, staged, output, repo = (root/k for k in ("target", "staged", "output", "repo"))
+            output.mkdir()
+            def write(base, rel, data):
+                path = base/rel
+                path.parent.mkdir(parents=True,exist_ok=True)
+                path.write_bytes(data)
+                return path
+            pe = (b"MZ"+bytes(0x3a)+struct.pack("<I",0x40)+b"PE\0\0"+
+                  struct.pack("<HHIIIHHH",0x8664,1,0,0,0,0xf0,2,0x20b))
+            raw = write(root,"raw.exe",pe)
+            write(target,"winkterm-desktop.exe",pe)
+            write(target,"winkterm-rust.exe",pe)
+            for name, data in (("index.html",b"index"),("_next/static/main.js",b"chunk")):
+                write(repo,"frontend/out/"+name,data)
+                for base in (staged,target):
+                    write(base,"web/"+name,data)
+            for name, rel in {
+                "LICENSE":"LICENSE",
+                "MIT-prior-contributions.txt":"LICENSES/MIT-prior-contributions.txt",
+                "openssl-3.6.3-LICENSE.txt":"desktop-rust/vendor-notices/macos/openssl-3.6.3-LICENSE.txt",
+                "libssh2-COPYING.txt":"desktop-rust/vendor-notices/macos/libssh2-COPYING.txt",
+                "zlib-LICENSE.txt":"desktop-rust/vendor-notices/macos/zlib-LICENSE.txt",
+                "PROVENANCE.md":"desktop-rust/vendor-notices/windows/PROVENANCE.md",
+            }.items():
+                data = rel.encode()
+                write(repo,rel,data)
+                for base in (staged,target):
+                    write(base,"notices/"+name,data)
+            for name in ("backend-cargo-metadata.json","desktop-cargo-metadata.json"):
+                write(output,name,b'{"resolve":{"nodes":[]},"packages":[]}')
+            write(repo,"frontend/package-lock.json",b'{"packages":{}}')
+            write(target,"not-for-export.json",b"synthetic private config")
+            m.package(target,staged,raw,output,repo)
+            archive=output/(m.PACKAGE+".zip")
+            self.assertEqual((output/(archive.name+".sha256")).read_text().split()[0],m.sha256(archive))
+            with zipfile.ZipFile(archive) as z:
+                self.assertEqual(z.read(m.PACKAGE+"/winkterm-rust.exe"),pe)
+                self.assertEqual(z.read(m.PACKAGE+"/web/_next/static/main.js"),b"chunk")
+                self.assertNotIn(m.PACKAGE+"/not-for-export.json",z.namelist())
+            with self.assertRaisesRegex(ValueError,"overwrite"):
+                m.package(target,staged,raw,output,repo)
+            write(target,"winkterm-rust.exe",pe+b"changed")
+            with self.assertRaisesRegex(ValueError,"differs"):
+                m.package(target,staged,raw,output,repo)
+
+if __name__=="__main__":
+    unittest.main()

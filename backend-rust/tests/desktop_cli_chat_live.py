@@ -31,7 +31,7 @@ def fake():
     if args==['login','status']:
         print('Logged in using ChatGPT')
         return
-    assert args==['app-server','--listen','stdio://','--disable','hooks','-c','analytics.enabled=false','-c','model_provider="openai"'], args
+    assert args==['app-server','--listen','stdio://','--disable','hooks','-c','analytics.enabled=false','-c','model_provider="openai"','-c','cli_auth_credentials_store="file"'], args
     record({'mock_home':os.environ['CODEX_HOME']})
     assert all(not os.environ.get(k) for k in ('OPENAI_API_KEY','ANTHROPIC_API_KEY','SSH_AUTH_SOCK','WINKTERM_WEB_ACCESS_KEY'))
     assert Path(os.environ['CODEX_HOME']).name=='codex'
@@ -47,7 +47,7 @@ def fake():
             result({})
         elif name=='initialized':continue
         elif name=='account/read':
-            assert msg['params']['refreshToken'] is False
+            assert type(msg['params']['refreshToken']) is bool
             account=({'type':'apiKey'} if mode=='api-key' else None if mode=='logged-out' else {'type':'chatgpt','email':'fixture@example.invalid','workspaceName':'Fixture','planType':'plus'})
             changed=mode=='changed-account'
             if changed:account.update(email='changed@example.invalid',workspaceName='Other')
@@ -143,6 +143,18 @@ def test(binary):
                 inv=inventory()
                 assert inv['codex'].get('chat_capability')=='text_only','baseline: verified Codex has no text-only Chat capability'
                 pin=inv['codex']['chat_selection'];assert pin
+                a=base+'/account/'; who={'selection':pin}
+                assert req('POST',a+'start',who)[0]==400
+                assert req('POST',a+'status',who,auth=False)[0]==401
+                assert req('POST',a+'status',who,source='https://invalid.invalid')[0]==404
+                assert req('POST',a+'start',dict(who,confirmed=True,url='https://other.invalid'))[0]>=400
+                st,res=req('POST',a+'status',who);assert (st,res)==(200,{'state':'connected'}),(st,res)
+                before=len(events());assert req('POST',a+'start',dict(who,confirmed=True))[0]==200
+                for _ in range(100):
+                    if req('POST',a+'status',who)[1]=={'state':'connected'}: break
+                    time.sleep(.04)
+                else: raise AssertionError('already authenticated account not recognized')
+                assert not any(e.get('method') in ('account/login/start','thread/start','turn/start') for e in events()[before:])
                 payload={'provider':'codex','selection':pin,'model':'__vendor_default__','messages':[{'role':'user','content':'fixture-question'}], 'confirmed':True}
                 def start(payload=payload): return req('POST',base+'/chat',payload)
                 def wait(id):
