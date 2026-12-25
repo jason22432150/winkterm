@@ -15,3 +15,8 @@ export CHROME_PATH
 # Python security regressions run in the Python-pinned linux-runtime job.
 node scripts/rust-static-browser-e2e.mjs "$binary" "$web"
 node scripts/rust-static-browser-e2e.mjs "$binary" "$web" --desktop
+
+# Production viewer, real disposable foreground shell, local mock AI only.
+node test/shared-pty-accept-browser.mjs "$binary" "$web"
+python3 test/shared-pty-helper.py
+python3 test/shared-pty-accept.py "$binary"

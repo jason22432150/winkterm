@@ -61,7 +61,7 @@ python3 -B -m unittest discover -s desktop-rust/tests -v
 cargo test --locked --all-targets --manifest-path backend-rust/Cargo.toml
 cargo test --locked --manifest-path cli-rust/Cargo.toml
 npm --prefix frontend ci --ignore-scripts --no-audit --no-fund
-node --experimental-strip-types --test frontend/tests/*.test.mjs
+node --experimental-strip-types --test frontend/tests/*.test.mjs test/shared-pty-policy.test.mjs test/shared-chat-delivery.test.mjs
 npm --prefix frontend run build
 cargo build --locked --release --target "$target" --manifest-path backend-rust/Cargo.toml --bin winkterm-rust
 # Fail before app staging if the raw sidecar still references Homebrew (or
@@ -95,6 +95,8 @@ python3 backend-rust/tests/desktop_ready_live.py "$app/Contents/MacOS/winkterm-r
 # Keep the rest of the build and all archived outputs checkout-local.
 TMPDIR=/private/tmp python3 backend-rust/tests/desktop_ai_live.py "$app/Contents/MacOS/winkterm-rust"
 TMPDIR=/private/tmp python3 backend-rust/tests/desktop_cli_chat_live.py "$app/Contents/MacOS/winkterm-rust"
+TMPDIR=/private/tmp python3 test/shared-pty-helper.py
+TMPDIR=/private/tmp python3 test/shared-pty-accept.py "$app/Contents/MacOS/winkterm-rust"
 python3 "$gate" verify "$app" "$staged_web" "$staged_notices"
 
 # A private test archive is not an installer, notarized product or Developer

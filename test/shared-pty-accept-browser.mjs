@@ -25,7 +25,7 @@ await new Promise((ok,fail)=>{mock.once("error",fail);mock.listen(0,"127.0.0.1",
 const mockBase="http://127.0.0.1:"+mock.address().port+"/v1";
 const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!k.startsWith("WINKTERM_")&&!["OPENAI_API_KEY","ANTHROPIC_API_KEY","CODEX_HOME","CURSOR_API_KEY"].includes(k)));
 Object.assign(env,{HOME:root,SHELL:"/bin/bash",WINKTERM_DESKTOP_READY:"1",WINKTERM_STATIC_DIR:resolve(process.argv[3]),WINKTERM_BIND:"127.0.0.1:0",WINKTERM_DB_PATH:join(db,"db.sqlite"),WINKTERM_WEB_ACCESS_KEY:key,WINKTERM_DESKTOP_OPERATOR_HOME:root});
-const child=spawn(resolve(process.argv[2]),[],{cwd:root,env,stdio:["ignore","pipe","ignore"]});
+const child=spawn(resolve(process.argv[2]),[],{cwd:root,env,stdio:["pipe","pipe","ignore"]});
 let browser;
 try{
  const origin=await new Promise((ok,fail)=>{

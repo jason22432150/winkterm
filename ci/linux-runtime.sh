@@ -26,6 +26,6 @@ python3 backend-rust/tests/web_session_live.py "$binary" ci-out/package/winkterm
 cp LICENSE ci-out/package/winkterm-linux/
 cp -r LICENSES ci-out/package/winkterm-linux/
 cp docs/rust-origin-quickstart.md ci-out/package/winkterm-linux/SETUP.md
-cp docs/cli-chat-provider-compatibility.md ci-out/package/winkterm-linux/
+cp docs/cli-chat-provider-compatibility.md docs/shared-terminal-chat.md ci-out/package/winkterm-linux/
 tar -C ci-out/package -czf ci-out/package/winkterm-rust-linux-x86_64-test.tar.gz winkterm-linux
 (cd ci-out/package && sha256sum winkterm-rust-linux-x86_64-test.tar.gz > winkterm-rust-linux-x86_64-test.tar.gz.sha256)

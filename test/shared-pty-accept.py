@@ -1,11 +1,33 @@
 #!/usr/bin/env python3
-"""Real HTTP/WS Rust sidecar acceptance; requires Node and Python websockets.
+"""Real HTTP/WS Rust sidecar acceptance; requires Node and Python 3 (stdlib only).
 Run: python3 test/shared-pty-accept.py backend-rust/target/debug/winkterm-rust
 All shell and API actions use disposable loopback fixture accounts only."""
 import asyncio, base64, json, os, re, secrets, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
 from pathlib import Path
-import websockets
 ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/"backend-rust"/"tests"))
+from ws_live import upgrade, recv_frame, send_frame
+from urllib.parse import urlsplit
+
+class FixtureSocket:
+    """Use the existing test transport; never contact a non-loopback endpoint."""
+    def __init__(self,url,origin):self.url,self.origin=url,origin
+    async def __aenter__(self):
+        u=urlsplit(self.url)
+        assert u.scheme=="ws" and u.hostname=="127.0.0.1"
+        status,self.sock=upgrade(u.port,None,path=u.path+"?"+u.query,origin=self.origin)
+        assert status==101
+        return self
+    async def __aexit__(self,*_):self.sock.close()
+    async def send(self,s):send_frame(self.sock,1,s.encode())
+    async def recv(self):
+        deadline=time.monotonic()+20
+        while True:
+            opcode,data=await asyncio.to_thread(recv_frame,self.sock,deadline)
+            if opcode in (1,2):return data
+            if opcode==9:send_frame(self.sock,10,data)
+            if opcode==8:raise EOFError("terminal closed")
+
 KEY=secrets.token_hex(32)
 OTHER=secrets.token_hex(32)
 OPS={"actions":["cwd","system","utc"],"confirmed":True}
@@ -49,7 +71,7 @@ async def helper(ws,base,box):
     return n
 async def run(base,tmp):
     cwd=Path(tmp)/"user-chosen-working-directory";cwd.mkdir()
-    async with websockets.connect(ticket(base,"accept-a"),origin=base,max_size=1<<20) as a:
+    async with FixtureSocket(ticket(base,"accept-a"),origin=base) as a:
         await a.send("cd '"+str(cwd)+"'; printf '\\nACCEPT_PTY_READY\\n'\r")
         await read_until(a,lambda s:"\r\nACCEPT_PTY_READY\r\n" in s)
         box=open_mail(base,"accept-a")
