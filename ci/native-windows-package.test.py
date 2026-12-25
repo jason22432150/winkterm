@@ -1,4 +1,6 @@
 import importlib.util
+import io
+import json
 from pathlib import Path
 import struct
 import tempfile
@@ -109,13 +111,24 @@ class WindowsGateTests(unittest.TestCase):
                 for base in (staged,target):
                     write(base,"notices/"+name,data)
             for name in ("backend-cargo-metadata.json","desktop-cargo-metadata.json"):
-                write(output,name,b'{"resolve":{"nodes":[]},"packages":[]}')
-            write(repo,"frontend/package-lock.json",b'{"packages":{}}')
+                meta = {"resolve": {"nodes": [{"id": "crate"}]}, "packages": [{
+                    "id": "crate", "name": "demo", "version": "1", "license": "MIT",
+                    "authors": ["Emilio Cobos Álvarez"], "source": "path+file:///測試"}]}
+                write(output,name,json.dumps(meta, ensure_ascii=False).encode("utf-8"))
+            write(repo,"frontend/package-lock.json",
+                  '{"packages":{"node_modules/套件":{"version":"1"}}}'.encode("utf-8"))
             write(target,"not-for-export.json",b"synthetic private config")
-            m.package(target,staged,raw,output,repo)
+            # Exercise the production CLI with cp1252 as the implicit text
+            # encoding even when this test runs on a UTF-8 Linux host.
+            with patch.object(io, "text_encoding", lambda enc=None, *args: enc or "cp1252"), patch.object(
+                    sys, "argv", [m.__file__, *map(str, (target, staged, raw, output, repo))]):
+                runpy.run_path(m.__file__, run_name="__main__")
             archive=output/(m.PACKAGE+".zip")
             self.assertEqual((output/(archive.name+".sha256")).read_text().split()[0],m.sha256(archive))
             with zipfile.ZipFile(archive) as z:
+                inventory = json.loads(z.read(m.PACKAGE+"/dependency-inventory.json").decode("utf-8"))
+                self.assertEqual(inventory["cargo"][0]["source"], "path+file:///測試")
+                self.assertEqual(inventory["npm"][0]["name"], "套件")
                 self.assertEqual(z.read(m.PACKAGE+"/winkterm-rust.exe"),pe)
                 self.assertEqual(z.read(m.PACKAGE+"/web/_next/static/main.js"),b"chunk")
                 self.assertNotIn(m.PACKAGE+"/not-for-export.json",z.namelist())

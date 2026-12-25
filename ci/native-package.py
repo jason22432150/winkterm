@@ -38,7 +38,7 @@ def copy_tree(src, dst):
 def inventory(output, frontend_lock):
     packages = {}
     for filename in ("desktop-cargo-metadata.json", "backend-cargo-metadata.json"):
-        data = json.loads((output / filename).read_text())
+        data = json.loads((output / filename).read_text(encoding="utf-8"))
         resolved = {n["id"] for n in data["resolve"]["nodes"]}
         for p in data["packages"]:
             if p["id"] not in resolved:
@@ -49,7 +49,7 @@ def inventory(output, frontend_lock):
                     "source": p.get("source") or "workspace"}
             packages[(info["name"], info["version"], info["source"])] = info
     npm = []
-    for name, p in json.loads(frontend_lock.read_text())["packages"].items():
+    for name, p in json.loads(frontend_lock.read_text(encoding="utf-8"))["packages"].items():
         if name and p.get("version"):
             npm.append({"name": name.removeprefix("node_modules/"),
                         "version": p["version"], "license": p.get("license") or "NOASSERTION",
@@ -78,7 +78,7 @@ def assemble(target, output, frontend_lock):
             raise ValueError(f"Native resource missing: {name}")
     copy_file(output / "native-runtime-dependencies.tsv", dest / "native-runtime-dependencies.tsv")
     (dest / "dependency-inventory.json").write_text(
-        json.dumps(inventory(output, frontend_lock), ensure_ascii=False, indent=2) + "\n")
+        json.dumps(inventory(output, frontend_lock), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (dest / "SETUP.md").write_text(
         "# WinkTerm native Linux x86_64 test\n\n"
         "Private unsigned native debug candidate (not an installer or release). "
@@ -86,19 +86,19 @@ def assemble(target, output, frontend_lock):
         "Keep bin and lib together; run ./bin/winkterm-desktop. "
         "The Rust backend is adjacent; the exact Tauri product-name resource directory "
         "contains the static UI and the original MITNC-1.0 / prior MIT notices. "
-        "No GTK/WebKit system libraries or account data are bundled.\n")
+        "No GTK/WebKit system libraries or account data are bundled.\n", encoding="utf-8")
     manifest = []
     for p in sorted(dest.rglob("*")):
         if p.is_file():
             manifest.append(f"{sha256(p)}  {p.relative_to(dest).as_posix()}")
-    (dest / "SHA256SUMS").write_text("\n".join(manifest) + "\n")
+    (dest / "SHA256SUMS").write_text("\n".join(manifest) + "\n", encoding="utf-8")
     archive = output / (BUNDLE + ".tar.gz")
     with tarfile.open(archive, "w:gz") as tf:
         tf.add(dest, arcname=BUNDLE)
     if archive.stat().st_size > LIMIT:
         raise ValueError("Native test archive exceeds Origin's per-file artifact limit.")
     sha = sha256(archive)
-    archive.with_suffix(".gz.sha256").write_text(f"{sha}  {archive.name}\n")
+    archive.with_suffix(".gz.sha256").write_text(f"{sha}  {archive.name}\n", encoding="ascii")
     print(f"Native test archive: {archive.stat().st_size} bytes SHA256 {sha}")
     return archive
 
