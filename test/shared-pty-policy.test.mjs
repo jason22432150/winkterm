@@ -290,3 +290,9 @@ test("UTF-8 size limit preserves complete Unicode code points and oversized inpu
   assert.equal(Buffer.byteLength(fr.text), 2048);
   assert.equal(fr.text, "🧪".repeat(512));
 });
+
+test("nonce-bound hidden prompt is distinct from ready and cannot carry data",()=>{
+  assert.deepEqual(frame(packet("prompt"),nonce),{kind:"prompt",text:""});
+  assert.equal(frame(packet("prompt",other),nonce),null);
+  assert.equal(frame(packet("prompt",nonce,";extra"),nonce),null);
+});

@@ -63,11 +63,14 @@ try{
  // through xterm's ordinary clipboard path (explicit multiline approval).
  const cmd=await page.$eval(panel+" pre",e=>e.textContent);
  assert(!cmd.includes(ticket.token));
+ assert(cmd.length<=768&&!cmd.includes("\n"));
+ assert(await page.$eval(panel,e=>[...e.querySelectorAll("button")].find(b=>b.textContent.includes("Copy one-time token")).disabled));
  await term.focus();await page.evaluate(s=>{const t=document.querySelector(".terminal-container .xterm .xterm-helper-textarea"),d=new DataTransfer();d.setData("text/plain",s);t.dispatchEvent(new ClipboardEvent("paste",{clipboardData:d,bubbles:true,cancelable:true}));},cmd);
  const confirm=await page.waitForSelector(".wink-confirm-dialog[open]",{timeout:3000}).catch(()=>null);
  if(confirm){await page.click(".wink-confirm-dialog .wink-confirm-accept");await page.waitForSelector(".wink-confirm-dialog",{hidden:true})}
  await term.focus();await page.keyboard.press("Enter");
  await page.waitForFunction(()=>[...document.querySelectorAll(".terminal-container .xterm-rows > div")].map(r=>r.textContent.trim()).filter(Boolean).at(-1)==="WinkTerm one-time token (hidden):");
+ await page.waitForFunction(p=>[...document.querySelectorAll(p+" button")].some(b=>b.textContent.includes("Copy one-time token")&&!b.disabled),{},panel);
  await userType(ticket.token);
  await page.waitForFunction(p=>document.querySelector(p)?.textContent.includes("Same terminal is ready"),{},panel);
  return ticket;

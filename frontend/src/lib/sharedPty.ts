@@ -154,7 +154,7 @@ export function frame(s: string, nonce: string) {
   if (!/^[a-f0-9]{32}$/.test(nonce) || s.length > 5600) return null;
   const [prefix, k, n, ...r] = s.split(";");
   if (prefix !== "winkterm-shared" || n !== nonce) return null;
-  if (!r.length && (k === "ready" || k === "done"))
+  if (!r.length && (k === "prompt" || k === "ready" || k === "done"))
     return { kind: k, text: "" };
   if (
     k !== "result" ||

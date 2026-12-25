@@ -27,7 +27,7 @@ origin({
       selectOn: ['**'],
       inputs: ['ci/browser.sh', 'ci/check-lock-registry.mjs', 'ci/check-lock-registry.test.mjs', 'scripts/package*.json', 'scripts/rust-static-browser-e2e.mjs',
         'test/shared-pty-accept-browser.mjs', 'test/shared-pty-helper.py', 'test/shared-pty-accept.py',
-        'frontend/src/lib/sharedHelper.mjs', 'backend-rust/tests/ws_live.py',
+        'frontend/src/lib/sharedHelper.mjs', 'backend-rust/src/shared_pty_helper.py', 'backend-rust/tests/ws_live.py',
         { from: 'rust-core' }, { from: 'web-ui' }],
       egress: { allow: ['registry.npmjs.org'] },
       timeout: '15m',

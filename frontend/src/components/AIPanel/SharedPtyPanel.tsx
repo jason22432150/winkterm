@@ -30,6 +30,7 @@ type Pair = {
   nonce: string;
   port: Port;
   until: number;
+  prompted: boolean;
   ready: boolean;
   sent: boolean;
   auto: boolean;
@@ -143,6 +144,7 @@ function Bound({
       null
     ),
     [ready, setReady] = useState(false),
+    [prompted, setPrompted] = useState(false),
     [pending, setPending] = useState(false),
     [auto, setAuto] = useState(false),
     [goal, setGoal] = useState(""),
@@ -172,6 +174,7 @@ function Bound({
     setSetup(null);
     setAuto(false);
     setReady(false);
+    setPrompted(false);
     setPending(false);
     setProposal([]);
     setProposalReason("");
@@ -203,7 +206,11 @@ function Bound({
       if (e.kind !== "frame") return;
       const f = frame(e.data || "", p.nonce);
       if (!f) return;
-      if (f.kind === "ready" && !p.ready) {
+      if (f.kind === "prompt" && !p.ready) {
+        p.prompted = true;
+        setPrompted(true);
+      }
+      if (f.kind === "ready" && p.prompted && !p.ready) {
         p.ready = true;
         setSetup(null);
         setReady(true);
@@ -257,6 +264,7 @@ function Bound({
         port,
         auth,
         until: Date.now() + 115000,
+        prompted: false,
         ready: false,
         sent: false,
         auto: false,
@@ -458,8 +466,8 @@ function Bound({
         <>
           <p>
             {t(
-              "Run step 1 yourself at this tab’s empty POSIX shell prompt (Python 3). At the hidden token prompt, paste step 2 and press Enter. Valid for two minutes.",
-              "在此分頁的空白 POSIX shell 提示字元自行執行步驟 1（需 Python 3）；看到隱藏輸入提示後，貼上步驟 2 配對碼並按 Enter。兩分鐘後失效。"
+              "Run step 1 yourself at this tab’s empty POSIX shell prompt (Python 3). The short command verifies the bundled helper over loopback. Only when step 2 unlocks and the terminal shows the hidden prompt, paste the token and press Enter. Valid for two minutes.",
+              "在此分頁的空白 POSIX shell 提示字元自行執行步驟 1（需 Python 3）；短命令會透過 loopback 驗證內建助手。等步驟 2 解鎖且終端顯示隱藏輸入提示後，才貼上配對碼並按 Enter。兩分鐘後失效。"
             )}
           </p>
           {target.target.type === "ssh" && (
@@ -473,11 +481,16 @@ function Bound({
           <details>
             <summary>{t("Inspect helper command", "檢視助手命令")}</summary>
             <pre>{setup.cmd}</pre>
+            <a href="/api/shared-pty/bootstrap" target="_blank" rel="noopener noreferrer">
+              {t("Inspect bundled helper source", "檢視內建助手原始碼")}
+            </a>
           </details>
-          <button onClick={() => void copy(setup.cmd)}>
+          <button disabled={prompted} onClick={() => void copy(setup.cmd)}>
             {t("1. Copy helper", "1. 複製助手命令")}
           </button>
-          <button onClick={() => void copy(setup.token)}>
+          <button disabled={!prompted} onClick={() => {
+            if (pair.current?.prompted && !pair.current.ready && pair.current.port.live() && Date.now() < pair.current.until) void copy(setup.token);
+          }}>
             {t("2. Copy one-time token", "2. 複製一次性配對碼")}
           </button>
         </>

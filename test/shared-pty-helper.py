@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the generated command under actual disposable POSIX PTYs."""
-import base64, errno, http.server, json, os, pathlib, pty, select, signal, subprocess, tempfile, termios, threading, time, unittest
+import base64, errno, fcntl, hashlib, struct, http.server, json, os, pathlib, pty, select, signal, subprocess, tempfile, termios, threading, time, unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 ID, TOKEN, NONCE = "1"*32, "2"*64, "3"*32
 def marker(kind):
@@ -11,7 +11,9 @@ def marker(kind):
 # this specific fixture to exercise the real subprocess/PTY behavior.
 ROOT_OWNED = os.stat("/").st_uid == os.stat("/bin/ls").st_uid == 0
 REMAPPED = os.stat("/bin/ls").st_uid == 65534 and os.stat("/").st_uid == os.getuid()
-READY, DONE, RESULT = marker("ready")+b"\x07", marker("done")+b"\x07", marker("result")+b";"
+PROMPT, READY, DONE, RESULT = marker("prompt")+b"\x07", marker("ready")+b"\x07", marker("done")+b"\x07", marker("result")+b";"
+SOURCE = (ROOT/"backend-rust/src/shared_pty_helper.py").read_bytes()
+SOURCE_DIGEST = hashlib.sha256(SOURCE).hexdigest()
 def command(base, ident=ID, token=TOKEN, nonce=NONCE):
     return subprocess.check_output(["node","--input-type=module","-e",
         'import {helperCommand} from "./frontend/src/lib/sharedHelper.mjs";process.stdout.write(helperCommand(...process.argv.slice(1)))',
@@ -19,9 +21,13 @@ def command(base, ident=ID, token=TOKEN, nonce=NONCE):
 class Box:
     def __init__(self, actions, delay, status, revoke_after=None):
         self.reqs=[]; self.taking=threading.Event();self.checks=0
+        self.source=SOURCE;self.bootstrap_status=200;self.downloads=[]
         outer=self
         class H(http.server.BaseHTTPRequestHandler):
             def log_message(self,*_): pass
+            def do_GET(self):
+                outer.downloads.append(self.path)
+                self.send_response(outer.bootstrap_status);self.send_header("Content-Length",str(len(outer.source)));self.end_headers();self.wfile.write(outer.source)
             def do_POST(self):
                 body=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 outer.reqs.append((self.path,dict(self.headers),body))
@@ -47,28 +53,41 @@ class Box:
     def close(self):
         self.server.shutdown();self.server.server_close();self.thread.join()
 class Term:
-    def __init__(self,box,cwd,fixture_owner=False,fixture_slow=False):
+    def __init__(self,box,cwd,fixture_owner=False,fixture_slow=False,shell=None):
         cmd=command(box.base)
+        source=box.source.decode("utf-8")
         if fixture_owner:
             assert REMAPPED, "fixture ownership override is only for a remapped disposable cloud"
             old="meta.st_uid != 0 or meta.st_mode & 0o022"
-            assert cmd.count(old)==1
-            cmd=cmd.replace(old,"meta.st_uid not in (0,65534,"+str(os.getuid())+") or meta.st_mode & 0o022")
+            assert source.count(old)==1
+            source=source.replace(old,"meta.st_uid not in (0,65534,"+str(os.getuid())+") or meta.st_mode & 0o022")
         if fixture_slow:
-            assert "return [trusted_exe" in cmd
+            assert "return [trusted_exe" in source
             needle='"-la", "."'
-            assert cmd.count(needle)==1
+            assert source.count(needle)==1
             # Only this generated test copy runs a fixed slow fixture child.
             # Shell quotation remains unchanged; no arbitrary test command.
-            cmd=cmd.replace('trusted_exe(("/bin/ls","/usr/bin/ls")), "-la", "."','"/bin/sleep","30"')
+            source=source.replace('trusted_exe(("/bin/ls","/usr/bin/ls")), "-la", "."','"/bin/sleep","30"')
             needle='signal.pthread_sigmask(signal.SIG_SETMASK,oldmask)\n        while True:'
-            assert cmd.count(needle)==1
-            cmd=cmd.replace(needle,'signal.pthread_sigmask(signal.SIG_SETMASK,oldmask)\n        print("TEST_CHILD_PID:"+str(proc.pid),flush=True)\n        while True:')
+            assert source.count(needle)==1
+            source=source.replace(needle,'signal.pthread_sigmask(signal.SIG_SETMASK,oldmask)\n        print("TEST_CHILD_PID:"+str(proc.pid),flush=True)\n        while True:')
+        if fixture_owner or fixture_slow:
+            box.source=source.encode("utf-8")
+            assert cmd.count(SOURCE_DIGEST)==1
+            cmd=cmd.replace(SOURCE_DIGEST,hashlib.sha256(box.source).hexdigest())
         self.pid,self.fd=pty.fork()
         if self.pid==0:
             os.chdir(cwd)
+            if shell:
+                fcntl.ioctl(0,termios.TIOCSWINSZ,struct.pack("HHHH",24,80,0,0))
+                os.environ.update(PS1="WT-FIXTURE> ",PS2="WT-CONT> ",TERM="xterm",HOME=str(cwd),ZDOTDIR=str(cwd))
+                os.execl(*shell)
             os.execl("/bin/sh","sh","-c","exec "+cmd)
         self.data=b"";self.box=box;box.start()
+        if shell:
+            self.until(b"WT-FIXTURE> ")
+            self.data=b""
+            os.write(self.fd,cmd.encode("ascii")+b"\r")
     def until(self,marker,timeout=5):
         until=time.monotonic()+timeout
         while marker not in self.data and time.monotonic()<until:
@@ -81,8 +100,12 @@ class Term:
             self.data+=x
         assert marker in self.data, repr(self.data)
     def auth(self):
+        self.until(PROMPT)
         self.until(b"WinkTerm one-time token (hidden):")
+        self.assert_hidden()
         os.write(self.fd,TOKEN.encode()+b"\r");self.until(READY)
+    def assert_hidden(self):
+        assert not (termios.tcgetattr(self.fd)[3] & (termios.ECHO | termios.ICANON)), "unsafe token prompt"
     def done(self):
         self.until(DONE)
         assert TOKEN.encode() not in self.data
@@ -104,6 +127,40 @@ class TestHelper(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             t=self.terminal(["list_here"],cwd=folder);t.auth();t.done()
             self.assertNotIn(RESULT,t.data)
+    def test_interactive_bootstrap_short_at_80_columns(self):
+        # The exact clipboard command must not contain its own hidden prompt.
+        # macOS canonical buffers/readline can corrupt a giant pasted script.
+        cmd=command("http://127.0.0.1:8080")
+        self.assertNotIn("WinkTerm one-time token (hidden):",cmd)
+        self.assertNotIn("\n",cmd)
+        self.assertLessEqual(len(cmd.encode()),768)
+        self.assertIn(SOURCE_DIGEST,cmd)
+    def test_real_interactive_shell_80_columns(self):
+        for exe,args in (("/bin/bash",("bash","--noprofile","--norc","-i")),("/bin/sh",("sh","-i")),("/bin/zsh",("zsh","-f","-i"))):
+            if not os.path.exists(exe):continue
+            with self.subTest(shell=exe), tempfile.TemporaryDirectory() as cwd:
+                t=Term(Box(["cwd"],0,200),cwd,shell=(exe,*args))
+                try:
+                    t.auth();t.until(DONE)
+                    self.assertNotIn(TOKEN.encode(),t.data)
+                    self.assertEqual(t.box.downloads,["/api/shared-pty/bootstrap"])
+                    packet=base64.b64decode(t.data.split(RESULT,1)[1].split(b"\x07",1)[0])
+                    self.assertIn(os.path.realpath(cwd).encode(),packet)
+                    t.data=t.data.split(DONE,1)[1]
+                    t.until(b"WT-FIXTURE> ")
+                finally:t.close()
+    def test_unverified_download_never_executes_or_prompts(self):
+        for content,status in ((b'print("TAMPER_EXECUTED",flush=True)',200),(SOURCE,302),(b"x"*16385,200)):
+            with self.subTest(status=status,size=len(content)):
+                box=Box([],0,200);box.source=content;box.bootstrap_status=status
+                t=Term(box,ROOT)
+                try:
+                    t.until(b"WinkTerm: helper verification failed; do not enter token")
+                    self.assertNotIn(b"TAMPER_EXECUTED",t.data)
+                    self.assertNotIn(PROMPT,t.data)
+                    self.assertEqual(box.reqs,[])
+                    t.assert_normal()
+                finally:t.close()
     def test_scope(self):
         self.assertNotIn(TOKEN,command("http://127.0.0.1:8080"))
         for base in ("http://localhost:8080","https://127.0.0.1:8080","http://127.0.0.1:99999","http://127.0.0.1:8080/path"):
@@ -189,6 +246,11 @@ class TestHelper(unittest.TestCase):
         self.assertNotIn(RESULT,t.data)
         self.assertGreaterEqual(t.box.checks,2)
     def test_no_tty(self):
-        out=subprocess.run(["/bin/sh","-c",command("http://127.0.0.1:8080")],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=3)
-        self.assertNotIn(READY,out.stdout);self.assertNotEqual(out.returncode,0)
+        box=Box([],0,200);box.start()
+        try:
+            out=subprocess.run(["/bin/sh","-c",command(box.base)],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=5)
+            self.assertIn(b"use the selected foreground POSIX terminal",out.stderr)
+            self.assertNotIn(PROMPT,out.stdout);self.assertNotIn(READY,out.stdout);self.assertNotEqual(out.returncode,0)
+            self.assertEqual(box.reqs,[])
+        finally:box.close()
 if __name__=="__main__":unittest.main(verbosity=2)

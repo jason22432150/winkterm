@@ -63,8 +63,13 @@ async def helper(ws,base,box):
     n=secrets.token_hex(16)
     cmd=subprocess.check_output(["node","--input-type=module","-e","import {helperCommand} from './frontend/src/lib/sharedHelper.mjs';console.log(helperCommand(process.argv[1],process.argv[2],'0'.repeat(64),process.argv[3]))",base,box["id"],n],cwd=ROOT,text=True).rstrip("\n")
     assert box["token"] not in cmd
+    assert len(cmd.encode("ascii"))<=768 and "\n" not in cmd
+    with urllib.request.urlopen(base+"/api/shared-pty/bootstrap",timeout=4) as r:
+        assert r.headers["Cache-Control"]=="no-store"
+        assert r.headers["X-Content-Type-Options"]=="nosniff"
+        assert r.read(16385)==(ROOT/"backend-rust/src/shared_pty_helper.py").read_bytes()
     await ws.send(cmd+"\r")
-    await read_until(ws,lambda s:s.rstrip().endswith("WinkTerm one-time token (hidden):"))
+    await read_until(ws,lambda s:marker("prompt",n)+"\x07" in s and s.rstrip().endswith("WinkTerm one-time token (hidden):"))
     await ws.send(box["token"]+"\r")
     ready=await read_until(ws,lambda s:marker("ready",n)+"\x07" in s)
     assert box["token"] not in ready

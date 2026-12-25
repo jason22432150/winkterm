@@ -1,7 +1,7 @@
 //! Ephemeral authenticated one-shot offers to a user-launched PTY helper.
 //! Never writes keyboard bytes, runs commands, or consumes terminal output.
 use crate::{ai_target::{BoundTarget,TargetSpec},auth::{token_digest_from_header,ApiLease},server::{require_transfer_lease,AppState}};
-use axum::{extract::{DefaultBodyLimit,Path,State},http::{header,HeaderMap,StatusCode},response::{IntoResponse,Response},routing::{delete,post},Extension,Json,Router};
+use axum::{extract::{DefaultBodyLimit,Path,State},http::{header,HeaderMap,StatusCode},response::{IntoResponse,Response},routing::{delete,get,post},Extension,Json,Router};
 use serde::{Deserialize,Serialize};use serde_json::json;use sha2::{Digest,Sha256};use std::{collections::HashMap,sync::{Arc,Mutex},time::{Duration,Instant}};use subtle::ConstantTimeEq;use uuid::Uuid;
 
 const OPEN_TTL:Duration=Duration::from_secs(120);
@@ -72,7 +72,12 @@ fn helper_headers(h:&HeaderMap)->bool{!h.keys().any(|k|matches!(k.as_str(),"cook
 fn target_live(m:&Mailbox,s:&AppState)->bool{match &m.target.spec{TargetSpec::Local{..}=>m.target.local_handle_valid(&s.sessions),TargetSpec::Ssh{..}=>m.target.ssh_handle(&s.ssh_sessions,m.lease.owner_id()).is_some()}}
 fn owner_origin(h:&HeaderMap,s:&AppState)->bool{crate::auth::origin_allowed(h,&s.config)}
 pub(crate) fn routes()->Router<AppState>{
- Router::new().route("/api/shared-pty/open",post(open)).route("/api/shared-pty/{id}/offer",post(offer)).route("/api/shared-pty/{id}/take",post(take)).route("/api/shared-pty/{id}/check",post(check)).route("/api/shared-pty/{id}",delete(revoke)).layer(DefaultBodyLimit::max(1024)).layer(Extension(Arc::new(Registry::default())))
+ Router::new().route("/api/shared-pty/bootstrap",get(bootstrap)).route("/api/shared-pty/open",post(open)).route("/api/shared-pty/{id}/offer",post(offer)).route("/api/shared-pty/{id}/take",post(take)).route("/api/shared-pty/{id}/check",post(check)).route("/api/shared-pty/{id}",delete(revoke)).layer(DefaultBodyLimit::max(1024)).layer(Extension(Arc::new(Registry::default())))
+}
+// Immutable release asset only: no mailbox, credential or user data. The
+// short terminal launcher pins these exact bytes before compiling/executing.
+async fn bootstrap()->Response{
+ ([(header::CONTENT_TYPE,"text/plain; charset=utf-8"),(header::CACHE_CONTROL,"no-store"),(header::X_CONTENT_TYPE_OPTIONS,"nosniff")],include_str!("shared_pty_helper.py")).into_response()
 }
 async fn open(State(s):State<AppState>,Extension(r):Extension<Arc<Registry>>,h:HeaderMap,Json(req):Json<OpenRequest>)->Response{
  if !owner_origin(&h,&s){return unavailable();}
