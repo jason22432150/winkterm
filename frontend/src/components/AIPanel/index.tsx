@@ -429,7 +429,7 @@ function ConvTabs({
   );
 }
 
-export default function AIPanel({ onClose, toolTargets = [], visible=true, onLocalSetup }: { onClose?: () => void; toolTargets?: ToolTargetOption[]; visible?:boolean; onLocalSetup?:()=>void }) {
+export default function AIPanel({ onClose, toolTargets = [], visible=true, onLocalSetup, onModelSetup }: { onClose?: () => void; toolTargets?: ToolTargetOption[]; visible?:boolean; onLocalSetup?:()=>void; onModelSetup?:()=>void }) {
   const { t, locale } = useI18n();
   const {confirm,prompt}=useAppDialog(locale);
   const chat = useChatWs();
@@ -680,7 +680,8 @@ export default function AIPanel({ onClose, toolTargets = [], visible=true, onLoc
         answer={chat.sharedAnswer}
         onRequest={(prompt,id)=>!!rustDestination&&getAccessKey()===authGeneration&&chat.sendSharedMessage(prompt,id,rustDestination)}/>}
       {engine==="rust"&&visible&&<div className="cli-chat-source"><span data-api-chat-model>{locale==="zh"?"Chat 模型：":"Chat model: "}{currentModelName||(locale==="zh"?"尚未設定":"Not configured")}</span>
-        <small>{locale==="zh"?"在設定的「各功能模型路由」選擇 Chat 模型。":"Choose the Chat model in Settings → Task model routing."}</small>
+        {onModelSetup&&<button type="button" disabled={isStreaming||rustToolBusy||titleBusy} onClick={onModelSetup}>{locale==="zh"?"選擇 Chat 模型…":"Choose Chat model…"}</button>}
+        <small>{locale==="zh"?"開啟此後端的 Chat 模型路由；變更會影響此後端的 Chat 工作階段。":"Opens this backend’s Chat model routing. A change applies to Chat sessions on this backend."}</small>
         <button type="button" disabled={isStreaming||rustToolBusy||titleBusy} onClick={fetchModels}>{locale==="zh"?"重新讀取模型狀態":"Refresh model status"}</button></div>}
       <ConvTabs
         conversations={conversations}

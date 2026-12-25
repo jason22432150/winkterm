@@ -26,7 +26,7 @@ type Identity = { authenticated: boolean; role: string; rbac_enabled: boolean };
 const modelValue = (m: { provider: string; model: string }) => JSON.stringify([m.provider, m.model]);
 const policyFor = (mode: string) => mode === "reviewer" ? "read_only" : ["ask", "craft"].includes(mode) ? "ask" : null;
 
-export default function RustAISettings({localSetup=0}:{localSetup?:number}) {
+export default function RustAISettings({localSetup=0,modelSetup=0}:{localSetup?:number;modelSetup?:number}) {
   const { locale } = useI18n();
   const {confirm}=useAppDialog(locale);
   const zh = locale === "zh";
@@ -43,6 +43,16 @@ export default function RustAISettings({localSetup=0}:{localSetup?:number}) {
   const scope = useRef<{ origin: string; token: string } | null>(null);
   const active = useRef(false);
   const running = useRef(false);
+
+  const focusedSetup = useRef(0);
+  useEffect(() => {
+    if (!modelSetup || focusedSetup.current===modelSetup || !inventory || busy) return;
+    const selector = document.getElementById("rust-route-chat");
+    if (!selector) return;
+    focusedSetup.current=modelSetup;
+    selector.scrollIntoView({block:"center"});
+    selector.focus({preventScroll:true});
+  }, [modelSetup,inventory,busy]);
 
   function guard() {
     const configured = getApiBaseUrl();

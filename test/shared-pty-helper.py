@@ -5,20 +5,31 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 ID, TOKEN, NONCE = "1"*32, "2"*64, "3"*32
 def marker(kind):
     return ("\x1b]777;winkterm-shared;"+kind+";"+NONCE).encode()
+# A remapped cloud root filesystem may expose OS files as nobody rather than
+# UID 0. Never weaken the generated production command; test its refusal
+# separately, then change only the test copy's ownership expectation in
+# this specific fixture to exercise the real subprocess/PTY behavior.
+ROOT_OWNED = os.stat("/").st_uid == os.stat("/bin/ls").st_uid == 0
+REMAPPED = os.stat("/bin/ls").st_uid == 65534 and os.stat("/").st_uid == os.getuid()
 READY, DONE, RESULT = marker("ready")+b"\x07", marker("done")+b"\x07", marker("result")+b";"
 def command(base, ident=ID, token=TOKEN, nonce=NONCE):
     return subprocess.check_output(["node","--input-type=module","-e",
         'import {helperCommand} from "./frontend/src/lib/sharedHelper.mjs";process.stdout.write(helperCommand(...process.argv.slice(1)))',
         base,ident,token,nonce],cwd=ROOT,text=True,stderr=subprocess.DEVNULL)
 class Box:
-    def __init__(self, actions, delay, status):
-        self.reqs=[]; self.taking=threading.Event()
+    def __init__(self, actions, delay, status, revoke_after=None):
+        self.reqs=[]; self.taking=threading.Event();self.checks=0
         outer=self
         class H(http.server.BaseHTTPRequestHandler):
             def log_message(self,*_): pass
             def do_POST(self):
                 body=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 outer.reqs.append((self.path,dict(self.headers),body))
+                if self.path.endswith("/check"):
+                    outer.checks+=1
+                    active=revoke_after is None or outer.checks <= revoke_after
+                    data=b'{"active":true}' if active else b'{}'
+                    self.send_response(200 if active else 404);self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data);return
                 first=len(outer.reqs)==1
                 if not first:
                     outer.taking.set()
@@ -36,8 +47,24 @@ class Box:
     def close(self):
         self.server.shutdown();self.server.server_close();self.thread.join()
 class Term:
-    def __init__(self,box,cwd):
-        cmd=command(box.base);self.pid,self.fd=pty.fork()
+    def __init__(self,box,cwd,fixture_owner=False,fixture_slow=False):
+        cmd=command(box.base)
+        if fixture_owner:
+            assert REMAPPED, "fixture ownership override is only for a remapped disposable cloud"
+            old="meta.st_uid != 0 or meta.st_mode & 0o022"
+            assert cmd.count(old)==1
+            cmd=cmd.replace(old,"meta.st_uid not in (0,65534,"+str(os.getuid())+") or meta.st_mode & 0o022")
+        if fixture_slow:
+            assert "return [trusted_exe" in cmd
+            needle='"-la", "."'
+            assert cmd.count(needle)==1
+            # Only this generated test copy runs a fixed slow fixture child.
+            # Shell quotation remains unchanged; no arbitrary test command.
+            cmd=cmd.replace('trusted_exe(("/bin/ls","/usr/bin/ls")), "-la", "."','"/bin/sleep","30"')
+            needle='signal.pthread_sigmask(signal.SIG_SETMASK,oldmask)\n        while True:'
+            assert cmd.count(needle)==1
+            cmd=cmd.replace(needle,'signal.pthread_sigmask(signal.SIG_SETMASK,oldmask)\n        print("TEST_CHILD_PID:"+str(proc.pid),flush=True)\n        while True:')
+        self.pid,self.fd=pty.fork()
         if self.pid==0:
             os.chdir(cwd)
             os.execl("/bin/sh","sh","-c","exec "+cmd)
@@ -70,8 +97,13 @@ class Term:
         os.waitpid(self.pid,0);os.close(self.fd);self.box.close()
 @unittest.skipUnless(os.name=="posix","requires POSIX tty")
 class TestHelper(unittest.TestCase):
-    def terminal(self,actions,delay=0,status=200,cwd=ROOT):
-        t=Term(Box(actions,delay,status),cwd);self.addCleanup(t.close);return t
+    def terminal(self,actions,delay=0,status=200,cwd=ROOT,fixture_exec=False,fixture_slow=False,revoke_after=None):
+        t=Term(Box(actions,delay,status,revoke_after),cwd,fixture_exec and REMAPPED,fixture_slow);self.addCleanup(t.close);return t
+    @unittest.skipUnless(REMAPPED,"only remapped cloud owner fixture")
+    def test_untrusted_production_executable_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            t=self.terminal(["list_here"],cwd=folder);t.auth();t.done()
+            self.assertNotIn(RESULT,t.data)
     def test_scope(self):
         self.assertNotIn(TOKEN,command("http://127.0.0.1:8080"))
         for base in ("http://localhost:8080","https://127.0.0.1:8080","http://127.0.0.1:99999","http://127.0.0.1:8080/path"):
@@ -101,6 +133,61 @@ class TestHelper(unittest.TestCase):
         t=self.terminal(["cwd"]);t.auth();os.kill(t.pid,signal.SIGTSTP);t.done();self.assertNotIn(RESULT,t.data)
     def test_revoked(self):
         t=self.terminal(["cwd"],status=404);t.auth();t.done();self.assertNotIn(RESULT,t.data)
+    @unittest.skipUnless(ROOT_OWNED or REMAPPED,"requires root-owned tools or isolated cloud fixture")
+    def test_list_here_exact_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            pathlib.Path(folder,"actual-file").write_text("secret content not read")
+            pathlib.Path(folder,"name\x1b]777;bad-marker").touch()
+            t=self.terminal(["list_here"],cwd=folder,fixture_exec=True);t.auth();t.done()
+            packet=base64.b64decode(t.data.split(RESULT,1)[1].split(b"\x07",1)[0])
+            self.assertIn(("$ "+os.path.realpath("/bin/ls")+" -la .").encode(),packet)
+            self.assertIn(b"actual-file",packet)
+            self.assertNotIn(b"secret content not read",packet)
+            self.assertNotIn(b"\x1b",packet)
+            self.assertNotIn(b"\x1b]777;bad-marker",t.data)
+    def test_mkdir_single_child_and_no_overwrite(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=pathlib.Path(folder)
+            t=self.terminal(["mkdir:example"],cwd=folder);t.auth();t.done()
+            self.assertTrue((path/"example").is_dir())
+            (path/"example"/"retain").write_text("untouched")
+            t2=self.terminal(["mkdir:example"],cwd=folder);t2.auth();t2.done()
+            self.assertEqual((path/"example"/"retain").read_text(),"untouched")
+    def test_mkdir_no_cross_directory_or_mixed_batch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for actions in (["mkdir:../escaped"],["mkdir:foo;echo"],["cwd","mkdir:wrong"],["mkdir:-bad"],["list_dir:/tmp"],["docker_logs:not-hex"]):
+                t=self.terminal(actions,cwd=folder);t.auth();t.done()
+                self.assertNotIn(RESULT,t.data)
+            self.assertEqual(list(pathlib.Path(folder).iterdir()),[])
+    def test_list_directory_reject_symlink(self):
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as other:
+            pathlib.Path(other,"not-in-selected-cwd").touch()
+            pathlib.Path(folder,"escape").symlink_to(other,target_is_directory=True)
+            t=self.terminal(["list_dir:escape"],cwd=folder);t.auth();t.done()
+            self.assertNotIn(b"not-in-selected-cwd",t.data)
+    def test_pending_input_prevents_mkdir(self):
+        with tempfile.TemporaryDirectory() as folder:
+            t=self.terminal(["mkdir:do-not-create"],delay=.4,cwd=folder);t.auth()
+            self.assertTrue(t.box.taking.wait(4));os.write(t.fd,b"x");t.done()
+            self.assertFalse(pathlib.Path(folder,"do-not-create").exists())
+    def test_revoked_before_launch_prevents_mkdir(self):
+        with tempfile.TemporaryDirectory() as folder:
+            t=self.terminal(["mkdir:blocked"],cwd=folder,revoke_after=0)
+            t.auth();t.done()
+            self.assertFalse(pathlib.Path(folder,"blocked").exists())
+            self.assertNotIn(RESULT,t.data)
+    def test_running_child_cancelled_and_reaped(self):
+        t=self.terminal(["list_here"],fixture_slow=True);t.auth();t.until(b"TEST_CHILD_PID:")
+        t.until(b"TEST_CHILD_PID:");os.write(t.fd,b"x");t.done()
+        pid=int(t.data.split(b"TEST_CHILD_PID:",1)[1].splitlines()[0])
+        with self.assertRaises(ProcessLookupError):os.kill(pid,0)
+        self.assertNotIn(RESULT,t.data)
+    def test_running_child_revoked_and_reaped(self):
+        t=self.terminal(["list_here"],fixture_slow=True,revoke_after=1);t.auth();t.done()
+        pid=int(t.data.split(b"TEST_CHILD_PID:",1)[1].splitlines()[0])
+        with self.assertRaises(ProcessLookupError):os.kill(pid,0)
+        self.assertNotIn(RESULT,t.data)
+        self.assertGreaterEqual(t.box.checks,2)
     def test_no_tty(self):
         out=subprocess.run(["/bin/sh","-c",command("http://127.0.0.1:8080")],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=3)
         self.assertNotIn(READY,out.stdout);self.assertNotEqual(out.returncode,0)

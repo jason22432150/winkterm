@@ -8,23 +8,60 @@ const OPEN_TTL:Duration=Duration::from_secs(120);
 const OFFER_TTL:Duration=Duration::from_secs(30);
 const MAX_MAILBOXES:usize=32;
 const MAX_PER_OWNER:usize=4;
-#[derive(Clone,Copy,Debug,PartialEq,Eq,Deserialize,Serialize)]
-#[serde(rename_all="snake_case")]
-enum Action{Cwd,System,Utc}
+#[derive(Clone,Debug,PartialEq,Eq,Deserialize,Serialize)]
+#[serde(try_from="String",into="String")]
+enum Action{Cwd,System,Utc,DockerPs,DockerPsAll,DockerStats,ListHere,Mkdir(String),ListDir(String),DockerLogs(String)}
+fn valid_name(name:&str)->bool{
+ let b=name.as_bytes();
+ (1..=48).contains(&b.len())&&b[0].is_ascii_alphanumeric()&&
+ b[1..].iter().all(|c|c.is_ascii_alphanumeric()||matches!(*c,b'.'|b'_'|b'-'))
+}
+fn valid_container(id:&str)->bool{(12..=64).contains(&id.len())&&is_hex(id,id.len())}
+impl TryFrom<String> for Action{
+ type Error=&'static str;
+ fn try_from(value:String)->Result<Self,Self::Error>{
+  Ok(match value.as_str(){
+   "cwd"=>Self::Cwd,"system"=>Self::System,"utc"=>Self::Utc,
+   "docker_ps"=>Self::DockerPs,"docker_ps_all"=>Self::DockerPsAll,"docker_stats"=>Self::DockerStats,"list_here"=>Self::ListHere,
+   other=>match other.split_once(':'){
+    Some(("mkdir",name)) if valid_name(name)=>Self::Mkdir(name.to_owned()),
+    Some(("list_dir",name)) if valid_name(name)=>Self::ListDir(name.to_owned()),
+    Some(("docker_logs",id)) if valid_container(id)=>Self::DockerLogs(id.to_owned()),
+    _=>return Err("Unsupported shared terminal action"),
+   }
+  })
+ }
+}
+impl From<Action> for String{
+ fn from(a:Action)->Self{
+  match a{
+   Action::Cwd=>"cwd".into(),Action::System=>"system".into(),Action::Utc=>"utc".into(),
+   Action::DockerPs=>"docker_ps".into(),Action::DockerPsAll=>"docker_ps_all".into(),Action::DockerStats=>"docker_stats".into(),Action::ListHere=>"list_here".into(),
+   Action::Mkdir(name)=>format!("mkdir:{name}"),Action::ListDir(name)=>format!("list_dir:{name}"),Action::DockerLogs(id)=>format!("docker_logs:{id}"),
+  }
+ }
+}
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]
 struct OpenRequest{target:TargetSpec}
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]
-struct OfferRequest{actions:Vec<Action>,confirmed:bool}
+struct OfferRequest{actions:Vec<Action>,confirmed:bool,#[serde(default)] automatic:Option<bool>}
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]
 struct TakeRequest{token:String}
 #[derive(Clone)]
-struct Mailbox{lease:ApiLease,credential:[u8;32],target:BoundTarget,token_hash:[u8;32],expires:Instant,ready_seen:bool,offer:Option<Vec<Action>>}
+struct Mailbox{lease:ApiLease,credential:[u8;32],target:BoundTarget,token_hash:[u8;32],expires:Instant,ready_seen:bool,consumed:bool,offer:Option<Vec<Action>>}
 #[derive(Default)]
 struct Registry(Mutex<HashMap<String,Mailbox>>);
 fn fresh_id()->String{Uuid::new_v4().simple().to_string()}
 fn hash(token:&str)->[u8;32]{Sha256::digest(token.as_bytes()).into()}
 fn is_hex(value:&str,len:usize)->bool{value.len()==len&&value.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c))}
-fn actions_valid(a:&[Action])->bool{(1..=3).contains(&a.len())&&a.iter().enumerate().all(|(i,x)|!a[..i].contains(x))}
+fn actions_valid(a:&[Action],automatic:Option<bool>)->bool{
+ if !(1..=3).contains(&a.len())||!a.iter().enumerate().all(|(i,x)|!a[..i].contains(x)){return false;}
+ let diagnostics=a.iter().all(|x|matches!(x,Action::Cwd|Action::System|Action::Utc));
+ // The bounded automatic consent applies ONLY to original diagnostics.
+ // A predeclared executable operation must be an explicitly confirmed,
+ // single-action offer. Never combine it with another action.
+ diagnostics||(automatic==Some(false)&&a.len()==1)
+}
 fn unavailable()->Response{error(StatusCode::NOT_FOUND,"Shared terminal offer unavailable")}
 fn invalid()->Response{error(StatusCode::BAD_REQUEST,"Invalid shared terminal request")}
 fn busy()->Response{error(StatusCode::CONFLICT,"Shared terminal mailbox busy")}
@@ -35,7 +72,7 @@ fn helper_headers(h:&HeaderMap)->bool{!h.keys().any(|k|matches!(k.as_str(),"cook
 fn target_live(m:&Mailbox,s:&AppState)->bool{match &m.target.spec{TargetSpec::Local{..}=>m.target.local_handle_valid(&s.sessions),TargetSpec::Ssh{..}=>m.target.ssh_handle(&s.ssh_sessions,m.lease.owner_id()).is_some()}}
 fn owner_origin(h:&HeaderMap,s:&AppState)->bool{crate::auth::origin_allowed(h,&s.config)}
 pub(crate) fn routes()->Router<AppState>{
- Router::new().route("/api/shared-pty/open",post(open)).route("/api/shared-pty/{id}/offer",post(offer)).route("/api/shared-pty/{id}/take",post(take)).route("/api/shared-pty/{id}",delete(revoke)).layer(DefaultBodyLimit::max(1024)).layer(Extension(Arc::new(Registry::default())))
+ Router::new().route("/api/shared-pty/open",post(open)).route("/api/shared-pty/{id}/offer",post(offer)).route("/api/shared-pty/{id}/take",post(take)).route("/api/shared-pty/{id}/check",post(check)).route("/api/shared-pty/{id}",delete(revoke)).layer(DefaultBodyLimit::max(1024)).layer(Extension(Arc::new(Registry::default())))
 }
 async fn open(State(s):State<AppState>,Extension(r):Extension<Arc<Registry>>,h:HeaderMap,Json(req):Json<OpenRequest>)->Response{
  if !owner_origin(&h,&s){return unavailable();}
@@ -43,7 +80,7 @@ async fn open(State(s):State<AppState>,Extension(r):Extension<Arc<Registry>>,h:H
  let Some(credential)=token_digest_from_header(&h)else{return unavailable();};
  let Ok(target)=BoundTarget::resolve(req.target,&lease,&s.sessions,&s.ssh_sessions).await else{return unavailable();};
  let id=fresh_id();let token=fresh_id()+&fresh_id();let now=Instant::now();
- let candidate=Mailbox{lease,credential,target,token_hash:hash(&token),expires:now+OPEN_TTL,ready_seen:false,offer:None};
+ let candidate=Mailbox{lease,credential,target,token_hash:hash(&token),expires:now+OPEN_TTL,ready_seen:false,consumed:false,offer:None};
  let Ok(mut map)=r.0.lock()else{return unavailable();};
  if !target_live(&candidate,&s){return unavailable();}
  map.retain(|_,m|m.expires>now);
@@ -59,7 +96,7 @@ fn lookup(r:&Registry,id:&str)->Option<Mailbox>{
 }
 async fn offer(State(s):State<AppState>,Extension(r):Extension<Arc<Registry>>,Path(id):Path<String>,h:HeaderMap,Json(req):Json<OfferRequest>)->Response{
  if !owner_origin(&h,&s){return unavailable();}
- if !req.confirmed||!actions_valid(&req.actions){return invalid();}
+ if !req.confirmed||!actions_valid(&req.actions,req.automatic){return invalid();}
  let Ok((_,lease))=require_transfer_lease(&h,&s).await else{return unavailable();};
  let Some(credential)=token_digest_from_header(&h)else{return unavailable();};
  let Some(m)=lookup(&r,&id)else{return unavailable();};
@@ -67,7 +104,7 @@ async fn offer(State(s):State<AppState>,Extension(r):Extension<Arc<Registry>>,Pa
  let Ok(mut map)=r.0.lock()else{return unavailable();};let now=Instant::now();
  let Some(current)=map.get_mut(&id)else{return unavailable();};
  if current.target.instance!=m.target.instance||current.expires<=now||!target_live(current,&s)||!current.ready_seen{return unavailable();}
- if current.offer.is_some(){return busy();}
+ if current.offer.is_some()||current.consumed{return busy();}
  current.expires=current.expires.min(now+OFFER_TTL);
  let seconds=current.expires.saturating_duration_since(now).as_secs();
  if seconds<1{return unavailable();}
@@ -80,10 +117,24 @@ async fn take(State(s):State<AppState>,Extension(r):Extension<Arc<Registry>>,Pat
  let Ok(mut map)=r.0.lock()else{return unavailable();};
  let Some(current)=map.get_mut(&id)else{return unavailable();};
  if current.target.instance!=m.target.instance||current.expires<=Instant::now()||!target_live(current,&s){return unavailable();}
+ if current.consumed{return unavailable();}
  if current.offer.is_none(){current.ready_seen=true;return ok(json!({"actions":[]}));}
- // Consume before response. A lost response is final, never replayed.
- let Some(actions)=map.remove(&id).and_then(|m|m.offer)else{return unavailable();};
+ // Consume before response. Keep only the lease tombstone until expiry so
+ // an already-running helper may detect revocation. Never reissue actions.
+ let Some(actions)=current.offer.take()else{return unavailable();};
+ current.consumed=true;
  ok(json!({"actions":actions}))
+}
+async fn check(State(s):State<AppState>,Extension(r):Extension<Arc<Registry>>,Path(id):Path<String>,h:HeaderMap,Json(req):Json<TakeRequest>)->Response{
+ if !helper_headers(&h)||!is_hex(&req.token,64){return unavailable();}
+ let Some(m)=lookup(&r,&id)else{return unavailable();};
+ if !m.consumed||!bool::from(m.token_hash.ct_eq(&hash(&req.token)))||
+    !m.target.valid(&m.lease,&s.sessions,&s.ssh_sessions).await{return unavailable();}
+ let Ok(map)=r.0.lock()else{return unavailable();};
+ let Some(current)=map.get(&id)else{return unavailable();};
+ if current.target.instance!=m.target.instance||!current.consumed||
+   current.expires<=Instant::now()||!target_live(current,&s){return unavailable();}
+ ok(json!({"active":true}))
 }
 async fn revoke(State(s):State<AppState>,Extension(r):Extension<Arc<Registry>>,Path(id):Path<String>,h:HeaderMap)->Response{
  if !owner_origin(&h,&s)||!is_hex(&id,32){return unavailable();}
@@ -126,6 +177,82 @@ async fn revoke(State(s):State<AppState>,Extension(r):Extension<Arc<Registry>>,P
  #[tokio::test]async fn expired_credential_not_replaced_by_same_owner(){
  let(s,a)=fixture();let(old,_)=s.store.web_sessions.create(hash(KEY),false).unwrap();let(new,_)=s.store.web_sessions.create(hash(KEY),false).unwrap();let(i,t)=open_mail(&s,&a,"mail-session",&old).await;
  assert_eq!(poll(&a,&i,&t).await.0,StatusCode::OK);assert_eq!(send(&a,&i,Some(&new)).await,StatusCode::NOT_FOUND);assert_eq!(send(&a,&i,Some(&old)).await,StatusCode::OK);s.store.web_sessions.revoke(&hash(&old));assert_eq!(poll(&a,&i,&t).await.0,StatusCode::NOT_FOUND);}
+ #[tokio::test]async fn executable_actions_require_one_manual_confirmed_allowlisted_id(){
+ let(s,a)=fixture();
+ let(i,t)=open_mail(&s,&a,"one-tool-gate",KEY).await;
+ assert_eq!(poll(&a,&i,&t).await.0,StatusCode::OK);
+ let url=format!("{i}/offer");
+ for bad in [
+  json!({"actions":["docker_ps"],"confirmed":true,"automatic":true}),
+  json!({"actions":["docker_ps"],"confirmed":true}),
+  json!({"actions":["mkdir:Safe"],"confirmed":true}),
+  json!({"actions":["docker_ps_all"],"confirmed":true,"automatic":true}),
+  json!({"actions":["docker_stats"],"confirmed":true,"automatic":true}),
+  json!({"actions":["list_here"],"confirmed":true,"automatic":true}),
+  json!({"actions":["mkdir:Safe"],"confirmed":true,"automatic":true}),
+  json!({"actions":["list_dir:Safe"],"confirmed":true,"automatic":true}),
+  json!({"actions":["docker_logs:abcdef123456"],"confirmed":true,"automatic":true}),
+  json!({"actions":["mkdir:Safe","utc"],"confirmed":true,"automatic":false}),
+  json!({"actions":["docker_ps","cwd"],"confirmed":true,"automatic":false}),
+  json!({"actions":["docker_ps","docker_stats"],"confirmed":true,"automatic":false}),
+  json!({"actions":["docker_ps"],"confirmed":false,"automatic":false}),
+ ]{assert_eq!(call(&a,Method::POST,&url,Some(KEY),bad,None).await.0,StatusCode::BAD_REQUEST);}
+ for malformed in [
+  json!({"actions":["docker ps; ls"],"confirmed":true,"automatic":false}),
+  json!({"actions":["mkdir:../evil"],"confirmed":true}),
+  json!({"actions":["mkdir:--help"],"confirmed":true}),
+  json!({"actions":["mkdir:a/b"],"confirmed":true}),
+  json!({"actions":["mkdir:abc;touch"],"confirmed":true}),
+  json!({"actions":["mkdir:a b"],"confirmed":true}),
+  json!({"actions":["mkdir:é"],"confirmed":true}),
+  json!({"actions":[format!("mkdir:{}", "a".repeat(49))],"confirmed":true}),
+  json!({"actions":["list_dir:."],"confirmed":true}),
+  json!({"actions":["list_dir:a:b"],"confirmed":true}),
+  json!({"actions":["docker_logs:deadbeef"],"confirmed":true}),
+  json!({"actions":["docker_logs:abcdefABCDEF"],"confirmed":true}),
+  json!({"actions":["docker_ps"],"confirmed":true,"automatic":false,"args":["--all"]}),
+  json!({"actions":["docker_ps"],"confirmed":true,"automatic":"false"}),
+ ]{assert_eq!(call(&a,Method::POST,&url,Some(KEY),malformed,None).await.0,StatusCode::UNPROCESSABLE_ENTITY);}
+ for (n,id) in ["docker_ps","docker_ps_all","docker_stats","list_here","mkdir:Safe1_dir-2.txt","list_dir:Dir1","docker_logs:abcdef123456"].into_iter().enumerate(){
+  let(i,t)=open_mail(&s,&a,&format!("tool-{n}"),KEY).await;
+  assert_eq!(poll(&a,&i,&t).await.0,StatusCode::OK);
+  let url=format!("{i}/offer");
+  let payload=json!({"actions":[id],"confirmed":true,"automatic":false});
+  assert_eq!(call(&a,Method::POST,&url,Some(KEY),payload,None).await.0,StatusCode::OK);
+  assert_eq!(poll(&a,&i,&t).await,(StatusCode::OK,json!({"actions":[id]})));
+  assert_eq!(poll(&a,&i,&t).await.0,StatusCode::NOT_FOUND);
+  let check=format!("{i}/check");
+  assert_eq!(call(&a,Method::POST,&check,None,json!({"token":t}),None).await,(StatusCode::OK,json!({"active":true})));
+  assert_eq!(call(&a,Method::POST,&check,None,json!({"token":"0".repeat(64)}),None).await.0,StatusCode::NOT_FOUND);
+  assert_eq!(call(&a,Method::DELETE,&i,Some(KEY),json!(null),None).await.0,StatusCode::NO_CONTENT);
+  assert_eq!(call(&a,Method::POST,&check,None,json!({"token":t}),None).await.0,StatusCode::NOT_FOUND);
+ }
+ let(i,t)=open_mail(&s,&a,"auto-diag-gate",KEY).await;
+ assert_eq!(poll(&a,&i,&t).await.0,StatusCode::OK);
+ assert_eq!(call(&a,Method::POST,&format!("{i}/offer"),Some(KEY),json!({"actions":["cwd","system","utc"],"confirmed":true,"automatic":true}),None).await.0,StatusCode::OK);
+ assert_eq!(poll(&a,&i,&t).await,(StatusCode::OK,json!({"actions":["cwd","system","utc"]})));
+ }
+ #[tokio::test]async fn consumed_lease_cannot_outlive_revoke_or_target_close(){
+ let(s,a)=fixture();
+ let(old,_)=s.store.web_sessions.create(hash(KEY),false).unwrap();
+ let(i,t)=open_mail(&s,&a,"consumed-lease",&old).await;
+ let check=format!("{i}/check");
+ assert_eq!(call(&a,Method::POST,&check,None,json!({"token":t}),None).await.0,StatusCode::NOT_FOUND);
+ assert_eq!(poll(&a,&i,&t).await.0,StatusCode::OK);
+ assert_eq!(send(&a,&i,Some(&old)).await,StatusCode::OK);
+ assert_eq!(poll(&a,&i,&t).await.0,StatusCode::OK);
+ assert_eq!(call(&a,Method::POST,&check,None,json!({"token":t}),Some(("origin","https://wink.test"))).await.0,StatusCode::NOT_FOUND);
+ assert_eq!(call(&a,Method::POST,&check,None,json!({"token":t}),None).await.0,StatusCode::OK);
+ s.store.web_sessions.revoke(&hash(&old));
+ assert_eq!(call(&a,Method::POST,&check,None,json!({"token":t}),None).await.0,StatusCode::NOT_FOUND);
+ let(i,t)=open_mail(&s,&a,"consumed-target",KEY).await;
+ assert_eq!(poll(&a,&i,&t).await.0,StatusCode::OK);
+ assert_eq!(send(&a,&i,Some(KEY)).await,StatusCode::OK);
+ assert_eq!(poll(&a,&i,&t).await.0,StatusCode::OK);
+ s.sessions.close("consumed-target").unwrap();
+ s.sessions.get_or_create("consumed-target").unwrap();
+ assert_eq!(call(&a,Method::POST,&format!("{i}/check"),None,json!({"token":t}),None).await.0,StatusCode::NOT_FOUND);
+ }
  #[tokio::test]async fn stale_target_fails_closed(){
  let(s,a)=fixture();let(i,t)=open_mail(&s,&a,"mail-stale",KEY).await;assert_eq!(poll(&a,&i,&t).await.0,StatusCode::OK);s.sessions.close("mail-stale").unwrap();s.sessions.get_or_create("mail-stale").unwrap();assert_eq!(send(&a,&i,Some(KEY)).await,StatusCode::NOT_FOUND);assert_eq!(poll(&a,&i,&t).await.0,StatusCode::NOT_FOUND);}
 }

@@ -1,14 +1,22 @@
-# Shared Terminal Chat (Rust desktop)
-Ordinary Chat is still isolated. Expand **Shared terminal** in the right sidebar and choose a visible local or SSH tab. The badge names the terminal and selected AI destination. Only excerpts you select, review and explicitly send leave the terminal. Redaction is best effort: remove any remaining credentials and personal information yourself.
+# 右側 Chat：讓 AI 協助操作同一個終端機
 
-## Diagnosing the terminal you are using
-For the first version, the AI can request three fixed, read-only operations: current working directory, OS name/release/machine architecture, and UTC time. The foreground helper reads these via fixed OS APIs and prints the equivalent command labels; it does not inject shell commands. These operations do not start a second shell, accept arbitrary shell strings, modify files or inspect your environment. Commands suggested in ordinary Markdown never execute. Changing directories yourself before launching the helper changes the directory the AI sees.
-1. At an empty POSIX shell prompt, click **Prepare shared actions**. Inspect/copy the first command and run it in the indicated tab. It requires Python 3. Paste the one-time code only when the foreground helper asks for it, **not** at your shell prompt. The command itself contains no token.
-2. Ask the selected AI for a diagnostic plan. Inspect the action names and approve. Alternatively, explicitly grant one batch of up to three fixed actions. Grants expire within two minutes and results appear in both the terminal and a review field. Nothing is forwarded until you choose **Send reviewed excerpt**.
-3. Type in the terminal or choose **Stop / take over** to cancel. Already-completed actions are not undone. Disconnects, target changes and changing the AI source invalidate the pending offer; there is no automatic retry.
+1. 開啟一個本機或 SSH 終端機分頁。到右側 Chat 選擇來源和模型。本機/API 模型按「選擇 Chat 模型」會跳到既有的模型路由設定；切換該路由會影響同一後端的 Chat 工作階段。CLI 模式從該 CLI 實際提供的模型清單選擇。未通過相容性驗證的 CLI 不開放此功能。
+2. 展開「共用終端機」，確認分頁名稱及 AI 來源。**只想請 AI 分析**時，在終端機選取幾行，按「預覽選取的文字」，檢查後才傳送。一般對話不讀取終端機歷史；請自行移除敏感資訊，自動遮蔽不是保證。
+3. **需要執行動作**時，按「準備共用操作」。確認終端機正停在空白 POSIX shell 提示字元，檢查並在該分頁執行畫面提供的 Python 3 命令。看到助手的隱藏輸入提示後，才貼上一次性配對碼；不要貼在 shell 提示字元。第一次配對限時兩分鐘，程式不代使用者貼上任何命令。
+4. 輸入問題並要求 AI 提案，例如「列出正在執行的 Docker 容器」或「在目前目錄建立 demo」。先看終端名稱及完整參數，再核准或拒絕。確認後，命令會從同一個工作目錄執行並在原分頁顯示。結果只留在本機預覽，除非你再按「傳送已檢查的內容」。
+5. 執行中可在終端機按鍵或按「停止／接手」。已經完成的動作（例如建立目錄）不會倒轉。每個配對只接受一批動作；切換分頁、身分、來源或連線會讓舊授權失效。
 
-## Compatibility
-Plain read-only excerpts work with visible supported terminal connections. Action execution requires a foreground POSIX Python helper on the target and a trusted loopback link to the desktop's dynamically assigned port. For an SSH target, an operator-managed reverse SSH tunnel to the same loopback port is necessary; the app does not open a tunnel or reuse SSH credentials. Native Windows PowerShell/ConPTY does not run this POSIX helper; use reviewed excerpts instead. Use the helper only in a terminal you trust: the code authenticates the one-time pairing, not the identity of arbitrary software in the foreground. Never share the copied code or enter it in a different tab. Do not expose the desktop listener on the LAN. CLI accounts keep their existing verified provider/version restrictions. Unsupported CLIs stay interactive-only; no account or model capabilities are inferred.
+## 操作範圍
+
+- 自動模式預設關閉。若勾選，僅允許一次、最多三項固定唯讀診斷：目前實際目錄、系統名稱／版本／架構、UTC 時間。這三項用直接 OS 查詢取得；顯示命令只是對應說明。
+- 一律逐筆核准：列出目前目錄或其中一個直接子目錄；建立一個新直接子目錄（不覆寫）；列出目前或全部 Docker 容器、讀取一次用量、讀取指定容器最後 30 行日誌。名稱不得包含路徑或 shell 語法。建立資料夾是 WinkTerm 內建操作，直接在同一工作目錄呼叫作業系統，不會覆寫既有項目。列目錄和 Docker 則會真的以固定執行檔和參數在助手的工作目錄啟動子程序，不會建立第二個 shell。
+- Docker 必須有可信的已安裝執行檔與本機 `/var/run/docker.sock`，不沿用遠端 Docker context 或 API 憑證。檔名、容器名或日誌可能含機密，請在傳給 AI 前檢查。執行有逾時與輸出上限。
+- 不支援任意 shell、sudo、互動程式、管線或刪除檔案。AI 建議的文字不代表已執行。需要其他命令時，請自行確認並在終端機手動操作。
+
+## 平台與信任邊界
+
+只有你信任的終端機才適合配對：配對碼驗證一次性的授權，不是對遠端前景程式的身分證明。不要把配對碼交給別人或輸入另一個分頁。SSH 若要執行，需由操作者預設反向 SSH 連接埠，將遠端 loopback 接到桌面後端當次的 loopback port；本程式不會自動開隧道，也不應將桌面服務暴露在區域網路。缺少此轉送時只使用選取文字分析。原生 Windows PowerShell/ConPTY 不支援這個 POSIX 助手，同樣只能分析使用者檢查過的選取文字。
 
 ## Maintainer checks
-Run frontend policy/delivery tests, Python real-PTY helper tests, backend cargo tests, frontend typecheck/export, then the local HTTP/WS sidecar and browser acceptance scripts in test/shared-pty-accept*. Fixtures use synthetic inputs. Native macOS packaging is a separate gate.
+
+Use `ci/web-ui.sh` and `ci/browser.sh` with disposable loopback fixtures, backend Cargo tests, and the real POSIX PTY acceptance scripts under `test/shared-pty-*`. Native macOS packaging additionally runs `ci/native-macos.sh`. No paid model invocation or production credentials are needed for the synthetic acceptance tests.

@@ -81,3 +81,5 @@ No default switch, main merge, release or deployment until parity and physical p
 ## 右側 Chat 使用已安裝的 CLI
 
 [設定 Codex CLI 純文字 Chat、其他提供者的適用範圍與常見問題](cli-chat-provider-compatibility.md)。
+
+[共用目前終端機：配對、逐筆核准、輸出預覽與相容性](shared-terminal-chat.md)。

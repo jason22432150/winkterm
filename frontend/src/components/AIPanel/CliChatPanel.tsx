@@ -123,7 +123,7 @@ export default function CliChatPanel({row,zh,refresh,onSetup,targets=[]}:{row:CL
           if(busy||loading||running.current||!row.usable||!buildCliMessages([],prompt))return false;
           void send({id,prompt});return true;
         }}/>
-      <p className="cli-chat-help">{tr("Only this chat goes to the selected CLI account. No project, terminal, commands, or API key. Changing model or source starts fresh.","只會將本對話送給所選 CLI 帳號，不含專案或終端內容，不執行指令，也不需 API 金鑰。切換模型或來源會開啟新對話。")}</p>
+      <p className="cli-chat-help">{tr("Ordinary Chat does not share the terminal. Shared terminal sends only your question or the excerpt you review, to this selected CLI account. Changing the source or model starts fresh.","一般對話不會分享終端內容。「共用終端機」只會將問題或你檢查過的摘錄送到所選 CLI 帳號。切換模型或來源會開啟新對話。")}</p>
       <div className="ai-messages" role="log" aria-live="polite">{history.map((m,i)=><div key={i} className="cli-chat-bubble"><b>{m.role==="user"?tr("You","你"):names[row.provider]}</b><p>{m.content}</p></div>)}
         {pending&&<div className="cli-chat-bubble"><b>{tr("You","你")}</b><p>{pending}</p></div>}
         {status&&<p role="status">{status}</p>}<div ref={end}/></div>
