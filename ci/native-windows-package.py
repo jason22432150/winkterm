@@ -90,6 +90,7 @@ def package(target, staged, raw_backend, output, repo):
                 raise ValueError("Static frontend differs from actual production export")
     for name, original in {
         "LICENSE": repo / "LICENSE",
+        "portable-pty-MIT.txt": repo / "LICENSES/portable-pty-MIT.txt",
         "MIT-prior-contributions.txt": repo / "LICENSES/MIT-prior-contributions.txt",
         "openssl-3.6.3-LICENSE.txt": repo / "desktop-rust/vendor-notices/macos/openssl-3.6.3-LICENSE.txt",
         "libssh2-COPYING.txt": repo / "desktop-rust/vendor-notices/macos/libssh2-COPYING.txt",

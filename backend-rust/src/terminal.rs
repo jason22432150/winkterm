@@ -200,6 +200,11 @@ impl Terminal {
         // Start the supervisor before spawning the child, so failure to
         // create the supervisor cannot leave a running unsupervised shell.
         let (child_tx, child_rx) = mpsc::sync_channel::<Box<dyn Child + Send + Sync>>(1);
+        // The supervisor owns the master. Never let a blocked pipe WriteFile
+        // keep HPCON open: on old Windows closing HPCON may itself wait for
+        // output to drain. The read pump stays independent until actual EOF.
+        let master = Arc::new(Mutex::new(pair.master));
+        let resize_master = Arc::downgrade(&master);
         let child_alive = alive.clone();
         let child_slot = slot.clone();
         std::thread::Builder::new().name("winkterm-pty-child".into()).spawn(move || {
@@ -208,6 +213,7 @@ impl Terminal {
             if let Ok(child) = child_rx.recv() {
                 supervise_child(child, &child_alive);
             }
+            drop(master);
         })?;
         let child = pair.slave.spawn_command(command)?;
         drop(pair.slave);
@@ -230,7 +236,6 @@ impl Terminal {
             detached: DetachedClock::default(),
         });
 
-        let master = pair.master;
         let input_alive = alive.clone();
         let input_slot = slot.clone();
         std::thread::Builder::new()
@@ -244,9 +249,11 @@ impl Terminal {
                             writer.write_all(&bytes)?;
                             writer.flush()?;
                         }
-                        Input::Resize { cols, rows } => master.resize(PtySize {
-                            rows, cols, pixel_width: 0, pixel_height: 0,
-                        })?,
+                        Input::Resize { cols, rows } => {
+                            let master = resize_master.upgrade().ok_or_else(|| anyhow!("PTY closed"))?;
+                            let guard = master.lock().map_err(|_| anyhow!("PTY resize unavailable"))?;
+                            guard.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })?;
+                        }
                     }
                     Ok(())
                 });
@@ -330,8 +337,10 @@ fn supervise_child(mut child: Box<dyn Child + Send + Sync>, alive: &AtomicBool) 
             Ok(None) => {},
             Err(_) => alive.store(false, Ordering::Release),
         }
-        if !alive.load(Ordering::Acquire) && child.kill().is_ok() && child.wait().is_ok() {
-            break;
+        if !alive.load(Ordering::Acquire) {
+            // Avoid an unbounded wait on an uncertain terminate outcome.
+            // try_wait above reaps the child and is the only success signal.
+            let _ = child.kill();
         }
         std::thread::sleep(interval);
     }
@@ -562,6 +571,36 @@ pub fn parse_input(data: &str) -> ClientInput<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // No browser attaches and no emulator answers cursor-position queries.
+    // The production Sessions API must still accept input and drain on close.
+    #[cfg(windows)]
+    #[test]
+    fn windows_headless_conpty_round_trip_and_shutdown() {
+        let sessions = Sessions::default();
+        for generation in 0..3 {
+            let terminal = sessions.get_or_create("headless-reused").unwrap();
+            // The expected contiguous marker only occurs after cmd expansion,
+            // not in the echo of the input typed on the PTY.
+            let marker = format!("winkterm-pty-{generation}-done");
+            terminal.write(b"set wt_lifecycle_suffix=done\r").unwrap();
+            terminal.write(format!("echo winkterm-pty-{generation}-%wt_lifecycle_suffix%\r").as_bytes()).unwrap();
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            while !String::from_utf8_lossy(&terminal.replay()).contains(&marker) {
+                assert!(terminal.is_alive(), "default shell exited before completing the headless command");
+                assert!(Instant::now() < deadline, "no output from the headless ConPTY shell");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(sessions.close("headless-reused").unwrap());
+            assert!(!terminal.is_alive());
+            drop(terminal);
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            while sessions.active_workers() != 0 {
+                assert!(Instant::now() < deadline, "old ConPTY workers remained after close");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
 
     #[test]
     fn terminal_controls_are_not_executed_as_commands() {

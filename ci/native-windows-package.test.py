@@ -97,6 +97,7 @@ class WindowsGateTests(unittest.TestCase):
                     write(base,"web/"+name,data)
             for name, rel in {
                 "LICENSE":"LICENSE",
+                "portable-pty-MIT.txt":"LICENSES/portable-pty-MIT.txt",
                 "MIT-prior-contributions.txt":"LICENSES/MIT-prior-contributions.txt",
                 "openssl-3.6.3-LICENSE.txt":"desktop-rust/vendor-notices/macos/openssl-3.6.3-LICENSE.txt",
                 "libssh2-COPYING.txt":"desktop-rust/vendor-notices/macos/libssh2-COPYING.txt",

@@ -81,13 +81,22 @@ async fn bootstrap()->Response{
 }
 async fn open(State(s):State<AppState>,Extension(r):Extension<Arc<Registry>>,h:HeaderMap,Json(req):Json<OpenRequest>)->Response{
  if !owner_origin(&h,&s){return unavailable();}
- let Ok((_,lease))=require_transfer_lease(&h,&s).await else{return unavailable();};
+ let lease=match require_transfer_lease(&h,&s).await {Ok((_,lease))=>lease,Err(_response)=>{
+  #[cfg(test)] eprintln!("shared-pty/open diagnostic: transfer lease rejected ({})",_response.status());
+  return unavailable();
+ }};
  let Some(credential)=token_digest_from_header(&h)else{return unavailable();};
- let Ok(target)=BoundTarget::resolve(req.target,&lease,&s.sessions,&s.ssh_sessions).await else{return unavailable();};
+ let target=match BoundTarget::resolve(req.target,&lease,&s.sessions,&s.ssh_sessions).await {Ok(target)=>target,Err(_reason)=>{
+  #[cfg(test)] eprintln!("shared-pty/open diagnostic: target resolution rejected: {_reason}");
+  return unavailable();
+ }};
  let id=fresh_id();let token=fresh_id()+&fresh_id();let now=Instant::now();
  let candidate=Mailbox{lease,credential,target,token_hash:hash(&token),expires:now+OPEN_TTL,ready_seen:false,consumed:false,offer:None};
  let Ok(mut map)=r.0.lock()else{return unavailable();};
- if !target_live(&candidate,&s){return unavailable();}
+ if !target_live(&candidate,&s){
+  #[cfg(test)] eprintln!("shared-pty/open diagnostic: original PTY no longer live before registry insertion");
+  return unavailable();
+ }
  map.retain(|_,m|m.expires>now);
  if map.values().any(|m|m.target.spec==candidate.target.spec&&m.lease.owner_id()!=candidate.lease.owner_id()){return busy();}
  map.retain(|_,m|!(m.target.spec==candidate.target.spec&&m.lease.owner_id()==candidate.lease.owner_id()));
@@ -175,7 +184,7 @@ async fn revoke(State(s):State<AppState>,Extension(r):Extension<Arc<Registry>>,P
  let res=a.clone().oneshot(r.header("content-type","application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
  let status=res.status();let bytes=to_bytes(res.into_body(),4096).await.unwrap();(status,serde_json::from_slice(&bytes).unwrap_or_default())}
  async fn open_mail(s:&AppState,a:&Router,id:&str,key:&str)->(String,String){
- s.sessions.get_or_create(id).unwrap();let(status,b)=call(a,Method::POST,"/api/shared-pty/open",Some(key),json!({"target":{"type":"local","session_id":id}}),None).await;assert_eq!(status,StatusCode::OK,"{b}");
+ s.sessions.get_or_create(id).unwrap();let(status,b)=call(a,Method::POST,"/api/shared-pty/open",Some(key),json!({"target":{"type":"local","session_id":id}}),None).await;assert_eq!(status,StatusCode::OK,"{b}; target still live={}; worker groups={}",s.sessions.contains_id(id),s.sessions.active_workers());
  let id=b["id"].as_str().unwrap().to_owned();let t=b["token"].as_str().unwrap().to_owned();assert!(is_hex(&id,32)&&is_hex(&t,64));(format!("/api/shared-pty/{id}"),t)}
  async fn poll(a:&Router,id:&str,t:&str)->(StatusCode,serde_json::Value){call(a,Method::POST,&format!("{id}/take"),None,json!({"token":t}),None).await}
  async fn send(a:&Router,id:&str,key:Option<&str>)->StatusCode{call(a,Method::POST,&format!("{id}/offer"),key,json!({"actions":["cwd","system"],"confirmed":true}),None).await.0}
@@ -234,7 +243,8 @@ async fn revoke(State(s):State<AppState>,Extension(r):Extension<Arc<Registry>>,P
   json!({"actions":["docker_ps"],"confirmed":true,"automatic":"false"}),
  ]{assert_eq!(call(&a,Method::POST,&url,Some(KEY),malformed,None).await.0,StatusCode::UNPROCESSABLE_ENTITY);}
  for (n,id) in ["docker_ps","docker_ps_all","docker_stats","list_here","mkdir:Safe1_dir-2.txt","list_dir:Dir1","docker_logs:abcdef123456"].into_iter().enumerate(){
-  let(i,t)=open_mail(&s,&a,&format!("tool-{n}"),KEY).await;
+  let terminal_id=format!("tool-{n}");
+  let(i,t)=open_mail(&s,&a,&terminal_id,KEY).await;
   assert_eq!(poll(&a,&i,&t).await.0,StatusCode::OK);
   let url=format!("{i}/offer");
   let payload=json!({"actions":[id],"confirmed":true,"automatic":false});
@@ -246,6 +256,7 @@ async fn revoke(State(s):State<AppState>,Extension(r):Extension<Arc<Registry>>,P
   assert_eq!(call(&a,Method::POST,&check,None,json!({"token":"0".repeat(64)}),None).await.0,StatusCode::NOT_FOUND);
   assert_eq!(call(&a,Method::DELETE,&i,Some(KEY),json!(null),None).await.0,StatusCode::NO_CONTENT);
   assert_eq!(call(&a,Method::POST,&check,None,json!({"token":t}),None).await.0,StatusCode::NOT_FOUND);
+  assert!(s.sessions.close(&terminal_id).unwrap());
  }
  let(i,t)=open_mail(&s,&a,"auto-diag-gate",KEY).await;
  assert_eq!(poll(&a,&i,&t).await.0,StatusCode::OK);

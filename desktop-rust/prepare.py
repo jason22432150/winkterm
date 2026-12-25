@@ -68,6 +68,7 @@ def main():
             file(path,web_dest/"_next"/"static"/path.relative_to(chunks))
     notices=stage("notices")
     file(REPO/"LICENSE",notices/"LICENSE")
+    file(REPO/"LICENSES"/"portable-pty-MIT.txt",notices/"portable-pty-MIT.txt")
     file(REPO/"LICENSES"/"MIT-prior-contributions.txt",notices/"MIT-prior-contributions.txt")
     if target.endswith("-apple-darwin") or target.endswith("-windows-msvc"):
         # Both native targets link these same Cargo.lock-pinned vendored C libraries.

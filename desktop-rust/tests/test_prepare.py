@@ -26,6 +26,7 @@ class NativeStage(unittest.TestCase):
             "frontend/out/index.html": b"static",
             "frontend/out/_next/static/test.js": b"chunk",
             "LICENSE": b"license",
+            "LICENSES/portable-pty-MIT.txt": b"Portable PTY notice",
             "LICENSES/MIT-prior-contributions.txt": b"prior notice",
             "frontend/assets/icon-only.png": b"png",
             "assets/logo.ico": b"ico",
