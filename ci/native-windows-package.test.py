@@ -2,6 +2,10 @@ import importlib.util
 from pathlib import Path
 import struct
 import tempfile
+import runpy
+import subprocess
+import sys
+from unittest.mock import patch
 import unittest
 import zipfile
 
@@ -10,6 +14,30 @@ m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
 class WindowsGateTests(unittest.TestCase):
+    def test_metadata_preserves_bytes_and_argv_with_spaces(self):
+        # PowerShell passes only filenames to Python; no nested native argv
+        # quoting and no UTF-16 text redirection anywhere in the export.
+        helper = Path(__file__).with_name("cargo-metadata.py")
+        raw = '{"package":"測試"}'.encode()
+        with tempfile.TemporaryDirectory(prefix="CI fixture ") as d:
+            out = Path(d) / "build metadata.json"
+            manifest = str(Path(d) / "crate one" / "Cargo.toml")
+            with patch.object(sys, "argv", [str(helper), str(out), manifest]), patch.object(
+                    subprocess, "check_output", return_value=raw) as check:
+                runpy.run_path(str(helper), run_name="__main__")
+            check.assert_called_once_with(["cargo", "metadata", "--locked", "--format-version", "1",
+                "--filter-platform", "x86_64-pc-windows-msvc", "--manifest-path", manifest])
+            self.assertEqual(out.read_bytes(), raw)
+
+    def test_preflight_does_not_depend_on_powershell_native_quote_mode(self):
+        ps = Path(__file__).with_name("native-windows.ps1").read_text()
+        self.assertIn("node --version", ps)
+        self.assertNotIn("split(", ps)
+        self.assertNotIn("SetEnvironmentVariable(", ps)
+        self.assertIn('Remove-Item -LiteralPath "Env:$var"', ps)
+        self.assertIn('Require (-not (Test-Path "Env:$var"))', ps)
+        self.assertEqual(ps.count("python ci/cargo-metadata.py"), 2)
+
     def test_architecture_rejects_non_pe_non_native_and_dll(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "candidate.exe"

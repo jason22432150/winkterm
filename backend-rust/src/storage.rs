@@ -1611,14 +1611,17 @@ mod auth_contention_tests {
             upload_sessions: Arc::new(UploadRegistry::default()), tickets: Arc::new(Tickets::default()),
         });
         let held = store.clone();
-        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {
             let _db = held.db.lock().unwrap();
             let _ = locked_tx.send(());
-            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(8));
+            // Also releases on test unwind when release_tx drops.
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(15));
         });
-        tokio::time::timeout(std::time::Duration::from_secs(1), locked_rx).await.unwrap().unwrap();
+        // OS thread creation is test setup, not the request deadline.
+        // Wait for the lock before starting either timed request.
+        locked_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("fixture lock readiness");
         let auth = tokio::spawn(app.clone().oneshot(Request::builder().uri("/api/auth/status")
             .header("x-access-key", "fixture-secret-over-16").body(Body::empty()).unwrap()));
         // Prove the auth worker was admitted before issuing health.

@@ -153,8 +153,23 @@ async fn revoke(State(s):State<AppState>,Extension(r):Extension<Arc<Registry>>,P
 #[cfg(test)]mod tests{
  use super::*;use axum::{body::{Body,to_bytes},http::{Request,Method}};use tower::ServiceExt;
  const KEY:&str="shared-pty-fixture-key-123456789";
- fn fixture()->(AppState,Router){
- let s=AppState{config:Arc::new(crate::config::Config{bind:"127.0.0.1:0".parse().unwrap(),access_key:KEY.into(),allowed_origins:vec!["https://wink.test".into()],database_path:std::path::PathBuf::new(),rbac_accounts:None}),store:Arc::new(crate::storage::Store::in_memory().unwrap()),sessions:Arc::new(crate::terminal::Sessions::default()),ssh_sessions:Arc::new(crate::ssh_terminal::RemoteSessions::default()),upload_sessions:Arc::new(crate::sftp_chunk::UploadRegistry::default()),tickets:Arc::new(crate::tickets::Tickets::default())};(s.clone(),routes().with_state(s))}
+ // A mailbox never owns the shell. Drain all real test PTYs (including
+ // replacements) before the next test rather than leaving their ConPTY
+ // reader/writer/supervisor threads to compete with later auth deadlines.
+ struct TestSessions(AppState);
+ impl std::ops::Deref for TestSessions { type Target=AppState; fn deref(&self)->&AppState{&self.0} }
+ impl Drop for TestSessions {
+  fn drop(&mut self) {
+   let _=self.sessions.shutdown();
+   let deadline=std::time::Instant::now()+Duration::from_secs(10);
+   while self.sessions.active_workers()!=0 && std::time::Instant::now()<deadline {
+    std::thread::sleep(Duration::from_millis(20));
+   }
+   if !std::thread::panicking() {assert_eq!(self.sessions.active_workers(),0,"local PTY workers did not drain");}
+  }
+ }
+ fn fixture()->(TestSessions,Router){
+ let s=AppState{config:Arc::new(crate::config::Config{bind:"127.0.0.1:0".parse().unwrap(),access_key:KEY.into(),allowed_origins:vec!["https://wink.test".into()],database_path:std::path::PathBuf::new(),rbac_accounts:None}),store:Arc::new(crate::storage::Store::in_memory().unwrap()),sessions:Arc::new(crate::terminal::Sessions::default()),ssh_sessions:Arc::new(crate::ssh_terminal::RemoteSessions::default()),upload_sessions:Arc::new(crate::sftp_chunk::UploadRegistry::default()),tickets:Arc::new(crate::tickets::Tickets::default())};(TestSessions(s.clone()),routes().with_state(s))}
  async fn call(a:&Router,method:Method,path:&str,key:Option<&str>,body:serde_json::Value,extra:Option<(&str,&str)>)->(StatusCode,serde_json::Value){
  let mut r=Request::builder().method(method).uri(path);if let Some(k)=key{r=r.header("x-access-key",k);}if let Some((k,v))=extra{r=r.header(k,v);}
  let res=a.clone().oneshot(r.header("content-type","application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();

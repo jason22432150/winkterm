@@ -17,9 +17,9 @@ Set-Location $repo
 $target = 'x86_64-pc-windows-msvc'
 $hostLine = (& rustc -vV | Select-String '^host: ')
 Require ($hostLine.Line -eq "host: $target") 'Native Rust MSVC x64 host required.'
-Require ((& node -p 'process.versions.node.split(".")[0]') -eq '24') 'Node 24 required.'
+Require ((& node --version) -match '^v24[.]') 'Node 24 required.'
 Require ((& node -p 'process.arch') -eq 'x64') 'Native x64 Node required.'
-Run { python -c 'import sys; assert sys.version_info >= (3,11), "Python 3.11+ required"' }
+Run { python -c 'import sys; assert sys.version_info >= (3,11)' }
 Run { perl -v }
 Require (-not (& git status --porcelain)) 'Use a clean disposable exact commit checkout.'
 Require (-not (Get-ChildItem frontend -Force -Filter '.env*' | Where-Object { $_.Name -ne '.env.example' })) 'Do not build with private frontend env files.'
@@ -28,8 +28,12 @@ foreach ($name in @('TAURI_SIGNING_PRIVATE_KEY','TAURI_SIGNING_PRIVATE_KEY_PASSW
     Require (-not [Environment]::GetEnvironmentVariable($name)) 'Dedicated runner must have no release signing credentials.'
 }
 foreach ($name in @('CARGO_TARGET_DIR','NEXT_PUBLIC_API_URL','NEXT_PUBLIC_WS_URL','NEXT_PUBLIC_RUST_ANDROID','LIBSSH2_SYS_USE_PKG_CONFIG','OPENSSL_DIR','OPENSSL_LIB_DIR','OPENSSL_INCLUDE_DIR','OPENSSL_LIBS','OPENSSL_CONFIG_DIR','OPENSSL_NO_VENDOR','OPENSSL_STATIC')) {
-    [Environment]::SetEnvironmentVariable($name, $null, 'Process')
-    [Environment]::SetEnvironmentVariable("X86_64_PC_WINDOWS_MSVC_$name", $null, 'Process')
+    foreach ($var in @($name, "X86_64_PC_WINDOWS_MSVC_$name")) {
+        # Empty is a valid environment value in newer PowerShell/.NET.
+        # Delete the actual Env: item; never pass an empty Cargo target path.
+        if (Test-Path "Env:$var") { Remove-Item -LiteralPath "Env:$var" }
+        Require (-not (Test-Path "Env:$var")) "Could not unset $var"
+    }
 }
 $env:OPENSSL_NO_VENDOR='0'
 $env:X86_64_PC_WINDOWS_MSVC_OPENSSL_NO_VENDOR='0'
@@ -82,8 +86,8 @@ $sidecar = Join-Path $repo "backend-rust/target/$target/release/winkterm-rust.ex
 $staged = Join-Path $repo 'desktop-rust/src-tauri'
 # PowerShell 5 > redirects in UTF-16; write metadata with Python subprocess
 # so inventory input is UTF-8 regardless of the shell version.
-Run { python -c 'import pathlib,subprocess,sys; p=pathlib.Path(sys.argv[1]); p.write_bytes(subprocess.check_output(["cargo","metadata","--locked","--format-version","1","--filter-platform","x86_64-pc-windows-msvc","--manifest-path",sys.argv[2]]))' (Join-Path $pending 'desktop-cargo-metadata.json') 'desktop-rust/src-tauri/Cargo.toml' }
-Run { python -c 'import pathlib,subprocess,sys; p=pathlib.Path(sys.argv[1]); p.write_bytes(subprocess.check_output(["cargo","metadata","--locked","--format-version","1","--filter-platform","x86_64-pc-windows-msvc","--manifest-path",sys.argv[2]]))' (Join-Path $pending 'backend-cargo-metadata.json') 'backend-rust/Cargo.toml' }
+Run { python ci/cargo-metadata.py (Join-Path $pending 'desktop-cargo-metadata.json') 'desktop-rust/src-tauri/Cargo.toml' }
+Run { python ci/cargo-metadata.py (Join-Path $pending 'backend-cargo-metadata.json') 'backend-rust/Cargo.toml' }
 Run { python -B ci/native-windows-package.py $native $staged $sidecar $pending $repo }
 $extracted = Join-Path $pending 'verified-extraction/winkterm-native-windows-x64-test'
 $env:WINKTERM_REAL_SIDECAR = Join-Path $extracted 'winkterm-rust.exe'

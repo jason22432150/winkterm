@@ -597,8 +597,8 @@ mod tests {
         let id = slot.propose(ApprovalPolicy::Ask, ctx.clone(), proposal, now).unwrap().approval_id;
         slot.decide(id, ctx, true, ApprovalPolicy::Ask, now).unwrap().unwrap()
     }
-    async fn run(command: &str, deadline: Duration) -> Result<LocalOutput, &'static str> {
-        let child = spawn(command, &std::env::temp_dir())?;
+    async fn run(command: &str, cwd: &Path, deadline: Duration) -> Result<LocalOutput, &'static str> {
+        let child = spawn(command, cwd)?;
         let (tx, rx) = oneshot::channel();
         tokio::spawn(supervise(child, deadline, tx));
         rx.await.unwrap()
@@ -660,11 +660,26 @@ mod tests {
 
     #[tokio::test]
     async fn timeout_and_bounded_output() {
-        assert!(matches!(run("ping -n 6 127.0.0.1 >nul",Duration::from_millis(100)).await,
-            Err("Local command timed out")));
-        assert!(matches!(run("for /L %i in (1,1,3000) do @echo 01234567890123456789",Duration::from_secs(10)).await,
-            Err("Local command output limit exceeded")));
-        assert!(matches!(run("for /L %i in (1,1,3000) do @echo 01234567890123456789>&2",Duration::from_secs(10)).await,
-            Err("Local command output limit exceeded")));
+        let dir = std::env::temp_dir().join(format!("winkterm-pipe-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let timed_out = run("ping -n 6 127.0.0.1 >nul", &dir, Duration::from_millis(100)).await;
+        assert_eq!(timed_out.unwrap_err(), "Local command timed out");
+
+        // TYPE redirects once, not on each of thousands of cmd.exe FOR
+        // iterations. A digit immediately before '>&2' is parsed by cmd
+        // as a handle number, NOT as the final byte of an echo payload.
+        for (redirect, stderr) in [("", false), ("1>&2 ", true)] {
+            let command = format!("{redirect}type payload.txt");
+            let payload = vec![b'x'; MAX_PIPE_BYTES];
+            std::fs::write(dir.join("payload.txt"), &payload).unwrap();
+            let exact = run(&command, &dir, Duration::from_secs(10)).await.unwrap();
+            assert_eq!(exact.exit_code, Some(0));
+            let (captured, other) = if stderr { (exact.stderr, exact.stdout) } else { (exact.stdout, exact.stderr) };
+            assert!(other.is_empty() && captured == payload, "exact boundary on wrong pipe or truncated");
+            std::fs::write(dir.join("payload.txt"), vec![b'x'; MAX_PIPE_BYTES + 1]).unwrap();
+            assert_eq!(run(&command, &dir, Duration::from_secs(10)).await.unwrap_err(),
+                "Local command output limit exceeded");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
