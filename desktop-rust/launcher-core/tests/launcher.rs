@@ -101,12 +101,18 @@ fn optional_real_sidecar_handshake_and_graceful_eof() {
     let bundle=temp.0.join("actual-bundle");
     fs::create_dir(&bundle).unwrap();
     fs::copy(PathBuf::from(binary),bundle.join(if cfg!(windows){"winkterm-rust.exe"}else{"winkterm-rust"})).unwrap();
-    let mut backend=Backend::launch_from_dir(&bundle,&PathBuf::from(web),&temp.0.join("actual-data")).unwrap();
+    let web=PathBuf::from(web);
+    let data=temp.0.join("actual-data");
+    let mut backend=Backend::launch_from_dir(&bundle,&web,&data).unwrap();
     let address=backend.origin().strip_prefix("http://").unwrap().parse::<std::net::SocketAddr>().unwrap();
     assert!(backend.initialization_script().unwrap().contains(backend.origin()));
     assert_eq!(backend.shutdown(),Shutdown::Graceful);
     assert!(std::net::TcpStream::connect_timeout(&address,Duration::from_millis(200)).is_err(),"Backend listener remained open after EOF");
-    eprintln!("Actual bundled Rust daemon readiness, authentication and EOF exit passed.");
+    // Reuse the actual initialized DB. No CLI pre-init or fixture ACL is used.
+    assert!(data.join("runtime-v1/winkterm.sqlite3").is_file());
+    let mut again=Backend::launch_from_dir(&bundle,&web,&data).unwrap();
+    assert_eq!(again.shutdown(),Shutdown::Graceful);
+    eprintln!("Actual bundled Rust daemon first launch, persisted DB relaunch, authentication and EOF exit passed.");
 }
 
 #[test]
@@ -129,4 +135,31 @@ fn symlinked_app_data_root_is_rejected_before_child_start() {
     symlink(&external,&data).unwrap();
     assert!(Backend::launch_from_dir(&bundle,&web,&data).is_err());
     assert!(!external.join("runtime-v1").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn refuses_inherited_legacy_runtime_without_modifying_user_data() {
+    let temp=Temp::new();
+    let (bundle,web,data)=fixture(&temp.0,"web");
+    let mut first=Backend::launch_from_dir(&bundle,&web,&data).unwrap();
+    assert_eq!(first.shutdown(),Shutdown::Graceful);
+    // Model a previous release beneath a normal per-user, inherited app
+    // container. Even an otherwise private runtime may not inherit its DACL.
+    let legacy=data.join("older-app");
+    let runtime=legacy.join("runtime-v1");
+    fs::create_dir_all(&runtime).unwrap();
+    fs::write(runtime.join("keep-me"),b"original").unwrap();
+    for _ in 0..2 {
+        let error=Backend::launch_from_dir(&bundle,&web,&legacy).err().unwrap();
+        assert!(error.to_string().contains("Unsafe Windows app data directory"));
+        assert_eq!(fs::read(runtime.join("keep-me")).unwrap(), b"original");
+        assert!(!runtime.join("home").exists());
+        assert!(!runtime.join("winkterm.sqlite3").exists());
+    }
+    // A safe inherited container, unlike the DB directory, may preexist.
+    let existing=data.join("empty-app");
+    fs::create_dir(&existing).unwrap();
+    let mut clean=Backend::launch_from_dir(&bundle,&web,&existing).unwrap();
+    assert_eq!(clean.shutdown(),Shutdown::Graceful);
 }

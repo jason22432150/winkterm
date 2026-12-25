@@ -47,6 +47,7 @@ pub fn navigation_allowed(origin:&str,url:&str)->bool{
         && matches!(parsed.path(),"/"|"/index.html")
 }
 
+#[cfg(not(windows))]
 fn validate_private_dir(path:&Path)->Result<PathBuf>{
     if !path.is_absolute(){return Err(LaunchError("Private data directory must be absolute."))}
     let mut builder=fs::DirBuilder::new();
@@ -63,6 +64,52 @@ fn validate_private_dir(path:&Path)->Result<PathBuf>{
         if meta.permissions().mode()&0o077!=0{return Err(LaunchError("App data directory permissions must be private."))}
     }
     path.canonicalize().map_err(|_|LaunchError("App data directory unavailable."))
+}
+
+// One directory-admission implementation for both sides of the Windows
+// desktop boundary, including protected-at-creation DACLs (never chmod later).
+#[cfg(windows)]
+#[allow(dead_code)] // handle-specific checker is used by the backend
+#[path = "../../../backend-rust/src/vault_windows_acl/directory.rs"]
+mod windows_directory;
+
+#[cfg(windows)]
+fn windows_data_dir(path: &Path, app_container: bool) -> Result<PathBuf> {
+    use std::{io::ErrorKind, os::windows::fs::MetadataExt, path::{Component, Prefix}};
+    let unavailable = || LaunchError("A local, non-reparse app data path is required.");
+    if !path.is_absolute()
+        || !matches!(path.components().next(), Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        || path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        || path.file_name().is_none() { return Err(unavailable()); }
+    // The OS-provided local app data parent must already exist. Fail before
+    // creating anything if a junction redirects an ancestor.
+    for ancestor in path.ancestors().skip(1) {
+        let meta = fs::symlink_metadata(ancestor).map_err(|_| unavailable())?;
+        if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 { return Err(unavailable()); }
+    }
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if let Err(e) = windows_directory::create_private_directory(path) {
+                // Another launch can win CreateDirectoryW. Only continue if
+                // the exact pre-existing target passes readback below.
+                if e.downcast_ref::<std::io::Error>().map(|x| x.kind()) != Some(ErrorKind::AlreadyExists) {
+                    return Err(LaunchError("Cannot create protected Windows app data directory."));
+                }
+            }
+        }
+        Err(_) => return Err(unavailable()),
+    }
+    let check = if app_container { windows_directory::verify_app_container(path) }
+                else { windows_directory::verify_private(path, true) };
+    check.map_err(|_| LaunchError("Unsafe Windows app data directory. Close WinkTerm, back up and move the old app data aside; existing permissions and data were not changed."))?;
+    path.canonicalize().map_err(|_| unavailable())
+}
+
+#[cfg(windows)]
+fn validate_private_dir(path: &Path) -> Result<PathBuf> {
+    windows_data_dir(path, false)
 }
 
 fn regular_file(path:&Path)->Result<PathBuf>{
@@ -148,6 +195,9 @@ impl Backend{
         if index.parent()!=Some(resources.as_path()){return Err(LaunchError("Static export not verified."))}
         // Validate the app-local root before creating any descendant; do not
         // follow a linked app-data root into another application directory.
+        #[cfg(windows)]
+        let app_data=windows_data_dir(app_data, true)?;
+        #[cfg(not(windows))]
         let app_data=validate_private_dir(app_data)?;
         // Retain only the canonical operator home path for narrowly scoped
         // installed-binary discovery. The actual child HOME remains private.

@@ -36,9 +36,20 @@ wrapper is an opt-in native desktop migration candidate, not a released app.
   the backend's own graceful EOF cleanup is required.
 
 Linux/macOS Unix state-directory permissions are checked for 0700-style private
-access. On Windows the app-local data directory is expected to inherit
-the user's OS ACL; native ACL and WebView incognito behavior need acceptance
-testing. This does not defend against hostile code with the same OS account
+access. On Windows, the first launch creates runtime-v1, home and tmp with
+protected inheritable permissions for the current user and SYSTEM. It checks
+those permissions again at every launch; it never repairs old ACLs in place.
+Only the enclosing app-local folder may have inherited permissions, and only
+for the current user, SYSTEM or local Administrators. Junctions are refused.
+
+**Windows upgrade / unsafe old folders:** Exit WinkTerm. Keep a private offline
+backup of the entire `%LOCALAPPDATA%\com.winkterm.rustdesktop` folder (including
+database journals). With the app closed, move that folder aside intact; then
+launch again to create fresh private state. This starts a new session database,
+not a migration. Do not discard your backup, copy old databases over the new
+ones, or loosen folder permissions to force a launch. Use a separately verified
+offline restore if you need the old state. WebView incognito behavior still
+requires native acceptance testing. This does not defend against hostile code with the same OS account
 or tampering with an unsigned application bundle. Keep the application
 installed in a trusted path. No account credentials are copied.
 

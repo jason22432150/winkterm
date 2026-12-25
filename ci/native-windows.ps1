@@ -24,6 +24,11 @@ Run { perl -v }
 Require (-not (& git status --porcelain)) 'Use a clean disposable exact commit checkout.'
 Require (-not (Get-ChildItem frontend -Force -Filter '.env*' | Where-Object { $_.Name -ne '.env.example' })) 'Do not build with private frontend env files.'
 Require (-not (Test-Path 'ci-out/windows')) 'Use fresh generated output directories.'
+# Tauri does not prune renamed Next.js chunks from an incremental target.
+# Fail early rather than delete data or loosen the byte-for-byte checks.
+foreach ($name in @('web','notices')) {
+    Require (-not (Test-Path "desktop-rust/src-tauri/target/$target/release/$name")) 'Use a fresh disposable Tauri release resource tree; stale resources are not admissible.'
+}
 foreach ($name in @('TAURI_SIGNING_PRIVATE_KEY','TAURI_SIGNING_PRIVATE_KEY_PASSWORD','WINDOWS_CERTIFICATE','WINDOWS_CERTIFICATE_PASSWORD')) {
     Require (-not [Environment]::GetEnvironmentVariable($name)) 'Dedicated runner must have no release signing credentials.'
 }
@@ -99,7 +104,9 @@ try {
     Remove-Item Env:WINKTERM_REAL_SIDECAR -ErrorAction SilentlyContinue
     Remove-Item Env:WINKTERM_REAL_WEB -ErrorAction SilentlyContinue
 }
+# The OS entry point/WebView is part of acceptance, not just the sidecar.
+& (Join-Path $repo 'ci/windows-desktop-smoke.ps1') -Bundle $extracted
 # Only make the final output paths available after launcher acceptance succeeds.
 Move-Item -LiteralPath (Join-Path $pending 'winkterm-native-windows-x64-test.zip') -Destination $out
 Move-Item -LiteralPath (Join-Path $pending 'winkterm-native-windows-x64-test.zip.sha256') -Destination $out
-Write-Host 'Native Windows x64 compile, archive/resource checks and packaged backend startup/auth/EOF completed. Unsigned portable test, no installation, real login, inference or GUI acceptance claimed.'
+Write-Host 'Native Windows x64 compile, archive/resource checks and packaged backend startup/auth/EOF and native window open/close completed. Unsigned portable test; no install, real login, inference or shared-terminal E2E claimed.'

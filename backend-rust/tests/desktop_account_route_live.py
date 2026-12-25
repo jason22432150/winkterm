@@ -23,7 +23,14 @@ def test(binary, fixture, web):
     with tempfile.TemporaryDirectory(prefix="winkterm-account-route-") as t:
         root=Path(t).resolve()
         app=root/"app"; home=root/"home"
-        app.mkdir(mode=0o700); home.mkdir(mode=0o700)
+        if os.name=="nt":
+            # This test starts a daemon directly rather than via the launcher.
+            # Windows mkdir(mode=0o700) is not the protected DB ACL contract.
+            subprocess.run([str(binary),"vault-init-private-dir","--output",str(app)],
+                           check=True,timeout=20)
+        else:
+            app.mkdir(mode=0o700)
+        home.mkdir(mode=0o700)
         private=root/"private"; private.mkdir(mode=0o700)
         key=secrets.token_hex(32)
         allowed={k for k in ("SystemRoot","WINDIR","PATH","TEMP","TMP","COMSPEC","LANG","LC_ALL","LC_CTYPE","TZ")}
