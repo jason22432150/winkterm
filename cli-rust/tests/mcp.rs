@@ -1,11 +1,14 @@
 use serde_json::{json, Value};
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::Write,
     net::TcpListener,
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
+
+mod support;
+use support::read_request;
 
 const SECRET: &str = "mcp-fixture-key-not-for-output";
 const HEALTH: &str = r#"{"status":"ok","version":"0.5.0-alpha.1","engine":"rust"}"#;
@@ -68,15 +71,7 @@ fn fixture(responses: Vec<(u16,&'static str)>) -> (String,thread::JoinHandle<Vec
                     Err(e)=>panic!("{e}"),
                 }
             };
-            conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let mut request=String::new();
-            let mut reader=BufReader::new(&mut conn);
-            loop{
-                let mut line=String::new();
-                if reader.read_line(&mut line).unwrap()==0||line=="\r\n"{break;}
-                request.push_str(&line);
-            }
-            requests.push(request.to_ascii_lowercase());
+            requests.push(read_request(&mut conn));
             write!(conn,"HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
         }
         requests

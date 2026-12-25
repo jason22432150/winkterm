@@ -1,10 +1,13 @@
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::Write,
     net::{TcpListener, TcpStream},
     process::{Command, Output},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+mod support;
+use support::read_request;
 
 const SECRET: &str = "test-secret-never-print-1234";
 const HEALTH: &str = r#"{"status":"ok","version":"0.5.0-alpha.1","engine":"rust"}"#;
@@ -34,7 +37,6 @@ impl Fixture {
                         Err(e) => panic!("{e}"),
                     }
                 };
-                conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                 let request = read_request(&mut conn);
                 requests.push(request);
                 write!(conn, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}", body.len()).unwrap();
@@ -47,15 +49,36 @@ impl Fixture {
     fn finish(self) -> Vec<String> { self.handle.join().unwrap() }
 }
 
-fn read_request(stream: &mut TcpStream) -> String {
-    let mut request = String::new();
-    let mut reader = BufReader::new(stream);
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
-        request.push_str(&line);
-    }
-    request.to_ascii_lowercase()
+// On BSD/Darwin the accepted socket can inherit O_NONBLOCK from its
+// listener. Force the same state on Linux and withhold part of a request
+// until after the reader has started; SO_RCVTIMEO alone does not fix this.
+#[test]
+fn fixture_reads_fragmented_request_from_nonblocking_accepted_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut accepted, _) = listener.accept().unwrap();
+    accepted.set_nonblocking(true).unwrap();
+
+    // Withhold all bytes initially: the old fixture really receives
+    // WouldBlock instead of a timeout or a malformed HTTP response.
+    let mut byte = [0; 1];
+    assert_eq!(accepted.peek(&mut byte).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    accepted.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let (start, wait) = std::sync::mpsc::sync_channel(0);
+    let writer = thread::spawn(move || {
+        wait.recv_timeout(Duration::from_secs(2)).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        peer.write_all(b"GET /Health HTTP/1.1\r\nX-Access").unwrap();
+        thread::sleep(Duration::from_millis(100));
+        peer.write_all(b"-Key: fixture-key\r\n\r\n").unwrap();
+    });
+    start.send(()).unwrap();
+    let request = read_request(&mut accepted);
+    writer.join().unwrap();
+    assert_eq!(accepted.read_timeout().unwrap(), Some(Duration::from_secs(2)));
+    assert_eq!(accepted.write_timeout().unwrap(), Some(Duration::from_secs(2)));
+    assert_eq!(request, "get /health http/1.1\r\nx-access-key: fixture-key\r\n");
 }
 
 fn invoke(base: &str, args: &[&str], key: Option<&str>) -> Output {
