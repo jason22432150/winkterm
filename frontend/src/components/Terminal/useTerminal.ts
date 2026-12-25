@@ -1,3 +1,4 @@
+import {register} from "@/lib/sharedPty";
 import {useAppDialog} from "@/lib/appConfirmation";
 import { useEffect, useRef, useCallback, useState } from "react";
 import type { Terminal } from "@xterm/xterm";
@@ -74,6 +75,8 @@ export function useTerminal(
   const appearance = useRustAppearance(backend.engine === "rust");
   // The mounted terminal owns its socket; no cross-workspace cache reuse.
   const [socket] = useState(() => new TerminalWebSocket(backend, sessionId, terminalType, sshConnectionId));
+  const activeRef=useRef(isActive);activeRef.current=isActive;
+  const sharedRef=useRef<ReturnType<typeof register>|null>(null);
   const wsRef = useRef(socket);
   const initRef = useRef(false);
   const selectionCleanupRef = useRef<(() => void) | null>(null);
@@ -255,8 +258,15 @@ export function useTerminal(
     fitAddonRef.current = fitAddon;
     serializeAddonRef.current = serializeAddon;
 
+    if(backend.engine==="rust"){
+      const key=JSON.stringify(terminalType==="local"?{type:"local",session_id:sessionId}:{type:"ssh",session_id:sessionId,connection_id:sshConnectionId});
+      const port=register(key,{available:()=>activeRef.current&&termRef.current===term&&!!term.element?.isConnected&&!!term.element.getClientRects().length&&term.buffer.active.type==="normal",capture:()=>wsRef.current.captureSendScope(),selection:()=>term.getSelection()});sharedRef.current=port;
+      const osc=term.parser.registerOscHandler(777,data=>{if(!data.startsWith("winkterm-shared;"))return false;port.frame(data);return true;});
+      const prior=selectionCleanupRef.current;selectionCleanupRef.current=()=>{osc.dispose();port.close();if(sharedRef.current===port)sharedRef.current=null;prior?.();};
+    }
     // Keyboard input → WebSocket
     term.onData((data) => {
+      sharedRef.current?.user();
       // Detect Enter: sync screen content before sending user input so the backend
       // can capture the command before execution
       if (data === '\r' || data === '\n' || data === '\r\n') {
@@ -299,6 +309,7 @@ export function useTerminal(
     };
 
     unsubRef.current.status = ws.onStatus((connected: boolean) => {
+      sharedRef.current?.change();
       if (connected) {
         if (resizeOnConnect) {
           resizeOnConnect();
@@ -430,6 +441,7 @@ export function useTerminal(
 
   // Activate session when tab becomes active
   useEffect(() => {
+    sharedRef.current?.change();
     if (isActive && wsRef.current.isConnected) {
       wsRef.current.sendActivate();
     }

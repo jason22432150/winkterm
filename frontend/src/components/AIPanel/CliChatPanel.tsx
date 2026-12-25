@@ -1,8 +1,12 @@
 "use client";
-import {useEffect,useRef,useState} from "react";
+import {useEffect,useRef,useState,useMemo} from "react";
 import {desktopRequest,DesktopRequestError} from "../DesktopAI/Models";
 import {getAccessKey} from "@/lib/auth";
 import {buildCliMessages,CLI_DEFAULT,modelChoices,type CLIMessage,type CLIRow} from "@/lib/cliChat.mjs";
+
+import SharedPtyPanel from "./SharedPtyPanel";
+import type {ToolTargetOption} from "./RustToolPanel";
+import {newChatId} from "@/lib/chatTransport";
 
 const base="/api/desktop-ai/agents";
 export const names={codex:"Codex CLI",claude:"Claude Code",cursor:"Cursor CLI"};
@@ -19,16 +23,18 @@ async function cancelJob(t:Turn){
 }
 const wait=(ms:number)=>new Promise(r=>setTimeout(r,ms));
 
-export default function CliChatPanel({row,zh,refresh,onSetup}:{row:CLIRow;zh:boolean;refresh:()=>void;onSetup:()=>void}){
+export default function CliChatPanel({row,zh,refresh,onSetup,targets=[]}:{row:CLIRow;zh:boolean;refresh:()=>void;onSetup:()=>void;targets?:ToolTargetOption[]}){
   const tr=(en:string,tw:string)=>zh?tw:en;
   const [model,setModel]=useState(CLI_DEFAULT),[catalog,setCatalog]=useState<string[]>([]),[loading,setLoading]=useState(false);
   const [draft,setDraft]=useState(""),[history,setHistory]=useState<CLIMessage[]>([]),[busy,setBusy]=useState(false);
   const [status,setStatus]=useState(""),[pending,setPending]=useState("");
   const running=useRef<Turn|null>(null),alive=useRef(true),revision=useRef(0),end=useRef<HTMLDivElement>(null);
+  const [sharedAnswer,setSharedAnswer]=useState<{id:string;text:string}|null>(null),[chatEpoch,setChatEpoch]=useState(0);
+  const sharedScope=useMemo(()=>newChatId(),[model,chatEpoch,row.provider,row.chat_selection,row.chat_capability]);
   useEffect(()=>{revision.current++;alive.current=true;return()=>{alive.current=false;const t=running.current;if(t)void cancelJob(t).catch(()=>{});};},[]);
   useEffect(()=>{end.current?.scrollIntoView({block:"nearest"});},[pending,history,status]);
   const choices=modelChoices(row,catalog);
-  function reset(m:string){revision.current++;setModel(m);setHistory([]);setDraft("");setStatus("");setPending("");setLoading(false);}
+  function reset(m:string){revision.current++;setChatEpoch(x=>x+1);setSharedAnswer(null);setModel(m);setHistory([]);setDraft("");setStatus("");setPending("");setLoading(false);}
   async function models(){
     const epoch=++revision.current;setLoading(true);setStatus("");
     try{const v=await desktopRequest<{models:string[];source?:string}>(base+"/model-catalog","POST",{provider:row.provider,confirmed:true});
@@ -42,10 +48,11 @@ export default function CliChatPanel({row,zh,refresh,onSetup}:{row:CLIRow;zh:boo
     timeout:tr("The CLI timed out. Nothing was retried.","CLI 回應逾時，未自動重送。"),
     cancelled:tr("Stopped.","已停止。"),failed:tr("CLI did not return a text reply. Check account, model and CLI version.","CLI 未傳回文字回覆。請確認登入、模型及 CLI 版本。")
   };
-  async function send(){
-    const msgs=buildCliMessages(history,draft.trim());if(!row.usable||!msgs||running.current)return;
+  async function send(shared?:{id:string;prompt:string}){
+    const msgs=buildCliMessages(shared?[]:history,shared?shared.prompt:draft.trim());if(!row.usable||!msgs||running.current)return;
     const t:Turn={cancelled:false,token:getAccessKey(),origin:location.origin};running.current=t;
-    setBusy(true);setPending(msgs[msgs.length-1].content);setDraft("");setStatus(tr("Waiting for a CLI reply…","正在等候 CLI 回覆…"));
+    setSharedAnswer(null);
+    setBusy(true);if(!shared){setPending(msgs[msgs.length-1].content);setDraft("");}setStatus(tr("Waiting for a CLI reply…","正在等候 CLI 回覆…"));
     const valid=()=>alive.current&&running.current===t&&sameIdentity(t);
     try{
       // Keep the start response even on unmount: if already accepted, its returned ID must be cancelled.
@@ -68,11 +75,13 @@ export default function CliChatPanel({row,zh,refresh,onSetup}:{row:CLIRow;zh:boo
         }
         if(job.state==="completed"){
           if(typeof job.answer!=="string"||!job.answer.trim()||new TextEncoder().encode(job.answer).length>32768)throw new Error("invalid answer");
-          setHistory([...msgs,{role:"assistant",content:job.answer}]);setStatus("");break;
+          if(shared)setSharedAnswer({id:shared.id,text:job.answer});
+          else setHistory([...msgs,{role:"assistant",content:job.answer}]);
+          setStatus("");break;
         }
         if(job.state!=="running"&&job.state!=="cancelling"){
           if(job.state==="changed"||job.state==="login_required")setHistory([]);
-          setStatus(reasons[job.state]||reasons.failed);setDraft(msgs[msgs.length-1].content);break;
+          setStatus(reasons[job.state]||reasons.failed);if(!shared)setDraft(msgs[msgs.length-1].content);break;
         }
         await wait(300);if(!valid()||t.cancelled)continue;
         const next:Job=await desktopRequest<Job>(base+"/"+t.id);
@@ -82,7 +91,7 @@ export default function CliChatPanel({row,zh,refresh,onSetup}:{row:CLIRow;zh:boo
     }catch(e){
       try{await cancelJob(t);}catch{/* a lost network response never authorizes a retry */}
       if(valid()&&e instanceof DesktopRequestError&&[401,403,409].includes(e.status)){setHistory([]);setDraft("");setStatus(e.status===409?reasons.changed:reasons.login_required);refresh();}
-      else if(valid()){setStatus(tr("Could not confirm the result. No automatic retry; check Local agents before sending again.","無法確認結果，未自動重送；請先查看本機代理狀態。"));setDraft(msgs[msgs.length-1].content);}
+      else if(valid()){setStatus(tr("Could not confirm the result. No automatic retry; check Local agents before sending again.","無法確認結果，未自動重送；請先查看本機代理狀態。"));if(!shared)setDraft(msgs[msgs.length-1].content);}
     }finally{
       if(alive.current&&running.current===t){setBusy(false);setPending("");if(!sameIdentity(t)){setHistory([]);setDraft("");setStatus(tr("Session changed. Reopen the panel.","登入工作階段已變更，請重新開啟面板。"));}}
       if(running.current===t)running.current=null;
@@ -90,6 +99,7 @@ export default function CliChatPanel({row,zh,refresh,onSetup}:{row:CLIRow;zh:boo
   }
   async function stop(){
     const t=running.current;if(!t)return;
+    setSharedAnswer(null);setChatEpoch(x=>x+1);
     setStatus(tr("Stopping…","正在停止…"));
     try{await cancelJob(t);}catch{if(alive.current)setStatus(tr("Could not confirm cancellation.","尚未確認取消結果。"));}
   }
@@ -106,6 +116,13 @@ export default function CliChatPanel({row,zh,refresh,onSetup}:{row:CLIRow;zh:boo
         {choices.map(x=><option key={x} value={x}>{x===CLI_DEFAULT?tr("CLI default","官方 CLI 預設模型"):x}</option>)}</select></label>
         <button disabled={busy||loading} onClick={models}>{tr("Get models","讀取模型")}</button>
         <button disabled={busy||(!history.length&&!draft&&!status)} onClick={()=>reset(model)}>{tr("New chat","新對話")}</button></div>
+      <SharedPtyPanel key={sharedScope} scope={sharedScope} targets={targets} zh={zh}
+        source={names[row.provider]+" / "+(model===CLI_DEFAULT?tr("CLI default","CLI 預設"):model)}
+        busy={busy||loading} answer={sharedAnswer}
+        onRequest={(prompt,id)=>{
+          if(busy||loading||running.current||!row.usable||!buildCliMessages([],prompt))return false;
+          void send({id,prompt});return true;
+        }}/>
       <p className="cli-chat-help">{tr("Only this chat goes to the selected CLI account. No project, terminal, commands, or API key. Changing model or source starts fresh.","只會將本對話送給所選 CLI 帳號，不含專案或終端內容，不執行指令，也不需 API 金鑰。切換模型或來源會開啟新對話。")}</p>
       <div className="ai-messages" role="log" aria-live="polite">{history.map((m,i)=><div key={i} className="cli-chat-bubble"><b>{m.role==="user"?tr("You","你"):names[row.provider]}</b><p>{m.content}</p></div>)}
         {pending&&<div className="cli-chat-bubble"><b>{tr("You","你")}</b><p>{pending}</p></div>}

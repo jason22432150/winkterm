@@ -1,0 +1,131 @@
+//! Ephemeral authenticated one-shot offers to a user-launched PTY helper.
+//! Never writes keyboard bytes, runs commands, or consumes terminal output.
+use crate::{ai_target::{BoundTarget,TargetSpec},auth::{token_digest_from_header,ApiLease},server::{require_transfer_lease,AppState}};
+use axum::{extract::{DefaultBodyLimit,Path,State},http::{header,HeaderMap,StatusCode},response::{IntoResponse,Response},routing::{delete,post},Extension,Json,Router};
+use serde::{Deserialize,Serialize};use serde_json::json;use sha2::{Digest,Sha256};use std::{collections::HashMap,sync::{Arc,Mutex},time::{Duration,Instant}};use subtle::ConstantTimeEq;use uuid::Uuid;
+
+const OPEN_TTL:Duration=Duration::from_secs(120);
+const OFFER_TTL:Duration=Duration::from_secs(30);
+const MAX_MAILBOXES:usize=32;
+const MAX_PER_OWNER:usize=4;
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Deserialize,Serialize)]
+#[serde(rename_all="snake_case")]
+enum Action{Cwd,System,Utc}
+#[derive(Deserialize)]#[serde(deny_unknown_fields)]
+struct OpenRequest{target:TargetSpec}
+#[derive(Deserialize)]#[serde(deny_unknown_fields)]
+struct OfferRequest{actions:Vec<Action>,confirmed:bool}
+#[derive(Deserialize)]#[serde(deny_unknown_fields)]
+struct TakeRequest{token:String}
+#[derive(Clone)]
+struct Mailbox{lease:ApiLease,credential:[u8;32],target:BoundTarget,token_hash:[u8;32],expires:Instant,ready_seen:bool,offer:Option<Vec<Action>>}
+#[derive(Default)]
+struct Registry(Mutex<HashMap<String,Mailbox>>);
+fn fresh_id()->String{Uuid::new_v4().simple().to_string()}
+fn hash(token:&str)->[u8;32]{Sha256::digest(token.as_bytes()).into()}
+fn is_hex(value:&str,len:usize)->bool{value.len()==len&&value.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c))}
+fn actions_valid(a:&[Action])->bool{(1..=3).contains(&a.len())&&a.iter().enumerate().all(|(i,x)|!a[..i].contains(x))}
+fn unavailable()->Response{error(StatusCode::NOT_FOUND,"Shared terminal offer unavailable")}
+fn invalid()->Response{error(StatusCode::BAD_REQUEST,"Invalid shared terminal request")}
+fn busy()->Response{error(StatusCode::CONFLICT,"Shared terminal mailbox busy")}
+fn error(code:StatusCode,detail:&'static str)->Response{(code,[(header::CACHE_CONTROL,"no-store")],Json(json!({"detail":detail}))).into_response()}
+fn ok(value:serde_json::Value)->Response{([(header::CACHE_CONTROL,"no-store")],Json(value)).into_response()}
+fn same_owner(m:&Mailbox,l:&ApiLease,credential:&[u8;32])->bool{m.lease.owner_id()==l.owner_id()&&bool::from(m.credential.ct_eq(credential))}
+fn helper_headers(h:&HeaderMap)->bool{!h.keys().any(|k|matches!(k.as_str(),"cookie"|"origin"|"referer"|"authorization"|"x-access-key"|"x-winkterm-session")||k.as_str().starts_with("sec-fetch-"))}
+fn target_live(m:&Mailbox,s:&AppState)->bool{match &m.target.spec{TargetSpec::Local{..}=>m.target.local_handle_valid(&s.sessions),TargetSpec::Ssh{..}=>m.target.ssh_handle(&s.ssh_sessions,m.lease.owner_id()).is_some()}}
+fn owner_origin(h:&HeaderMap,s:&AppState)->bool{crate::auth::origin_allowed(h,&s.config)}
+pub(crate) fn routes()->Router<AppState>{
+ Router::new().route("/api/shared-pty/open",post(open)).route("/api/shared-pty/{id}/offer",post(offer)).route("/api/shared-pty/{id}/take",post(take)).route("/api/shared-pty/{id}",delete(revoke)).layer(DefaultBodyLimit::max(1024)).layer(Extension(Arc::new(Registry::default())))
+}
+async fn open(State(s):State<AppState>,Extension(r):Extension<Arc<Registry>>,h:HeaderMap,Json(req):Json<OpenRequest>)->Response{
+ if !owner_origin(&h,&s){return unavailable();}
+ let Ok((_,lease))=require_transfer_lease(&h,&s).await else{return unavailable();};
+ let Some(credential)=token_digest_from_header(&h)else{return unavailable();};
+ let Ok(target)=BoundTarget::resolve(req.target,&lease,&s.sessions,&s.ssh_sessions).await else{return unavailable();};
+ let id=fresh_id();let token=fresh_id()+&fresh_id();let now=Instant::now();
+ let candidate=Mailbox{lease,credential,target,token_hash:hash(&token),expires:now+OPEN_TTL,ready_seen:false,offer:None};
+ let Ok(mut map)=r.0.lock()else{return unavailable();};
+ if !target_live(&candidate,&s){return unavailable();}
+ map.retain(|_,m|m.expires>now);
+ if map.values().any(|m|m.target.spec==candidate.target.spec&&m.lease.owner_id()!=candidate.lease.owner_id()){return busy();}
+ map.retain(|_,m|!(m.target.spec==candidate.target.spec&&m.lease.owner_id()==candidate.lease.owner_id()));
+ if map.contains_key(&id)||map.len()>=MAX_MAILBOXES||map.values().filter(|m|m.lease.owner_id()==candidate.lease.owner_id()).count()>=MAX_PER_OWNER{return busy();}
+ map.insert(id.clone(),candidate);
+ ok(json!({"id":id,"token":token,"expires_in_seconds":120}))
+}
+fn lookup(r:&Registry,id:&str)->Option<Mailbox>{
+ if !is_hex(id,32){return None;}
+ let mut map=r.0.lock().ok()?;map.retain(|_,m|m.expires>Instant::now());map.get(id).cloned()
+}
+async fn offer(State(s):State<AppState>,Extension(r):Extension<Arc<Registry>>,Path(id):Path<String>,h:HeaderMap,Json(req):Json<OfferRequest>)->Response{
+ if !owner_origin(&h,&s){return unavailable();}
+ if !req.confirmed||!actions_valid(&req.actions){return invalid();}
+ let Ok((_,lease))=require_transfer_lease(&h,&s).await else{return unavailable();};
+ let Some(credential)=token_digest_from_header(&h)else{return unavailable();};
+ let Some(m)=lookup(&r,&id)else{return unavailable();};
+ if !same_owner(&m,&lease,&credential)||!m.target.valid(&m.lease,&s.sessions,&s.ssh_sessions).await{return unavailable();}
+ let Ok(mut map)=r.0.lock()else{return unavailable();};let now=Instant::now();
+ let Some(current)=map.get_mut(&id)else{return unavailable();};
+ if current.target.instance!=m.target.instance||current.expires<=now||!target_live(current,&s)||!current.ready_seen{return unavailable();}
+ if current.offer.is_some(){return busy();}
+ current.expires=current.expires.min(now+OFFER_TTL);
+ let seconds=current.expires.saturating_duration_since(now).as_secs();
+ if seconds<1{return unavailable();}
+ current.offer=Some(req.actions);ok(json!({"accepted":true,"expires_in_seconds":seconds}))
+}
+async fn take(State(s):State<AppState>,Extension(r):Extension<Arc<Registry>>,Path(id):Path<String>,h:HeaderMap,Json(req):Json<TakeRequest>)->Response{
+ if !helper_headers(&h)||!is_hex(&req.token,64){return unavailable();}
+ let Some(m)=lookup(&r,&id)else{return unavailable();};
+ if !bool::from(m.token_hash.ct_eq(&hash(&req.token)))||!m.target.valid(&m.lease,&s.sessions,&s.ssh_sessions).await{return unavailable();}
+ let Ok(mut map)=r.0.lock()else{return unavailable();};
+ let Some(current)=map.get_mut(&id)else{return unavailable();};
+ if current.target.instance!=m.target.instance||current.expires<=Instant::now()||!target_live(current,&s){return unavailable();}
+ if current.offer.is_none(){current.ready_seen=true;return ok(json!({"actions":[]}));}
+ // Consume before response. A lost response is final, never replayed.
+ let Some(actions)=map.remove(&id).and_then(|m|m.offer)else{return unavailable();};
+ ok(json!({"actions":actions}))
+}
+async fn revoke(State(s):State<AppState>,Extension(r):Extension<Arc<Registry>>,Path(id):Path<String>,h:HeaderMap)->Response{
+ if !owner_origin(&h,&s)||!is_hex(&id,32){return unavailable();}
+ let Ok((_,lease))=require_transfer_lease(&h,&s).await else{return unavailable();};
+ let Some(credential)=token_digest_from_header(&h)else{return unavailable();};
+ let Ok(mut map)=r.0.lock()else{return unavailable();};
+ if !map.get(&id).is_some_and(|m|same_owner(m,&lease,&credential)){return unavailable();}
+ map.remove(&id);(StatusCode::NO_CONTENT,[(header::CACHE_CONTROL,"no-store")]).into_response()
+}
+
+#[cfg(test)]mod tests{
+ use super::*;use axum::{body::{Body,to_bytes},http::{Request,Method}};use tower::ServiceExt;
+ const KEY:&str="shared-pty-fixture-key-123456789";
+ fn fixture()->(AppState,Router){
+ let s=AppState{config:Arc::new(crate::config::Config{bind:"127.0.0.1:0".parse().unwrap(),access_key:KEY.into(),allowed_origins:vec!["https://wink.test".into()],database_path:std::path::PathBuf::new(),rbac_accounts:None}),store:Arc::new(crate::storage::Store::in_memory().unwrap()),sessions:Arc::new(crate::terminal::Sessions::default()),ssh_sessions:Arc::new(crate::ssh_terminal::RemoteSessions::default()),upload_sessions:Arc::new(crate::sftp_chunk::UploadRegistry::default()),tickets:Arc::new(crate::tickets::Tickets::default())};(s.clone(),routes().with_state(s))}
+ async fn call(a:&Router,method:Method,path:&str,key:Option<&str>,body:serde_json::Value,extra:Option<(&str,&str)>)->(StatusCode,serde_json::Value){
+ let mut r=Request::builder().method(method).uri(path);if let Some(k)=key{r=r.header("x-access-key",k);}if let Some((k,v))=extra{r=r.header(k,v);}
+ let res=a.clone().oneshot(r.header("content-type","application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
+ let status=res.status();let bytes=to_bytes(res.into_body(),4096).await.unwrap();(status,serde_json::from_slice(&bytes).unwrap_or_default())}
+ async fn open_mail(s:&AppState,a:&Router,id:&str,key:&str)->(String,String){
+ s.sessions.get_or_create(id).unwrap();let(status,b)=call(a,Method::POST,"/api/shared-pty/open",Some(key),json!({"target":{"type":"local","session_id":id}}),None).await;assert_eq!(status,StatusCode::OK,"{b}");
+ let id=b["id"].as_str().unwrap().to_owned();let t=b["token"].as_str().unwrap().to_owned();assert!(is_hex(&id,32)&&is_hex(&t,64));(format!("/api/shared-pty/{id}"),t)}
+ async fn poll(a:&Router,id:&str,t:&str)->(StatusCode,serde_json::Value){call(a,Method::POST,&format!("{id}/take"),None,json!({"token":t}),None).await}
+ async fn send(a:&Router,id:&str,key:Option<&str>)->StatusCode{call(a,Method::POST,&format!("{id}/offer"),key,json!({"actions":["cwd","system"],"confirmed":true}),None).await.0}
+ #[tokio::test]async fn one_shot_requires_matching_token_authenticated_offer_and_ready(){
+ let(s,a)=fixture();let(id,t)=open_mail(&s,&a,"mail-one",KEY).await;
+ assert_eq!(send(&a,&id,Some(KEY)).await,StatusCode::NOT_FOUND);
+ assert_eq!(poll(&a,&id,&t).await,(StatusCode::OK,json!({"actions":[]})));
+ for extra in [("origin","https://wink.test"),("cookie","x=y"),("referer","https://wink.test"),("x-access-key",KEY)]{assert_eq!(call(&a,Method::POST,&format!("{id}/take"),None,json!({"token":t}),Some(extra)).await.0,StatusCode::NOT_FOUND);}
+ assert_eq!(poll(&a,&id,&"0".repeat(64)).await.0,StatusCode::NOT_FOUND);
+ for bad in [json!({"actions":["cwd","cwd"],"confirmed":true}),json!({"actions":["cwd"],"confirmed":false}),json!({"actions":[],"confirmed":true})]{assert_eq!(call(&a,Method::POST,&format!("{id}/offer"),Some(KEY),bad,None).await.0,StatusCode::BAD_REQUEST);}
+ assert_eq!(send(&a,&id,None).await,StatusCode::NOT_FOUND);assert_eq!(send(&a,&id,Some(KEY)).await,StatusCode::OK);assert_eq!(send(&a,&id,Some(KEY)).await,StatusCode::CONFLICT);
+ let(x,y)=tokio::join!(poll(&a,&id,&t),poll(&a,&id,&t));assert_eq!([x.0,y.0].iter().filter(|&&s|s==StatusCode::OK).count(),1);
+ assert_eq!(if x.0==StatusCode::OK{x.1}else{y.1},json!({"actions":["cwd","system"]}));assert_eq!(poll(&a,&id,&t).await.0,StatusCode::NOT_FOUND);}
+ #[tokio::test]async fn distinct_target_replacement_and_revoke(){
+ let(s,a)=fixture();let(i,t)=open_mail(&s,&a,"mail-a",KEY).await;let(j,u)=open_mail(&s,&a,"mail-b",KEY).await;let(k,v)=open_mail(&s,&a,"mail-a",KEY).await;
+ assert_eq!(poll(&a,&i,&t).await.0,StatusCode::NOT_FOUND);assert_eq!(poll(&a,&k,&v).await.0,StatusCode::OK);assert_eq!(send(&a,&k,Some(KEY)).await,StatusCode::OK);
+ assert_eq!(poll(&a,&j,&v).await.0,StatusCode::NOT_FOUND);assert_eq!(poll(&a,&j,&u).await.1,json!({"actions":[]}));
+ assert_eq!(call(&a,Method::DELETE,&k,Some(KEY),json!(null),None).await.0,StatusCode::NO_CONTENT);assert_eq!(poll(&a,&k,&v).await.0,StatusCode::NOT_FOUND);}
+ #[tokio::test]async fn expired_credential_not_replaced_by_same_owner(){
+ let(s,a)=fixture();let(old,_)=s.store.web_sessions.create(hash(KEY),false).unwrap();let(new,_)=s.store.web_sessions.create(hash(KEY),false).unwrap();let(i,t)=open_mail(&s,&a,"mail-session",&old).await;
+ assert_eq!(poll(&a,&i,&t).await.0,StatusCode::OK);assert_eq!(send(&a,&i,Some(&new)).await,StatusCode::NOT_FOUND);assert_eq!(send(&a,&i,Some(&old)).await,StatusCode::OK);s.store.web_sessions.revoke(&hash(&old));assert_eq!(poll(&a,&i,&t).await.0,StatusCode::NOT_FOUND);}
+ #[tokio::test]async fn stale_target_fails_closed(){
+ let(s,a)=fixture();let(i,t)=open_mail(&s,&a,"mail-stale",KEY).await;assert_eq!(poll(&a,&i,&t).await.0,StatusCode::OK);s.sessions.close("mail-stale").unwrap();s.sessions.get_or_create("mail-stale").unwrap();assert_eq!(send(&a,&i,Some(KEY)).await,StatusCode::NOT_FOUND);assert_eq!(poll(&a,&i,&t).await.0,StatusCode::NOT_FOUND);}
+}

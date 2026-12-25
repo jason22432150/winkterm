@@ -2,8 +2,8 @@
 
 import {useAppDialog} from "@/lib/appConfirmation";
 import { rustHistoryBlock } from "@/lib/historyControls";
-import { useState, useRef, useEffect, useCallback } from "react";
-import { useChatWs, ChatMessage, ChatMode, ToolCall, ContentBlock, Conversation } from "@/lib/chatWs";
+import { useState, useRef, useEffect, useCallback, useMemo } from "react";
+import { useChatWs, ChatMessage, ChatMode, ToolCall, ContentBlock, Conversation, type SharedChatDestination } from "@/lib/chatWs";
 import axios from "@/lib/axios";
 import { useI18n } from "@/lib/i18n";
 import ReactMarkdown from "react-markdown";
@@ -11,6 +11,9 @@ import remarkGfm from "remark-gfm";
 import "./AIPanel.css";
 import RustToolPanel, { type ToolTargetOption } from "./RustToolPanel";
 import RustReviewerPanel from "./RustReviewerPanel";
+import SharedPtyPanel from "./SharedPtyPanel";
+import {newChatId, chatApiOrigin} from "@/lib/chatTransport";
+import {getApiBaseUrl} from "@/lib/config";
 
 import CliChatPanel,{names as cliNames} from "./CliChatPanel";
 import {desktopRequest} from "../DesktopAI/Models";
@@ -450,23 +453,48 @@ export default function AIPanel({ onClose, toolTargets = [], visible=true, onLoc
   const [modeDropdownOpen, setModeDropdownOpen] = useState(false);
   const [modelDropdownOpen, setModelDropdownOpen] = useState(false);
   const [models, setModels] = useState<ModelInfo[]>([]);
+  const [rustDestination,setRustDestination] = useState<SharedChatDestination|null>(null);
+  const inventoryAttempt=useRef(0);
+  const desktopScope=typeof window!=="undefined" && /^http:\/\/127\.0\.0\.1:\d+$/.test(window.location.origin) && backend.origin===window.location.origin;
+  const sharedScope=useMemo(()=>newChatId(),[authGeneration,backend.origin,visible,source,activeConvId,mode,
+    rustDestination?.provider,rustDestination?.model,rustDestination?.revision,isConnected]);
+  useEffect(()=>{chat.clearSharedDelivery();},[sharedScope,chat.clearSharedDelivery]);
+
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const modeDropdownRef = useRef<HTMLDivElement>(null);
   const modelDropdownRef = useRef<HTMLDivElement>(null);
   const isComposingRef = useRef(false);
 
   const fetchModels = useCallback(() => {
-    if (engine !== "python") { setModels([]); return; }
+    if (engine !== "python") {
+      setModels([]);
+      if(engine!=="rust"||!visible||!authGeneration){setRustDestination(null);return;}
+      const attempt=++inventoryAttempt.current;
+      const current=()=>attempt===inventoryAttempt.current&&getAccessKey()===authGeneration&&
+        chatApiOrigin(window.location.href,getApiBaseUrl(),axios.defaults.baseURL||"")===backend.origin;
+      axios.get("/api/ai/models",{timeout:10000}).then(res=>{
+        if(!current())return;
+        const inventory=res.data, route=Array.isArray(inventory?.routes)?inventory.routes.find((v:{mode?:string})=>v.mode==="chat"):null;
+        const effective=route?.effective;
+        const revision=inventory?.reviewer_revision;
+        setRustDestination(inventory?.enabled===true&&route?.implemented===true&&["configured","default"].includes(route.status)&&
+          effective&&["openai","ollama","anthropic"].includes(effective.provider)&&typeof effective.model==="string"&&effective.model.trim()&&
+          typeof revision==="string"&&revision.length>0?{provider:effective.provider,model:effective.model,revision}:null);
+      }).catch(()=>{if(attempt===inventoryAttempt.current)setRustDestination(null);});
+      return;
+    }
+    setRustDestination(null);
     axios.get("/api/settings").then((res) => {
       setModels(res.data.models || []);
       if (!model && res.data.selected_model) {
         switchModel(res.data.selected_model);
       }
     }).catch(() => {});
-  }, [engine, model, switchModel]);
+  }, [engine, model, switchModel,visible,authGeneration,backend.origin]);
 
   useEffect(() => {
     fetchModels();
+    return ()=>{inventoryAttempt.current++;};
   }, [fetchModels]);
 
   // Re-fetch models when panel gains focus (e.g. after settings change)
@@ -595,7 +623,9 @@ export default function AIPanel({ onClose, toolTargets = [], visible=true, onLoc
     working: locale==="zh"?"有回覆或工具正在執行／等待核准。請等待完成或自行停止，再管理對話；仍可關閉右側面板。":locale==="fr"?"Une réponse ou un outil est en cours ou attend votre accord. Attendez ou arrêtez-le avant de gérer les conversations. Vous pouvez fermer le panneau.":"A reply or tool is running or awaiting approval. Wait or stop it yourself before managing conversations. You can still close the panel.",
     title: locale==="zh"?"正在處理 AI 標題，完成後即可管理對話。":locale==="fr"?"Le titre est en cours de création. Attendez pour gérer les conversations.":"Wait for the title operation to finish before managing conversations.",
   };
-  const currentModelName = model ? (models.find(m => m.id === model)?.name || model) : null;
+  const currentModelName = engine==="rust"?(rustDestination
+    ?rustDestination.provider+" / "+rustDestination.model:null)
+    :model ? (models.find(m => m.id === model)?.name || model) : null;
 
   return (
     <div className="ai-panel">
@@ -642,7 +672,16 @@ export default function AIPanel({ onClose, toolTargets = [], visible=true, onLoc
           <option value="api">{locale==="zh"?"模型 API／本機模型":"Model API / local model"}</option>
           {providers.map(p=><option key={p.provider} value={p.provider}>{cliNames[p.provider]}{p.usable?"":locale==="zh"?"（查看狀態）":" (see status)"}</option>)}
         </select></label>}
-      {source!=="api"?visible&&(cli?<CliChatPanel key={[source,cli.chat_selection,cli.chat_capability,cli.usable,authGeneration].join(":")} row={cli} zh={locale==="zh"} refresh={()=>setRefresh(x=>x+1)} onSetup={()=>onLocalSetup?.()}/>:<p role="status">{locale==="zh"?"本機 CLI 已離線。":"Local CLI unavailable."} <button onClick={()=>setSource("api")}>{locale==="zh"?"返回模型對話":"Back to model chat"}</button></p>):<>
+      {source!=="api"?visible&&(cli?<CliChatPanel key={[source,cli.chat_selection,cli.chat_capability,cli.usable,authGeneration].join(":")} row={cli} zh={locale==="zh"} refresh={()=>setRefresh(x=>x+1)} onSetup={()=>onLocalSetup?.()} targets={toolTargets}/>:<p role="status">{locale==="zh"?"本機 CLI 已離線。":"Local CLI unavailable."} <button onClick={()=>setSource("api")}>{locale==="zh"?"返回模型對話":"Back to model chat"}</button></p>):<>
+      {engine==="rust"&&visible&&desktopScope&&isConnected&&rustDestination&&<SharedPtyPanel
+        key={sharedScope} targets={toolTargets} zh={locale==="zh"} scope={sharedScope}
+        source={rustDestination.provider+" / "+rustDestination.model}
+        busy={isStreaming||rustToolBusy||titleBusy}
+        answer={chat.sharedAnswer}
+        onRequest={(prompt,id)=>!!rustDestination&&getAccessKey()===authGeneration&&chat.sendSharedMessage(prompt,id,rustDestination)}/>}
+      {engine==="rust"&&visible&&<div className="cli-chat-source"><span data-api-chat-model>{locale==="zh"?"Chat 模型：":"Chat model: "}{currentModelName||(locale==="zh"?"尚未設定":"Not configured")}</span>
+        <small>{locale==="zh"?"在設定的「各功能模型路由」選擇 Chat 模型。":"Choose the Chat model in Settings → Task model routing."}</small>
+        <button type="button" disabled={isStreaming||rustToolBusy||titleBusy} onClick={fetchModels}>{locale==="zh"?"重新讀取模型狀態":"Refresh model status"}</button></div>}
       <ConvTabs
         conversations={conversations}
         activeConvId={activeConvId}
@@ -681,7 +720,8 @@ export default function AIPanel({ onClose, toolTargets = [], visible=true, onLoc
           </div>
         )}
         <div ref={messagesEndRef} />
-        {engine === "rust" && <RustToolPanel key={activeConvId} chat={chat} targets={toolTargets} />}
+        {engine === "rust" && <div><small>{locale==="zh"?"下方獨立工具不在共用終端機內執行。":"Independent tools below do not run inside the shared terminal."}</small>
+          <RustToolPanel key={activeConvId} chat={chat} targets={toolTargets} /></div>}
         {engine === "rust" && isConnected && <RustReviewerPanel key={"review-"+activeConvId} />}
       </div>
 

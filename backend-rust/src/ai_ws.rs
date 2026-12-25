@@ -320,7 +320,7 @@ struct Generation {
     id: uuid::Uuid,
     conv_id: String,
     prompt: String,
-    revision: String,
+    revision: Option<String>,
     events: mpsc::Receiver<Result<ModelEvent, &'static str>>,
     worker: JoinHandle<()>,
 }
@@ -879,20 +879,25 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                 Some(start)
                             } else { Some(ChatEvent::Error { message: "Model generation capacity reached" }) }
                         }
-                        Ok(ChatRequest::Chat { conv_id, content }) => {
+                        Ok(ChatRequest::Chat { conv_id, content, expected }) => {
                             if active.is_some() || preview.is_some() {
                                 active.take();
                                 preview.take();
                                 stream.stop();
                                 Some(ChatEvent::Error { message: "A chat generation is already running" })
                             } else if let Ok(permit) = runtime.slots.clone().try_acquire_owned() {
-                                let selected = match selected_chat(&runtime, &store).await {
+                                let (selected, stamp) = match selected_title_model(&runtime, &store).await {
                                     Ok(selected) => selected,
                                     Err(message) => {
                                         if !send_event(&mut sink, ChatEvent::Error { message }).await { break; }
                                         continue;
                                     }
                                 };
+                                if expected.as_ref().is_some_and(|e| e.provider != selected.kind.name() ||
+                                    e.model != selected.model || e.revision != runtime.reviewer_revision(stamp.registry_revision)) {
+                                    if !send_event(&mut sink, ChatEvent::Error { message: "Shared Chat destination changed; refresh and review again" }).await { break; }
+                                    continue;
+                                }
                                 if displayed_model != selected.model {
                                     displayed_model = selected.model.clone();
                                     if !send_event(&mut sink, ChatEvent::ModelChanged { model: displayed_model.clone() }).await { break; }
@@ -911,13 +916,21 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                                 let auth = lease.clone();
                                 let request_id = conv_id.clone();
                                 let prompt = content.clone();
-                                let (revision, messages) = match history_job(&store, move || db.prepare_chat(&auth, &request_id, &prompt)).await {
-                                    Ok(result) => result,
-                                    Err(message) => {
-                                        if !send_event(&mut sink, ChatEvent::Error { message }).await { break; }
-                                        continue;
+                                let (revision, messages) = if expected.is_some() {
+                                    (None, vec![crate::ai_history::ModelMessage::user(content.clone())])
+                                } else {
+                                    match history_job(&store, move || db.prepare_chat(&auth, &request_id, &prompt)).await {
+                                        Ok((revision, messages)) => (Some(revision), messages),
+                                        Err(message) => {
+                                            if !send_event(&mut sink, ChatEvent::Error { message }).await { break; }
+                                            continue;
+                                        }
                                     }
                                 };
+                                if expected.is_some() && !selected_title_model(&runtime, &store).await.is_ok_and(|(_, fresh)| fresh == stamp) {
+                                    if !send_event(&mut sink, ChatEvent::Error { message: "Shared Chat destination changed; refresh and review again" }).await { break; }
+                                    continue;
+                                }
                                 let (id, start) = match stream.begin(conv_id.clone()) {
                                     Ok(value) => value,
                                     Err(_) => break,
@@ -1131,12 +1144,12 @@ pub(crate) async fn socket(ws: WebSocket, runtime: Arc<ChatRuntime>, lease: ApiL
                     let mut generation = generation;
                     match (&mut generation.worker).await {
                         Ok(()) => {
-                            if let Some(ChatEvent::End { content }) = &event {
+                            if let (Some(ChatEvent::End { content }), Some(revision)) = (&event, &generation.revision) {
                                 let db = store.clone();
                                 let auth = lease.clone();
                                 let id = generation.conv_id.clone();
                                 let prompt = generation.prompt.clone();
-                                let revision = generation.revision.clone();
+                                let revision = revision.clone();
                                 let answer = content.clone();
                                 match history_job(&store, move || db.record_chat(&auth, &id, &revision, prompt, answer)).await {
                                     Ok(true) => {

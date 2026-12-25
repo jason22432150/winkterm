@@ -78,7 +78,7 @@ async fn require_role(headers: &HeaderMap, state: &AppState, required: Role) -> 
 /// Authenticate the initial request and capture its exact non-secret
 /// credential digest. A user rotated to a different key cannot borrow
 /// the newer token to complete an operation that used the old one.
-async fn require_transfer_lease(
+pub(crate) async fn require_transfer_lease(
     headers: &HeaderMap, state: &AppState,
 ) -> Result<(Principal, ApiLease), Response> {
     let principal = require_role(headers, state, Role::Operator).await?;
@@ -122,7 +122,7 @@ pub fn router_with_chat_and_vnc(state: AppState, chat: Option<Arc<crate::ai_ws::
     let identity_admission = crate::rate_limit::IdentityAdmission::new(
         state.config.clone(), state.store.clone(),
     );
-    let routes = Router::new().merge(crate::desktop_ai::routes()).merge(crate::desktop_agents::routes()).merge(crate::desktop_cloud::routes())
+    let routes = Router::new().merge(crate::desktop_ai::routes()).merge(crate::desktop_agents::routes()).merge(crate::desktop_cloud::routes()).merge(crate::shared_pty::routes())
         .route("/", get(root))
         .route("/health", get(health))
         .route("/api/auth/status", get(auth_status))

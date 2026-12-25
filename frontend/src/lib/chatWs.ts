@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { getApiBaseUrl, getWsBaseUrl } from "./config";
 import { chatApiOrigin, chatEngine, newChatId, rustChatUrl, type ChatEngine } from "./chatTransport";
 import { getAccessKey } from "./auth";
+import {sharedDelivery,type SharedTurn} from "./sharedChatDelivery.mjs";
 import { useBackendEngine } from "./backendEngine";
 import { legacyChatSocketUrl } from "./terminalTransport";
 import axios from "./axios";
@@ -34,6 +35,8 @@ export interface ChatMessage {
 }
 
 export type ChatMode = "chat" | "craft" | "ask";
+export type SharedChatDestination = {provider:string; model:string; revision:string};
+export type SharedChatAnswer = {id:string; text:string};
 
 export interface ToolApproval {
   approvalId: string;
@@ -155,6 +158,12 @@ export function useChatWs() {
   const messageQueueRef = useRef<string[]>([]);
   const activeConvIdRef = useRef<string>(initialConv.id);
   const streamingConvIdRef = useRef<string>("");
+  const sharedTurn = useRef<SharedTurn | null>(null);
+  const [sharedAnswer,setSharedAnswer] = useState<SharedChatAnswer|null>(null);
+  const clearSharedDelivery = useCallback(() => {
+    if(sharedTurn.current) sharedTurn.current.cancelled = true;
+    setSharedAnswer(null);
+  },[]);
 
   // Closing the chat socket invalidates its grants and requests cancellation.
   // It never implies a remote SSH process has definitely stopped.
@@ -164,6 +173,8 @@ export function useChatWs() {
     connectAbort.current = null;
     connecting.current = false;
     rustSocketCheck.current = null;
+    sharedTurn.current = null;
+    setSharedAnswer(null);
     const ws = wsRef.current;
     wsRef.current = null;
     rustSession.current.reset();
@@ -336,6 +347,16 @@ export function useChatWs() {
     title?: string;
     approval_id?: string;
   }) => {
+    const delivery=sharedDelivery(engineRef.current==="rust"?sharedTurn.current:null,data,activeConvIdRef.current);
+    if(delivery){
+      if(delivery.ended){
+        if(delivery.answer)setSharedAnswer(delivery.answer);
+        sharedTurn.current=null;
+        isStreamingRef.current=false;
+        setState(s=>({...s,isStreaming:false,pendingApproval:null,error:data.type==="error"?(data.message||"Shared Chat error"):null}));
+      }
+      return;
+    }
     if (engineRef.current === "rust" &&
         (data.type === "thinking" || data.type === "token" || data.type === "end")) {
       const convId = streamingConvIdRef.current;
@@ -649,6 +670,25 @@ export function useChatWs() {
       setState((s) => ({ ...s, isStreaming: false, error: "Chat send failed" }));
     }
   }, [closeRustSocket]);
+
+  const sendSharedMessage = useCallback((content:string,id:string,expected:SharedChatDestination):boolean=>{
+    const ws=wsRef.current;
+    if(engineRef.current!=="rust"||!ws||ws.readyState!==WebSocket.OPEN||
+        isStreamingRef.current||historyMutation.current||rustSession.current.busy||sharedTurn.current||
+        !content.trim()||new TextEncoder().encode(content).length>8192||!id||
+        !expected.provider||!expected.model||!expected.revision) return false;
+    try{if(!rustSocketCheck.current) throw new Error("Missing socket identity");rustSocketCheck.current();}
+    catch{closeRustSocket("Chat backend changed");return false;}
+    const conv=activeConvIdRef.current;
+    rustSession.current.reset();
+    sharedTurn.current={id,conv,started:false,cancelled:false};
+    setSharedAnswer(null);
+    streamingConvIdRef.current=conv;
+    isStreamingRef.current=true;
+    setState(s=>({...s,isStreaming:true,error:null}));
+    try{ws.send(JSON.stringify({type:"chat",conv_id:conv,content,expected}));return true;}
+    catch{sharedTurn.current=null;isStreamingRef.current=false;setState(s=>({...s,isStreaming:false,error:"Shared Chat send failed"}));return false;}
+  },[closeRustSocket]);
 
   // Send message: queue if streaming, otherwise send directly
   const sendMessage = useCallback((content: string) => {
@@ -1016,6 +1056,11 @@ export function useChatWs() {
 
   // Stop generation
   const stopGeneration = useCallback(() => {
+    clearSharedDelivery();
+    if(sharedTurn.current){
+      closeRustSocket("Shared Chat stopped; reconnect to continue");
+      return;
+    }
     if (engineRef.current === "rust" && rustSession.current.busy) {
       cancelRustTool();
       return;
@@ -1029,7 +1074,7 @@ export function useChatWs() {
 
       wsRef.current.send(JSON.stringify({ type: "stop" }));
     }
-  }, [cancelRustTool]);
+  }, [cancelRustTool,clearSharedDelivery,closeRustSocket]);
 
   // ask mode: approve or deny the pending tool call
   const sendToolDecision = useCallback((approvalId: string, approved: boolean) => {
@@ -1124,6 +1169,9 @@ export function useChatWs() {
     clearRustTool,
     cancelRustTool,
     sendMessage,
+    sendSharedMessage,
+    sharedAnswer,
+    clearSharedDelivery,
     stopGeneration,
     sendToolDecision,
     interruptAndSend,

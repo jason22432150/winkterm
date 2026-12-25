@@ -1443,3 +1443,6 @@
    Give it its own row below the CLI actions, including in narrow sidebars.
    WKWebView desktop sessions do not have this control; no gap is reserved. */
 body:has([data-winkterm-floating-session-control]) .cli-chat-compose { padding-bottom: calc(3.25rem + env(safe-area-inset-bottom, 0px)); }
+.shared-pty-body{display:grid;gap:.35rem;max-height:42vh;overflow:auto;padding:.4rem}
+.shared-pty-body p,.shared-pty-body pre{margin:.15rem 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.shared-pty-body textarea,.shared-pty-body input:not([type=checkbox]){box-sizing:border-box;width:100%}

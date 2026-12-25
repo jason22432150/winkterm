@@ -9,7 +9,7 @@ const MAX_OUTPUT: usize = 1024 * 1024;
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ChatRequest {
-    Chat { conv_id: String, content: String },
+    Chat { conv_id: String, content: String, #[serde(default)] expected: Option<ChatExpectation> },
     PreviewTool { mode: String, conv_id: String, content: String,
         #[serde(default)] target: Option<crate::ai_target::TargetSpec>,
         #[serde(default)] scope: ExecutionScope },
@@ -18,6 +18,14 @@ pub enum ChatRequest {
     Stop,
     DeleteConv { conv_id: String },
     SwitchMode { mode: String },
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatExpectation {
+    pub provider: String,
+    pub model: String,
+    pub revision: String,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -77,6 +85,15 @@ pub fn parse_request(frame: &str) -> Result<ChatRequest, &'static str> {
             return Err("Only text chat is available");
         }
         _ => {}
+    }
+    if let ChatRequest::Chat { expected: Some(expected), .. } = &request {
+        if !matches!(expected.provider.as_str(), "openai" | "ollama" | "anthropic") ||
+            expected.model.is_empty() || expected.model.len() > 160 ||
+            expected.model.chars().any(char::is_control) ||
+            expected.revision.is_empty() || expected.revision.len() > 128 ||
+            expected.revision.chars().any(char::is_control) {
+            return Err("Invalid shared Chat destination");
+        }
     }
     if let ChatRequest::PreviewTool { mode, target, scope, .. } = &request {
         if !matches!(mode.as_str(), "craft" | "ask") { return Err("Invalid tool preview mode"); }
@@ -184,7 +201,7 @@ mod tests {
     #[test]
     fn frontend_wire_contract() {
         assert_eq!(parse_request(r#"{"type":"chat","conv_id":"123","content":"你好"}"#),
-            Ok(ChatRequest::Chat { conv_id: "123".into(), content: "你好".into() }));
+            Ok(ChatRequest::Chat { conv_id: "123".into(), content: "你好".into(), expected: None }));
         assert_eq!(parse_request(r#"{"type":"stop"}"#), Ok(ChatRequest::Stop));
         assert_eq!(parse_request(r#"{"type":"delete_conv","conv_id":"123"}"#), Ok(ChatRequest::DeleteConv { conv_id: "123".into() }));
         assert!(parse_request(r#"{"type":"delete_conv","conv_id":"../x"}"#).is_err());
@@ -192,6 +209,21 @@ mod tests {
             json!({"type":"start","conv_id":"123"}));
         assert_eq!(serde_json::to_value(ChatEvent::End { content: "你好".into() }).unwrap(),
             json!({"type":"end","content":"你好"}));
+    }
+
+    #[test]
+    fn shared_chat_requires_valid_destination_and_rejects_extra_authority() {
+        let mut frame = json!({"type":"chat","conv_id":"abc","content":"diagnose",
+            "expected":{"provider":"openai","model":"local","revision":"fixture:1"}});
+        assert!(matches!(parse_request(&frame.to_string()), Ok(ChatRequest::Chat { expected:Some(_), .. })));
+        frame["expected"]["provider"] = json!("codex");
+        assert!(parse_request(&frame.to_string()).is_err());
+        frame["expected"]["provider"] = json!("openai");
+        frame["expected"]["model"] = json!("");
+        assert!(parse_request(&frame.to_string()).is_err());
+        frame["expected"]["model"] = json!("local");
+        frame["expected"]["terminal_id"] = json!("other");
+        assert!(parse_request(&frame.to_string()).is_err());
     }
 
     #[test]

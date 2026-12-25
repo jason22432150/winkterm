@@ -51,6 +51,7 @@ pub mod ai_tool;
 pub mod managed_tool_registry;
 
 mod ai_target;
+mod shared_pty;
 
 pub mod ai_local_exec;
 
