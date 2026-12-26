@@ -11,6 +11,7 @@ import { chatApiOrigin } from "@/lib/chatTransport";
 import "@/components/SettingsPanel/SettingsPanel.css";
 import "./RustAISettings.css";
 import RustSessionInventory from "./RustSessionInventory";
+import {findSettings,settingsSections,setupSection,type Section} from "./navigation";
 import GeneralPreferences from "./GeneralPreferences";
 import TerminalAppearance from "./TerminalAppearance";
 import DesktopAI from "@/components/DesktopAI";
@@ -33,7 +34,7 @@ export default function RustAISettings({localSetup=0,modelSetup=0}:{localSetup?:
   const tr = (en: string, tw: string) => zh ? tw : en;
   const [inventory, setInventory] = useState<Inventory | null>(null);
   const [admin, setAdmin] = useState(false);
-  const [desktopAvailable,setDesktopAvailable]=useState(false);
+  const [desktopAvailable,setDesktopAvailable]=useState<boolean|null>(null);
   const [keys, setKeys] = useState<Key[] | null>(null);
   const [registry, setRegistry] = useState<ManagedRegistry | null>(null);
   const [busy, setBusy] = useState(true);
@@ -44,15 +45,28 @@ export default function RustAISettings({localSetup=0,modelSetup=0}:{localSetup?:
   const active = useRef(false);
   const running = useRef(false);
 
-  const focusedSetup = useRef(0);
-  useEffect(() => {
-    if (!modelSetup || focusedSetup.current===modelSetup || !inventory || busy) return;
-    const selector = document.getElementById("rust-route-chat");
-    if (!selector) return;
-    focusedSetup.current=modelSetup;
-    selector.scrollIntoView({block:"center"});
-    selector.focus({preventScroll:true});
-  }, [modelSetup,inventory,busy]);
+  const [section,setSection]=useState<Section>(()=>localSetup?"local":modelSetup?"routes":"general");
+  const [query,setQuery]=useState("");
+  const pane=useRef<HTMLDivElement>(null);
+  const lastIntent=useRef({local:0,model:0});
+  const target=useRef<Section|null>(null);
+  function navigate(id:Section,focus=true) {
+    setSecret("");setEditing(null);setMessage("");setSection(id);
+    target.current=focus?id:null;
+  }
+  useEffect(()=>{
+    const next={local:localSetup,model:modelSetup};
+    const requested=setupSection(lastIntent.current,next);
+    lastIntent.current=next;
+    if(requested){setQuery("");navigate(requested);}
+  },[localSetup,modelSetup]);
+  useEffect(()=>{
+    if(target.current!==section)return;
+    const focus=section==="routes"&&modelSetup?document.getElementById("rust-route-chat"):
+      section==="local"&&localSetup?pane.current?.querySelector<HTMLElement>("[data-local-provider]"):
+      document.getElementById("rust-settings-title");
+    if(focus){target.current=null;pane.current?.scrollTo(0,0);focus.focus({preventScroll:true});}
+  },[section,localSetup,modelSetup,inventory,busy,desktopAvailable]);
 
   function guard() {
     const configured = getApiBaseUrl();
@@ -213,22 +227,44 @@ export default function RustAISettings({localSetup=0,modelSetup=0}:{localSetup?:
     orphaned: tr("Orphaned", "無對應模型"),
   } as Record<string, string>)[status] || status;
 
+  const options=findSettings(query,desktopAvailable===true);
+  const current=settingsSections.find(s=>s.id===section)!;
   return <section className="settings-panel rust-ai-settings" aria-busy={busy}>
-    <div className="settings-header"><span className="settings-header-title">{tr("Rust AI settings", "Rust AI 設定")}</span></div>
-    <div className="rust-ai-content">
-      <GeneralPreferences />
-      <TerminalAppearance />
-      <RustSessionInventory />
-      <DesktopAI localSetup={localSetup} zh={zh} onAvailability={setDesktopAvailable} onChanged={()=>{void refresh().catch(()=>{});}}/>
+    <div className="settings-header"><span className="settings-header-title">{tr("Settings","設定")}</span></div>
+    <div className="settings-shell rust-settings-shell">
+      <nav className="rust-settings-nav" aria-label={tr("Settings categories","設定分類")}>
+        <input type="search" className="settings-input" aria-label={tr("Search settings","搜尋設定")} placeholder={tr("Search settings…","搜尋設定…")} value={query} onChange={e=>setQuery(e.target.value)}/>
+        {(["app","ai","security"] as const).map(group=>{
+          const items=options.filter(s=>s.group===group);
+          return items.length>0&&<div key={group} className="rust-nav-group">
+            <h3>{group==="app"?tr("Application","應用程式"):group==="ai"?tr("AI workspace","AI 工作區"):tr("Security","安全性")}</h3>
+            {items.map(s=><button key={s.id} type="button" className={"settings-nav-item"+(section===s.id?" active":"")} data-settings-section={s.id}
+              aria-current={section===s.id?"page":undefined} onClick={()=>navigate(s.id)}>{zh?s.zh:s.en}</button>)}
+          </div>;
+        })}
+        {!options.length&&<p role="status">{tr("No matching settings.","沒有符合的設定。")}</p>}
+      </nav>
+      <div ref={pane} className="rust-ai-content rust-settings-pane" role="region" aria-labelledby="rust-settings-title">
+        <p className="rust-breadcrumb">{tr("Settings","設定")} › {current.group==="app"?tr("Application","應用程式"):current.group==="ai"?tr("AI workspace","AI 工作區"):tr("Security","安全性")}</p>
+        <h2 tabIndex={-1} id="rust-settings-title">{zh?current.zh:current.en}</h2>
+        {section==="general"&&<GeneralPreferences />}
+        {section==="appearance"&&<TerminalAppearance />}
+        {section==="sessions"&&<RustSessionInventory />}
+        <DesktopAI onNavigate={id=>navigate(id,false)} section={section} zh={zh} onAvailability={setDesktopAvailable} onChanged={()=>{void refresh().catch(()=>{});}}/>
+        {(section==="local"||section==="cloud")&&desktopAvailable!==true&&<p role="status">{desktopAvailable===null?tr("Checking desktop availability…","正在檢查桌面功能…"):tr("Available only in a connected desktop app.","僅可在已連線的桌面應用程式中使用。")}</p>}
       {message && <p role="status" data-rust-ai-message>{message}</p>}
       {inventory && <>
+        {section==="models"&&<>
         <p>{tr("Configuration status does not indicate live connectivity.", "配置狀態不代表已連線。")}</p>
         {registry ? <ManagedProfilesEditor key={registry.revision} registry={registry} busy={busy} zh={zh} onSave={saveProfiles} /> : admin && !desktopAvailable && <p>{tr("Model profiles are startup-managed or the managed registry is unavailable. Enable WINKTERM_AI_MANAGED=1 with RBAC and vault to edit profiles.", "模型由啟動設定管理，或管理模式無法使用。啟用 WINKTERM_AI_MANAGED=1、RBAC 及 Vault 後即可編輯。")}</p>}
         {!admin && <p>{tr("Read only", "唯讀")}</p>}
         {!inventory.enabled && <p>{tr("AI is disabled.", "AI 尚未啟用。")}</p>}
         <h3>{tr("Models", "模型清單")}</h3>
         <ul>{inventory.models.map(m => <li key={modelValue(m)}>{m.provider} / {m.model}{m.is_default && " — " + statusLabel("default")} {admin && <button className="settings-btn settings-btn-secondary rust-model-probe" disabled={busy} onClick={() => void probe(m)}>{tr("Test connection", "測試連線")}</button>}</li>)}</ul>
-        <h3>{tr("Task model routing", "各功能模型路由")}</h3>
+        </>}
+        {section==="routes"&&<>
+        {!admin&&<p>{tr("Read only","唯讀")}</p>}
+        {!inventory.enabled&&<p>{tr("AI is disabled.","AI 尚未啟用。")}</p>}
         {inventory.routes.map(route => {
           const selected = route.configured ? modelValue(route.configured) : "";
           const unavailable = !!selected && !inventory.models.some(m => modelValue(m) === selected);
@@ -259,8 +295,9 @@ export default function RustAISettings({localSetup=0,modelSetup=0}:{localSetup?:
             </>}
           </div>;
         })}
-        {!desktopAvailable && <h3>{tr("Encrypted API keys", "加密 API Key")}</h3>}
-        {keys === null ? !desktopAvailable && <p>{tr("Key management requires an administrator and enabled vault.", "金鑰管理需要管理員及已啟用的 Vault。")}</p>
+        </>}
+        {section==="keys"&&<>
+        {keys === null ? <p>{tr("Key management requires an administrator and enabled vault.", "金鑰管理需要管理員及已啟用的 Vault。")}</p>
           : keys.length === 0 ? <p>{tr("No vault-backed profiles.", "沒有使用 Vault 的模型。")}</p>
           : keys.map(item => <div className="rust-ai-row" key={item.id} data-key-id={item.id}>
             <span>{item.provider} / {item.model} — <span className="rust-key-status">{statusLabel(item.status)}</span></span>
@@ -278,7 +315,8 @@ export default function RustAISettings({localSetup=0,modelSetup=0}:{localSetup?:
               <button type="button" className="settings-btn settings-btn-secondary" onClick={() => { setSecret(""); setEditing(null); }}>{tr("Cancel", "取消")}</button>
             </form>}
           </div>)}
+        </>}
       </>}
-    </div>
+    </div></div>
   </section>;
 }

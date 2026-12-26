@@ -24,7 +24,7 @@ def run(web):
             if p=="/api/auth/status":return self.reply(dict(authenticated=True,configured=True,local=True,role="admin",session_id="winkterm-session-id-"+"0"*32))
             if p=="/api/chat/conversations":return self.reply(dict(conversations=[]))
             if p=="/api/desktop-ai/models":return self.reply(dict(revision=0,profiles=[]))
-            if p=="/api/ai/models":return self.reply(dict(enabled=False,models=[],routes=[]))
+            if p=="/api/ai/models":return self.reply(dict(enabled=True,models=[],routes=[dict(mode="chat",implemented=True,configured=None,effective=None,status="unconfigured")]))
             if p.startswith('/api/desktop-ai/agents'):
                 if self.headers.get('X-Access-Key')!='winkterm-session-id-'+'0'*32:return self.reply({},401)
                 v=json.loads(self.rfile.read(int(self.headers.get('Content-Length',0))) or b'{}')
@@ -70,6 +70,44 @@ def run(web):
             page.route('**/*',lambda r:r.continue_() if r.request.url.startswith((origin+'/','data:','blob:')) else r.abort())
             page.add_init_script("localStorage.setItem('winkterm-language','en');localStorage.setItem('winkterm-theme','dark');")
             page.goto(origin); sources=page.locator('[data-cli-chat-source]:visible');expect(sources).to_be_visible()
+            # Follow the Chat deep link through the real app; selecting and searching must not send model requests.
+            page.get_by_role('button',name='Choose Chat model…').click()
+            expect(page.locator('#rust-route-chat')).to_be_focused()
+            search=page.get_by_role('searchbox',name='Search settings')
+            search.fill('CoDeX')
+            expect(page.locator('[data-settings-section]')).to_have_count(1)
+            page.locator('[data-settings-section="local"]').click()
+            expect(page.locator('[data-cli-path-input]')).to_be_visible()  # no native picker in this fixture
+            search.fill('absent-fixture')
+            expect(page.get_by_text('No matching settings.')).to_be_visible()
+            search.fill('')
+            page.locator('[data-settings-section="models"]').click()
+            expect(page.locator('[data-desktop-models] form')).to_have_count(0)
+            page.locator('[data-model-add]').click()
+            expect(page.get_by_role('heading',name='Add model')).to_be_focused()
+            expect(page.locator('[data-desktop-models] button[type=submit]')).to_be_disabled()
+            page.locator('[data-model-custom-id]').fill("fixture-model")
+            expect(page.locator('[data-desktop-models] button[type=submit]')).to_be_enabled()
+            page.locator('[data-desktop-models] form').get_by_role('button',name='Cancel').click()
+            expect(page.locator('[data-desktop-models] form')).to_have_count(0)
+            # Keep settings mounted and usable across the layout breakpoint.
+            initial_size=page.viewport_size
+            page.locator('[data-settings-section="general"]').click()
+            page.locator('#rust-pref-theme').select_option('light')
+            page.locator('[data-settings-section="models"]').click()
+            page.locator('[data-model-add]').click()
+            page.locator('[data-model-custom-id]').fill('draft-to-preserve')
+            page.set_viewport_size({'width':390,'height':844})
+            compact=page.locator('.side-panel-overlay .rust-settings-pane')
+            expect(compact.locator('[data-model-custom-id]')).to_have_value('draft-to-preserve')
+            for category in ['local','cloud','routes','keys','general']:
+                page.locator(f'[data-settings-section="{category}"]').click()
+                expect(page.locator(f'[data-settings-section="{category}"]')).to_have_attribute('aria-current','page')
+                assert compact.evaluate('e=>e.scrollWidth <= e.clientWidth+1')
+            page.locator('#rust-pref-theme').select_option('dark')
+            page.set_viewport_size(initial_size)
+            expect(page.locator('.settings-desktop-host .rust-settings-pane')).to_be_visible()
+            assert not started and not fetched and account['starts']==0
             assert not started and not fetched
             sources.select_option('cursor');expect(page.get_by_text('This CLI cannot guarantee',exact=False)).to_be_visible()
             sources.select_option('claude');expect(page.get_by_text('Use the official interactive',exact=False)).to_be_visible()

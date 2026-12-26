@@ -34,7 +34,7 @@ def run(binary,web):
                     assert any(c["httpOnly"] for c in ctx.cookies() if c["name"].startswith("winkterm_session_"))
                     selector.select_option("codex");expect(page.get_by_text("verify the installed Codex CLI",exact=False)).to_be_visible()
                     page.get_by_role("button",name="Open Local agents",exact=True).click()
-                    expect(page.locator("[data-desktop-ai-workspace] [role=tab][aria-selected=true]")).to_have_text("Local agents")
+                    expect(page.locator("[data-settings-section=local][aria-current=page]")).to_have_text("Local agents")
                     path_picker=page.locator("[data-cli-path-select]:visible")
                     path_picker.select_option(str(cli))
                     page.get_by_role("button",name="Verify installed CLI",exact=True).click()

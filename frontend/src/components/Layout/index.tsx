@@ -411,14 +411,11 @@ export default function SplitLayout({ aiPanel }: LayoutProps) {
             ) : (
               sshPanel
             ))}
-          {activeActivity === "settings" &&
-            (isCompact ? (
-              <div className="side-panel-overlay">
-                <SettingsPanel localSetup={localSetup} modelSetup={modelSetup} />
-              </div>
-            ) : (
+          {activeActivity === "settings" && (
+            <div className={isCompact ? "side-panel-overlay" : "settings-desktop-host"}>
               <SettingsPanel localSetup={localSetup} modelSetup={modelSetup} />
-            ))}
+            </div>
+          )}
         </div>
 
         </div>

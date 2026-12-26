@@ -145,6 +145,13 @@ try {
   // Opt-in live Rust inventory uses a single header-authenticated stream,
   // never a permanent URL key or the legacy Python polling endpoint.
   await page.click('.activity-item[title="Settings"]');
+  const search=await page.waitForSelector('[type="search"][aria-label="Search settings"]',{visible:true});
+  await search.type("scrollback");
+  assert.equal(await page.$$eval("[data-settings-section]",nodes=>nodes.map(n=>n.dataset.settingsSection).join(",")),"appearance");
+  await page.click('[data-settings-section="appearance"]');
+  await page.waitForSelector("#rust-terminal-size",{visible:true});
+  await search.click({clickCount:3});await page.keyboard.press("Backspace");
+  await page.click('[data-settings-section="sessions"]');
   const inventory='[data-rust-session-inventory]';
   await page.waitForSelector(inventory,{visible:true});
   const eventResponse=page.waitForResponse(r=>r.url()===origin+"/api/session-events");
@@ -161,6 +168,10 @@ try {
   assert.equal(await page.$eval(inventory+" [data-session-auto-refresh]",el=>el.checked),false);
   if(desktop){
     const models="[data-desktop-models]";
+    await page.click('[data-settings-section="models"]');
+    await page.waitForSelector("[data-model-add]",{visible:true});
+    assert.equal(await page.$(models+" form"),null);
+    await page.click("[data-model-add]");
     await page.waitForSelector(models+" form",{visible:true});
     const fields=await page.$$(models+" form input[required]");
     assert.equal(fields.length,2);
@@ -212,7 +223,7 @@ try {
         return original(input,init);
       };
     },{cliPath,projectPath});
-    const localTab=await page.waitForFunction(()=>[...document.querySelectorAll("[role=tab]")].find(b=>b.textContent==="Local agents"));await localTab.asElement().click();
+    await page.click('[data-settings-section="local"]');
     await page.waitForFunction(path=>[...document.querySelectorAll("[data-cli-path-select] option")].some(o=>o.value===path),{},cliPath);
     await page.select("[data-cli-path-select]",cliPath);
     assert.equal(await page.$eval("[data-cli-path-input]",el=>el.value),cliPath);

@@ -592,6 +592,7 @@ try {
   const inventory = "[data-rust-session-inventory]";
   async function refreshInventory(target, expectedStatus, expectedState) {
     await target.click('.activity-item[title="Settings"]');
+    await target.click('[data-settings-section="sessions"]');
     await target.waitForSelector(inventory, {visible:true});
     const response = await request(target, "/api/sessions", "GET",
       () => target.click(inventory + " button"), expectedStatus);
