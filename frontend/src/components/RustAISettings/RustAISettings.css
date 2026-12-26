@@ -43,7 +43,12 @@
 /* The application shell and theme tokens remain the source of truth. */
 .rust-settings-shell { container-type:inline-size; min-width:0; }
 .rust-settings-nav { flex:0 0 clamp(150px,22%,210px); padding:14px 8px; overflow:auto; border-inline-end:1px solid var(--border-default); background:var(--bg-tertiary); }
-.rust-settings-nav input { width:100%; min-width:0; box-sizing:border-box; }
+.rust-settings-search { position:relative; min-width:0; }
+.rust-settings-search input { width:100%; min-width:0; box-sizing:border-box; padding-inline-end:34px; }
+.rust-settings-search input::-webkit-search-cancel-button { appearance:none; }
+.rust-settings-search-clear { position:absolute; inset-inline-end:3px; inset-block:3px; width:28px; border:0; border-radius:var(--radius-sm); background:transparent; color:var(--fg-primary); font-size:19px; line-height:1; cursor:pointer; }
+.rust-settings-search-clear:hover { background:var(--bg-hover); }
+.rust-settings-search-clear:focus-visible { outline:2px solid var(--accent-primary); outline-offset:-2px; }
 .rust-settings-nav .rust-nav-group h3 { font-size:11px; letter-spacing:.06em; color:var(--fg-secondary); margin:18px 10px 5px; font-weight:600; }
 .rust-settings-nav .settings-nav-item { min-height:34px; text-align:start; border-inline-start:3px solid transparent; }
 .rust-settings-nav .settings-nav-item.active { border-inline-start-color:var(--accent-primary); background:var(--bg-selection); }
@@ -67,7 +72,7 @@
 }
 @container (max-width:550px) {
  .rust-settings-nav { flex:0 0 auto; display:flex; align-items:center; gap:5px; overflow-x:auto; padding:6px; border-inline-end:0; border-bottom:1px solid var(--border-default); }
- .rust-settings-nav input { flex:0 0 108px; }
+ .rust-settings-search { flex:0 0 140px; }
  .rust-settings-nav .rust-nav-group { display:contents; }
  .rust-settings-nav .rust-nav-group h3 { display:none; }
  .rust-settings-nav .settings-nav-item { flex:none; white-space:nowrap; width:auto; margin:0; padding-inline:8px; min-height:38px; }

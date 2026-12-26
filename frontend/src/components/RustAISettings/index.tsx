@@ -47,6 +47,7 @@ export default function RustAISettings({localSetup=0,modelSetup=0}:{localSetup?:
 
   const [section,setSection]=useState<Section>(()=>localSetup?"local":modelSetup?"routes":"general");
   const [query,setQuery]=useState("");
+  const searchInput=useRef<HTMLInputElement>(null);
   const pane=useRef<HTMLDivElement>(null);
   const lastIntent=useRef({local:0,model:0});
   const target=useRef<Section|null>(null);
@@ -233,7 +234,11 @@ export default function RustAISettings({localSetup=0,modelSetup=0}:{localSetup?:
     <div className="settings-header"><span className="settings-header-title">{tr("Settings","設定")}</span></div>
     <div className="settings-shell rust-settings-shell">
       <nav className="rust-settings-nav" aria-label={tr("Settings categories","設定分類")}>
-        <input type="search" className="settings-input" aria-label={tr("Search settings","搜尋設定")} placeholder={tr("Search settings…","搜尋設定…")} value={query} onChange={e=>setQuery(e.target.value)}/>
+        <div className="rust-settings-search">
+          <input ref={searchInput} type="search" className="settings-input" aria-label={tr("Search settings","搜尋設定")} placeholder={tr("Search settings…","搜尋設定…")} value={query} onChange={e=>setQuery(e.target.value)}/>
+          {query && <button type="button" className="rust-settings-search-clear" aria-label={tr("Clear settings search","清除設定搜尋")}
+            title={tr("Clear search","清除搜尋")} onClick={()=>{setQuery("");searchInput.current?.focus();}}>×</button>}
+        </div>
         {(["app","ai","security"] as const).map(group=>{
           const items=options.filter(s=>s.group===group);
           return items.length>0&&<div key={group} className="rust-nav-group">

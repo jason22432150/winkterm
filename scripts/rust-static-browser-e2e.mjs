@@ -150,7 +150,12 @@ try {
   assert.equal(await page.$$eval("[data-settings-section]",nodes=>nodes.map(n=>n.dataset.settingsSection).join(",")),"appearance");
   await page.click('[data-settings-section="appearance"]');
   await page.waitForSelector("#rust-terminal-size",{visible:true});
-  await search.click({clickCount:3});await page.keyboard.press("Backspace");
+  await page.waitForSelector('[aria-label="Clear settings search"]',{visible:true});
+  await page.click('[aria-label="Clear settings search"]');
+  await page.waitForFunction(()=>document.querySelector('[type="search"][aria-label="Search settings"]').value==="");
+  assert.equal(await search.evaluate(e=>document.activeElement===e),true,"Clearing search restores keyboard focus");
+  await page.waitForSelector('[data-settings-section="sessions"]',{visible:true});
+  assert.equal(await page.$('[aria-label="Clear settings search"]'),null,"Clear action hidden when empty");
   await page.click('[data-settings-section="sessions"]');
   const inventory='[data-rust-session-inventory]';
   await page.waitForSelector(inventory,{visible:true});
