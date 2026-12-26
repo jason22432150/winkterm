@@ -9,7 +9,7 @@ py=python@sha256:1881c05f01b230414fa4b1fc23f0ac4890a34d1ebdfddbf8e06324dc0bf02ff
 case "${1:-}" in
   rust-core) image=rust@sha256:6ae102bdbf528294bc79ad6e1fae682f6f7c2a6e6621506ba959f9685b308a55; hosts='index.crates.io static.crates.io crates.io'; outputs=rust ;;
   web-ui) image=node@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f; hosts=registry.npmjs.org; outputs=web ;;
-  browser-e2e) image=mcr.microsoft.com/playwright@sha256:34fd38488e4367bb217f88795119f8f07eb2822ee8684d7f24d3430945319bbe; hosts=registry.npmjs.org; outputs='' ;;
+  browser-e2e) image=mcr.microsoft.com/playwright@sha256:34fd38488e4367bb217f88795119f8f07eb2822ee8684d7f24d3430945319bbe; hosts='registry.npmjs.org snapshot.ubuntu.com'; outputs='' ;;
   linux-runtime) image="$py"; hosts=''; outputs='' ;;
   linux-native) image=rust@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f; hosts='snapshot.debian.org index.crates.io static.crates.io crates.io'; outputs='' ;;
   *) exit 2 ;;
@@ -58,7 +58,7 @@ docker run --rm "${args[@]}" "$image" bash -ec '
   case "$1" in
     rust-core) bash ci/rust-core.sh; cp ci-out/rust/winkterm-rust{,-cli} /output/ ;;
     web-ui) bash ci/web-ui.sh; cp ci-out/web/winkterm-web.tar.gz /output/ ;;
-    browser-e2e) bash ci/browser.sh ;;
+    browser-e2e) bash ci/browser-python.sh; bash ci/browser.sh ;;
     linux-runtime) bash ci/linux-runtime.sh; cd ci-out/package; sha256sum -c winkterm-rust-linux-x86_64-test.tar.gz.sha256 ;;
     linux-native) bash ci/native-linux.sh --origin; cd ci-out/native; sha256sum -c winkterm-native-linux-x86_64-test.tar.gz.sha256 ;;
     *) exit 2 ;;
