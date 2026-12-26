@@ -387,6 +387,7 @@ try {
   step("Configure Ask and Craft approval from the real settings UI");
   const toolPage = other.page;
   await clickReachable(toolPage,".activity-bar-bottom .activity-item");
+  await toolPage.click('[data-settings-section="routes"]');
   await toolPage.waitForSelector(".rust-ai-settings #rust-route-ask",{visible:true});
   await toolPage.waitForFunction(()=>document.querySelector(".rust-ai-settings")?.getAttribute("aria-busy")==="false");
   for (const mode of ["ask","craft"]) {
@@ -693,11 +694,14 @@ try {
   const keyId = "11111111-1111-4111-8111-111111111111";
   const keyRow = '[data-key-id="' + keyId + '"]';
   await other.page.click(".activity-bar-bottom .activity-item");
+  await other.page.click('[data-settings-section="keys"]');
   await other.page.waitForSelector(".rust-ai-settings " + keyRow);
   other.page.once("dialog", dialog => void dialog.accept());
+  await other.page.click('[data-settings-section="models"]');
   await other.page.click(".rust-model-probe");
   await other.page.waitForFunction(() => document.querySelector(".rust-ai-settings [data-rust-ai-message]")?.textContent === "Model connection test passed." && document.querySelector(".rust-ai-settings")?.getAttribute("aria-busy") === "false");
   assert.deepEqual(await history(admin), []);
+  await other.page.click('[data-settings-section="routes"]');
   await other.page.select("#rust-route-craft", JSON.stringify(["openai", "fixture"]));
   await other.page.waitForFunction(() => document.querySelector("#rust-route-craft")?.value === JSON.stringify(["openai", "fixture"]) &&
     document.querySelector('[data-mode="craft"] label')?.textContent.includes("Configured") &&
@@ -706,6 +710,7 @@ try {
   await other.page.select("#rust-route-craft", "");
   await other.page.waitForFunction(() => document.querySelector('[data-mode="craft"] label')?.textContent.includes("Not configured") &&
     document.querySelector(".rust-ai-settings")?.getAttribute("aria-busy") === "false");
+  await other.page.click('[data-settings-section="keys"]');
   other.page.once("dialog", dialog => void dialog.accept());
   await other.page.click(keyRow + " .rust-key-delete");
   await other.page.waitForFunction(sel => document.querySelector(sel + " .rust-key-status")?.textContent === "Missing" &&
@@ -735,6 +740,7 @@ try {
     assert.equal(result.revision, previous + 1);
     return result.profiles;
   };
+  await profilePage.click('[data-settings-section="models"]');
   await profilePage.click(".rust-managed-add");
   await profilePage.type("#managed-model-1", "fixture-secondary");
   await profilePage.type("#managed-url-1", process.env.E2E_PROVIDER_BASE);
@@ -745,6 +751,7 @@ try {
   assert.match(profiles[1].api_key_vault_id, /^[0-9a-f-]{36}$/);
   const originalSecondaryId = profiles[1].api_key_vault_id;
   step("Changing Reviewer model resets the policy to deny");
+  await profilePage.click('[data-settings-section="routes"]');
   await profilePage.select(reviewerModel,JSON.stringify(["openai","fixture-secondary"]));
   await waitReviewerPolicy("deny");
   assert.equal((await reviewerRoute()).model,"fixture-secondary");
@@ -754,6 +761,7 @@ try {
   const reenableReview = new Promise(resolve=>profilePage.once("dialog",async d=>{await d.accept();resolve();}));
   await Promise.all([reenableReview,profilePage.select(reviewerPolicy,"read_only")]);
   await waitReviewerPolicy("read_only");
+  await profilePage.click('[data-settings-section="models"]');
   await profilePage.click('[data-profile-row="1"] .rust-managed-default');
   profiles = await saveProfiles();
   assert.equal(profiles[0].default, false);
@@ -772,9 +780,11 @@ try {
   await profilePage.reload({ waitUntil: "load" });
   await ready(profilePage);
   await profilePage.click(".activity-bar-bottom .activity-item");
+  await profilePage.click('[data-settings-section="models"]');
   await profilePage.waitForSelector(".rust-managed-row");
   assert.equal(await profilePage.$$eval(".rust-managed-row", rows => rows.length), 1);
   assert.equal(await profilePage.$eval("#managed-model-0", el => el.value), "fixture");
+  await profilePage.click('[data-settings-section="routes"]');
   await waitReviewerPolicy("read_only");
   assert.equal((await reviewerRoute()).model,"fixture");
   assert.equal((await reviewerRoute()).approval,"read_only");
@@ -785,11 +795,14 @@ try {
   assert.equal(denied.chatSockets.length, 0, "Viewer must not open a chat socket");
   assert.equal(await denied.page.$(".rust-reviewer-toggle"),null);
   await denied.page.click(".activity-bar-bottom .activity-item");
+  await denied.page.click('[data-settings-section="routes"]');
   await denied.page.waitForSelector(".rust-ai-settings #rust-route-chat");
   assert.equal(await denied.page.$eval("#rust-route-chat", el => el.disabled), true);
   assert.equal(await denied.page.$eval("#rust-route-reviewer", el => el.disabled), true);
   assert.equal(await denied.page.$eval("#rust-approval-reviewer", el => el.disabled), true);
+  await denied.page.click('[data-settings-section="keys"]');
   assert.equal(await denied.page.$(".rust-key-edit"), null);
+  await denied.page.click('[data-settings-section="models"]');
   assert.equal(await denied.page.$(".rust-model-probe"), null);
   assert.equal(await denied.page.$(".rust-managed-editor"), null);
   const deniedProbe = await fetch(api + "/api/ai/models/probe", {method:"POST", headers:{"X-Access-Key":viewer,"Content-Type":"application/json"}, body:JSON.stringify({provider:"openai",model:"fixture"})});

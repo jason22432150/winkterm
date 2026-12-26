@@ -159,6 +159,7 @@ try{
   assert.ok(first.terminalSockets.every(s=>s.host===new URL(rust).host && s.ticket && !s.key));
   step("real Rust read-only terminal session inventory");
   await first.page.click('.activity-item[title="Settings"]');
+  await first.page.click('[data-settings-section="sessions"]');
   const inventory = '[data-rust-session-inventory]';
   await first.page.waitForSelector(inventory, {visible:true});
   const sessionResponse = first.page.waitForResponse(r =>
@@ -208,6 +209,7 @@ try{
   assert.equal(requestsAfterStop,0,"Disabled stream opened again");
   assert.deepEqual(first.legacyCalls, []);
   step("Rust terminal appearance applies and resets");
+  await first.page.click('[data-settings-section="appearance"]');
   // The xterm DOM renderer exposes real row font metrics. Wait for the
   // rendered rows instead of checking only saved preferences.
   const renderedSize = size => first.page.waitForFunction(expected => {
@@ -499,6 +501,7 @@ try{
   assert.equal(first.pasteCount(),previousPaste);
   step("paste: disabled confirmation through settings");
   await first.page.click('.activity-item[title="Settings"]');
+  await first.page.click('[data-settings-section="appearance"]');
   await first.page.waitForSelector("#rust-terminal-confirm-paste",{visible:true});
   await first.page.click("#rust-terminal-confirm-paste");
   await first.page.waitForFunction(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")).confirmMultilinePaste===false);
@@ -514,6 +517,7 @@ try{
   await waitPaste(previousPaste);
   step("paste: restore default protection");
   await first.page.click('.activity-item[title="Settings"]');
+  await first.page.click('[data-settings-section="appearance"]');
   await first.page.click("#rust-terminal-confirm-paste");
   await first.page.waitForFunction(()=>JSON.parse(localStorage.getItem("winkterm-rust-terminal-appearance")).confirmMultilinePaste===true);
   await first.page.click('.activity-item[title="Terminal"]');
@@ -540,6 +544,7 @@ try{
   await clipboardSession.send("Browser.resetPermissions",{browserContextId:first.ctx.id});
   await clipboardSession.detach();
   await first.page.click('.activity-item[title="Settings"]');
+  await first.page.click('[data-settings-section="appearance"]');
   assert.equal(await first.page.$eval("#rust-terminal-confirm-paste",el=>el.checked),true);
   step("terminal preferences: invalid and missing storage fail to safe defaults");
   const savedPrefs=await first.page.evaluate(key=>localStorage.getItem(key),key);
@@ -648,6 +653,7 @@ try{
   assert.ok(splitSockets>=beforeSplitSockets+1,"Second split terminal WebSocket was not created");
   step("terminal preferences: live updates across both mounted terminals");
   await first.page.click('.activity-item[title="Settings"]');
+  await first.page.click('[data-settings-section="appearance"]');
   await first.page.select("#rust-terminal-size","20");
   await first.page.click('.activity-item[title="Terminal"]');
   await visibleSizes(2,20);
@@ -668,6 +674,7 @@ try{
   try {
     step("terminal preferences: reset precondition and mounted settings");
     await first.page.click('.activity-item[title="Settings"]');
+    await first.page.click('[data-settings-section="appearance"]');
     await first.page.waitForSelector("#rust-terminal-reset",{visible:true});
     await first.page.waitForFunction(()=>{
       const v=id=>document.querySelector("#rust-terminal-"+id)?.value;
@@ -704,12 +711,14 @@ try{
     throw error;
   }
   await first.page.click('.activity-item[title="Settings"]');
+  await first.page.click('[data-settings-section="appearance"]');
   await first.page.select("#rust-terminal-size","18");
   await first.page.click('.activity-item[title="Terminal"]');
   await visibleSizes(2,18);
   await first.page.click('.layout-btn[title="Single"]');
   await visibleSizes(1,18);
   await first.page.click('.activity-item[title="Settings"]');
+  await first.page.click('[data-settings-section="appearance"]');
   step("terminal preferences: cross-tab storage synchronization");
   const prefsPeer=await first.ctx.newPage();
   prefsPeer.setDefaultTimeout(20000);
@@ -717,6 +726,7 @@ try{
     await prefsPeer.goto(web,{waitUntil:"load"});
     await workspace(prefsPeer);
     await prefsPeer.click('.activity-item[title="Settings"]');
+    await prefsPeer.click('[data-settings-section="appearance"]');
     await prefsPeer.waitForSelector("#rust-terminal-size",{visible:true});
     await prefsPeer.select("#rust-terminal-size","22");
     await first.page.waitForFunction(()=>document.querySelector("#rust-terminal-size")?.value==="22");
@@ -839,6 +849,7 @@ try{
     await scrollPeer.goto(web,{waitUntil:"load"});
     await workspace(scrollPeer);
     await scrollPeer.click('.activity-item[title="Settings"]');
+    await scrollPeer.click('[data-settings-section="appearance"]');
     await scrollPeer.waitForSelector("#rust-terminal-scrollback",{visible:true});
     assert.equal(await scrollPeer.$eval("#rust-terminal-scrollback",el=>el.value),"10000");
     step("terminal preferences: reduce scrollback with explicit consent");
@@ -885,6 +896,7 @@ try{
     await first.page.bringToFront();
   }
   await first.page.click('.activity-item[title="Settings"]');
+  await first.page.click('[data-settings-section="general"]');
   step("Rust local language and theme preferences persist");
   await first.page.waitForSelector("#rust-pref-language",{visible:true});
   await first.page.select("#rust-pref-language","zh");

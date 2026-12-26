@@ -39,3 +39,57 @@
 .desktop-ai-workspace .ai-cloud-group legend{padding:0 5px;font-weight:600}
 .desktop-ai-workspace .ai-cloud-preview{display:grid;gap:6px;border:1px solid var(--warning);border-radius:6px;padding:10px}
 .desktop-ai-workspace .ai-cloud-preview>button{justify-self:start;white-space:normal;max-width:100%}
+
+/* The application shell and theme tokens remain the source of truth. */
+.rust-settings-shell { container-type:inline-size; min-width:0; }
+.rust-settings-nav { flex:0 0 clamp(150px,22%,210px); padding:14px 8px; overflow:auto; border-inline-end:1px solid var(--border-default); background:var(--bg-tertiary); }
+.rust-settings-search { position:relative; min-width:0; }
+.rust-settings-search input { width:100%; min-width:0; box-sizing:border-box; padding-inline-end:34px; }
+.rust-settings-search input::-webkit-search-cancel-button { appearance:none; }
+.rust-settings-search-clear { position:absolute; inset-inline-end:3px; inset-block:3px; width:28px; border:0; border-radius:var(--radius-sm); background:transparent; color:var(--fg-primary); font-size:19px; line-height:1; cursor:pointer; }
+.rust-settings-search-clear:hover { background:var(--bg-hover); }
+.rust-settings-search-clear:focus-visible { outline:2px solid var(--accent-primary); outline-offset:-2px; }
+.rust-settings-nav .rust-nav-group h3 { font-size:11px; letter-spacing:.06em; color:var(--fg-secondary); margin:18px 10px 5px; font-weight:600; }
+.rust-settings-nav .settings-nav-item { min-height:34px; text-align:start; border-inline-start:3px solid transparent; }
+.rust-settings-nav .settings-nav-item.active { border-inline-start-color:var(--accent-primary); background:var(--bg-selection); }
+.rust-settings-pane { min-width:0; padding:clamp(12px,2.5vw,32px); container-type:inline-size; }
+.rust-settings-pane>h2 { font-size:20px; line-height:1.35; margin:0 0 14px; }
+.rust-settings-pane>* { max-width:880px; }
+.rust-settings-pane .desktop-ai-workspace { padding:0; border:0; border-radius:0; margin:0; }
+.rust-settings-pane .desktop-ai-workspace .rust-ai-content { overflow:visible; }
+.rust-settings-pane .rust-step,.rust-settings-pane .rust-model-form { display:grid; gap:9px; border:1px solid var(--border-default); border-radius:var(--radius-sm); padding:14px; margin:10px 0; background:var(--bg-primary); }
+.rust-step legend,.rust-model-form h4 { font-size:14px; font-weight:600; padding-inline:4px; }
+.rust-step button,.rust-model-form>button { justify-self:start; white-space:normal; }
+.rust-step details summary { cursor:pointer; color:var(--fg-primary); padding-block:5px; }
+.rust-settings-pane .settings-inline-actions { flex-wrap:wrap; }
+.rust-settings-pane .model-list-actions { margin-block:14px; }
+.rust-settings-pane .rust-field>span:first-child { font-weight:500; }
+.rust-settings-pane .rust-field>.settings-select,.rust-settings-pane .rust-field>.settings-input { margin:0; }
+.rust-settings-pane input,.rust-settings-pane select,.rust-settings-pane textarea { max-width:100%; box-sizing:border-box; }
+@container (min-width:510px) {
+ .rust-settings-pane .desktop-ai-workspace label.rust-field,.rust-settings-pane .settings-field:has(>select) { display:grid; grid-template-columns:minmax(130px,35%) minmax(0,1fr); gap:8px 16px; align-items:center; }
+ .rust-settings-pane .settings-field:has(>select)>p { grid-column:2; }
+}
+@container (max-width:550px) {
+ .rust-settings-nav { flex:0 0 auto; display:flex; align-items:center; gap:5px; overflow-x:auto; padding:6px; border-inline-end:0; border-bottom:1px solid var(--border-default); }
+ .rust-settings-search { flex:0 0 140px; }
+ .rust-settings-nav .rust-nav-group { display:contents; }
+ .rust-settings-nav .rust-nav-group h3 { display:none; }
+ .rust-settings-nav .settings-nav-item { flex:none; white-space:nowrap; width:auto; margin:0; padding-inline:8px; min-height:38px; }
+}
+/* Container width (including a narrow desktop split) controls the rail layout. */
+.rust-ai-settings { container-type:inline-size; }
+@container (max-width:550px) { .rust-settings-shell { flex-direction:column; } }
+.rust-settings-pane .rust-breadcrumb { color:var(--fg-secondary); font-size:12px; margin:0 0 6px; }
+.rust-settings-pane .rust-section-summary { color:var(--fg-secondary); margin:0 0 12px; }
+.rust-settings-pane .desktop-ai-workspace [role=tablist] { padding:0; gap:4px; border-color:var(--border-default); }
+.rust-settings-pane .desktop-ai-workspace [role=tab] { background:transparent; border:0; border-bottom:2px solid transparent; color:var(--fg-secondary); padding:8px 14px; cursor:pointer; }
+.rust-settings-pane .desktop-ai-workspace [role=tab][aria-selected=true] { border:0; border-bottom:2px solid var(--accent-primary); color:var(--fg-primary); }
+.rust-settings-pane .model-list-actions h3 { margin:0 auto 0 0; }
+.rust-settings-pane .model-list-item { padding:12px; border:1px solid var(--border-default); background:var(--bg-primary); margin-block:6px; }
+.rust-settings-pane .model-default-badge { margin-inline-start:8px; font-size:11px; border:1px solid var(--border-default); padding:1px 5px; }
+.rust-settings-pane .rust-field { padding-block:6px; border-bottom:1px solid var(--border-default); }
+.rust-settings-pane .rust-step { gap:5px; }
+.rust-settings-pane .rust-step .ai-field-hint,.rust-settings-pane .rust-agent-status { margin-block:2px; }
+.rust-settings-pane .rust-step>.settings-inline-actions { padding-block:2px; }
+.rust-settings-pane .rust-step .cli-chat-help { margin-block:2px; }
