@@ -4,7 +4,7 @@ This private Origin branch is based on [Cznorth/winkterm](https://github.com/Czn
 
 ## Linux test package
 
-Native Origin CI packages `winkterm-rust` and `winkterm-rust-cli` debugging/test binaries, the React static `web/` and notices. Verify SHA-256 before extraction. In extracted directory:
+GitHub Actions builds and verifies packages containing `winkterm-rust` and `winkterm-rust-cli` debugging/test binaries, the React static `web/` and notices. Verify SHA-256 before extraction. In extracted directory:
 
 ```sh
 mkdir -p test-state
@@ -69,7 +69,7 @@ Uses loopback port 8001, volume `rust-data`, non-root and read-only runtime. Doc
 Prior draft's historical tests are not current branch acceptance. Source restoration after a cloud restart also requires fresh verification.
 
 ## Acceptance
-[Native Origin CI](https://docs.grok.com/build/agents-window/origin/ci/job-environment) executes Linux amd64 only. Other platforms require actual native runner/device:
+[Platform routing](platform-ci.md): GitHub Actions runs Linux and Windows. Only a native Cursor Cloud macOS Agent builds for Apple Silicon. For manual verification:
 1. Verify native architecture using `rustc -vV`.
 2. Run `cargo test --locked --all-targets --manifest-path backend-rust/Cargo.toml` and `cargo test --locked --manifest-path cli-rust/Cargo.toml`.
 3. Build binaries/static UI; smoke real PTY resize/input/child cleanup, verified SSH/SFTP, VNC and approval boundaries in isolated fixtures.

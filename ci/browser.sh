@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 node --version
+# The command typed into the disposable PTY requires this exact interpreter.
+python3 -I -S -B -c 'import base64, sys, urllib.request; print("PTY helper Python:", sys.version.split()[0])'
 node --test ci/check-lock-registry.test.mjs
 node ci/check-lock-registry.mjs scripts/package-lock.json
 npm --prefix scripts ci --registry=https://registry.npmjs.org --ignore-scripts --no-audit --no-fund

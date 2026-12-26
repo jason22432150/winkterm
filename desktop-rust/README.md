@@ -160,10 +160,9 @@ Linux x86_64; verify native startup, credential-free stdout, navigation
 restrictions, real local terminal cleanup on close, failure handling and
 clean restart before replacing Python desktop.
 
-## Private Origin native Linux test gate
+## GitHub Actions native Linux test gate
 
-The separate `linux-native` job is limited to native/backend/frontend/CI
-changes. It consumes the exact upstream tested Rust debug sidecar and static
+The `linux-native` stage runs in GitHub Actions on PRs and pushes to `main`. It consumes the exact upstream tested Rust debug sidecar and static
 web output; `prepare.py --ci-test` is Linux x86_64-specific and never relabels
 a debug binary as a native release. The pinned Rust 1.100.1 / Debian 13 image
 is verified by public Docker Registry manifest digest
@@ -203,11 +202,7 @@ terminal works, closing exits its child and restarting opens a new session.
 
 ## Separate managed macOS Apple Silicon build runner
 
-Origin CI currently runs Linux amd64 only. Do not add a fictional macOS image
-to `origin.ci.ts`. An authorized native Mac runner (including an eligible
-managed macOS cloud-agent environment) can clone the same private Origin
-repository and test the exact `rewrite/rust` commit independently. Do not
-publish or transfer this private source to a different public repository.
+Use a Cursor Cloud Agent with a native Apple Silicon macOS environment in the Origin mirror, not a GitHub macOS runner or a personal Mac. Verify the exact GitHub commit before packaging; see [platform CI](../docs/platform-ci.md).
 
 Run in a clean disposable Apple Silicon/macOS checkout, not Rosetta.
 Prerequisites on that runner: native Xcode Command Line Tools, Rust 1.100.1
@@ -329,8 +324,7 @@ https://code.claude.com/docs/en/cli-reference .
 ## Separate managed Windows AMD64 build runner
 
 For a private Windows native candidate, run `ci/native-windows.ps1` on a clean,
-disposable native Windows AMD64 cloud worker. It is separate from the Linux-only
-Origin CI and must never run on a user's personal computer without authorization.
+disposable native Windows AMD64 cloud worker. The Windows job runs on GitHub Actions, never the user's personal computer.
 Use native MSVC Build Tools, Node 24 x64, Python 3.11+, Perl (for locked vendored
 OpenSSL), Rust 1.100.1 MSVC x64, and WebView2 Runtime for subsequent GUI testing.
 The script never installs system prerequisites, signs, opens a real account,

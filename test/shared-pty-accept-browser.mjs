@@ -56,23 +56,30 @@ try{
  await page.waitForSelector(panel,{visible:true});
  await button("Shared terminal");
  async function pair(){
+ console.log("Shared PTY: requesting pairing");
  const opened=page.waitForResponse(r=>new URL(r.url()).pathname==="/api/shared-pty/open"&&r.request().method()==="POST");
  await button("Prepare shared actions");
  const ticket=await(await opened).json();
+ console.log("Shared PTY: pairing ticket received");
  // Test-only obtain the inspectable helper text from the actual UI. Paste
  // through xterm's ordinary clipboard path (explicit multiline approval).
  const cmd=await page.$eval(panel+" pre",e=>e.textContent);
  assert(!cmd.includes(ticket.token));
  assert(cmd.length<=768&&!cmd.includes("\n"));
  assert(await page.$eval(panel,e=>[...e.querySelectorAll("button")].find(b=>b.textContent.includes("Copy one-time token")).disabled));
+ console.log("Shared PTY: pasting helper into selected terminal");
  await term.focus();await page.evaluate(s=>{const t=document.querySelector(".terminal-container .xterm .xterm-helper-textarea"),d=new DataTransfer();d.setData("text/plain",s);t.dispatchEvent(new ClipboardEvent("paste",{clipboardData:d,bubbles:true,cancelable:true}));},cmd);
  const confirm=await page.waitForSelector(".wink-confirm-dialog[open]",{timeout:3000}).catch(()=>null);
  if(confirm){await page.click(".wink-confirm-dialog .wink-confirm-accept");await page.waitForSelector(".wink-confirm-dialog",{hidden:true})}
  await term.focus();await page.keyboard.press("Enter");
+ console.log("Shared PTY: waiting for hidden token prompt");
  await page.waitForFunction(()=>[...document.querySelectorAll(".terminal-container .xterm-rows > div")].map(r=>r.textContent.trim()).filter(Boolean).at(-1)==="WinkTerm one-time token (hidden):");
+ console.log("Shared PTY: hidden token prompt visible");
  await page.waitForFunction(p=>[...document.querySelectorAll(p+" button")].some(b=>b.textContent.includes("Copy one-time token")&&!b.disabled),{},panel);
+ console.log("Shared PTY: token input enabled");
  await userType(ticket.token);
  await page.waitForFunction(p=>document.querySelector(p)?.textContent.includes("Same terminal is ready"),{},panel);
+ console.log("Shared PTY: same terminal ready");
  return ticket;
  }
  async function plan(question){
