@@ -1,0 +1,40 @@
+name: Linux native CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: linux-native-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify event revision
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      # Keep intermediate and unsigned binaries on this runner, never uploaded.
+      - id: core
+        name: Rust core, CLI and launcher
+        run: bash ci/github-linux.sh rust-core
+      - id: web
+        if: ${{ !cancelled() }}
+        name: Frontend tests and production export
+        run: bash ci/github-linux.sh web-ui
+      - name: Python runtime and packaged sidecar smoke
+        run: bash ci/github-linux.sh linux-runtime
+      - name: Chromium, shared PTY and explicit approval
+        if: ${{ !cancelled() && steps.web.outcome == 'success' && steps.core.outcome == 'success' }}
+        run: bash ci/github-linux.sh browser-e2e
+      - name: Debian 13 native Tauri test package
+        if: ${{ !cancelled() && steps.web.outcome == 'success' && steps.core.outcome == 'success' }}
+        run: bash ci/github-linux.sh linux-native
