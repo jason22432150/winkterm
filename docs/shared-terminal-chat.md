@@ -20,3 +20,28 @@
 ## Maintainer checks
 
 Use `ci/web-ui.sh` and `ci/browser.sh` with disposable loopback fixtures, backend Cargo tests, and the real POSIX PTY acceptance scripts under `test/shared-pty-*`. Native macOS packaging additionally runs `ci/native-macos.sh`. No paid model invocation or production credentials are needed for the synthetic acceptance tests.
+
+### Right Chat: choose how to use Codex
+
+On desktop/loopback Rust, select **Chat source → Codex CLI → Codex session
+mode**. **Isolated text chat** stays the default: its private sign-in,
+executable verification, pinned App Server protocol and tool-free boundary
+do not change. The app does not import local tokens or CLI settings.
+
+For the CLI’s **existing local account**, choose **Native Codex terminal**.
+Select a connected, active **local** tab and click **Show this terminal here**.
+WinkTerm moves the actual xterm view into the sidebar, keeping its PTY,
+working shell, process, and socket. No command or old Chat transcript is
+sent by switching modes. At a trusted local shell prompt, launch your
+installed official CLI. The panel can copy a safely quoted verified path (PowerShell on Windows or a POSIX shell) without typing anything into the terminal. If only PATH is available, use the command by name (for example `codex --sandbox read-only --ask-for-approval untrusted`).
+If the shell is running SSH, a password prompt, or another application,
+return to the local shell first. Review prompts in Codex; its approval and
+local configuration are distinct from WinkTerm’s structured-command approvals.
+This is interactive Codex, **not** tool-free App Server conversation reuse.
+Ctrl+C interrupts, and /quit exits Codex. Returning to the tab or closing
+the sidebar only restores the view, never kills the terminal process.
+Disconnecting or changing tabs releases the view; reattachment is explicit.
+SSH tabs are not eligible for a local account. Windows uses the existing
+ConPTY terminal without requiring the POSIX shared-actions helper.
+
+[Official CLI reference](https://developers.openai.com/codex/cli/reference/)

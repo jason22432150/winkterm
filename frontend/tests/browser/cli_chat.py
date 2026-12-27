@@ -22,6 +22,7 @@ def run(web):
             p=self.path
             if p=="/health":return self.reply(dict(engine="rust",status="ok"))
             if p=="/api/auth/status":return self.reply(dict(authenticated=True,configured=True,local=True,role="admin",session_id="winkterm-session-id-"+"0"*32))
+            if p=="/api/auth/ws-ticket":return self.reply(dict(ticket=str(uuid.uuid4()),expires_in_seconds=30))
             if p=="/api/chat/conversations":return self.reply(dict(conversations=[]))
             if p=="/api/desktop-ai/models":return self.reply(dict(revision=0,profiles=[]))
             if p=="/api/ai/models":return self.reply(dict(enabled=True,models=[],routes=[dict(mode="chat",implemented=True,configured=None,effective=None,status="unconfigured")]))
@@ -69,7 +70,38 @@ def run(web):
             page=browser.new_page(viewport={'width':int(os.getenv('VIEWPORT_WIDTH','1300')),'height':int(os.getenv('VIEWPORT_HEIGHT','850'))})
             page.route('**/*',lambda r:r.continue_() if r.request.url.startswith((origin+'/','data:','blob:')) else r.abort())
             page.add_init_script("localStorage.setItem('winkterm-language','en');localStorage.setItem('winkterm-theme','dark');")
+            sockets=[]; keys=[]
+            def terminal_socket(ws):
+                sockets.append(ws);ws.on_message(lambda data:keys.append(data))
+            page.route_web_socket("**/ws/terminal/**",terminal_socket)
             page.goto(origin); sources=page.locator('[data-cli-chat-source]:visible');expect(sources).to_be_visible()
+            # Actual xterm/React entry point and socket with synthetic PTY data; never start a CLI.
+            sources.select_option('codex')
+            mode=page.get_by_label('Codex session mode')
+            expect(mode).to_have_value('isolated')
+            mode.select_option('native')
+            native=page.get_by_role('region',name='Native Codex terminal')
+            # A verified executable can be used even when it is not on the user's PATH.
+            expect(native.locator('code')).to_have_text("'/fixture/codex' --sandbox read-only --ask-for-approval untrusted")
+            page.context.grant_permissions(['clipboard-read','clipboard-write'],origin=origin)
+            native.get_by_role('button',name='Copy launch command').click()
+            assert page.evaluate('navigator.clipboard.readText()')==native.locator('code').inner_text()
+            mount=native.get_by_role('button',name='Show this terminal here')
+            expect(mount).to_be_enabled(timeout=15000)
+            term=page.locator('.terminal-container .xterm:visible').first
+            term.evaluate("el=>{window.fixtureTerm=el;window.fixtureHome=el.parentElement}")
+            ns=len(sockets);assert ns>0
+            mount.click()
+            assert page.evaluate("document.querySelector('.native-codex-host > .xterm')===window.fixtureTerm")
+            field=native.locator('.xterm-helper-textarea')
+            field.press('x');field.press('Control+c')
+            page.wait_for_timeout(100)
+            assert 'x' in keys and '\x03' in keys and len(sockets)==ns
+            assert not any('codex' in v for v in keys if isinstance(v,str))
+            native.get_by_role('button',name='Return terminal to tab').click()
+            assert page.evaluate("window.fixtureTerm.parentElement===window.fixtureHome")
+            assert not started and not fetched and account['starts']==0
+            mode.select_option('isolated');sources.select_option('api')
             # Follow the Chat deep link through the real app; selecting and searching must not send model requests.
             page.get_by_role('button',name='Choose Chat model…').click()
             expect(page.locator('#rust-route-chat')).to_be_focused()
@@ -166,6 +198,6 @@ def run(web):
             page.locator('.ai-header-close:visible').click();page.wait_for_timeout(1300)
             assert len(stopped)==2 and len(set(stopped))==2
             assert len(started)==5 and all('terminal' not in str(x).lower() for x in started)
-            browser.close();print('PASS: right Chat; API disconnected; three CLI states; explicit catalog; 2-turn plain-text replies; executable identity isolation; login error; stop; close during delayed launch; zero external provider calls.')
+            browser.close();print('PASS: native Codex mode: copy-only launch, same xterm, same socket, type, Ctrl+C, restore; isolated Chat; API disconnected; three CLI states; explicit catalog; 2-turn plain-text replies; executable identity isolation; login error; stop; close during delayed launch; zero external provider calls.')
     finally:srv.shutdown();srv.server_close()
 if __name__=='__main__':run(Path(sys.argv[1]).resolve())
