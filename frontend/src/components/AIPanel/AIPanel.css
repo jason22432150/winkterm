@@ -1446,3 +1446,10 @@ body:has([data-winkterm-floating-session-control]) .cli-chat-compose { padding-b
 .shared-pty-body{display:grid;gap:.35rem;max-height:42vh;overflow:auto;padding:.4rem}
 .shared-pty-body p,.shared-pty-body pre{margin:.15rem 0;white-space:pre-wrap;overflow-wrap:anywhere}
 .shared-pty-body textarea,.shared-pty-body input:not([type=checkbox]){box-sizing:border-box;width:100%}
+
+.native-codex { padding: 8px; gap: 6px; }
+.native-codex p { margin: .3rem 0; font-size: 13px; line-height: 1.45; }
+.native-codex code { overflow-wrap: anywhere; }
+.native-codex-host { min-height: 190px; flex: 1; }
+.native-codex-host[data-attached="false"] { min-height: 0; height: 0; }
+.terminal-container[data-cli-projected]::before { content: "Codex →"; display:block; padding:1rem; color: var(--fg-secondary); }

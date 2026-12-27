@@ -5,6 +5,7 @@ import {CodexAccountPanel,useCodexAccount} from "../DesktopAI/CodexAccount";
 import {getAccessKey} from "@/lib/auth";
 import {buildCliMessages,CLI_DEFAULT,modelChoices,type CLIMessage,type CLIRow} from "@/lib/cliChat.mjs";
 
+import NativeCodexTerminal from "./NativeCodexTerminal";
 import SharedPtyPanel from "./SharedPtyPanel";
 import type {ToolTargetOption} from "./RustToolPanel";
 import {newChatId} from "@/lib/chatTransport";
@@ -24,11 +25,26 @@ async function cancelJob(t:Turn){
 }
 const wait=(ms:number)=>new Promise(r=>setTimeout(r,ms));
 
-export default function CliChatPanel({row,zh,refresh,onSetup,targets=[]}:{row:CLIRow;zh:boolean;refresh:()=>void;onSetup:()=>void;targets?:ToolTargetOption[]}){
+type Props={row:CLIRow;zh:boolean;refresh:()=>void;onSetup:()=>void;targets?:ToolTargetOption[];allowNative?:boolean};
+export default function CliChatPanel(props:Props){
+  const [native,setNative]=useState(false),[busy,setBusy]=useState(false);
+  const eligible=props.allowNative&&props.row.provider==="codex";
+  return <>{eligible&&<label className="cli-chat-source">
+    {props.zh?"Codex 使用方式":"Codex session mode"}
+    <select aria-label={props.zh?"Codex 使用方式":"Codex session mode"} value={native?"native":"isolated"} disabled={busy}
+      onChange={e=>setNative(e.target.value==="native")}>
+      <option value="isolated">{props.zh?"隔離文字對話（預設）":"Isolated text chat (default)"}</option>
+      <option value="native">{props.zh?"本機 Codex 終端機（沿用登入）":"Native Codex terminal (existing login)"}</option>
+    </select></label>}
+    {eligible&&native?<NativeCodexTerminal targets={props.targets||[]} zh={props.zh}/>:<IsolatedCliChatPanel {...props} reportBusy={setBusy}/>}
+  </>;
+}
+function IsolatedCliChatPanel({row,zh,refresh,onSetup,targets=[],reportBusy}:Props&{reportBusy:(busy:boolean)=>void}){
   const tr=(en:string,tw:string)=>zh?tw:en;
   const [model,setModel]=useState(CLI_DEFAULT),[catalog,setCatalog]=useState<string[]>([]),[loading,setLoading]=useState(false);
   const [draft,setDraft]=useState(""),[history,setHistory]=useState<CLIMessage[]>([]),[busy,setBusy]=useState(false);
   const [status,setStatus]=useState(""),[pending,setPending]=useState("");
+  useEffect(()=>{reportBusy(busy);return()=>reportBusy(false);},[busy,reportBusy]);
   const account=useCodexAccount(row.usable&&row.provider==="codex"?row.chat_selection:undefined);
   const connected=account.state==="connected";
   const running=useRef<Turn|null>(null),alive=useRef(true),revision=useRef(0),end=useRef<HTMLDivElement>(null);

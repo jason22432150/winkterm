@@ -1,3 +1,4 @@
+import {nativeCliTerminal} from "@/lib/nativeCliTerminal.mjs";
 import {register} from "@/lib/sharedPty";
 import {useAppDialog} from "@/lib/appConfirmation";
 import { useEffect, useRef, useCallback, useState } from "react";
@@ -76,6 +77,8 @@ export function useTerminal(
   // The mounted terminal owns its socket; no cross-workspace cache reuse.
   const [socket] = useState(() => new TerminalWebSocket(backend, sessionId, terminalType, sshConnectionId));
   const activeRef=useRef(isActive);activeRef.current=isActive;
+  const presentationRef=useRef<ReturnType<typeof nativeCliTerminal.register>|null>(null);
+  const projectedRef=useRef(false);
   const sharedRef=useRef<ReturnType<typeof register>|null>(null);
   const wsRef = useRef(socket);
   const initRef = useRef(false);
@@ -260,9 +263,36 @@ export function useTerminal(
 
     if(backend.engine==="rust"){
       const key=JSON.stringify(terminalType==="local"?{type:"local",session_id:sessionId}:{type:"ssh",session_id:sessionId,connection_id:sshConnectionId});
-      const port=register(key,{available:()=>activeRef.current&&termRef.current===term&&!!term.element?.isConnected&&!!term.element.getClientRects().length&&term.buffer.active.type==="normal",capture:()=>wsRef.current.captureSendScope(),selection:()=>term.getSelection()});sharedRef.current=port;
+      const port=register(key,{available:()=>!projectedRef.current&&activeRef.current&&termRef.current===term&&!!term.element?.isConnected&&!!term.element.getClientRects().length&&term.buffer.active.type==="normal",capture:()=>wsRef.current.captureSendScope(),selection:()=>term.getSelection()});sharedRef.current=port;
+      // Move the existing xterm-owned element. Never reconnect, start a child
+      // process, or synthesize a key. xterm's own input/paste handlers stay intact.
+      const presentation=terminalType!=="local"?null:nativeCliTerminal.register(key,{
+        ready:()=>activeRef.current&&termRef.current===term&&wsRef.current.isConnected
+          &&!!term.element?.isConnected&&!!term.element.getClientRects().length,
+        capture:()=>wsRef.current.captureSendScope(),
+        mount(host){
+          const element=term.element, home=containerRef.current;
+          if(!element||!home||element.parentElement!==home||!host.isConnected)return null;
+          const fit=()=>{
+            const parent=element.parentElement;
+            if(!parent||parent.clientWidth<100||parent.clientHeight<50)return;
+            fitAddon.fit();
+            if(term.cols>=20&&term.rows>=5)wsRef.current.sendResize(term.cols,term.rows);
+          };
+          projectedRef.current=true;port.change();
+          home.dataset.cliProjected="true";host.appendChild(element);
+          const observer=new ResizeObserver(fit);observer.observe(host);
+          fit();term.focus();
+          return ()=>{
+            observer.disconnect();delete home.dataset.cliProjected;
+            home.appendChild(element);projectedRef.current=false;port.change();
+            if(home.isConnected)fit();
+          };
+        }
+      });
+      presentationRef.current=presentation;
       const osc=term.parser.registerOscHandler(777,data=>{if(!data.startsWith("winkterm-shared;"))return false;port.frame(data);return true;});
-      const prior=selectionCleanupRef.current;selectionCleanupRef.current=()=>{osc.dispose();port.close();if(sharedRef.current===port)sharedRef.current=null;prior?.();};
+      const prior=selectionCleanupRef.current;selectionCleanupRef.current=()=>{presentation?.close();if(presentationRef.current===presentation)presentationRef.current=null;osc.dispose();port.close();if(sharedRef.current===port)sharedRef.current=null;prior?.();};
     }
     // Keyboard input → WebSocket
     term.onData((data) => {
@@ -309,6 +339,7 @@ export function useTerminal(
     };
 
     unsubRef.current.status = ws.onStatus((connected: boolean) => {
+      presentationRef.current?.changed();
       sharedRef.current?.change();
       if (connected) {
         if (resizeOnConnect) {
@@ -442,6 +473,7 @@ export function useTerminal(
   // Activate session when tab becomes active
   useEffect(() => {
     sharedRef.current?.change();
+    presentationRef.current?.changed();
     if (isActive && wsRef.current.isConnected) {
       wsRef.current.sendActivate();
     }
@@ -472,7 +504,7 @@ export function useTerminal(
 
   // Send resize with specified dimensions (for hidden terminals)
   const fitWithSize = useCallback((cols: number, rows: number) => {
-    if (termRef.current && wsRef.current.isConnected) {
+    if (!projectedRef.current && termRef.current && wsRef.current.isConnected) {
       wsRef.current.sendResize(cols, rows);
       DEBUG && console.log(`[useTerminal] fitWithSize 完成, sessionId=${sessionId}, cols=${cols}, rows=${rows}`);
     }
