@@ -20,3 +20,14 @@ test('stale unregistration never detaches replacement terminal; registration has
  assert.equal(restored,1);a.close();assert.equal(r.available('x'),true);
  assert.deepEqual(Object.keys(b).sort(),['changed','close']);b.close();
 });
+
+test('show verified Windows or POSIX launch path, without trusting controls, aliases, or option injection',async()=>{
+ const {nativeLaunchHint}=await import('../src/lib/nativeCliTerminal.mjs');
+ const flags=' --sandbox read-only --ask-for-approval untrusted';
+ assert.equal(nativeLaunchHint({available:true,path:"C:\\Users\\O'Neil\\codex.exe"}).command,"& 'C:\\Users\\O''Neil\\codex.exe'"+flags);
+ assert.equal(nativeLaunchHint({available:true,path:"/Users/o'neil/bin/codex"}).command,"'/Users/o'\\''neil/bin/codex'"+flags);
+ for(const path of ['codex','/tmp/code\\nx/codex','/tmp/codex.exe','C:\\x\\codex.cmd','\\\\host\\tool\\codex.exe','/tmp/evil/codex\u202e']){
+    assert.equal(nativeLaunchHint({available:true,path}).command,'codex'+flags);
+ }
+ assert.equal(nativeLaunchHint({available:false,path:'/old/bin/codex'}).command,'codex'+flags);
+});

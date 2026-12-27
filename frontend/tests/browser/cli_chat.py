@@ -81,6 +81,11 @@ def run(web):
             expect(mode).to_have_value('isolated')
             mode.select_option('native')
             native=page.get_by_role('region',name='Native Codex terminal')
+            # A verified executable can be used even when it is not on the user's PATH.
+            expect(native.locator('code')).to_have_text("'/fixture/codex' --sandbox read-only --ask-for-approval untrusted")
+            page.context.grant_permissions(['clipboard-read','clipboard-write'],origin=origin)
+            native.get_by_role('button',name='Copy launch command').click()
+            assert page.evaluate('navigator.clipboard.readText()')==native.locator('code').inner_text()
             mount=native.get_by_role('button',name='Show this terminal here')
             expect(mount).to_be_enabled(timeout=15000)
             term=page.locator('.terminal-container .xterm:visible').first
@@ -92,7 +97,7 @@ def run(web):
             field.press('x');field.press('Control+c')
             page.wait_for_timeout(100)
             assert 'x' in keys and '\x03' in keys and len(sockets)==ns
-            assert not any('codex --' in v for v in keys if isinstance(v,str))
+            assert not any('codex' in v for v in keys if isinstance(v,str))
             native.get_by_role('button',name='Return terminal to tab').click()
             assert page.evaluate("window.fixtureTerm.parentElement===window.fixtureHome")
             assert not started and not fetched and account['starts']==0
@@ -193,6 +198,6 @@ def run(web):
             page.locator('.ai-header-close:visible').click();page.wait_for_timeout(1300)
             assert len(stopped)==2 and len(set(stopped))==2
             assert len(started)==5 and all('terminal' not in str(x).lower() for x in started)
-            browser.close();print('PASS: right Chat; API disconnected; three CLI states; explicit catalog; 2-turn plain-text replies; executable identity isolation; login error; stop; close during delayed launch; zero external provider calls.')
+            browser.close();print('PASS: native Codex mode: copy-only launch, same xterm, same socket, type, Ctrl+C, restore; isolated Chat; API disconnected; three CLI states; explicit catalog; 2-turn plain-text replies; executable identity isolation; login error; stop; close during delayed launch; zero external provider calls.')
     finally:srv.shutdown();srv.server_close()
 if __name__=='__main__':run(Path(sys.argv[1]).resolve())

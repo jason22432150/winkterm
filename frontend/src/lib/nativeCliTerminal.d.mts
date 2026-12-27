@@ -8,3 +8,4 @@ interface Registry {
 }
 export function createRegistry():Registry;
 export const nativeCliTerminal:Registry;
+export function nativeLaunchHint(row:{available:boolean;path?:string}):{shell:"PATH"|"PowerShell"|"POSIX";command:string};

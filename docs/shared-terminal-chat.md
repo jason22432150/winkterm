@@ -33,7 +33,7 @@ Select a connected, active **local** tab and click **Show this terminal here**.
 WinkTerm moves the actual xterm view into the sidebar, keeping its PTY,
 working shell, process, and socket. No command or old Chat transcript is
 sent by switching modes. At a trusted local shell prompt, launch your
-installed official CLI (for example `codex --sandbox read-only --ask-for-approval untrusted`).
+installed official CLI. The panel can copy a safely quoted verified path (PowerShell on Windows or a POSIX shell) without typing anything into the terminal. If only PATH is available, use the command by name (for example `codex --sandbox read-only --ask-for-approval untrusted`).
 If the shell is running SSH, a password prompt, or another application,
 return to the local shell first. Review prompts in Codex; its approval and
 local configuration are distinct from WinkTerm’s structured-command approvals.

@@ -42,3 +42,15 @@ export function createRegistry() {
   };
 }
 export const nativeCliTerminal = createRegistry();
+
+// Display-only: never send this string to a PTY. Strict character lists also
+// exclude smart quotes interpreted as delimiters by PowerShell and bidi controls.
+export function nativeLaunchHint(row) {
+  const args=" --sandbox read-only --ask-for-approval untrusted";
+  const path=row?.available===true&&typeof row.path==="string"?row.path:"";
+  if (/^[A-Za-z]:\\(?:[\p{L}\p{M}\p{N}_ .@()'-]+\\)*codex\.exe$/iu.test(path))
+    return {shell:"PowerShell",command:"& '"+path.replaceAll("'","''")+"'"+args};
+  if (/^\/(?:[\p{L}\p{M}\p{N}_ .@()'-]+\/)*codex$/u.test(path))
+    return {shell:"POSIX",command:"'"+path.replaceAll("'","'\\''")+"'"+args};
+  return {shell:"PATH",command:"codex"+args};
+}

@@ -1,9 +1,10 @@
 "use client";
 import {useEffect,useRef,useState,useSyncExternalStore} from "react";
-import {nativeCliTerminal as registry} from "@/lib/nativeCliTerminal.mjs";
+import {nativeCliTerminal as registry,nativeLaunchHint} from "@/lib/nativeCliTerminal.mjs";
 import type {ToolTargetOption} from "./RustToolPanel";
 
-export default function NativeCodexTerminal({targets,zh}:{targets:ToolTargetOption[];zh:boolean}){
+export default function NativeCodexTerminal({targets,zh,row}:{targets:ToolTargetOption[];zh:boolean;row:{available:boolean;path?:string}}){
+  const hint=nativeLaunchHint(row);
   const t=(en:string,tw:string)=>zh?tw:en;
   useSyncExternalStore(registry.subscribe,registry.snapshot,()=>0);
   const [selected,select]=useState(""),[attached,setAttached]=useState(false),[notice,setNotice]=useState("");
@@ -32,7 +33,12 @@ export default function NativeCodexTerminal({targets,zh}:{targets:ToolTargetOpti
     {!available.length&&<p>{t("Open a connected local terminal tab first. SSH tabs cannot use this computer’s Codex login.","請先開啟已連線的本機終端分頁；SSH 分頁無法沿用這台電腦的 Codex 登入。")}</p>}
     <details open={!attached}><summary>{t("How to use your existing login","如何沿用本機登入")}</summary>
     <p>{t("At a trusted local shell prompt (not inside SSH or another app), run the official CLI you installed:","先確認目前是本機 Shell，不是在 SSH 或其他程式內，再手動執行你安裝的官方 CLI：")}</p>
-    <code>codex --sandbox read-only --ask-for-approval untrusted</code>
+    <p>{hint.shell==="PATH"?t("If codex is on PATH:","若 PATH 可找到 codex："):t("Verified path; run in ","已驗證路徑，請使用 ")+hint.shell+"："}</p>
+    <code dir="ltr">{hint.command}</code>
+    <button type="button" onClick={async()=>{
+      try{await navigator.clipboard.writeText(hint.command);setNotice(t("Copied only. Review and run it yourself.","已複製，請自行確認後執行。"));}
+      catch{setNotice(t("Select the command and copy it manually.","請選取指令並手動複製。"));}
+    }}>{t("Copy launch command","複製啟動指令")}</button>
     <p>{t("The CLI uses its own account and settings. Type and review approval prompts in the terminal. Ctrl+C interrupts; /quit exits Codex. Moving the terminal back does not stop it.","由 CLI 使用自己的帳戶與設定；直接在終端機輸入、檢視授權。Ctrl+C 中斷，/quit 離開 Codex。移回原分頁不會中止程式。")}</p>
     <p>{t("This is the official interactive CLI, not WinkTerm’s tool-free text chat. Only use your trusted CLI configuration. No previous WinkTerm messages are forwarded.","這是官方互動 CLI，不是 WinkTerm 的隔離純文字對話。請只使用可信任的 CLI 設定；WinkTerm 不會轉送既有對話。")}</p></details>
     {notice&&<p role="status">{notice}</p>}

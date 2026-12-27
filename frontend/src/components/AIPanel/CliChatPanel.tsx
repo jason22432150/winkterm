@@ -36,7 +36,7 @@ export default function CliChatPanel(props:Props){
       <option value="isolated">{props.zh?"隔離文字對話（預設）":"Isolated text chat (default)"}</option>
       <option value="native">{props.zh?"本機 Codex 終端機（沿用登入）":"Native Codex terminal (existing login)"}</option>
     </select></label>}
-    {eligible&&native?<NativeCodexTerminal targets={props.targets||[]} zh={props.zh}/>:<IsolatedCliChatPanel {...props} reportBusy={setBusy}/>}
+    {eligible&&native?<NativeCodexTerminal row={props.row} targets={props.targets||[]} zh={props.zh}/>:<IsolatedCliChatPanel {...props} reportBusy={setBusy}/>}
   </>;
 }
 function IsolatedCliChatPanel({row,zh,refresh,onSetup,targets=[],reportBusy}:Props&{reportBusy:(busy:boolean)=>void}){
