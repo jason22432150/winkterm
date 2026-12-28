@@ -21,6 +21,13 @@
 
 Use `ci/web-ui.sh` and `ci/browser.sh` with disposable loopback fixtures, backend Cargo tests, and the real POSIX PTY acceptance scripts under `test/shared-pty-*`. Native macOS packaging additionally runs `ci/native-macos.sh`. No paid model invocation or production credentials are needed for the synthetic acceptance tests.
 
+### Windows：沿用現有 Codex 登入
+
+1. 在右側 Chat 選擇「Codex CLI」→「本機 Codex 終端機（沿用登入）」。選擇已連線的本機分頁，再按「將這個終端機移到這裡」。這只會移動同一個終端機，不會自動執行 Codex。
+2. 在「如何沿用本機登入」填入**已存在、你信任的專案資料夾**，例如自己的 `WinkTerm-chat`。確認畫面顯示個人 `.codex` 目錄和官方執行檔後，按「複製啟動指令」，自行貼到 **CMD 提示字元**執行。不要貼進 SSH、密碼提示或已經執行的程式。
+3. 只想檢查帳戶時，在指令末尾加上 ` login status` 再執行。這會讓官方 CLI 回報自己的登入狀態，不會送出模型提問。看到登入成功與實際完成一次對話是兩件事。
+4. 在「隔離文字對話」點選網頁登入，開啟的是系統預設瀏覽器。它與本機原生模式是兩套不同的 CLI 工作階段。要使用哪個瀏覽器設定檔、是否要求重新登入，由瀏覽器及帳號服務決定；WinkTerm 不會搬移 Cookie。
+
 ### Right Chat: choose how to use Codex
 
 On desktop/loopback Rust, select **Chat source → Codex CLI → Codex session
@@ -33,7 +40,7 @@ Select a connected, active **local** tab and click **Show this terminal here**.
 WinkTerm moves the actual xterm view into the sidebar, keeping its PTY,
 working shell, process, and socket. No command or old Chat transcript is
 sent by switching modes. At a trusted local shell prompt, launch your
-installed official CLI. The panel can copy a safely quoted verified path (PowerShell on Windows or a POSIX shell) without typing anything into the terminal. If only PATH is available, use the command by name (for example `codex --sandbox read-only --ask-for-approval untrusted`).
+installed official CLI. On Windows, use the default **CMD** terminal. Review the detected executable and enter an **existing, trusted local project directory** (the panel suggests your existing `WinkTerm-chat` folder if found). Copy the command and run it yourself. It sets `CODEX_HOME` to your personal Codex directory in this terminal and supplies the project with `-C`; the isolated service and isolated chat do not inherit those settings. To check sign-in without sending a model request, append `login status` to the displayed command. No token or cookies are imported. On POSIX a verified executable path is shell-quoted; if using PATH, the invocation is `codex --sandbox read-only --ask-for-approval on-request`.
 If the shell is running SSH, a password prompt, or another application,
 return to the local shell first. Review prompts in Codex; its approval and
 local configuration are distinct from WinkTerm’s structured-command approvals.
@@ -51,8 +58,6 @@ WinkTerm detects the official installer locations under
 `%USERPROFILE%\AppData\Local\cursor-agent\agent.cmd` and
 `cursor-agent.cmd` without executing them or reading any login files.
 Choose **Chat source → Cursor CLI** and attach an active local terminal.
-Review and run the displayed PowerShell launcher, or `agent` if it is on PATH.
-The official CLI owns the login and approvals; an existing signed-in account
-does not need a separate sign-in. Use `agent status` in that shell to check
-the account without submitting a model prompt. Native terminal presentation
+Review and run the displayed command at the default CMD prompt. It starts a child CMD with your existing Windows profile paths for the launcher only; it does not set personal HOME or AppData for the isolated backend.
+The official CLI owns the login and approvals and decides whether an existing session is still valid. A safe detection requires both the installed launcher and normal desktop profile paths. Native terminal presentation
 does not enable the isolated Windows Cursor backend adapter.

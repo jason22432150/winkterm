@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-//! Native launch boundary. No browser IPC, shell wrapper, or user executable
+//! Native launch boundary. No webview browser IPC, shell wrapper, or user executable
 //! lookup. Only the adjacent packaged sidecar receives the ephemeral key.
 use reqwest::{blocking::Client,header::HeaderValue};
 use serde_json::Value;
 use std::{
     env,fmt,fs,
-    io::{BufRead,BufReader,Read},
+    io::{BufRead,BufReader,Read,Write},
     path::{Path,PathBuf},
-    process::{Child,Command,Stdio},
-    sync::mpsc,
+    process::{Child,ChildStdin,Command,Stdio},
+    sync::{mpsc,Arc,Mutex,atomic::{AtomicBool,Ordering}},
     thread,
     time::{Duration,Instant},
 };
+
+mod browser;
 
 const MAX_READY: usize=512;
 const MAX_PROBE: u64=8192;
@@ -157,9 +159,9 @@ fn verify_backend(origin:&str,key:&str)->Result<()>{
     Ok(())
 }
 
-fn ready_frame(stdout:impl Read)->Result<String>{
+fn ready_frame(stdout: &mut impl BufRead)->Result<String>{
     let mut bytes=Vec::new();
-    BufReader::new(stdout).take((MAX_READY+2) as u64).read_until(b'\n',&mut bytes)
+    stdout.take((MAX_READY+2) as u64).read_until(b'\n',&mut bytes)
         .map_err(|_|LaunchError("Cannot read bundled backend readiness frame."))?;
     if bytes.pop()!=Some(b'\n'){return Err(LaunchError("Incomplete or oversized backend readiness frame."))}
     if bytes.last()==Some(&b'\r'){bytes.pop();}
@@ -171,6 +173,8 @@ pub enum Shutdown{Graceful,Unclean,Forced,AlreadyStopped}
 
 pub struct Backend{
     child:Option<Child>,
+    stdin:Arc<Mutex<Option<ChildStdin>>>,
+    browser_enabled:Arc<AtomicBool>,
     origin:String,
     key:String,
 }
@@ -199,11 +203,13 @@ impl Backend{
         let app_data=windows_data_dir(app_data, true)?;
         #[cfg(not(windows))]
         let app_data=validate_private_dir(app_data)?;
-        // Retain only the canonical operator home path for narrowly scoped
-        // installed-binary discovery. The actual child HOME remains private.
-        let operator_home=env::var_os("HOME").or_else(||env::var_os("USERPROFILE"))
-            .and_then(|p|PathBuf::from(p).canonicalize().ok())
-            .filter(|p|p.is_absolute()&&p.is_dir());
+        // Retain only canonical operator-profile path metadata for narrow
+        // CLI discovery and explicit native command guidance. The actual
+        // child HOME remains private (and the real APPDATA is not inherited).
+        let operator_home=if cfg!(windows){env::var_os("USERPROFILE")}else{
+            env::var_os("HOME").or_else(||env::var_os("USERPROFILE"))
+        }.map(PathBuf::from).filter(|p|p.is_absolute())
+            .and_then(|p|p.canonicalize().ok()).filter(|p|p.is_dir());
         if let Some(home)=&operator_home {
             let old=home.join(".winkterm");let old=old.canonicalize().unwrap_or(old);
             if app_data.starts_with(&old){return Err(LaunchError("Legacy WinkTerm state is not a desktop data directory."))}
@@ -238,20 +244,42 @@ impl Backend{
             command.env("WINKTERM_DESKTOP_OPERATOR_HOME",path);
         }
         #[cfg(windows)]{
+            // Metadata-only bridge for a manual interactive Cursor command;
+            // never pass these directories as HOME, APPDATA or LOCALAPPDATA.
+            for (name,metadata) in [("APPDATA","WINKTERM_DESKTOP_OPERATOR_APP_DATA"),
+                ("LOCALAPPDATA","WINKTERM_DESKTOP_OPERATOR_LOCAL_APP_DATA")] {
+                if let Some(path)=env::var_os(name).map(PathBuf::from).filter(|p|p.is_absolute())
+                    .and_then(|p|p.canonicalize().ok()).filter(|p|p.is_dir()) {
+                    command.env(metadata,path);
+                }
+            }
+
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
-        let child=command.spawn().map_err(|_|LaunchError("Cannot launch adjacent bundled Rust backend."))?;
-        let mut backend=Self{child:Some(child),origin:String::new(),key};
+        let mut child=command.spawn().map_err(|_|LaunchError("Cannot launch adjacent bundled Rust backend."))?;
+        let stdin=Arc::new(Mutex::new(child.stdin.take()));
+        let browser_enabled=Arc::new(AtomicBool::new(false));
+        let mut backend=Self{child:Some(child),stdin:stdin.clone(),browser_enabled:browser_enabled.clone(),origin:String::new(),key};
         let stdout=backend.child.as_mut().and_then(|child|child.stdout.take())
             .ok_or(LaunchError("Backend readiness pipe unavailable."))?;
         let (tx,rx)=mpsc::sync_channel(1);
-        thread::Builder::new().name("winkterm-ready".into()).spawn(move||{let _=tx.send(ready_frame(stdout));})
+        thread::Builder::new().name("winkterm-ready".into()).spawn(move||{
+            let mut reader=BufReader::new(stdout);
+            let ready=ready_frame(&mut reader);
+            let valid=ready.is_ok();
+            if tx.send(ready).is_err()||!valid{return}
+            browser::serve(reader,|ack|{
+                let Ok(mut pipe)=stdin.lock() else{return false};
+                pipe.as_mut().is_some_and(|pipe|pipe.write_all(ack).and_then(|_|pipe.flush()).is_ok())
+            },|url|browser_enabled.load(Ordering::Acquire)&&browser::open_default(url));
+        })
             .map_err(|_|LaunchError("Cannot start readiness reader."))?;
         backend.origin=rx.recv_timeout(READY_TIMEOUT).map_err(|_|LaunchError("Bundled backend readiness timed out."))??;
         backend.ensure_alive()?;
         verify_backend(&backend.origin,&backend.key)?;
         backend.ensure_alive()?;
+        backend.browser_enabled.store(true,Ordering::Release);
         Ok(backend)
     }
 
@@ -272,9 +300,10 @@ impl Backend{
 
     pub fn shutdown(&mut self)->Shutdown{
         let Some(mut child)=self.child.take() else{return Shutdown::AlreadyStopped};
-        // EOF is the only graceful-shutdown channel. Never call an HTTP
-        // endpoint or send a user-controlled input line to the backend.
-        drop(child.stdin.take());
+        // EOF is the only graceful-shutdown signal. Disable browser handling
+        // and close our private control pipe; no HTTP shutdown endpoint.
+        self.browser_enabled.store(false,Ordering::Release);
+        if let Ok(mut pipe)=self.stdin.lock(){drop(pipe.take());}
         let deadline=Instant::now()+SHUTDOWN_TIMEOUT;
         loop{
             match child.try_wait(){

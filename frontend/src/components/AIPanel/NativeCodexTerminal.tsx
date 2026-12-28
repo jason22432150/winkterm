@@ -1,12 +1,14 @@
 "use client";
 import {useEffect,useRef,useState,useSyncExternalStore} from "react";
-import {nativeCliTerminal as registry,nativeLaunchHint} from "@/lib/nativeCliTerminal.mjs";
+import {nativeCliTerminal as registry,nativeLaunchHint,type NativeRow} from "@/lib/nativeCliTerminal.mjs";
 import type {ToolTargetOption} from "./RustToolPanel";
 
-export default function NativeCodexTerminal({targets,zh,row}:{targets:ToolTargetOption[];zh:boolean;row:{available:boolean;path?:string;provider?:string;native_terminal_available?:boolean;candidates?:string[]}}){
+export default function NativeCodexTerminal({targets,zh,row}:{targets:ToolTargetOption[];zh:boolean;row:NativeRow}){
   const [launcher,setLauncher]=useState("");
+  const [editedProject,setEditedProject]=useState<string|null>(null);
+  const project=editedProject??row.native_project??"";
   const paths=row.candidates??[];
-  const hint=nativeLaunchHint({...row,candidates:paths.includes(launcher)?[launcher]:paths});
+  const hint=nativeLaunchHint({...row,candidates:paths.includes(launcher)?[launcher]:paths},project);
   const cursor=row.provider==="cursor";
   const vendor=cursor?"Cursor":"Codex";
   const t=(en:string,tw:string)=>zh?tw:en;
@@ -40,12 +42,21 @@ export default function NativeCodexTerminal({targets,zh,row}:{targets:ToolTarget
     {cursor&&paths.length>1&&<label>{t("Detected launcher","偵測到的啟動檔")} <select value={paths.includes(launcher)?launcher:paths[0]} onChange={e=>setLauncher(e.target.value)}>
       {paths.map(p=><option key={p} value={p}>{p}</option>)}
     </select></label>}
-    <p>{hint.shell==="PATH"?t("If "+(cursor?"agent":"codex")+" is on PATH:","若 PATH 可找到 "+(cursor?"agent":"codex")+"："):(cursor?t("Detected launcher; review and run in ","偵測到啟動檔，請確認後使用 "):t("Verified path; run in ","已驗證路徑，請使用 "))+hint.shell+"："}</p>
-    <code dir="ltr">{hint.command}</code>
-    <button type="button" onClick={async()=>{
-      try{await navigator.clipboard.writeText(hint.command);setNotice(t("Copied only. Review and run it yourself.","已複製，請自行確認後執行。"));}
-      catch{setNotice(t("Select the command and copy it manually.","請選取指令並手動複製。"));}
-    }}>{t("Copy launch command","複製啟動指令")}</button>
+    {!cursor&&hint.shell==="CMD"&&<>
+      <label>{t("Existing local project folder","現有的本機專案資料夾")}
+        <input value={project} dir="ltr" spellCheck={false} placeholder={String.raw`D:\Projects\my-app`} onChange={e=>setEditedProject(e.target.value)}/>
+      </label>
+      <p>{t("Choose a folder you trust. The command sets CODEX_HOME in this terminal only and opens that folder in Codex. WinkTerm does not read your login.","請填入你信任且已存在的資料夾。指令只會在這個終端機設定 CODEX_HOME，再讓 Codex 開啟該資料夾；WinkTerm 不會讀取登入資料。")}</p>
+    </>}
+    {cursor&&<p>{t("This starts the installed launcher with your personal profile in a child CMD only. It does not change the parent shell or sign you in.","指令只在子 CMD 中沿用個人設定檔來啟動已安裝的 Cursor，不會更改原終端機環境，也不會代你登入。")}</p>}
+    {!hint.command?<p role="status">{cursor?t("No safe launcher and complete desktop profile paths were detected. Check the official Cursor Agent installation.","未偵測到可安全啟動的檔案與完整的個人設定檔路徑，請確認官方 Cursor Agent 已安裝。"):t("A safely quotable local executable, personal Codex home and drive-qualified project folder are required. Check the CLI in Local agents and enter an existing project path; nothing was run.","請到「本機代理」確認 CLI 路徑，並輸入含磁碟機代號的現有專案路徑。若找不到個人 Codex 目錄或路徑無法安全引用，就不會產生指令。")}</p>:<>
+      <p>{hint.shell==="PATH"?t("If "+(cursor?"agent":"codex")+" is on PATH:","若 PATH 可找到 "+(cursor?"agent":"codex")+"："):t("Review and run in "+hint.shell+":","請確認後在 "+hint.shell+" 執行：")}</p>
+      <code dir="ltr">{hint.command}</code>
+      <button type="button" onClick={async()=>{
+        try{await navigator.clipboard.writeText(hint.command);setNotice(t("Copied only. Review and run it yourself.","已複製，請自行確認後執行。"));}
+        catch{setNotice(t("Select the command and copy it manually.","請選取指令並手動複製。"));}
+      }}>{t("Copy launch command","複製啟動指令")}</button>
+    </>}
     <p>{t("The CLI uses its own account and settings. Type and review approval prompts in the terminal. Ctrl+C interrupts; use the CLI’s own exit command. Moving the terminal back does not stop it.","由 CLI 使用自己的帳戶與設定；直接在終端機輸入、檢視授權。Ctrl+C 中斷，使用 CLI 自己的離開指令。移回原分頁不會中止程式。")}</p>
     <p>{t("This is the official interactive CLI, not WinkTerm’s tool-free text chat. Only use your trusted CLI configuration. No previous WinkTerm messages are forwarded.","這是官方互動 CLI，不是 WinkTerm 的隔離純文字對話。請只使用可信任的 CLI 設定；WinkTerm 不會轉送既有對話。")}</p></details>
     {notice&&<p role="status">{notice}</p>}

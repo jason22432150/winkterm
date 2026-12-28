@@ -15,7 +15,10 @@ mod tests {
             GOOD.replace("127.0.0.1", "192.168.1.1"),
             GOOD.replace("response_type=code", "response_type=token"),
             GOOD.replace("S256", "plain"),
+            GOOD.replace("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx+"),
+            GOOD.replace("state=opaque","state=opaque%0A"),
             format!("{}&redirect_uri=http://evil", GOOD),
+            format!("{}&request_uri=https://evil.invalid", GOOD),
             GOOD.replace("https://", "https://user@"),
             format!("{}#fragment", GOOD),
         ] {
@@ -114,50 +117,7 @@ mod tests {
     }
 }
 
-/// Accept only the verified CLI's PKCE web flow. Never take a URL from HTTP or JS.
-fn valid_url(raw: &str) -> bool {
-    if raw.len() > 8192
-        || !raw.starts_with("https://auth.openai.com/oauth/authorize?")
-        || !raw.is_ascii()
-        || raw
-            .bytes()
-            .any(|b| b.is_ascii_control() || b == b' ' || b == b'\\')
-    {
-        return false;
-    }
-    let Ok(url) = reqwest::Url::parse(raw) else {
-        return false;
-    };
-    if url.fragment().is_some()
-        || url.host_str() != Some("auth.openai.com")
-        || url.path() != "/oauth/authorize"
-    {
-        return false;
-    }
-    let mut pairs = std::collections::HashMap::new();
-    for (k, v) in url.query_pairs() {
-        if pairs.insert(k, v).is_some() {
-            return false;
-        }
-    }
-    let param = |k: &str| pairs.get(k).map(|v| v.as_ref()).unwrap_or("");
-    let Ok(cb) = reqwest::Url::parse(param("redirect_uri")) else {
-        return false;
-    };
-    cb.scheme() == "http"
-        && matches!(cb.host_str(), Some("127.0.0.1" | "localhost"))
-        && cb.port().is_some()
-        && cb.username().is_empty()
-        && cb.password().is_none()
-        && cb.query().is_none()
-        && cb.fragment().is_none()
-        && cb.path() == "/auth/callback"
-        && param("response_type") == "code"
-        && param("code_challenge_method") == "S256"
-        && param("code_challenge").len() == 43
-        && !param("client_id").is_empty()
-        && !param("state").is_empty()
-}
+use crate::desktop_browser_url::valid_oauth_url as valid_url;
 fn classify(r: &Value, binding: &Binding) -> super::R<&'static str> {
     if r["requiresOpenaiAuth"] != true || r.get("account").is_none() {
         return Err("failed");

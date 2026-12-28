@@ -17,7 +17,7 @@ async fn main() -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "winkterm_rust=info".into());
     if std::env::var("WINKTERM_DESKTOP_READY").as_deref() == Ok("1") {
-        // Only desktop reserves stdout for the one readiness frame.
+        // Only desktop reserves stdout for readiness and private browser frames.
         tracing_subscriber::fmt().with_writer(std::io::stderr).with_env_filter(filter).init();
     } else {
         // Preserve the legacy stdout startup notification for existing tools.
@@ -142,11 +142,11 @@ async fn main() -> Result<()> {
     }
     if let Some(origin) = desktop_origin {
         let (closed, eof) = tokio::sync::oneshot::channel();
-        // The parent owns a private stdin pipe; only EOF is interpreted.
+        // The parent owns a private stdin pipe; only browser-result frames and EOF are interpreted.
         // Do not use spawn_blocking: a broken server must not hang runtime
         // shutdown waiting for a permanently blocked stdin reader.
         std::thread::Builder::new().name("winkterm-desktop-parent".into()).spawn(move || {
-            let result = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            let result = winkterm_rust::desktop_browser::read_parent(std::io::stdin().lock());
             let _ = closed.send(result);
         })?;
         println!("{}", serde_json::json!({"event":"ready","origin":origin}));

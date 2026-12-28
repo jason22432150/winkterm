@@ -291,8 +291,19 @@ export function useTerminal(
         }
       });
       presentationRef.current=presentation;
+      // Socket and active-tab events do not cover visibility changes in the
+      // terminal layer (Settings/SSH, startup layout). Observe the actual
+      // xterm element, including when it is mounted in the Chat sidebar.
+      const visible=()=>!!term.element?.isConnected&&!!term.element.getClientRects().length;
+      let wasVisible=visible();
+      const presentationObserver=presentation&&term.element?new ResizeObserver(()=>{
+        if(presentationRef.current!==presentation)return;
+        const nowVisible=visible();
+        if(nowVisible!==wasVisible){wasVisible=nowVisible;presentation.changed();}
+      }):null;
+      if(presentationObserver&&term.element)presentationObserver.observe(term.element);
       const osc=term.parser.registerOscHandler(777,data=>{if(!data.startsWith("winkterm-shared;"))return false;port.frame(data);return true;});
-      const prior=selectionCleanupRef.current;selectionCleanupRef.current=()=>{presentation?.close();if(presentationRef.current===presentation)presentationRef.current=null;osc.dispose();port.close();if(sharedRef.current===port)sharedRef.current=null;prior?.();};
+      const prior=selectionCleanupRef.current;selectionCleanupRef.current=()=>{presentationObserver?.disconnect();presentation?.close();if(presentationRef.current===presentation)presentationRef.current=null;osc.dispose();port.close();if(sharedRef.current===port)sharedRef.current=null;prior?.();};
     }
     // Keyboard input → WebSocket
     term.onData((data) => {

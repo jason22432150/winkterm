@@ -70,11 +70,41 @@ def run(web):
             page=browser.new_page(viewport={'width':int(os.getenv('VIEWPORT_WIDTH','1300')),'height':int(os.getenv('VIEWPORT_HEIGHT','850'))})
             page.route('**/*',lambda r:r.continue_() if r.request.url.startswith((origin+'/','data:','blob:')) else r.abort())
             page.add_init_script("localStorage.setItem('winkterm-language','en');localStorage.setItem('winkterm-theme','dark');")
-            sockets=[]; keys=[]
+            sockets=[]; keys=[]; initial_ticket=[]
+            def hold_first_terminal_ticket(route):
+                payload=route.request.post_data_json
+                if payload.get("terminal_type")=="local" and not initial_ticket:
+                    initial_ticket.append(route)
+                else:
+                    route.continue_()
+            page.route("**/api/auth/ws-ticket",hold_first_terminal_ticket)
             def terminal_socket(ws):
                 sockets.append(ws);ws.on_message(lambda data:keys.append(data))
             page.route_web_socket("**/ws/terminal/**",terminal_socket)
             page.goto(origin); sources=page.locator('[data-cli-chat-source]:visible');expect(sources).to_be_visible()
+            # Regression: if the first terminal connects while Settings hides its
+            # geometry, reopening Terminal must refresh eligibility without a new socket.
+            expect(page.locator('[data-terminal-id="tab-1"] .xterm')).to_be_visible()
+            deadline=time.monotonic()+3
+            while not initial_ticket and time.monotonic()<deadline:
+                page.wait_for_timeout(25)
+            assert initial_ticket
+            page.locator('.activity-item[title="Settings"]').click()
+            expect(page.locator('.terminal-layer')).to_be_hidden()
+            initial_ticket[0].continue_()
+            deadline=time.monotonic()+3
+            while not keys and time.monotonic()<deadline:
+                page.wait_for_timeout(25)
+            assert keys and len(sockets)==1
+            sources.select_option('codex')
+            held_mode=page.get_by_label('Codex session mode')
+            held_mode.select_option('native')
+            held_mount=page.get_by_role('region',name='Native Codex terminal').get_by_role('button',name='Show this terminal here')
+            expect(held_mount).to_be_disabled()
+            page.locator('.activity-item[title="Terminal"]').click()
+            expect(held_mount).to_be_enabled(timeout=3000)
+            assert len(sockets)==1
+            held_mode.select_option('isolated')
             # Actual xterm/React entry point and socket with synthetic PTY data; never start a CLI.
             sources.select_option('codex')
             mode=page.get_by_label('Codex session mode')
@@ -82,7 +112,7 @@ def run(web):
             mode.select_option('native')
             native=page.get_by_role('region',name='Native Codex terminal')
             # A verified executable can be used even when it is not on the user's PATH.
-            expect(native.locator('code')).to_have_text("'/fixture/codex' --sandbox read-only --ask-for-approval untrusted")
+            expect(native.locator('code')).to_have_text("'/fixture/codex' --sandbox read-only --ask-for-approval on-request")
             page.context.grant_permissions(['clipboard-read','clipboard-write'],origin=origin)
             native.get_by_role('button',name='Copy launch command').click()
             assert page.evaluate('navigator.clipboard.readText()')==native.locator('code').inner_text()
@@ -101,6 +131,25 @@ def run(web):
             native.get_by_role('button',name='Return terminal to tab').click()
             assert page.evaluate("window.fixtureTerm.parentElement===window.fixtureHome")
             assert not started and not fetched and account['starts']==0
+            # Cold Windows inventory has metadata candidates but no isolated binary selection.
+            original=dict(rows[0]); home=r"C:\Users\fixture"; project=home+r"\WinkTerm-chat"
+            exe=home+r"\AppData\Local\Programs\OpenAI\Codex\bin\codex.exe"
+            rows[0].update(available=False,path=None,native_windows=True,native_codex_home=home+r"\.codex",
+                           native_project=project,candidates=[exe])
+            page.evaluate("window.dispatchEvent(new Event('winkterm:cli-verified'))")
+            expect(mode).to_have_value("isolated")
+            mode.select_option("native")
+            workspace=native.get_by_label("Existing local project folder")
+            expect(workspace).to_have_value(project)
+            preview='set "CODEX_HOME='+home+r'\.codex" && "'+exe+'" --sandbox read-only --ask-for-approval on-request -C '
+            expect(native.locator('code')).to_have_text(preview+'"'+project+'"')
+            workspace.fill(r'D:\work area\test')
+            expect(native.locator('code')).to_have_text(preview+r'"D:\work area\test"')
+            workspace.fill(r'D:\bad%PATH%')
+            expect(native.get_by_role('button',name='Copy launch command')).to_have_count(0)
+            assert not started and not fetched and not any('codex' in v for v in keys if isinstance(v,str))
+            rows[0].clear();rows[0].update(original)
+            page.evaluate("window.dispatchEvent(new Event('winkterm:cli-verified'))")
             mode.select_option('isolated');sources.select_option('api')
             # Follow the Chat deep link through the real app; selecting and searching must not send model requests.
             page.get_by_role('button',name='Choose Chat model…').click()
@@ -150,11 +199,13 @@ def run(web):
             sources.select_option('cursor');expect(page.get_by_text('This CLI cannot guarantee',exact=False)).to_be_visible()
             # Windows Cursor launcher metadata is not an isolated auth or agent task.
             cursor_path=r"C:\Users\fixture\AppData\Local\cursor-agent\agent.cmd"
-            rows[1].update(available=False,native_terminal_available=True,candidates=[cursor_path],chat_capability='unsupported_platform')
+            profile=r"C:\Users\fixture";local=profile+r"\AppData\Local";roaming=profile+r"\AppData\Roaming"
+            rows[1].update(available=False,native_terminal_available=True,candidates=[cursor_path],chat_capability='unsupported_platform',
+                           native_cursor_profile=dict(home=profile,local_app_data=local,app_data=roaming))
             page.evaluate("window.dispatchEvent(new Event('winkterm:cli-verified'))")
             cursor=page.get_by_role('region',name='Native Cursor terminal')
             expect(cursor).to_be_visible()
-            expect(cursor.locator('code')).to_have_text("& '"+cursor_path+"'")
+            expect(cursor.locator('code')).to_have_text('"%ComSpec%" /d /v:off /s /c "set "HOME='+profile+'" && set "USERPROFILE='+profile+'" && set "APPDATA='+roaming+'" && set "LOCALAPPDATA='+local+'" && "'+cursor_path+'""')
             cursor.get_by_role('button',name='Copy launch command').click()
             assert page.evaluate('navigator.clipboard.readText()')==cursor.locator('code').inner_text()
             assert not started and not fetched and account['starts']==0

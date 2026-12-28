@@ -173,6 +173,49 @@ fn strip_service_pty_env(command: &mut CommandBuilder) {
     for key in keys { command.env_remove(key); }
 }
 
+// Win32 CMD treats the verbatim drive prefix emitted by Rust canonicalize
+// as UNC, then silently changes to C:\Windows. Only normalize ordinary
+// drive-qualified paths, never UNC/device namespace paths.
+#[cfg(any(windows,test))]
+fn windows_drive_display(raw: &str) -> Option<&str> {
+    let display = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    (display.len() <= 4096
+        && display.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && display.as_bytes().get(1..3) == Some(&b":\\"[..])
+        && !display.chars().any(char::is_control)).then_some(display)
+}
+
+// Verify the non-verbatim spelling resolves to the very same target.
+// Some verbatim paths (e.g. trailing dots) cannot safely be converted.
+#[cfg(windows)]
+pub(crate) fn windows_local_path(path: &std::path::Path) -> Option<String> {
+    let canonical = path.canonicalize().ok()?;
+    let display = windows_drive_display(canonical.to_str()?)?;
+    (std::path::Path::new(display).canonicalize().ok()? == canonical).then(|| display.to_owned())
+}
+
+#[cfg(windows)]
+fn set_interactive_cwd(command: &mut CommandBuilder, desktop_private_home: Option<&std::ffi::OsStr>) -> Result<()> {
+    // portable-pty loads Windows registry environment after inheriting the
+    // sidecar. It can replace HOME/USERPROFILE and inject personal profile
+    // aliases. Keep the isolated desktop home, not those registry values.
+    if let Some(home)=desktop_private_home {
+        command.env("HOME",home);
+        command.env("USERPROFILE",home);
+        for name in ["APPDATA","LOCALAPPDATA","CODEX_HOME","HOMEDRIVE","HOMEPATH"] {
+            command.env_remove(name);
+        }
+    }
+    // Normalize only the shell's working-directory spelling, not identity.
+    let private = command.get_env("USERPROFILE").map(std::path::PathBuf::from);
+    if let Some(path) = private.as_deref().filter(|p| p.is_dir()).and_then(windows_local_path) {
+        command.cwd(path);
+    } else if desktop_private_home.is_some() {
+        bail!("Desktop local terminal requires an ordinary local drive working directory");
+    }
+    Ok(())
+}
+
 pub struct Terminal {
     input: Arc<LocalInputQueue>,
     alive: Arc<AtomicBool>,
@@ -193,6 +236,13 @@ impl Terminal {
         })?;
         let mut command = CommandBuilder::new_default_prog();
         strip_service_pty_env(&mut command);
+        #[cfg(windows)]
+        {
+            let desktop_home=if std::env::var_os("WINKTERM_DESKTOP_READY").is_some(){
+                Some(std::env::var_os("USERPROFILE").ok_or_else(||anyhow!("Desktop private home unavailable"))?)
+            }else{None};
+            set_interactive_cwd(&mut command,desktop_home.as_deref())?;
+        }
         command.env("TERM", "xterm-256color");
         let mut reader = pair.master.try_clone_reader()?;
         let mut writer = pair.master.take_writer()?;
@@ -600,6 +650,46 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
+    }
+
+    #[test]
+    fn windows_drive_display_is_not_unc_or_device_path() {
+        assert_eq!(windows_drive_display(r"\\?\C:\Users\Fixture\Home"), Some(r"C:\Users\Fixture\Home"));
+        assert_eq!(windows_drive_display(r"D:\"), Some(r"D:\"));
+        for raw in [r"\\?\UNC\host\share", r"\\host\share", r"\\.\C:\foo",
+            r"\\?\Volume{guid}\", r"C:relative", r"relative\path", "C:\\a\nnewline"] {
+            assert_eq!(windows_drive_display(raw), None, "{raw:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shell_cwd_removes_verbatim_prefix_without_exposing_operator_home() {
+        use std::path::Path;
+        let root=std::env::temp_dir().join(format!("winkterm-cwd-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let private=root.canonicalize().unwrap();
+        let mut command=CommandBuilder::new_default_prog();
+        command.env("USERPROFILE",root.join("registry-profile-not-inherited"));
+        command.env("HOME",root.join("registry-home-not-inherited"));
+        command.env("APPDATA",root.join("registry-appdata-not-inherited"));
+        command.env("LOCALAPPDATA",root.join("registry-local-appdata-not-inherited"));
+        command.env("CODEX_HOME",root.join("registry-codex-not-inherited"));
+        command.env("WINKTERM_DESKTOP_OPERATOR_HOME",root.join("operator-not-inherited"));
+        command.env("WINKTERM_DESKTOP_OPERATOR_APP_DATA",root.join("operator-app-data"));
+        strip_service_pty_env(&mut command);
+        set_interactive_cwd(&mut command,Some(private.as_os_str())).unwrap();
+        let cwd=command.get_cwd().unwrap();
+        assert!(!cwd.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(Path::new(cwd).canonicalize().unwrap(),private);
+        assert_eq!(command.get_env("HOME").unwrap(),private.as_os_str());
+        assert_eq!(command.get_env("USERPROFILE").unwrap(),private.as_os_str());
+        assert!(command.get_env("WINKTERM_DESKTOP_OPERATOR_HOME").is_none());
+        assert!(command.get_env("WINKTERM_DESKTOP_OPERATOR_APP_DATA").is_none());
+        for name in ["APPDATA","LOCALAPPDATA","CODEX_HOME"]{
+            assert!(command.get_env(name).is_none());
+        }
+        std::fs::remove_dir(&root).unwrap();
     }
 
     #[test]

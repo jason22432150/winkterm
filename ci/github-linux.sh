@@ -56,10 +56,13 @@ docker run --rm "${args[@]}" "$image" bash -ec '
   if command -v git >/dev/null; then git config --global --add safe.directory /build; fi
   if test -d /inputs; then mkdir -p ci-out; cp -a /inputs/. ci-out/; fi
   case "$1" in
-    rust-core) bash ci/rust-core.sh; cp ci-out/rust/winkterm-rust{,-cli} /output/ ;;
+    rust-core) bash ci/rust-core.sh; cp ci-out/rust/winkterm-rust{,-cli} /output/
+      rustc --edition=2021 backend-rust/tests/fixtures/codex_account_fixture.rs -o /output/codex-account-fixture ;;
     web-ui) bash ci/web-ui.sh; cp ci-out/web/winkterm-web.tar.gz /output/ ;;
     browser-e2e) bash ci/browser-python.sh; bash ci/browser.sh ;;
-    linux-runtime) bash ci/linux-runtime.sh; cd ci-out/package; sha256sum -c winkterm-rust-linux-x86_64-test.tar.gz.sha256 ;;
+    linux-runtime) bash ci/linux-runtime.sh
+      python3 backend-rust/tests/desktop_account_route_live.py ci-out/rust/winkterm-rust ci-out/rust/codex-account-fixture ci-out/package/winkterm-linux/web
+      cd ci-out/package; sha256sum -c winkterm-rust-linux-x86_64-test.tar.gz.sha256 ;;
     linux-native) bash ci/native-linux.sh --origin; cd ci-out/native; sha256sum -c winkterm-native-linux-x86_64-test.tar.gz.sha256 ;;
     *) exit 2 ;;
   esac

@@ -106,3 +106,6 @@ pub mod desktop_ai;
 pub mod desktop_secrets;
 pub mod desktop_agents;
 pub mod desktop_cloud;
+
+mod desktop_browser_url;
+pub mod desktop_browser;
