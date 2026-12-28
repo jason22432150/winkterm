@@ -146,6 +146,7 @@ pub(super) async fn status(
     }
     // Serialize status probes across both panels. No browser can be opened by status.
     let _permit = engine.account_check.lock().await;
+    if engine.lock().catalog_active { return Err(conflict()); }
     if let Some(s) = cached(engine.lock().account.as_ref(), req.selection) {
         return Ok(view(s));
     }
@@ -197,6 +198,7 @@ pub(super) async fn start(
     let (tx, rx) = oneshot::channel();
     {
         let mut r = engine.lock();
+        if r.catalog_active { return Err(conflict()); }
         if let Some(a) = r.account.as_ref().filter(|a| a.active) {
             return if a.selection == req.selection {
                 Ok(view(a.state))

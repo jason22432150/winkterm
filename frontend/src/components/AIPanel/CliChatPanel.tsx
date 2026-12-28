@@ -3,7 +3,7 @@ import {useEffect,useRef,useState,useMemo} from "react";
 import {desktopRequest,DesktopRequestError} from "../DesktopAI/Models";
 import {CodexAccountPanel,useCodexAccount} from "../DesktopAI/CodexAccount";
 import {getAccessKey} from "@/lib/auth";
-import {buildCliMessages,CLI_DEFAULT,modelChoices,type CLIMessage,type CLIRow} from "@/lib/cliChat.mjs";
+import {buildCliMessages,CLI_DEFAULT,modelChoices,parseModelCatalog,cliFailureText,type CLIMessage,type CLIRow} from "@/lib/cliChat.mjs";
 
 import NativeCodexTerminal from "./NativeCodexTerminal";
 import SharedPtyPanel from "./SharedPtyPanel";
@@ -12,7 +12,7 @@ import {newChatId} from "@/lib/chatTransport";
 
 const base="/api/desktop-ai/agents";
 export const names={codex:"Codex CLI",claude:"Claude Code",cursor:"Cursor CLI"};
-type Job={id:string;mode:string;state:string;answer?:string};
+type Job={id:string;mode:string;state:string;answer?:string;failure_stage?:unknown;failure_reason?:unknown};
 type Turn={id?:string;cancelled:boolean;cancelRequest?:Promise<unknown>;token:string;origin:string};
 const taskID=(x:unknown):x is string=>typeof x==="string"&&/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(x);
 function sameIdentity(t:Turn){return !!t.token&&t.token===getAccessKey()&&t.origin===location.origin;}
@@ -45,7 +45,7 @@ export default function CliChatPanel(props:Props){
 }
 function IsolatedCliChatPanel({row,zh,refresh,onSetup,targets=[],reportBusy}:Props&{reportBusy:(busy:boolean)=>void}){
   const tr=(en:string,tw:string)=>zh?tw:en;
-  const [model,setModel]=useState(CLI_DEFAULT),[catalog,setCatalog]=useState<string[]>([]),[loading,setLoading]=useState(false);
+  const [model,setModel]=useState(CLI_DEFAULT),[catalog,setCatalog]=useState<string[]>([]),[defaultModel,setDefaultModel]=useState<string|null>(null),[loading,setLoading]=useState(false);
   const [draft,setDraft]=useState(""),[history,setHistory]=useState<CLIMessage[]>([]),[busy,setBusy]=useState(false);
   const [status,setStatus]=useState(""),[pending,setPending]=useState("");
   useEffect(()=>{reportBusy(busy);return()=>reportBusy(false);},[busy,reportBusy]);
@@ -58,17 +58,28 @@ function IsolatedCliChatPanel({row,zh,refresh,onSetup,targets=[],reportBusy}:Pro
   useEffect(()=>{end.current?.scrollIntoView({block:"nearest"});},[pending,history,status]);
   useEffect(()=>{
     if(!["checking","connected","waiting"].includes(account.state)){
-      setHistory([]);setSharedAnswer(null);setChatEpoch(x=>x+1);
+      revision.current++;setLoading(false);setCatalog([]);setDefaultModel(null);setHistory([]);setSharedAnswer(null);setChatEpoch(x=>x+1);
       const t=running.current;if(t)void cancelJob(t).catch(()=>{});
     }
   },[account.state]);
-  const choices=modelChoices(row,catalog);
-  function reset(m:string){revision.current++;setChatEpoch(x=>x+1);setSharedAnswer(null);setModel(m);setHistory([]);setDraft("");setStatus("");setPending("");setLoading(false);}
+  const choices=modelChoices(row,catalog,model);
+  const defaultLabel=tr("CLI default","官方 CLI 預設模型")+" ("+(defaultModel??tr("unknown until model list is loaded","尚未取得模型清單"))+")";
+  function reset(m:string,keepDraft=false){revision.current++;setChatEpoch(x=>x+1);setSharedAnswer(null);setModel(m);setHistory([]);if(!keepDraft)setDraft("");setStatus("");setPending("");setLoading(false);}
   async function models(){
+    if(loading||busy||!connected||running.current)return;
     const epoch=++revision.current;setLoading(true);setStatus("");
-    try{const v=await desktopRequest<{models:string[];source?:string}>(base+"/model-catalog","POST",{provider:row.provider,confirmed:true});
-      if(alive.current&&epoch===revision.current){setCatalog(Array.isArray(v.models)?v.models:[]);if(!v.models?.length)setStatus(tr("No models returned. The CLI default is still available.","未取得模型清單；仍可選擇官方 CLI 預設模型。"));}}
-    catch{if(alive.current&&epoch===revision.current)setStatus(tr("Could not read the model list.","無法讀取模型清單。"));}
+    try{const v=await desktopRequest<{models?:unknown;default_model?:unknown;failure_reason?:unknown}>(base+"/model-catalog","POST",{provider:row.provider,selection:row.chat_selection,confirmed:true});
+      if(alive.current&&epoch===revision.current){
+        const incoming=parseModelCatalog(v);
+        setCatalog(incoming.models);setDefaultModel(incoming.defaultModel);
+        if(v?.failure_reason==="cleanup_failed")setStatus(tr("The CLI process cleanup was not confirmed. Restart WinkTerm before using this CLI again.","尚未確認 CLI 程序已清理。再次使用前請重新啟動 WinkTerm。"));
+        else if(!incoming.models.length)setStatus(tr("No confirmed model list was returned. Model availability is unknown.","未取得可確認的模型清單；模型可用性未知。"));
+      }}
+    catch(e){if(alive.current&&epoch===revision.current){
+      setDefaultModel(null);setCatalog([]);
+      if(e instanceof DesktopRequestError&&[401,403,409].includes(e.status))account.check();
+      setStatus(tr("Could not read the model list. Your selection has not changed.","無法讀取模型清單。未變更已選模型。"));
+    }}
     finally{if(alive.current&&epoch===revision.current)setLoading(false);}
   }
   const reasons:Record<string,string>={
@@ -77,8 +88,10 @@ function IsolatedCliChatPanel({row,zh,refresh,onSetup,targets=[],reportBusy}:Pro
     timeout:tr("The CLI timed out. Nothing was retried.","CLI 回應逾時，未自動重送。"),
     cancelled:tr("Stopped.","已停止。"),failed:tr("CLI did not return a text reply. Check account, model and CLI version.","CLI 未傳回文字回覆。請確認登入、模型及 CLI 版本。")
   };
+  const jobFailure=(job:Job)=>job.state==="failed"?cliFailureText(job,zh):
+    job.state==="cleanup_failed"?tr("The CLI process cleanup was not confirmed. Restart WinkTerm before using this CLI again. Nothing was retried.","尚未確認 CLI 程序已清理。再次使用前請重新啟動 WinkTerm。未自動重送。"):reasons[job.state]||cliFailureText(job,zh);
   async function send(shared?:{id:string;prompt:string}){
-    const msgs=buildCliMessages(shared?[]:history,shared?shared.prompt:draft.trim());if(!row.usable||!connected||!msgs||running.current)return;
+    const msgs=buildCliMessages(shared?[]:history,shared?shared.prompt:draft.trim());if(!row.usable||!connected||!msgs||loading||running.current)return;
     const t:Turn={cancelled:false,token:getAccessKey(),origin:location.origin};running.current=t;
     setSharedAnswer(null);
     setBusy(true);if(!shared){setPending(msgs[msgs.length-1].content);setDraft("");}setStatus(tr("Waiting for a CLI reply…","正在等候 CLI 回覆…"));
@@ -99,7 +112,7 @@ function IsolatedCliChatPanel({row,zh,refresh,onSetup,targets=[],reportBusy}:Pro
           if(last.id!==t.id||last.mode!=="text_chat")throw new Error("invalid status");
           if(last.state==="running"||last.state==="cancelling"){await wait(300);continue;}
           setStatus(last.state==="cancelled"?reasons.cancelled:last.state==="completed"?
-            tr("Already completed before stop.","這次回覆在停止前已完成。"):reasons[last.state]||reasons.failed);
+            tr("Already completed before stop.","這次回覆在停止前已完成。"):jobFailure(last));
           break;
         }
         if(job.state==="completed"){
@@ -109,8 +122,8 @@ function IsolatedCliChatPanel({row,zh,refresh,onSetup,targets=[],reportBusy}:Pro
           setStatus("");break;
         }
         if(job.state!=="running"&&job.state!=="cancelling"){
-          if(job.state==="changed"||job.state==="login_required"){setHistory([]);setSharedAnswer(null);account.check();}
-          setStatus(reasons[job.state]||reasons.failed);if(!shared)setDraft(msgs[msgs.length-1].content);break;
+          if(job.state==="changed"||job.state==="login_required"){setHistory([]);setSharedAnswer(null);setCatalog([]);setDefaultModel(null);account.check();}
+          setStatus(jobFailure(job));if(!shared)setDraft(msgs[msgs.length-1].content);break;
         }
         await wait(300);if(!valid()||t.cancelled)continue;
         const next:Job=await desktopRequest<Job>(base+"/"+t.id);
@@ -141,11 +154,13 @@ function IsolatedCliChatPanel({row,zh,refresh,onSetup,targets=[],reportBusy}:Pro
         row.chat_capability!=="text_only"?tr("This CLI cannot guarantee tool-free chat here. No commands or messages will be sent.","此 CLI 目前無法保證停用所有工具，因此不會發送訊息或執行指令。"):
         tr("Verify this CLI in AI workspace → Local agents first. No API key is needed.","請先到「AI 工作區 → 本機代理」驗證此 CLI，不必填 API 金鑰。")}</p>
       <button onClick={onSetup}>{tr("Open Local agents","開啟本機代理")}</button> <button onClick={refresh}>{tr("Refresh status","重新檢查")}</button></div>:<>
-      <CodexAccountPanel account={account} zh={zh} disabled={busy}/>
-      <div className="cli-chat-controls"><label>{tr("Model","模型")} <select aria-label={tr("CLI model","CLI 模型")} value={model} onChange={e=>reset(e.target.value)} disabled={busy}>
-        {choices.map(x=><option key={x} value={x}>{x===CLI_DEFAULT?tr("CLI default","官方 CLI 預設模型"):x}</option>)}</select></label>
+      <CodexAccountPanel account={account} zh={zh} disabled={busy||loading}/>
+      <div className="cli-chat-controls"><label>{tr("Model","模型")} <select aria-label={tr("CLI model","CLI 模型")} value={model} onChange={e=>reset(e.target.value,true)} disabled={busy||loading}>
+        {choices.map(x=><option key={x} value={x}>{x===CLI_DEFAULT?defaultLabel:x}</option>)}</select></label>
         <button disabled={busy||loading||!connected} onClick={models}>{tr("Get models","讀取模型")}</button>
-        <button disabled={busy||(!history.length&&!draft&&!status)} onClick={()=>reset(model)}>{tr("New chat","新對話")}</button></div>
+        <button disabled={busy||loading||(!history.length&&!draft&&!status)} onClick={()=>reset(model)}>{tr("New chat","新對話")}</button></div>
+      <p className="cli-chat-help">{tr("The CLI default may not be available to your account.","帳號不一定有權使用 CLI 預設模型。")} {tr("The model list is from the CLI; it does not guarantee access or quota.","模型清單由 CLI 提供，不保證帳號有使用權限或額度。")}</p>
+      {model!==CLI_DEFAULT&&!catalog.includes(model)&&<p className="cli-chat-help">{tr("Your selected model is not in the current catalog. Choose another model manually if needed; WinkTerm will not switch automatically.","所選模型不在目前清單，必要時請手動選擇其他模型；WinkTerm 不會自動切換。")}</p>}
       {connected&&<SharedPtyPanel key={sharedScope} scope={sharedScope} targets={targets} zh={zh}
         source={names[row.provider]+" / "+(model===CLI_DEFAULT?tr("CLI default","CLI 預設"):model)}
         busy={busy||loading} answer={sharedAnswer}
@@ -158,11 +173,11 @@ function IsolatedCliChatPanel({row,zh,refresh,onSetup,targets=[],reportBusy}:Pro
         {pending&&<div className="cli-chat-bubble"><b>{tr("You","你")}</b><p>{pending}</p></div>}
         {status&&<p role="status">{status}</p>}<div ref={end}/></div>
       <form className="cli-chat-compose" onSubmit={e=>{e.preventDefault();void send();}}>
-        <textarea placeholder={tr("Message your CLI…","輸入訊息給 CLI…")} aria-label={tr("CLI message","CLI 訊息")} value={draft} disabled={busy||!connected} onChange={e=>setDraft(e.target.value)}
+        <textarea placeholder={tr("Message your CLI…","輸入訊息給 CLI…")} aria-label={tr("CLI message","CLI 訊息")} value={draft} disabled={busy||loading||!connected} onChange={e=>setDraft(e.target.value)}
           onKeyDown={e=>{if(e.key==="Enter"&&!e.shiftKey&&!e.nativeEvent.isComposing&&e.nativeEvent.keyCode!==229){e.preventDefault();void send();}}}/>
         {draft&&!buildCliMessages([],draft.trim())&&draft.trim()&&<small>{tr("Maximum 8,192 UTF-8 bytes per message.","每則訊息最多 8,192 個 UTF-8 位元組。")}</small>}
         <div><button type="button" onClick={onSetup}>{tr("Account setup","帳號設定")}</button>
-        {busy?<button type="button" onClick={()=>void stop()}>{tr("Stop","停止")}</button>:<button type="submit" disabled={!connected||!buildCliMessages([],draft.trim())}>{tr("Send","傳送")}</button>}</div></form>
+        {busy?<button type="button" onClick={()=>void stop()}>{tr("Stop","停止")}</button>:<button type="submit" disabled={loading||!connected||!buildCliMessages([],draft.trim())}>{tr("Send","傳送")}</button>}</div></form>
     </>}
   </section>;
 }

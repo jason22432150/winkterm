@@ -66,6 +66,9 @@ def fake():
             if mode=='writable':reply['sandbox']['type']='workspaceWrite'
             if mode=='inherited':reply['instructionSources']=['fixture-untrusted']
             if mode=='model-reroute':reply['model']='unrequested-model'
+            if mode=='thread-rpc-error':
+                emit({'id':i,'error':{'code':-32000,'message':PRIVATE}})
+                continue
             result(reply)
             thread_started=True
         elif name=='turn/start':
@@ -77,7 +80,18 @@ def fake():
             record({'input':p['input'][0]['text']})
             assert 'fixture-question' in p['input'][0]['text']
             turn={'id':UID,'status':'inProgress','items':[]}
+            if mode=='turn-rpc-error':
+                emit({'id':i,'error':{'code':-32000,'message':PRIVATE}})
+                continue
             result({'turn':turn})
+            if mode in ('model-rejected','quota','connection','unknown-event'):
+                if mode=='unknown-event':
+                    event('fixture/unknown',{'threadId':TID,'turnId':UID,'payload':PRIVATE})
+                else:
+                    reason={'model-rejected':'modelNotFound','quota':'usageLimitExceeded','connection':{'responseStreamDisconnected':{'httpStatusCode':None}}}[mode]
+                    event('error',{'threadId':TID,'turnId':UID,'willRetry':False,
+                                   'error':{'message':PRIVATE,'codexErrorInfo':reason}})
+                continue
             if mode=='slow':time.sleep(30);return
             if mode=='approval':
                 emit({'id':123456,'method':'item/commandExecution/requestApproval',
@@ -85,6 +99,7 @@ def fake():
                 continue
             item={'type':'agentMessage','id':'message-1','text':'fixture-answer','phase':'final_answer'}
             if mode=='tool':item={'type':'commandExecution','id':'cmd-1','command':PRIVATE}
+            if mode=='no-final-text':item['phase']='commentary'
             event('item/completed',{'threadId':TID,'turnId':UID,'completedAtMs':0,'item':item})
             turn={'id':UID,'status':'completed','items':[],'error':None}
             if mode=='provider-error':turn.update(status='failed',error={'message':PRIVATE})
@@ -177,21 +192,35 @@ def test(binary):
                     bad={**payload,'provider':vendor,'selection':inv[vendor].get('chat_selection') or pin}
                     assert start(bad)[0]>=400
                 assert len(events())==before
-                assert finish(payload)['answer']=='fixture-answer'
+                done=finish(payload)
+                assert done['answer']=='fixture-answer' and done['failure_stage'] is None and done['failure_reason'] is None
                 history=[{'role':'user','content':'fixture-question first'}, {'role':'assistant','content':'fixture-answer'}, {'role':'user','content':'fixture-question second'}]
                 assert finish({**payload,'messages':history})['state']=='completed'
                 combined=[e['input'] for e in events() if 'input' in e][-1]
                 assert all(m['content'] in combined for m in history)
-                for mode in ('logged-out','api-key','old-no-echo','declined','writable','inherited','model-reroute','approval','tool','provider-error'):
+                expected={
+                    'old-no-echo':('thread_start','isolation_mismatch'),'declined':('thread_start','isolation_mismatch'),
+                    'writable':('thread_start','isolation_mismatch'),'inherited':('thread_start','isolation_mismatch'),
+                    'model-reroute':('thread_start','model_mismatch'),'approval':('turn_reply','protocol_error'),
+                    'tool':('turn_reply','protocol_error'),'provider-error':('turn_reply','provider_turn_failed'),
+                    'thread-rpc-error':('thread_start','rpc_error'),'turn-rpc-error':('turn_start','rpc_error'),
+                    'model-rejected':('turn_reply','model_rejected'),'quota':('turn_reply','quota_or_rate_limit'),
+                    'connection':('turn_reply','connection_failed'),'unknown-event':('turn_reply','unknown_notification'),
+                    'no-final-text':('turn_reply','no_final_text'),
+                }
+                for mode in ('logged-out','api-key',*expected):
                     scenario.write_text(mode);before=len(events())
                     done=finish({**payload,'model':'fixture-codex'} if mode=='model-reroute' else payload); assert done['state'] not in ('running','completed') and not done.get('answer'),(mode,done['state'])
                     assert PRIVATE not in json.dumps(done)
+                    actual=(done['failure_stage'],done['failure_reason'])
+                    assert actual==expected.get(mode,(None,None)),(mode,actual)
                     recent=events()[before:]
-                    if mode in ('logged-out','api-key','old-no-echo','declined','writable','inherited','model-reroute'):
+                    if mode in ('logged-out','api-key','old-no-echo','declined','writable','inherited','model-reroute','thread-rpc-error'):
                         assert not any(e.get('method')=='turn/start' for e in recent),mode
                     assert not any(e.get('approved') for e in recent)
                 scenario.write_text('changed-account');before=len(events())
                 rejected=finish({**payload,'messages':history});assert rejected['state']=='changed' and not rejected.get('answer'),rejected['state']
+                assert rejected['failure_stage'] is None and rejected['failure_reason'] is None
                 assert not any(e.get('method') in ('thread/start','turn/start') for e in events()[before:])
                 scenario.write_text('slow');before=len(events())
                 st,task=start();assert st in (200,202)

@@ -185,9 +185,56 @@ def test(binary, fixture, web):
                 assert status==200 and body["state"] in ("waiting","connected")
                 wait_state(pin,"connected");wait_read(one,2)
                 assert "unexpected" not in events(one)
+                if os.name=="nt":
+                    # Exact verified selection and account-bound Windows catalog;
+                    # only metadata on the same restricted native app-server.
+                    catalog_path=BASE+"/model-catalog"
+                    query={"provider":"codex","confirmed":True,"selection":pin}
+                    assert req("POST",catalog_path,query,auth=False)[0]>=400
+                    assert req("POST",catalog_path,{**query,"confirmed":False})[0]>=400
+                    assert req("POST",catalog_path,{"provider":"codex","confirmed":True})[0]>=400
+                    assert req("POST",catalog_path,{**query,"selection":str(uuid.uuid4())})[0]==409
+                    fixture_mode=one.parent/"account-fixture-mode"
+                    fixture_mode.write_text("catalog-hold")
+                    job=queue.Queue(maxsize=1)
+                    def fetch_catalog():
+                        try:job.put(req("POST",catalog_path,query))
+                        except Exception as e:job.put(e)
+                    threading.Thread(target=fetch_catalog,daemon=True).start()
+                    for _ in range(150):
+                        if "model/list" in events(one):break
+                        time.sleep(.1)
+                    else:raise AssertionError("catalog did not reach metadata RPC")
+                    # A simultaneous auth start, re-verify, or chat cannot
+                    # open another process over the same isolated account.
+                    assert account("start",pin,True)[0]==409
+                    assert req("POST",BASE+"/discover",{"provider":"codex","path":str(one),"confirmed":True})[0]==409
+                    chat_request={"provider":"codex","selection":pin,"model":"fixture-one",
+                                  "messages":[{"role":"user","content":"offline gate fixture"}],"confirmed":True}
+                    assert req("POST",BASE+"/chat",chat_request)[0]==409
+                    (one.parent/"catalog-fixture-release").write_text("release")
+                    expected={"models":["fixture-one","fixture-two"],"default_model":"fixture-one","source":"vendor_catalog"}
+                    assert job.get(timeout=20)==(200,expected)
+                    # No stale or missing account, arbitrary metadata, or raw
+                    # provider diagnostic is allowed to become a model choice.
+                    empty={"models":[],"default_model":None,"source":"unavailable"}
+                    for mode in ("catalog-logged-out","catalog-changed"):
+                        fixture_mode.write_text(mode)
+                        n=events(one).count("model/list")
+                        assert req("POST",catalog_path,query)[0]==409
+                        assert events(one).count("model/list")==n
+                    fixture_mode.write_text("catalog-error")
+                    assert req("POST",catalog_path,query)==(200,empty)
+                    fixture_mode.write_text("catalog-changed-after-read")
+                    assert req("POST",catalog_path,query)[0]==409
+                    assert "unexpected" not in events(one) and "login-start" not in events(one)
+                    assert events(one).count("catalog/read")==5
+                    fixture_mode.write_text("connected")
+                    print("PASS: verified native Windows model metadata, account binding, redaction, request/operation gate and contained cleanup; no model turns")
                 # Reselecting a different executable invalidates the old ID.
                 (two.parent/"account-fixture-mode").write_text("logged-out")
                 pin2=select(two);assert pin2!=pin
+                if os.name=="nt":assert req("POST",catalog_path,query)[0]==409
                 assert account("status",pin)[0]>=400
                 assert account("start",pin,True)[0]>=400
                 assert account("status",pin2)==(200,{"state":"not_connected"})

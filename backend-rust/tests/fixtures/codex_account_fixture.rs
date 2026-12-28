@@ -43,6 +43,16 @@ fn main() {
                 reply(r#"{"id":4,"result":{"account":{"type":"chatgpt","email":"private-canary@example.invalid"},"requiresOpenaiAuth":true}}"#);
                 continue;
             }
+            if mode.starts_with("catalog-") {
+                assert!(line.contains("\"refreshToken\":false"));
+                append(&events,"catalog/read");
+                reply(match mode.as_str(){
+                    "catalog-logged-out"=>r#"{"id":2,"result":{"account":null,"requiresOpenaiAuth":true}}"#,
+                    "catalog-changed"=>r#"{"id":2,"result":{"account":{"type":"chatgpt","email":"changed-canary@example.invalid"},"requiresOpenaiAuth":true}}"#,
+                    _=>r#"{"id":2,"result":{"account":{"type":"chatgpt","email":"private-canary@example.invalid"},"requiresOpenaiAuth":true}}"#
+                });
+                continue;
+            }
             assert!(line.contains("\"refreshToken\":true"));
             append(&events,"account/read");
             if mode=="delay" {std::thread::sleep(Duration::from_secs(60));append(&events,"late");return}
@@ -53,6 +63,23 @@ fn main() {
                 _=>panic!("unexpected fixture mode")
             };
             reply(response);
+        }else if mode.starts_with("catalog-") && line.contains("\"method\":\"model/list\""){
+            assert!(line.contains("\"limit\":100")&&line.contains("\"includeHidden\":false"));
+            append(&events,"model/list");
+            if mode=="catalog-hold" {
+                for _ in 0..500 {
+                    if fixture.join("catalog-fixture-release").is_file(){break;}
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            if mode=="catalog-error"{
+                reply(r#"{"id":3,"error":{"code":-32000,"message":"private-canary diagnostic"}}"#);
+                continue;
+            }
+            if mode=="catalog-changed-after-read"{
+                reply(r#"{"method":"account/updated","params":{}}"#);
+            }
+            reply(r#"{"id":3,"result":{"data":[{"model":"fixture-one","hidden":false,"isDefault":true,"description":"private-canary metadata"},{"model":"fixture-two","hidden":false,"isDefault":false},{"model":"fixture-one","hidden":false,"isDefault":true},{"model":"hidden-fixture","hidden":true,"isDefault":true},{"model":"--bad","hidden":false},{"model":"malformed-fixture","hidden":"false"}],"nextCursor":null}}"#);
         }else if mode=="broker-login" && line.contains("\"method\":\"account/login/start\""){
             append(&events,"login-start");
             reply(r#"{"id":3,"result":{"type":"chatgpt","loginId":"d3be390e-56cc-4b50-bd51-e574e76106a2","authUrl":"https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&response_type=code&code_challenge_method=S256&code_challenge=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&state=synthetic-state&client_id=test"}}"#);

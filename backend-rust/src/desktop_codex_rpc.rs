@@ -12,6 +12,69 @@ const MAX_ANSWER: usize = 8192;
 type R<T> = Result<T, &'static str>;
 #[path = "desktop_account_protocol.rs"]
 pub(crate) mod account;
+#[cfg(any(windows,test))]
+#[path = "desktop_codex_catalog.rs"]
+pub(crate) mod catalog;
+
+/// Redacted, stable diagnostics. No provider message, IDs, model text,
+/// prompts, paths or credentials ever become part of a ChatFailure.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ChatFailure {
+    pub(crate) state: &'static str,
+    pub(crate) stage: Option<&'static str>,
+    pub(crate) reason: Option<&'static str>,
+}
+impl ChatFailure {
+    fn state(state: &'static str) -> Self {
+        Self { state, stage: None, reason: None }
+    }
+    fn failed(stage: &'static str, reason: &'static str) -> Self {
+        Self { state: BAD, stage: Some(stage), reason: Some(reason) }
+    }
+}
+type ChatResult = Result<String, ChatFailure>;
+
+// Official app-server 0.180.0 CodexErrorInfo enum; unknown future variants
+// remain generic. Deliberately do not inspect arbitrary nested error text.
+fn provider_reason(error: &Value, fallback: &'static str) -> &'static str {
+    let data = &error["data"];
+    let info = error.get("codexErrorInfo").or_else(|| data.get("codexErrorInfo"));
+    match info.and_then(Value::as_str) {
+        Some("modelNotFound") => return "model_rejected",
+        Some("sessionBudgetExceeded" | "usageLimitExceeded" | "apiKeySpendLimitExceeded"
+            | "projectSpendLimitExceeded" | "organizationSpendLimitExceeded" | "gatewaySpendLimitExceeded"
+            | "rateLimitExceeded") => return "quota_or_rate_limit",
+        _ => {}
+    }
+    if let Some(v) = info.and_then(Value::as_object).filter(|v| v.len() == 1) {
+        for key in ["httpConnectionFailed", "responseStreamConnectionFailed",
+            "responseStreamDisconnected", "responseTooManyFailedAttempts"] {
+            if let Some(body) = v.get(key).filter(|v| v.is_object()) {
+                return if body["httpStatusCode"].as_u64() == Some(429) {
+                    "quota_or_rate_limit"
+                } else {
+                    "connection_failed"
+                };
+            }
+        }
+    }
+    match data["code"].as_str().or_else(|| error["code"].as_str()) {
+        Some("model_not_found" | "model_not_supported") => return "model_rejected",
+        Some("insufficient_quota" | "rate_limit_exceeded") => return "quota_or_rate_limit",
+        _ => {}
+    }
+    // This exact known vendor rejection is useful if the CLI does not
+    // supply its machine-readable classification. Never copy message text.
+    if let Some(slug) = error["message"].as_str().and_then(|m|
+        m.strip_prefix("The '").and_then(|m|
+            m.strip_suffix("' model is not supported when using Codex with a ChatGPT account."))) {
+        if !slug.is_empty() && slug.len() <= 128 &&
+            slug.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-:/".contains(&b)) {
+            return "model_rejected";
+        }
+    }
+    fallback
+}
 
 fn start_params(model: Option<&str>) -> Value {
     let mut v = json!({
@@ -51,12 +114,14 @@ fn check_start<'a>(r: &'a Value, model: Option<&str>) -> R<&'a str> {
         || t["ephemeral"] != true
         || !t["turns"].as_array().is_some_and(Vec::is_empty)
         || t["modelProvider"] != "openai"
-        || model.is_some_and(|m| r["model"].as_str() != Some(m))
         || !t["projectId"].is_null()
         || t.get("environments")
             .is_some_and(|e| !e.is_null() && !e.as_array().is_some_and(Vec::is_empty))
     {
-        return Err(BAD);
+        return Err("isolation_mismatch");
+    }
+    if model.is_some_and(|m| r["model"].as_str() != Some(m)) {
+        return Err("model_mismatch");
     }
     opaque_id(&t["id"])
 }
@@ -66,6 +131,7 @@ struct Wire<I, O> {
     output: BufReader<O>,
     used: usize,
     events: usize,
+    reason: &'static str,
 }
 impl<I: AsyncWrite + Unpin, O: AsyncRead + Unpin> Wire<I, O> {
     fn new(input: I, output: O) -> Self {
@@ -74,25 +140,35 @@ impl<I: AsyncWrite + Unpin, O: AsyncRead + Unpin> Wire<I, O> {
             output: BufReader::new(output),
             used: 0,
             events: 0,
+            reason: "protocol_error",
         }
     }
     async fn send(&mut self, msg: Value) -> R<()> {
         let mut bytes = serde_json::to_vec(&msg).map_err(|_| BAD)?;
         bytes.push(b'\n');
-        self.input.write_all(&bytes).await.map_err(|_| BAD)?;
-        self.input.flush().await.map_err(|_| BAD)
+        if self.input.write_all(&bytes).await.is_err() || self.input.flush().await.is_err() {
+            self.reason = "process_io";
+            return Err(BAD);
+        }
+        Ok(())
     }
     async fn read(&mut self) -> R<Value> {
+        self.read_expected(None).await
+    }
+    async fn read_expected(&mut self, expected: Option<u64>) -> R<Value> {
         self.events += 1;
         if self.events > MAX_EVENTS {
             return Err(BAD);
         }
         let mut line = Vec::new();
         loop {
-            let chunk = self.output.fill_buf().await.map_err(|_| BAD)?;
-            if chunk.is_empty() {
-                return Err(BAD);
-            }
+            let chunk = match self.output.fill_buf().await {
+                Ok(chunk) if !chunk.is_empty() => chunk,
+                _ => {
+                    self.reason = "process_io";
+                    return Err(BAD);
+                }
+            };
             let lf = chunk.iter().position(|c| *c == b'\n');
             let count = lf.unwrap_or(chunk.len());
             self.used += count + usize::from(lf.is_some());
@@ -107,16 +183,26 @@ impl<I: AsyncWrite + Unpin, O: AsyncRead + Unpin> Wire<I, O> {
         }
         let msg: Value = serde_json::from_slice(&line).map_err(|_| BAD)?;
         if !msg.is_object()
-            || msg.get("error").is_some()
             || (msg.get("method").is_some() && msg.get("id").is_some())
         {
+            return Err(BAD);
+        }
+        if let Some(error) = msg.get("error") {
+            // Only a valid, correlated error response may classify a provider
+            // rejection. Stale/unsolicited responses remain protocol errors.
+            if expected.is_some() && msg["id"].as_u64() == expected
+                && msg.get("result").is_none() && msg.get("method").is_none()
+                && error["code"].as_i64().is_some() && error["message"].as_str().is_some()
+            {
+                self.reason = provider_reason(error, "rpc_error");
+            }
             return Err(BAD);
         }
         Ok(msg)
     }
     async fn response(&mut self, id: u64, thread: Option<&str>, account_checked: bool) -> R<Value> {
         loop {
-            let msg = self.read().await?;
+            let msg = self.read_expected(Some(id)).await?;
             if let Some(actual) = msg.get("id") {
                 if actual.as_u64() != Some(id) {
                     return Err(BAD);
@@ -128,6 +214,7 @@ impl<I: AsyncWrite + Unpin, O: AsyncRead + Unpin> Wire<I, O> {
                     .ok_or(BAD);
             }
             if !info(&msg, thread, account_checked)? {
+                self.reason = "unknown_notification";
                 return Err(BAD);
             }
         }
@@ -189,8 +276,11 @@ impl Output {
                 }
                 let text = item["text"]
                     .as_str()
-                    .filter(|s| !s.trim().is_empty() && s.len() <= MAX_ANSWER && !s.contains('\0'))
+                    .filter(|s| s.len() <= MAX_ANSWER && !s.contains('\0'))
                     .ok_or(BAD)?;
+                if text.trim().is_empty() {
+                    return Err("no_final_text");
+                }
                 if let Some((prev_id, prev)) = &self.answer {
                     // The turn snapshot can repeat the completed item; conflicting copies fail closed.
                     if prev_id != id || prev != text {
@@ -256,11 +346,27 @@ async fn conversation<I: AsyncWrite + Unpin, O: AsyncRead + Unpin>(
     model: Option<&str>,
     transcript: String,
     binding: &Binding,
-) -> R<String> {
+) -> ChatResult {
     let mut wire = Wire::new(input, output);
+    let mut stage = "initialize";
+    let result = conversation_inner(&mut wire, &mut stage, model, transcript, binding).await;
+    result.map_err(|error| match error {
+        "login_required" | "changed" => ChatFailure::state(error),
+        "isolation_mismatch" | "model_mismatch" | "no_final_text" => ChatFailure::failed(stage, error),
+        _ => ChatFailure::failed(stage, wire.reason),
+    })
+}
+async fn conversation_inner<I: AsyncWrite + Unpin, O: AsyncRead + Unpin>(
+    wire: &mut Wire<I,O>,
+    stage: &mut &'static str,
+    model: Option<&str>,
+    transcript: String,
+    binding: &Binding,
+) -> R<String> {
     wire.send(json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"winkterm_chat","title":"WinkTerm Chat","version":"1.0"},"capabilities":{"experimentalApi":true,"explicitGatewayOauth":true}}})).await?;
     wire.response(1, None, false).await?;
     wire.send(json!({"method":"initialized"})).await?;
+    *stage = "account";
     wire.send(json!({"id":2,"method":"account/read","params":{"refreshToken":false}}))
         .await?;
     let acct = wire.response(2, None, false).await?;
@@ -269,12 +375,14 @@ async fn conversation<I: AsyncWrite + Unpin, O: AsyncRead + Unpin>(
     }
     bind_account(&acct, binding)?;
     drop(acct);
+    *stage = "thread_start";
     wire.send(json!({"id":3,"method":"thread/start","params":start_params(model)}))
         .await?;
     let session = wire.response(3, None, true).await?;
     let thread = check_start(&session, model)?.to_owned();
     drop(session);
     // The transcript crosses the vendor boundary only AFTER positive isolation acknowledgement.
+    *stage = "turn_start";
     wire.send(json!({"id":4,"method":"turn/start","params":{"threadId":thread,"input":[{"type":"text","text":transcript}]}})).await?;
     // The app-server publishes events independently of the RPC reply. Buffer only
     // recognizable, bounded notifications and validate the eventual server turn ID
@@ -282,7 +390,7 @@ async fn conversation<I: AsyncWrite + Unpin, O: AsyncRead + Unpin>(
     let mut early = std::collections::VecDeque::new();
     let before = wire.used;
     let r = loop {
-        let msg = wire.read().await?;
+        let msg = wire.read_expected(Some(4)).await?;
         if let Some(id) = msg.get("id") {
             if id.as_u64() != Some(4) {
                 return Err(BAD);
@@ -297,8 +405,7 @@ async fn conversation<I: AsyncWrite + Unpin, O: AsyncRead + Unpin>(
             continue;
         }
         let m = msg["method"].as_str().ok_or(BAD)?;
-        if msg["params"]["threadId"] != thread
-            || !matches!(
+        if !matches!(
                 m,
                 "turn/started"
                     | "turn/completed"
@@ -308,18 +415,24 @@ async fn conversation<I: AsyncWrite + Unpin, O: AsyncRead + Unpin>(
                     | "item/reasoning/textDelta"
                     | "item/reasoning/summaryPartAdded"
                     | "item/reasoning/summaryTextDelta"
-            )
-            || early.len() >= 64
-            || wire.used - before > 128 * 1024
-        {
+                    | "error"
+            ) {
+            wire.reason = "unknown_notification";
+            return Err(BAD);
+        }
+        if msg["params"]["threadId"] != thread || early.len() >= 64 || wire.used - before > 128 * 1024 {
             return Err(BAD);
         }
         early.push_back(msg);
     };
     let turn = opaque_id(&r["turn"]["id"])?.to_owned();
     if r["turn"]["status"] != "inProgress" {
+        if r["turn"]["status"] == "failed" {
+            wire.reason = provider_reason(&r["turn"]["error"], "provider_turn_failed");
+        }
         return Err(BAD);
     }
+    *stage = "turn_reply";
     let mut output = Output { answer: None };
     output.turn_items(&r["turn"], false)?;
     loop {
@@ -334,10 +447,17 @@ async fn conversation<I: AsyncWrite + Unpin, O: AsyncRead + Unpin>(
             continue;
         }
         let p = &msg["params"];
+        let method = msg["method"].as_str().ok_or(BAD)?;
+        if !matches!(method, "turn/started" | "turn/completed" | "item/started" | "item/completed"
+            | "item/agentMessage/delta" | "item/reasoning/textDelta" | "item/reasoning/summaryPartAdded"
+            | "item/reasoning/summaryTextDelta" | "error") {
+            wire.reason = "unknown_notification";
+            return Err(BAD);
+        }
         if p["threadId"] != thread {
             return Err(BAD);
         }
-        match msg["method"].as_str().ok_or(BAD)? {
+        match method {
             "turn/started" | "turn/completed" => {
                 let t = &p["turn"];
                 if t["id"] != turn {
@@ -345,10 +465,15 @@ async fn conversation<I: AsyncWrite + Unpin, O: AsyncRead + Unpin>(
                 }
                 if msg["method"] == "turn/completed" {
                     if !early.is_empty() || t["status"] != "completed" || !t["error"].is_null() {
+                        if t["status"] == "failed" && t["error"].is_object() {
+                            wire.reason = provider_reason(&t["error"], "provider_turn_failed");
+                        } else if t["status"] == "failed" {
+                            wire.reason = "provider_turn_failed";
+                        }
                         return Err(BAD);
                     }
                     output.turn_items(t, true)?;
-                    return output.answer.map(|(_, s)| s).ok_or(BAD);
+                    return output.answer.map(|(_, s)| s).ok_or("no_final_text");
                 }
                 if t["status"] != "inProgress" {
                     return Err(BAD);
@@ -363,6 +488,10 @@ async fn conversation<I: AsyncWrite + Unpin, O: AsyncRead + Unpin>(
             | "item/reasoning/summaryPartAdded"
             | "item/reasoning/summaryTextDelta"
                 if p["turnId"] == turn => {} // discard deltas; final item is authoritative
+            "error" if p["turnId"] == turn && p["willRetry"].is_boolean() && p["error"].is_object() => {
+                wire.reason = provider_reason(&p["error"], "provider_turn_failed");
+                return Err(BAD);
+            }
             _ => return Err(BAD),
         }
     }
@@ -375,7 +504,7 @@ pub(crate) async fn chat_process(
     transcript: String,
     mut cancel: tokio::sync::oneshot::Receiver<()>,
     binding: Binding,
-) -> R<String> {
+) -> ChatResult {
     // A fresh process hosts exactly one turn. On stop, terminate the pinned group (no
     // other conversations/agents share it); do not wait for a remote interrupt acknowledgement.
     let result = match (group.child.stdin.take(), group.child.stdout.take()) {
@@ -386,20 +515,20 @@ pub(crate) async fn chat_process(
                     let mut limited = pipe.take((super::MAX_PIPE_BYTES + 1) as u64);
                     let n = tokio::io::copy(&mut limited, &mut tokio::io::sink())
                         .await
-                        .map_err(|_| BAD)?;
+                        .map_err(|_| ChatFailure::failed("process", "process_io"))?;
                     if n > super::MAX_PIPE_BYTES as u64 {
-                        return Err(BAD);
+                        return Err(ChatFailure::failed("process", "process_io"));
                     }
                 }
-                std::future::pending::<R<String>>().await
+                std::future::pending::<ChatResult>().await
             };
             tokio::select! {biased;
-                _=&mut cancel=>Err("cancelled"),
+                _=&mut cancel=>Err(ChatFailure::state("cancelled")),
                 v=bounded_stderr=>v,
-                v=tokio::time::timeout(Duration::from_secs(120),conversation(input,out,model.as_deref(),transcript,&binding))=>v.unwrap_or(Err("timeout"))
+                v=tokio::time::timeout(Duration::from_secs(120),conversation(input,out,model.as_deref(),transcript,&binding))=>v.unwrap_or(Err(ChatFailure::state("timeout")))
             }
         }
-        _ => Err(BAD),
+        _ => Err(ChatFailure::failed("process", "process_io")),
     };
     let cleaned = super::cleanup_group(&group).await;
     group.armed = false;
@@ -408,7 +537,7 @@ pub(crate) async fn chat_process(
     }
     let reaped = group.child.wait().await;
     if cleaned.is_err() || reaped.is_err() {
-        Err("cleanup_failed")
+        Err(ChatFailure::state("cleanup_failed"))
     } else {
         result
     }
@@ -420,24 +549,24 @@ pub(crate) async fn chat_process(
     transcript: String,
     mut cancel: tokio::sync::oneshot::Receiver<()>,
     binding: Binding,
-) -> R<String> {
+) -> ChatResult {
     let result = match group.take_pipes() {
         Some((input,out,stderr)) => {
             let bounded_stderr = async move {
                 let mut limited=stderr.take((super::MAX_PIPE_BYTES+1) as u64);
-                let n=tokio::io::copy(&mut limited,&mut tokio::io::sink()).await.map_err(|_|BAD)?;
-                if n > super::MAX_PIPE_BYTES as u64 {return Err(BAD)}
-                std::future::pending::<R<String>>().await
+                let n=tokio::io::copy(&mut limited,&mut tokio::io::sink()).await.map_err(|_|ChatFailure::failed("process", "process_io"))?;
+                if n > super::MAX_PIPE_BYTES as u64 {return Err(ChatFailure::failed("process", "process_io"))}
+                std::future::pending::<ChatResult>().await
             };
             tokio::select! {biased;
-                _=&mut cancel=>Err("cancelled"),
+                _=&mut cancel=>Err(ChatFailure::state("cancelled")),
                 v=bounded_stderr=>v,
-                v=tokio::time::timeout(Duration::from_secs(120),conversation(input,out,model.as_deref(),transcript,&binding))=>v.unwrap_or(Err("timeout"))
+                v=tokio::time::timeout(Duration::from_secs(120),conversation(input,out,model.as_deref(),transcript,&binding))=>v.unwrap_or(Err(ChatFailure::state("timeout")))
             }
         }
-        None=>Err(BAD),
+        None=>Err(ChatFailure::failed("process", "process_io")),
     };
-    if group.cleanup().await.is_err() {Err("cleanup_failed")} else {result}
+    if group.cleanup().await.is_err() {Err(ChatFailure::state("cleanup_failed"))} else {result}
 }
 #[cfg(test)]
 mod tests {
@@ -524,7 +653,7 @@ mod protocol_tests {
             ),
         ]
     }
-    async fn replay(events: Vec<Value>) -> (R<String>, String) {
+    async fn replay(events: Vec<Value>) -> (ChatResult, String) {
         let incoming = events
             .into_iter()
             .map(|e| format!("{e}\n"))
@@ -574,7 +703,7 @@ mod protocol_tests {
                 5 => e[6]["params"]["turn"]["status"] = json!("interrupted"),
                 _ => e[5]["params"]["item"]["moderation"] = json!({"moderated":true}),
             };
-            assert_eq!(replay(e).await.0, Err(BAD), "case {index}");
+            assert_eq!(replay(e).await.0.unwrap_err().state, BAD, "case {index}");
         }
     }
     #[tokio::test]
@@ -586,6 +715,68 @@ mod protocol_tests {
         stale.swap(3, 5);
         stale[3]["params"]["turnId"] = json!("not-t");
         assert!(replay(stale).await.0.is_err());
+    }
+    #[tokio::test]
+    async fn diagnoses_only_fixed_stage_and_reason_without_raw_provider_data() {
+        let secret = "private-canary /home/private";
+        for (index, error, stage, reason, sent_text) in [
+            (0, json!({"code":-32000,"message":secret}), "initialize", "rpc_error", false),
+            (1, json!({"code":-32000,"message":secret}), "account", "rpc_error", false),
+            (2, json!({"code":-32000,"message":secret}), "thread_start", "rpc_error", false),
+            (2, json!({"code":-32000,"message":secret,"data":{"code":"model_not_found"}}), "thread_start", "model_rejected", false),
+            (3, json!({"code":-32000,"message":secret}), "turn_start", "rpc_error", true),
+            (3, json!({"code":-32000,"message":secret,"data":{"codexErrorInfo":"usageLimitExceeded"}}), "turn_start", "quota_or_rate_limit", true),
+        ] {
+            let mut e = trace();
+            e[index] = json!({"id":index+1,"error":error});
+            let (result,sent) = replay(e).await;
+            let failure=result.unwrap_err();
+            assert_eq!(failure,ChatFailure::failed(stage,reason));
+            assert!(!format!("{failure:?}").contains(secret));
+            assert_eq!(sent.contains("canary-transcript"),sent_text);
+            assert!(!sent.contains(secret));
+        }
+        for (index, method, params, stage, reason) in [
+            (2, "new/unknown", json!({}), "thread_start", "unknown_notification"),
+            (4, "error", json!({"threadId":"abc","turnId":"t","willRetry":false,
+                "error":{"message":secret,"codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":null}}}}), "turn_reply", "connection_failed"),
+            (4, "error", json!({"threadId":"abc","turnId":"t","willRetry":false,
+                "error":{"message":secret,"codexErrorInfo":"rateLimitExceeded"}}), "turn_reply", "quota_or_rate_limit"),
+            (4, "error", json!({"threadId":"abc","turnId":"t","willRetry":false,
+                "error":{"message":"The 'gpt-example' model is not supported when using Codex with a ChatGPT account."}}), "turn_reply", "model_rejected"),
+            (4, "error", json!({"threadId":"abc","turnId":"other","willRetry":false,
+                "error":{"message":secret,"codexErrorInfo":"modelNotFound"}}), "turn_reply", "protocol_error"),
+            (4, "new/unknown", json!({"threadId":"abc","turnId":"t"}), "turn_reply", "unknown_notification"),
+        ] {
+            let mut e=trace();
+            e[index]=msg(method,params);
+            assert_eq!(replay(e).await.0,Err(ChatFailure::failed(stage,reason)));
+        }
+        let mut mismatch=trace();
+        mismatch[2]["result"]["model"]=json!("other-model");
+        let (result,sent)=replay(mismatch).await;
+        assert_eq!(result,Err(ChatFailure::failed("thread_start","model_mismatch")));
+        assert!(!sent.contains("canary-transcript"));
+        let mut missing=trace();
+        missing[5]["params"]["item"]["phase"]=json!("commentary");
+        assert_eq!(replay(missing).await.0,Err(ChatFailure::failed("turn_reply","no_final_text")));
+        let mut stale=trace();
+        stale[2]=json!({"id":99,"error":{"code":-32000,"message":secret,"data":{"code":"model_not_found"}}});
+        assert_eq!(replay(stale).await.0, Err(ChatFailure::failed("thread_start","protocol_error")));
+        let mut failed=trace();
+        failed[6]["params"]["turn"]["status"]=json!("failed");
+        failed[6]["params"]["turn"]["error"]=json!({"message":secret,"codexErrorInfo":"modelNotFound"});
+        assert_eq!(replay(failed).await.0,Err(ChatFailure::failed("turn_reply","model_rejected")));
+    }
+    #[tokio::test]
+    async fn early_error_waits_for_actual_turn_id() {
+        let mut e=trace();
+        e[4]=msg("error",json!({"threadId":"abc","turnId":"t","willRetry":true,
+            "error":{"message":"hidden","codexErrorInfo":"modelNotFound"}}));
+        e.swap(3,4);
+        assert_eq!(replay(e.clone()).await.0,Err(ChatFailure::failed("turn_reply","model_rejected")));
+        e[3]["params"]["turnId"]=json!("wrong");
+        assert_eq!(replay(e).await.0,Err(ChatFailure::failed("turn_reply","protocol_error")));
     }
     #[tokio::test]
     async fn line_and_answer_bounds_are_fail_closed() {

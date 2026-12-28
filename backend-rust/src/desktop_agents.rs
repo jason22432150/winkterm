@@ -92,6 +92,9 @@ struct Task {
 }
 #[derive(Default)]
 struct Records {
+    // Windows model metadata shares the isolated account profile. A failed
+    // contained-process cleanup owns this slot until desktop restart.
+    catalog_active: bool,
     account: Option<account::Attempt>,
     chats: HashMap<Uuid, cli_chat::ChatRecord>,
     projects: HashMap<Uuid, Project>, binaries: HashMap<Provider, Binary>, tasks: HashMap<Uuid, Task>,
@@ -452,17 +455,38 @@ async fn pick_path(State(state):State<AppState>,headers:HeaderMap,ext:Ext,Json(r
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CatalogRequest{provider:Provider,confirmed:bool}
-fn codex_models(body:&Value)->Option<Vec<String>>{
+struct CatalogRequest{provider:Provider,confirmed:bool,selection:Option<Uuid>}
+#[derive(Debug,PartialEq,Eq)]
+struct ModelCatalog{models:Vec<String>,default_model:Option<String>}
+fn codex_models(body:&Value)->Option<ModelCatalog>{
     let data=body.get("data")?.as_array()?;
-    let mut result=Vec::new();
+    let mut models=Vec::new();
+    let mut defaults=Vec::new();
     for model in data.iter().take(100){
-        if model["hidden"].as_bool()==Some(true){continue}
+        // Legacy picker responses may omit hidden/default metadata. Reject
+        // malformed hidden flags rather than displaying uncertain entries.
+        if model.get("hidden").is_some_and(|v|v.as_bool()!=Some(false)){continue}
         if let Some(id)=model["model"].as_str().filter(|s|valid_model(s)){
-            if !result.iter().any(|x|x==id){result.push(id.into())}
+            if !models.iter().any(|x|x==id){models.push(id.to_owned());}
+            if model["isDefault"].as_bool()==Some(true)&&!defaults.iter().any(|x|x==id){
+                defaults.push(id.to_owned());
+            }
         }
     }
-    Some(result)
+    let default_model=if defaults.len()==1{defaults.pop()}else{None};
+    Some(ModelCatalog{models,default_model})
+}
+fn catalog_json(models:Option<ModelCatalog>,include_null_default:bool)->Value{
+    let mut out=match models{
+        Some(ModelCatalog{models,default_model})=>{
+            let mut v=json!({"models":models,"source":"vendor_catalog"});
+            if default_model.is_some()||include_null_default{v["default_model"]=json!(default_model);}
+            v
+        }
+        None=>json!({"models":[],"source":"unavailable"})
+    };
+    if include_null_default&&out.get("default_model").is_none(){out["default_model"]=Value::Null;}
+    out
 }
 fn cursor_models(bytes:&[u8])->Option<Vec<String>>{
     // CLI's stable command is documented, but not a machine-readable schema.
@@ -488,11 +512,68 @@ async fn model_catalog(State(state):State<AppState>,headers:HeaderMap,ext:Ext,Js
     let engine=context(&state,&headers,ext).await?;
     if !req.confirmed{return Err(invalid())}
     if req.provider==Provider::Claude{return Ok(Json(json!({"models":vendor_aliases(req.provider),"source":"official_aliases"})))}
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix,windows)))]
     {let _=engine;Err(unsupported())}
+    #[cfg(windows)]
+    {
+        if req.provider!=Provider::Codex{return Err(unsupported())}
+        let selection=req.selection.ok_or_else(invalid)?;
+        let permit=engine.selector_slot.clone().try_acquire_owned().map_err(|_|conflict())?;
+        let (binary,cwd,group)={
+            // A status probe holds account_check until its process cleanup;
+            // active account sign-in/chat operations own a Records slot.
+            let _account=engine.account_check.try_lock().map_err(|_|conflict())?;
+            let mut r=engine.lock();
+            if r.catalog_active||r.account.as_ref().is_some_and(|a|a.active())||
+                r.chats.values().any(|c|c.busy()){return Err(conflict())}
+            let binary=r.binaries.get(&Provider::Codex)
+                .filter(|b|b.selection==selection&&b.identity.valid()).cloned().ok_or_else(conflict)?;
+            if cli_chat::capability(Provider::Codex,Some(&binary))!="text_only"{return Err(unsupported())}
+            let dir=engine.provider_dir(Provider::Codex).map_err(|_|invalid())?;
+            let cwd=cli_chat::disposable_cwd(&dir).map_err(|_|conflict())?;
+            let group=match crate::ai_windows_exec::spawn_codex_app_server(&binary.identity.path,&dir,&cwd){
+                Ok(group)=>group,Err(_)=>{let _=std::fs::remove_dir(&cwd);return Err(conflict())}
+            };
+            if !binary.identity.valid(){
+                drop(group);let _=std::fs::remove_dir(&cwd);return Err(conflict());
+            }
+            r.catalog_active=true;
+            (binary,cwd,group)
+        };
+        let e=engine.clone();
+        let binding=binary.chat_account.clone();
+        let (mut tx,rx)=oneshot::channel();
+        let worker=tokio::spawn(async move{
+            let _permit=permit;
+            let result=crate::ai_local_exec::desktop_codex_rpc::catalog::windows_process(group,binding,tx.closed()).await;
+            let _=std::fs::remove_dir(&cwd);
+            let mut r=e.lock();
+            // Like Chat/account, block a subsequent launch if the contained
+            // child/descendants could not be confirmed gone.
+            if !matches!(&result,Err("cleanup_failed")){r.catalog_active=false;}
+            if matches!(&result,Err("changed"|"login_required")){r.account=None;}
+            let _=tx.send(result);
+        });
+        let response=rx.await;let _=worker.await;
+        crate::desktop_ai::authorize(&headers,&state).await?;
+        if !binary.identity.valid()||!engine.lock().binaries.get(&Provider::Codex)
+            .is_some_and(|b|b.selection==selection){return Err(conflict())}
+        // Re-query account status rather than presenting a stale connected
+        // picker when the bound account changed or is signed out.
+        if matches!(&response,Ok(Err("changed"|"login_required"))){return Err(conflict())}
+        if matches!(&response,Ok(Err("cleanup_failed"))){
+            return Ok(Json(json!({"models":[],"default_model":null,"source":"unavailable","failure_reason":"cleanup_failed"})));
+        }
+        let models=response.ok().and_then(Result::ok).and_then(|body|codex_models(&body));
+        Ok(Json(catalog_json(models,true)))
+    }
     #[cfg(unix)]
     {
-        let binary=engine.lock().binaries.get(&req.provider).filter(|b|b.identity.valid()).cloned().ok_or_else(missing)?;
+        // Preserve legacy project-mode catalog compatibility. The Windows
+        // isolated Chat path above uses the account-bound restricted server.
+        let binary=engine.lock().binaries.get(&req.provider)
+            .filter(|b|b.identity.valid()&&req.selection.is_none_or(|s|s==b.selection))
+            .cloned().ok_or_else(missing)?;
         let permit=engine.selector_slot.clone().try_acquire_owned().map_err(|_|conflict())?;
         let dir=engine.provider_dir(req.provider).map_err(|_|invalid())?;
         let mut cmd=command(&binary.identity.path,&dir,&dir);
@@ -510,10 +591,11 @@ async fn model_catalog(State(state):State<AppState>,headers:HeaderMap,ext:Ext,Js
             let worker=tokio::spawn(async move{let _permit=permit;crate::ai_local_exec::supervise_group(group,Duration::from_secs(15),tx,None).await});
             let response=rx.await;let _=worker.await;
             response.ok().and_then(Result::ok).filter(|o|o.exit_code==Some(0)).and_then(|o|cursor_models(&o.stdout))
+                .map(|models|ModelCatalog{models,default_model:None})
         };
         crate::desktop_ai::authorize(&headers,&state).await?;
-        if !binary.identity.valid()||!engine.lock().binaries.get(&req.provider).is_some_and(|b|b.identity==binary.identity){return Err(conflict())}
-        Ok(Json(match models{Some(models)=>json!({"models":models,"source":"vendor_catalog"}),None=>json!({"models":[],"source":"unavailable"})}))
+        if !binary.identity.valid()||!engine.lock().binaries.get(&req.provider).is_some_and(|b|b.selection==binary.selection){return Err(conflict())}
+        Ok(Json(catalog_json(models,false)))
     }
 }
 #[derive(Deserialize)]
@@ -552,6 +634,7 @@ async fn discover(State(state): State<AppState>, headers: HeaderMap, ext: Ext, J
     {
         if !req.confirmed||req.provider!=Provider::Codex{return Err(invalid())}
         let permit=engine.selector_slot.clone().try_acquire_owned().map_err(|_|conflict())?;
+        if engine.lock().catalog_active{return Err(conflict())}
         let identity=binary_identity(req.provider,&req.path).map_err(|_|invalid())?;
         let dir=engine.provider_dir(req.provider).map_err(|_|invalid())?;
         let group=crate::ai_windows_exec::spawn_codex_probe(&identity.path,&dir,false).map_err(|_|invalid())?;
@@ -563,7 +646,7 @@ async fn discover(State(state): State<AppState>, headers: HeaderMap, ext: Ext, J
         if !valid_version(req.provider,&version)||!identity.valid(){return Err(invalid())}
         crate::desktop_ai::authorize(&headers,&state).await?;
         let mut records=engine.lock();
-        if records.chats.values().any(|t|t.busy())||records.account.as_ref().is_some_and(|a|a.active()){return Err(conflict())}
+        if records.catalog_active||records.chats.values().any(|t|t.busy())||records.account.as_ref().is_some_and(|a|a.active()){return Err(conflict())}
         // Deliberate, explicitly confirmed re-verification may reset the
         // account binding; background status never changes the selection.
         records.binaries.insert(req.provider,Binary{identity:identity.clone(),version:version.clone(),selection:Uuid::new_v4(),chat_account:Default::default()});
@@ -584,7 +667,7 @@ async fn discover(State(state): State<AppState>, headers: HeaderMap, ext: Ext, J
         let version=std::str::from_utf8(&output.stdout).map_err(|_|invalid())?.trim().to_string();
         if !valid_version(req.provider,&version) || !identity.valid() { return Err(invalid()); }
         let mut records=engine.lock();
-        if records.chats.values().any(|t|t.busy())||records.account.as_ref().is_some_and(|a|a.active()){return Err(conflict())}
+        if records.catalog_active||records.chats.values().any(|t|t.busy())||records.account.as_ref().is_some_and(|a|a.active()){return Err(conflict())}
         records.binaries.insert(req.provider,Binary{identity:identity.clone(),version:version.clone(),selection:Uuid::new_v4(),chat_account:Default::default()});
         Ok(Json(json!({"provider":req.provider,"path":identity.path,"version":version,"run_supported":req.provider.run_supported(),"available":true,"mode":req.provider.mode(),"streaming":req.provider.mode()=="interactive"})))
     }
@@ -852,7 +935,9 @@ mod tests {
 mod selector_tests {
     use super::*;
     #[test]fn catalog_rejects_diagnostics_duplicates_hidden_and_flags(){
-        assert_eq!(codex_models(&json!({"data":[{"model":"model-1"},{"model":"model-1"},{"model":"hidden","hidden":true},{"model":"--flag"},{"id":"guessed"}]})).unwrap(),vec!["model-1".to_string()]);
+        assert_eq!(codex_models(&json!({"data":[{"model":"model-1"},{"model":"model-1","isDefault":true},{"model":"hidden","hidden":true,"isDefault":true},{"model":"--flag"},{"id":"guessed"},{"model":"malformed","hidden":"false"}]})).unwrap(),
+            ModelCatalog{models:vec!["model-1".to_string()],default_model:Some("model-1".to_string())});
+        assert_eq!(codex_models(&json!({"data":[{"model":"one","isDefault":true},{"model":"two","isDefault":true}]})).unwrap().default_model,None);
         assert!(codex_models(&json!({"error":"not a catalog"})).is_none());
         assert_eq!(cursor_models(b"Available models:\nmodel-2 - A model\n--flag - Bad\nmodel-2 - Duplicate\n").unwrap(),vec!["model-2".to_string()]);
         assert!(cursor_models(b"Error - Not authenticated\n").is_none());

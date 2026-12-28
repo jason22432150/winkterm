@@ -9,7 +9,7 @@ test("right Chat and Local agents expose same sign-in panel; Chat never sends be
   assert.match(chat,/<CodexAccountPanel\b/);
   assert.match(local,/<CodexAccountPanel\b/);
   assert.match(chat,/if\(!row\.usable\|\|!connected\|\|!msgs/);
-  assert.match(chat,/disabled=\{busy\|\|!connected\}/);
+  assert.match(chat,/disabled=\{busy\|\|loading\|\|!connected\}/);
   assert.match(chat,/busy\|\|loading\|\|running\.current\|\|!row\.usable\|\|!connected/);
 });
 test("account response parser is deny-by-default and does not retain secrets",async()=>{

@@ -20,3 +20,18 @@ test("default deny unknown provider/capability, filter and deduplicate model ide
  assert.deepEqual(cliRows([{provider:"unknown",available:true},{provider:"claude",chat_capability:"future",available:true},{provider:"codex",chat_capability:"text_only",available:true,chat_selection:"12345678-1111-4111-8111-111111111111"}]).map(p=>[p.provider,p.usable]),[["codex",true],["claude",false]]);
  assert.deepEqual(modelChoices({recent_models:["bogus model","--bad","gpt-6.2","a/b"],vendor_aliases:["a/b"]},["-flag","gpt-6.2"]),["__vendor_default__","a/b","gpt-6.2"]);
 });
+test("catalog metadata validates default, retains previous explicit model without selecting a new one",async()=>{
+ const {parseModelCatalog,modelChoices}=await import("../src/lib/cliChat.mjs");
+ assert.deepEqual(parseModelCatalog({models:["cli-default","--flag","other","cli-default","bad\n"],default_model:"cli-default"}),{models:["cli-default","other"],defaultModel:"cli-default"});
+ for(const wrong of ["not-listed","secret line\n","--model","__vendor_default__"])assert.equal(parseModelCatalog({models:["only"],default_model:wrong}).defaultModel,null);
+ assert.deepEqual(modelChoices({},["new"],"previous"),["__vendor_default__","previous","new"]);
+ assert.deepEqual(modelChoices({},["new"],"--bad"),["__vendor_default__","new"]);
+});
+test("unknown failure categories cannot expose backend diagnostic or prompt",async()=>{
+ const {cliFailureText}=await import("../src/lib/cliChat.mjs");
+ const unsafe="PRIVATE RAW TOKEN OR STDERR";
+ const text=cliFailureText({failure_stage:"thread_start",failure_reason:"isolation_mismatch"},false);
+ assert.equal(text,"Preparing an isolated conversation: the CLI did not confirm the required isolation. No message was sent.");
+ assert.equal(cliFailureText({failure_stage:"turn_start",failure_reason:"model_rejected"},false),"Starting the request: the selected model was rejected. Choose another model manually. Nothing was retried.");
+ assert.ok(!cliFailureText({failure_stage:unsafe,failure_reason:unsafe},false).includes(unsafe));
+});

@@ -12,6 +12,7 @@ def run(web):
             [('codex','text_only'),('cursor','no_tool_boundary'),('claude','official_cli_only')]]
     tasks, started, stopped, fetched = {}, [], [], []
     account = {'state':'not_connected', 'starts':0, 'cancels':0, 'checks':0}
+    catalog = dict(source='vendor_catalog', models=['fixture-model','fixture-alt'], default_model='fixture-model')
     class Server(SimpleHTTPRequestHandler):
         def __init__(self,*a,**kw):super().__init__(*a,directory=str(web),**kw)
         def log_message(self,*a):pass
@@ -45,12 +46,25 @@ def run(web):
                     else: return self.reply({},404)
                     return self.reply({'state':account['state']})
                 if p.endswith('/model-catalog'):
-                    fetched.append(v);return self.reply(dict(source='vendor_catalog',models=['fixture-model']))
+                    assert v['provider']=='codex' and v['confirmed'] is True and v['selection']==rows[0]['chat_selection']
+                    fetched.append(v)
+                    if len(fetched)==2:time.sleep(1) # Exercise loading guard on refresh.
+                    if len(fetched)==3:return self.reply({'detail':'fixture-private-catalog-conflict'},409)
+                    return self.reply(catalog)
                 if p.endswith('/chat'):
                     assert v['selection']==rows[0]['chat_selection'] and v['provider']=='codex' and v['confirmed']
                     started.append(v);i=str(uuid.uuid4());reply=v['messages'][-1]['content']
                     if reply=='logout':account['state']='not_connected'
                     tasks[i]=dict(id=i,state='running' if reply.startswith('slow') else 'login_required' if reply=='logout' else 'completed',answer='<b>plain reply</b>',mode='text_chat')
+                    failures={
+                        'isolation mismatch':('thread_start','isolation_mismatch'),
+                        'model rejected':('turn_start','model_rejected'),
+                        'unknown failure':('fixture-private-stage','fixture-private-reason'),
+                    }
+                    if reply in failures:
+                        stage,reason=failures[reply]
+                        tasks[i].update(state='failed',answer='fixture-private-answer',failure_stage=stage,failure_reason=reason)
+                    if reply=='cleanup failure':tasks[i].update(state='cleanup_failed',answer='fixture-private-answer')
                     if reply=='slow launch':time.sleep(.65)
                     return self.reply(dict(id=i,state='running',mode='text_chat'))
                 parts=p.split('/');i=parts[-2] if p.endswith('/cancel') else parts[-1]
@@ -234,13 +248,89 @@ def run(web):
             account['state']='connected'
             expect(chat.get_by_text('Connected to Codex',exact=True)).to_be_visible(timeout=10000)
             expect(field).to_be_enabled()
-            page.get_by_text('Get models',exact=True).click();page.get_by_label('CLI model').select_option('fixture-model')
+            model=page.get_by_label('CLI model')
+            default=model.locator('option[value="__vendor_default__"]')
+            expect(default).to_have_text('CLI default (unknown until model list is loaded)')
+            expect(model).to_have_value('__vendor_default__')
+            assert not started and not fetched
+            page.get_by_text('Get models',exact=True).click()
+            expect(default).to_have_text('CLI default (fixture-model)')
+            expect(page.get_by_text('The CLI default may not be available to your account.',exact=False)).to_be_visible()
+            expect(model).to_have_value('__vendor_default__')
+            model.select_option('fixture-alt')
             assert len(fetched)==1 and not started
             field.fill('first');page.get_by_role('button',name='Send',exact=True).click()
             expect(page.locator('.cli-chat-bubble p').last).to_have_text('<b>plain reply</b>')
             assert not page.locator('.cli-chat-bubble p b').count()
+            assert started[-1]['model']=='fixture-alt'
+            # A refresh must not silently replace a user-selected model, clear
+            # existing chat, or send a model request, even when the vendor's
+            # new catalog no longer lists the explicitly selected model.
+            catalog.update(models=['fixture-model','fixture-new'], default_model='fixture-new')
+            page.get_by_text('Get models',exact=True).click()
+            expect(model).to_be_disabled()
+            expect(field).to_be_disabled()
+            expect(page.get_by_role('button',name='Send',exact=True)).to_be_disabled()
+            expect(default).to_have_text('CLI default (fixture-new)')
+            expect(model).to_be_enabled()
+            expect(model).to_have_value('fixture-alt')
+            expect(page.locator('.cli-chat-bubble')).to_have_count(2)
+            assert len(fetched)==2 and len(started)==1
             field.fill('second');field.press('Enter');expect(page.locator('.cli-chat-bubble')).to_have_count(4)
+            assert started[-1]['model']=='fixture-alt'
             assert [m['role'] for m in started[-1]['messages']]==['user','assistant','user']
+            # The HTTP fixture returns safe enumerated failure codes. They
+            # must be rendered as local UI messages, never raw provider text.
+            for prompt,message in [
+                ('isolation mismatch','Preparing an isolated conversation: the CLI did not confirm the required isolation. No message was sent.'),
+                ('model rejected','Starting the request: the selected model was rejected. Choose another model manually. Nothing was retried.'),
+            ]:
+                previous=len(started)
+                field.fill(prompt);field.press('Enter')
+                expect(page.get_by_role('status').filter(has_text=message)).to_be_visible()
+                expect(field).to_have_value(prompt)
+                expect(model).to_have_value('fixture-alt')
+                expect(page.locator('.cli-chat-bubble')).to_have_count(4)
+                page.wait_for_timeout(650)
+                assert len(started)==previous+1 and started[-1]['model']=='fixture-alt'
+                assert not page.get_by_text('fixture-private-answer',exact=False).count()
+            previous=len(started)
+            field.fill('unknown failure');field.press('Enter')
+            expect(field).to_have_value('unknown failure')
+            expect(page.locator('.cli-chat .ai-messages [role="status"]')).to_have_text('CLI did not return a text reply. Check account, model and CLI version. Nothing was retried.')
+            assert not page.get_by_text('fixture-private',exact=False).count()
+            page.wait_for_timeout(650)
+            assert len(started)==previous+1 and len(fetched)==2
+            # A new model requires a human choice and a fresh manual send.
+            model.select_option('fixture-new')
+            expect(field).to_have_value('unknown failure')
+            expect(page.locator('.cli-chat-bubble')).to_have_count(0)
+            assert len(started)==previous+1 and len(fetched)==2
+            field.fill('manual retry');field.press('Enter')
+            expect(page.locator('.cli-chat-bubble p').last).to_have_text('<b>plain reply</b>')
+            assert len(started)==previous+2 and started[-1]['model']=='fixture-new'
+            # A stale catalog identity must discard vendor metadata and
+            # refresh account status, but cannot replace the explicit choice.
+            checks=account['checks'];previous=len(started)
+            page.get_by_text('Get models',exact=True).click()
+            expect(page.locator('.cli-chat .ai-messages [role="status"]')).to_have_text('Could not read the model list. Your selection has not changed.')
+            expect(default).to_have_text('CLI default (unknown until model list is loaded)')
+            expect(model).to_have_value('fixture-new')
+            expect(model.locator('option[value="fixture-model"]')).to_have_count(0)
+            expect(page.locator('.cli-chat-bubble')).to_have_count(2)
+            deadline=time.monotonic()+3
+            while account['checks']==checks and time.monotonic()<deadline:
+                page.wait_for_timeout(25)
+            assert account['checks']>checks and len(fetched)==3 and len(started)==previous
+            assert not page.get_by_text('fixture-private-catalog-conflict',exact=False).count()
+            # A synthetic Chat cleanup failure reports fixed restart
+            # guidance. No automatic retry can follow.
+            expect(field).to_be_enabled()
+            field.fill('cleanup failure');field.press('Enter')
+            expect(page.locator('.cli-chat .ai-messages [role="status"]')).to_have_text('The CLI process cleanup was not confirmed. Restart WinkTerm before using this CLI again. Nothing was retried.')
+            expect(field).to_have_value('cleanup failure')
+            page.wait_for_timeout(650)
+            assert len(started)==previous+1 and len(fetched)==3
             # Changing executable identity also drops a previously completed conversation, without a provider request.
             rows[0]['chat_selection']=str(uuid.uuid4())
             page.evaluate("window.dispatchEvent(new Event('winkterm:cli-verified'))")
@@ -259,7 +349,7 @@ def run(web):
             field.fill('slow launch');field.press('Enter');expect(page.get_by_role('button',name='Stop',exact=True)).to_be_visible()
             page.locator('.ai-header-close:visible').click();page.wait_for_timeout(1300)
             assert len(stopped)==2 and len(set(stopped))==2
-            assert len(started)==5 and all('terminal' not in str(x).lower() for x in started)
-            browser.close();print('PASS: native Codex mode: copy-only launch, same xterm, same socket, type, Ctrl+C, restore; isolated Chat; API disconnected; three CLI states; explicit catalog; 2-turn plain-text replies; executable identity isolation; login error; stop; close during delayed launch; zero external provider calls.')
+            assert len(started)==10 and all('terminal' not in str(x).lower() for x in started)
+            browser.close();print('PASS: native Codex mode: copy-only launch, same xterm, same socket, type, Ctrl+C, restore; isolated Chat; API disconnected; three CLI states; explicit catalog/default and retained historical selection; bounded failure-stage messages and manual retry; catalog identity conflict; cleanup restart guidance; 2-turn plain-text replies; executable identity isolation; login error; stop; close during delayed launch; zero external provider calls.')
     finally:srv.shutdown();srv.server_close()
 if __name__=='__main__':run(Path(sys.argv[1]).resolve())

@@ -4,4 +4,7 @@ export type CLIRow={provider:CLIProvider;available:boolean;native_terminal_avail
 export const CLI_DEFAULT:string;
 export function buildCliMessages(history:CLIMessage[],input:string):CLIMessage[]|null;
 export function cliRows(rows:unknown):CLIRow[];
-export function modelChoices(row:Pick<CLIRow,"vendor_aliases"|"recent_models">|undefined,catalog:string[]):string[];
+export function modelChoices(row:Pick<CLIRow,"vendor_aliases"|"recent_models">|undefined,catalog:string[],current?:string):string[];
+
+export function parseModelCatalog(body:unknown):{models:string[];defaultModel:string|null};
+export function cliFailureText(job:{failure_stage?:unknown;failure_reason?:unknown},zh:boolean):string;

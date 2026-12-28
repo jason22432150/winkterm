@@ -59,6 +59,8 @@ pub(super) struct ChatRecord {
     id: Uuid,
     state: &'static str,
     answer: Option<String>,
+    failure_stage: Option<&'static str>,
+    failure_reason: Option<&'static str>,
     cancel: Option<oneshot::Sender<()>>,
     created: Instant,
 }
@@ -67,7 +69,8 @@ impl ChatRecord {
         active(self.state)
     }
     pub(super) fn view(&self) -> Value {
-        json!({"id":self.id,"mode":"text_chat","state":self.state,"answer":self.answer})
+        json!({"id":self.id,"mode":"text_chat","state":self.state,"answer":self.answer,
+            "failure_stage":self.failure_stage,"failure_reason":self.failure_reason})
     }
     pub(super) fn stop(&mut self) -> Value {
         if let Some(tx) = self.cancel.take() {
@@ -142,7 +145,7 @@ pub(super) async fn start(
         if capability(req.provider, Some(&b)) != "text_only" {
             return Err(unsupported());
         }
-        if r.account.as_ref().is_some_and(|a|a.active()) || r.chats.values().any(|t| active(t.state)) {
+        if r.catalog_active || r.account.as_ref().is_some_and(|a|a.active()) || r.chats.values().any(|t| active(t.state)) {
             return Err(conflict());
         }
         if r.chats.len() >= MAX_RECORDS {
@@ -196,6 +199,8 @@ pub(super) async fn start(
             id,
             state: "running",
             answer: None,
+            failure_stage: None,
+            failure_reason: None,
             cancel: Some(tx),
             created: Instant::now(),
         };
@@ -221,22 +226,25 @@ pub(super) async fn start(
                     .is_some_and(|v| v.selection == b.selection);
             // A definitive account failure invalidates the short UI status cache.
             // The next focus or sidebar request must perform a fresh official read.
-            if valid && matches!(&outcome, Err("changed"|"login_required"))
+            if valid && matches!(&outcome, Err(e) if matches!(e.state,"changed"|"login_required"))
                 && !r.account.as_ref().is_some_and(|a|a.active()) { r.account = None; }
             if let Some(chat) = r.chats.get_mut(&id) {
                 chat.cancel = None;
                 match outcome {
-                    Err("cleanup_failed") => chat.state = "cleanup_failed",
+                    Err(e) if e.state == "cleanup_failed" => chat.state = "cleanup_failed",
                     _ if !valid => chat.state = "changed",
                     _ if chat.state == "cancelling" => chat.state = "cancelled",
                     Ok(s) => {
                         chat.state = "completed";
                         chat.answer = Some(s)
                     }
-                    Err(s @ ("cancelled" | "login_required" | "timeout" | "changed")) => {
-                        chat.state = s
+                    Err(e) => {
+                        chat.state = e.state;
+                        if e.state == "failed" {
+                            chat.failure_stage = e.stage;
+                            chat.failure_reason = e.reason;
+                        }
                     }
-                    Err(_) => chat.state = "failed",
                 }
             }
         });
