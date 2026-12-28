@@ -45,3 +45,14 @@ SSH tabs are not eligible for a local account. Windows uses the existing
 ConPTY terminal without requiring the POSIX shared-actions helper.
 
 [Official CLI reference](https://developers.openai.com/codex/cli/reference/)
+
+### Windows Cursor Agent CLI
+WinkTerm detects the official installer locations under
+`%USERPROFILE%\AppData\Local\cursor-agent\agent.cmd` and
+`cursor-agent.cmd` without executing them or reading any login files.
+Choose **Chat source → Cursor CLI** and attach an active local terminal.
+Review and run the displayed PowerShell launcher, or `agent` if it is on PATH.
+The official CLI owns the login and approvals; an existing signed-in account
+does not need a separate sign-in. Use `agent status` in that shell to check
+the account without submitting a model prompt. Native terminal presentation
+does not enable the isolated Windows Cursor backend adapter.

@@ -148,6 +148,17 @@ def run(web):
             assert not started and not fetched and account['starts']==0
             assert not started and not fetched
             sources.select_option('cursor');expect(page.get_by_text('This CLI cannot guarantee',exact=False)).to_be_visible()
+            # Windows Cursor launcher metadata is not an isolated auth or agent task.
+            cursor_path=r"C:\Users\fixture\AppData\Local\cursor-agent\agent.cmd"
+            rows[1].update(available=False,native_terminal_available=True,candidates=[cursor_path],chat_capability='unsupported_platform')
+            page.evaluate("window.dispatchEvent(new Event('winkterm:cli-verified'))")
+            cursor=page.get_by_role('region',name='Native Cursor terminal')
+            expect(cursor).to_be_visible()
+            expect(cursor.locator('code')).to_have_text("& '"+cursor_path+"'")
+            cursor.get_by_role('button',name='Copy launch command').click()
+            assert page.evaluate('navigator.clipboard.readText()')==cursor.locator('code').inner_text()
+            assert not started and not fetched and account['starts']==0
+            assert not any('agent.cmd' in v for v in keys if isinstance(v,str))
             sources.select_option('claude');expect(page.get_by_text('Use the official interactive',exact=False)).to_be_visible()
             sources.select_option('codex');field=page.get_by_role('textbox',name='CLI message')
             chat=page.locator('.cli-chat [data-codex-account]')

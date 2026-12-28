@@ -242,7 +242,35 @@ fn candidates_in(provider:Provider,dirs:impl IntoIterator<Item=PathBuf>)->Vec<St
     }
     out
 }
+// Windows Cursor's official installer provides command launchers, not
+// standalone .exe binaries. Discovery is metadata-only: the interactive
+// native terminal is the user's existing shell, never the isolated bridge.
+#[cfg(any(windows,test))]
+fn windows_cursor_candidates(home:Option<&Path>)->Vec<String>{
+    let Some(home)=home.filter(|p|p.is_absolute()) else{return Vec::new()};
+    let Ok(dir)=home.join("AppData/Local/cursor-agent").canonicalize() else{return Vec::new()};
+    let mut out=Vec::new();
+    for name in ["agent.cmd","cursor-agent.cmd"]{
+        let path=dir.join(name);
+        let Ok(meta)=std::fs::symlink_metadata(&path) else{continue};
+        if !meta.is_file()||meta.file_type().is_symlink(){continue}
+        let Ok(target)=path.canonicalize() else{continue};
+        if target.parent()!=Some(dir.as_path())||target.file_name()!=path.file_name(){continue}
+        let Some(display)=target.to_str() else{continue};
+        // std::fs canonicalize returns Windows verbatim paths. Display a
+        // normal drive-qualified path, not a device path or network share.
+        let display=display.strip_prefix(r"\\?\").unwrap_or(display);
+        if display.len()>4096||display.chars().any(char::is_control){continue}
+        #[cfg(windows)]
+        if !display.as_bytes().get(0).is_some_and(u8::is_ascii_alphabetic)
+            ||display.as_bytes().get(1..3)!=Some(&b":\\"[..]){continue}
+        out.push(display.to_owned());
+    }
+    out
+}
 fn candidates(provider:Provider,home:Option<&Path>)->Vec<String>{
+    #[cfg(windows)]
+    if provider==Provider::Cursor{return windows_cursor_candidates(home)}
     if !provider.chat_supported(){return Vec::new()}
     #[cfg(windows)]
     {
@@ -292,6 +320,7 @@ async fn list(State(state): State<AppState>, headers: HeaderMap, ext: Ext) -> Re
         json!({"provider":p,"names":p.names(),"available":binary.is_some(),
             "chat_capability":cli_chat::capability(p,binary),"chat_selection":binary.map(|b|b.selection),
             "version":binary.map(|b|&b.version),"path":binary.map(|b|&b.identity.path),"candidates":candidates(p,engine.real_home.as_deref()),
+            "native_terminal_available":cfg!(windows)&&p==Provider::Cursor,
             "recent_models":observed_models(&records,p),"vendor_aliases":vendor_aliases(p),
             "run_supported":p.run_supported(),"mode":p.mode(),"streaming":p.mode()=="interactive"})
     }).collect();
@@ -793,4 +822,27 @@ mod selector_tests {
         {let records=engine.lock();assert!(records.binaries.is_empty()&&records.projects.is_empty());}
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn windows_cursor_launcher_metadata_never_executes_or_accepts_other_names(){
+    let home=std::env::temp_dir().join(format!("cursor-launcher-{}",Uuid::new_v4()));
+    let dir=home.join("AppData/Local/cursor-agent");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("agent.cmd"),"not executed").unwrap();
+    std::fs::write(dir.join("cursor-agent.cmd"),"not executed").unwrap();
+    std::fs::write(dir.join("agent.ps1"),"not executed").unwrap();
+    std::fs::write(dir.join("agent.exe"),"not executed").unwrap();
+    let found=windows_cursor_candidates(Some(&home));
+    assert_eq!(found.len(),2);
+    assert!(found[0].ends_with("agent.cmd")&&found[1].ends_with("cursor-agent.cmd"));
+    #[cfg(windows)] assert!(!found[0].starts_with(r"\\?\"));
+    assert!(windows_cursor_candidates(None).is_empty());
+    assert!(windows_cursor_candidates(Some(Path::new("."))).is_empty());
+    #[cfg(windows)]{
+        assert_eq!(candidates(Provider::Cursor,Some(&home)),found);
+        assert!(!Provider::Cursor.chat_supported()&&!Provider::Cursor.run_supported());
+    }
+    std::fs::remove_dir_all(home).unwrap();
 }

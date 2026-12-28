@@ -51,6 +51,13 @@ def test(binary, fixture, web):
             codex.chmod(0o700)
             (dir/"account-fixture-mode").write_text("connected")
             paths.append(codex)
+        if os.name=="nt":
+            cursor_dir=home/"AppData"/"Local"/"cursor-agent"
+            cursor_dir.mkdir(parents=True)
+            cursor=cursor_dir/"agent.cmd"
+            cursor.write_text("@echo off\r\nexit /b 91\r\n")
+            (cursor_dir/"cursor-agent.cmd").write_text("@echo off\r\nexit /b 91\r\n")
+            (cursor_dir/"agent.ps1").write_text("exit 91")
         with subprocess.Popen([str(binary)],cwd=root,env=env,stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
             try:
@@ -111,6 +118,15 @@ def test(binary, fixture, web):
                     assert row["available"] is False and row["chat_selection"] is None
                     assert not events(one) and not events(two),"Discovery must not execute a CLI"
                     print("PASS: official Windows Codex path discovered without selecting or executing the CLI")
+                    cursor_row=next(p for p in inv["providers"] if p["provider"]=="cursor")
+                    assert cursor_row["native_terminal_available"] is True
+                    assert cursor_row["available"] is False and cursor_row["chat_selection"] is None
+                    assert cursor_row["run_supported"] is False
+                    assert len(cursor_row["candidates"])==2 and Path(cursor_row["candidates"][0]).samefile(cursor)
+                    assert Path(cursor_row["candidates"][1]).samefile(cursor_dir/"cursor-agent.cmd")
+                    assert req("POST",BASE+"/discover",{"provider":"cursor","path":str(cursor),"confirmed":True})[0]>=400
+                    print("PASS: Cursor launcher metadata found; isolated discover is disabled; native terminal presentation only")
+
                 pin=select(one)
                 assert account("status",pin,auth=False)[0]>=400
                 assert account("status",pin,source="https://fixture.invalid")[0]>=400

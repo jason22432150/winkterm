@@ -46,6 +46,12 @@ export const nativeCliTerminal = createRegistry();
 // Display-only: never send this string to a PTY. Strict character lists also
 // exclude smart quotes interpreted as delimiters by PowerShell and bidi controls.
 export function nativeLaunchHint(row) {
+  if(row?.provider==="cursor"&&row.native_terminal_available===true){
+    const candidates=Array.isArray(row.candidates)?row.candidates:[];
+    const path=candidates.find(p=>typeof p==="string"&&/^[A-Za-z]:\\(?:[\p{L}\p{M}\p{N}_ .@()'-]+\\)+AppData\\Local\\cursor-agent\\(?:agent|cursor-agent)\.cmd$/iu.test(p));
+    if(path)return {shell:"PowerShell",command:"& '"+path.replaceAll("'","''")+"'"};
+    return {shell:"PATH",command:"agent"};
+  }
   const args=" --sandbox read-only --ask-for-approval untrusted";
   const path=row?.available===true&&typeof row.path==="string"?row.path:"";
   if (/^[A-Za-z]:\\(?:[\p{L}\p{M}\p{N}_ .@()'-]+\\)*codex\.exe$/iu.test(path))

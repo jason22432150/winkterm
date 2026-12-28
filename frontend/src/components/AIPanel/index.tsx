@@ -670,7 +670,7 @@ export default function AIPanel({ onClose, toolTargets = [], visible=true, onLoc
       {providers.length>0&&<label className="cli-chat-source">{locale==="zh"?"對話來源":"Chat source"}
         <select data-cli-chat-source value={source} onChange={e=>setSource(e.target.value as typeof source)} disabled={source==="api"&&(isStreaming||rustToolBusy)}>
           <option value="api">{locale==="zh"?"模型 API／本機模型":"Model API / local model"}</option>
-          {providers.map(p=><option key={p.provider} value={p.provider}>{cliNames[p.provider]}{p.usable?"":locale==="zh"?"（查看狀態）":" (see status)"}</option>)}
+          {providers.map(p=><option key={p.provider} value={p.provider}>{cliNames[p.provider]}{p.native_terminal_available?(locale==="zh"?"（本機終端機）":" (native terminal)"):p.usable?"":locale==="zh"?"（查看狀態）":" (see status)"}</option>)}
         </select></label>}
       {source!=="api"?visible&&(cli?<CliChatPanel key={[source,cli.chat_selection,cli.chat_capability,cli.usable,authGeneration].join(":")} row={cli} allowNative={desktopScope} zh={locale==="zh"} refresh={()=>setRefresh(x=>x+1)} onSetup={()=>onLocalSetup?.()} targets={toolTargets}/>:<p role="status">{locale==="zh"?"本機 CLI 已離線。":"Local CLI unavailable."} <button onClick={()=>setSource("api")}>{locale==="zh"?"返回模型對話":"Back to model chat"}</button></p>):<>
       {engine==="rust"&&visible&&desktopScope&&isConnected&&rustDestination&&<SharedPtyPanel

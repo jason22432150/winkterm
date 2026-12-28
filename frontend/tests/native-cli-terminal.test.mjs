@@ -31,3 +31,14 @@ test('show verified Windows or POSIX launch path, without trusting controls, ali
  }
  assert.equal(nativeLaunchHint({available:false,path:'/old/bin/codex'}).command,'codex'+flags);
 });
+
+test('Windows Cursor metadata only yields a safely quoted native-shell launcher',async()=>{
+ const {nativeLaunchHint}=await import('../src/lib/nativeCliTerminal.mjs');
+ const row={provider:'cursor',native_terminal_available:true,available:false,candidates:["C:\\Users\\O'Neil\\AppData\\Local\\cursor-agent\\agent.cmd"]};
+ assert.equal(nativeLaunchHint(row).command,"& 'C:\\Users\\O''Neil\\AppData\\Local\\cursor-agent\\agent.cmd'");
+ assert.equal(nativeLaunchHint(row).shell,'PowerShell');
+ for(const path of ['C:\\evil\\agent.cmd','C:\\Users\\A\\AppData\\Local\\cursor-agent\\agent.ps1','\\\\host\\share\\agent.cmd','C:\\Users\\A\\AppData\\Local\\cursor-agent\\agent.cmd;evil','C:\\Users\\A\\AppData\\Local\\cursor-agent\\agent.cmd\u202e']){
+  assert.equal(nativeLaunchHint({...row,candidates:[path]}).command,'agent');
+ }
+ assert.equal(nativeLaunchHint({...row,candidates:[]}).command,'agent');
+});
