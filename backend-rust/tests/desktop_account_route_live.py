@@ -35,7 +35,10 @@ def test(binary, fixture, web):
         key=secrets.token_hex(32)
         allowed={k for k in ("SystemRoot","WINDIR","PATH","TEMP","TMP","COMSPEC","LANG","LC_ALL","LC_CTYPE","TZ")}
         env={k:v for k,v in os.environ.items() if k.upper() in {x.upper() for x in allowed}}
-        env.update(HOME=str(private),USERPROFILE=str(private),WINKTERM_DESKTOP_OPERATOR_HOME=str(home),
+        # Match the actual Windows launcher's Rust canonicalize spelling.
+        # CMD rejects this verbatim prefix as a UNC working directory.
+        private_env=(r"\\?"+"\\"+str(private)) if os.name=="nt" and not str(private).startswith(r"\\?") else str(private)
+        env.update(HOME=private_env,USERPROFILE=private_env,WINKTERM_DESKTOP_OPERATOR_HOME=str(home),
             WINKTERM_DESKTOP_READY="1",WINKTERM_STATIC_DIR=str(web),
             WINKTERM_DB_PATH=str(app/"desktop.sqlite3"),WINKTERM_BIND="127.0.0.1:0",
             WINKTERM_WEB_ACCESS_KEY=key)
@@ -51,6 +54,19 @@ def test(binary, fixture, web):
             codex.chmod(0o700)
             (dir/"account-fixture-mode").write_text("connected")
             paths.append(codex)
+        if os.name=="nt":
+            cursor_dir=home/"Redirected Local AppData"/"cursor-agent"
+            cursor_dir.mkdir(parents=True)
+            app_data=home/"AppData"/"Roaming"
+            app_data.mkdir()
+            project=home/"WinkTerm-chat"
+            project.mkdir()
+            env.update(WINKTERM_DESKTOP_OPERATOR_LOCAL_APP_DATA=str(cursor_dir.parent),
+                       WINKTERM_DESKTOP_OPERATOR_APP_DATA=str(app_data))
+            cursor=cursor_dir/"agent.cmd"
+            cursor.write_text("@echo off\r\nexit /b 91\r\n")
+            (cursor_dir/"cursor-agent.cmd").write_text("@echo off\r\nexit /b 91\r\n")
+            (cursor_dir/"agent.ps1").write_text("exit 91")
         with subprocess.Popen([str(binary)],cwd=root,env=env,stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
             try:
@@ -109,8 +125,54 @@ def test(binary, fixture, web):
                     assert len(row["candidates"])==1 and Path(row["candidates"][0]).samefile(one), (
                         "official Windows Codex install not discovered",row["candidates"])
                     assert row["available"] is False and row["chat_selection"] is None
+                    assert row["native_windows"] is True and not row["candidates"][0].startswith(r"\\?")
+                    assert Path(row["native_codex_home"])==home/".codex"
+                    assert Path(row["native_project"]).samefile(project)
+                    assert not (home/".codex").exists(),"Do not create or read login material during guidance"
+                    assert req("GET",BASE,auth=False)[0]>=400
                     assert not events(one) and not events(two),"Discovery must not execute a CLI"
                     print("PASS: official Windows Codex path discovered without selecting or executing the CLI")
+                    cursor_row=next(p for p in inv["providers"] if p["provider"]=="cursor")
+                    assert cursor_row["native_terminal_available"] is True
+                    assert cursor_row["available"] is False and cursor_row["chat_selection"] is None
+                    assert cursor_row["run_supported"] is False
+                    assert len(cursor_row["candidates"])==2 and Path(cursor_row["candidates"][0]).samefile(cursor)
+                    assert Path(cursor_row["candidates"][1]).samefile(cursor_dir/"cursor-agent.cmd")
+                    profile=cursor_row["native_cursor_profile"]
+                    assert set(profile)=={"home","app_data","local_app_data"}
+                    assert Path(profile["home"]).samefile(home)
+                    assert Path(profile["app_data"]).samefile(app_data)
+                    assert Path(profile["local_app_data"]).samefile(cursor_dir.parent)
+                    assert all(not p.startswith(r"\\?") for p in profile.values())
+                    assert req("POST",BASE+"/discover",{"provider":"cursor","path":str(cursor),"confirmed":True})[0]>=400
+                    print("PASS: Cursor launcher metadata found; isolated discover is disabled; native terminal presentation only")
+                    # Actual packaged sidecar + ConPTY shell: the private
+                    # directory is normalized; profile metadata is stripped.
+                    from ws_live import issue, upgrade, send_frame, send_control, recv_frame
+                    sid="native-cmd-cwd-fixture"
+                    status,term=upgrade(port,issue(port,key,sid),session=sid,origin=origin)
+                    assert status==101
+                    try:
+                        send_frame(term,1,b"set wt_cwd_suffix=ok\r")
+                        payload=(f'if /i "%CD%"=="{private}" '
+                                 'if not defined WINKTERM_DESKTOP_OPERATOR_HOME '
+                                 'if not defined WINKTERM_DESKTOP_OPERATOR_APP_DATA '
+                                 'if not defined WINKTERM_DESKTOP_OPERATOR_LOCAL_APP_DATA '
+                                 'if not defined APPDATA if not defined LOCALAPPDATA '
+                                 f'if /i "%USERPROFILE%"=="{private_env}" '
+                                 'echo winkterm-cwd-%wt_cwd_suffix%\r')
+                        send_frame(term,1,payload.encode())
+                        data=bytearray(); deadline=time.monotonic()+15
+                        while b"winkterm-cwd-ok" not in data:
+                            opcode,frame=recv_frame(term,deadline)
+                            assert opcode!=8
+                            if opcode==9:send_control(term,10,frame)
+                            elif opcode==1:
+                                data.extend(frame);assert len(data)<1024*1024
+                        print("PASS: real Windows CMD runs in normalized private home; operator metadata not inherited by PTY")
+                    finally:
+                        term.close()
+
                 pin=select(one)
                 assert account("status",pin,auth=False)[0]>=400
                 assert account("status",pin,source="https://fixture.invalid")[0]>=400
@@ -147,9 +209,33 @@ def test(binary, fixture, web):
                     time.sleep(.1)
                 else:raise AssertionError("Cancelled account operation never released its lease")
                 assert not any(x in events(two) for x in ("unexpected","late"))
+                # Exercise a real sidecar login route, but simulate the native parent's
+                # private pipe response rather than launching any real browser.
+                (two.parent/"account-fixture-mode").write_text("broker-login")
+                pin3=select(two)
+                assert account("start",pin3,True)==(200,{"state":"waiting"})
+                requests=queue.Queue(maxsize=1)
+                threading.Thread(target=lambda:requests.put(proc.stdout.readline(9001)),daemon=True).start()
+                frame=json.loads(requests.get(timeout=20))
+                assert set(frame)=={"event","id","url"} and frame["event"]=="browser-open"
+                uuid.UUID(frame["id"])
+                expected="https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&response_type=code&code_challenge_method=S256&code_challenge=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&state=synthetic-state&client_id=test"
+                assert frame["url"]==expected
+                # No successful completion before a genuine matching acknowledgement.
+                assert "post-login-read" not in events(two)
+                wrong={"event":"browser-result","id":str(uuid.uuid4()),"opened":True}
+                proc.stdin.write((json.dumps(wrong)+"\n").encode());proc.stdin.flush()
+                time.sleep(.1)
+                assert "post-login-read" not in events(two)
+                ack={"event":"browser-result","id":frame["id"],"opened":True}
+                proc.stdin.write((json.dumps(ack)+"\n").encode());proc.stdin.flush()
+                wait_state(pin3,"connected")
+                assert events(two).count("post-login-read")==1
+                assert not any(x in events(two) for x in ("unexpected","late"))
+                print("PASS: validated synthetic OAuth passed only through private parent pipe; correlated ack required; no browser/provider opened")
                 proc.stdin.close()
                 assert proc.wait(timeout=15)==0
-                assert proc.stdout.read()==b"","Private stdout must contain only readiness"
+                assert proc.stdout.read()==b"","Private stdout must contain only readiness and the consumed browser request"
                 print("PASS: actual desktop account route: exact local auth, confirmation, redaction, already connected, stale selection, logged-out state, in-flight cancellation and lease release; no real browser/provider")
             finally:
                 if proc.poll() is None:

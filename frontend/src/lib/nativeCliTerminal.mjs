@@ -43,13 +43,45 @@ export function createRegistry() {
 }
 export const nativeCliTerminal = createRegistry();
 
-// Display-only: never send this string to a PTY. Strict character lists also
-// exclude smart quotes interpreted as delimiters by PowerShell and bidi controls.
-export function nativeLaunchHint(row) {
-  const args=" --sandbox read-only --ask-for-approval untrusted";
-  const path=row?.available===true&&typeof row.path==="string"?row.path:"";
-  if (/^[A-Za-z]:\\(?:[\p{L}\p{M}\p{N}_ .@()'-]+\\)*codex\.exe$/iu.test(path))
-    return {shell:"PowerShell",command:"& '"+path.replaceAll("'","''")+"'"+args};
+// Display only. These strings must never be passed to a terminal input API.
+// Validate components before quoting: CMD expands %VAR% even inside quotes.
+function drivePath(value) {
+  if (typeof value !== "string" || value.length > 4096) return "";
+  const path=value.replace(/^\\\\\?\\(?=[A-Za-z]:\\)/,"");
+  if (!/^[A-Za-z]:\\/.test(path)) return "";
+  const parts=path.slice(3).split("\\");
+  if (!parts.every(p=>p && /^[\p{L}\p{M}\p{N}_ .@()'-]+$/u.test(p) && !/[. ]$/.test(p) &&
+      !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p))) return "";
+  return path;
+}
+const detectedWindowsCodex=/\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin\\codex\.exe$/i;
+export function nativeLaunchHint(row,project=row?.native_project??"") {
+  const candidates=Array.isArray(row?.candidates)?row.candidates.map(drivePath).filter(Boolean):[];
+  if (row?.provider==="cursor" && row.native_terminal_available===true) {
+    const profile=row.native_cursor_profile;
+    const home=drivePath(profile?.home),local=drivePath(profile?.local_app_data),roaming=drivePath(profile?.app_data);
+    const path=candidates.find(p=>local && (p.toLowerCase()===(local+"\\cursor-agent\\agent.cmd").toLowerCase() ||
+      p.toLowerCase()===(local+"\\cursor-agent\\cursor-agent.cmd").toLowerCase()));
+    // Run the installer's .cmd with its desktop profile only in a child CMD.
+    // No service setting, parent shell environment, login file or cookie is changed.
+    const command=home && local && roaming && path
+      ? '"%ComSpec%" /d /v:off /s /c "set "HOME='+home+'" && set "USERPROFILE='+home+
+        '" && set "APPDATA='+roaming+'" && set "LOCALAPPDATA='+local+'" && "'+path+'""'
+      : "";
+    return {shell:"CMD",command:command.length<=8191?command:""};
+  }
+  const args=" --sandbox read-only --ask-for-approval on-request";
+  const path=row?.available===true && typeof row.path==="string"?row.path:"";
+  const verified=drivePath(path);
+  const winExe=/\\codex(?:-(?:x86_64|aarch64)-pc-windows-msvc)?\.exe$/i.test(verified)?verified:
+    candidates.find(p=>detectedWindowsCodex.test(p));
+  if (winExe || row?.native_codex_home!=null || row?.native_windows===true) {
+    const home=drivePath(row.native_codex_home),work=drivePath(project);
+    const command=winExe && /\\\.codex$/i.test(home) && work
+      ? 'set "CODEX_HOME='+home+'" && "'+winExe+'"'+args+' -C "'+work+'"'
+      : "";
+    return {shell:"CMD",command:command.length<=8191?command:""};
+  }
   if (/^\/(?:[\p{L}\p{M}\p{N}_ .@()'-]+\/)*codex$/u.test(path))
     return {shell:"POSIX",command:"'"+path.replaceAll("'","'\\''")+"'"+args};
   return {shell:"PATH",command:"codex"+args};

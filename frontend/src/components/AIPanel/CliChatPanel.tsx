@@ -29,6 +29,10 @@ type Props={row:CLIRow;zh:boolean;refresh:()=>void;onSetup:()=>void;targets?:Too
 export default function CliChatPanel(props:Props){
   const [native,setNative]=useState(false),[busy,setBusy]=useState(false);
   const eligible=props.allowNative&&props.row.provider==="codex";
+  // Windows Cursor uses the user's local ConPTY. It must never be sent to
+  // an isolated /discover, /login, /chat or /start API.
+  if(props.allowNative&&props.row.provider==="cursor"&&props.row.native_terminal_available===true)
+    return <NativeCodexTerminal row={props.row} targets={props.targets||[]} zh={props.zh}/>;
   return <>{eligible&&<label className="cli-chat-source">
     {props.zh?"Codex 使用方式":"Codex session mode"}
     <select aria-label={props.zh?"Codex 使用方式":"Codex session mode"} value={native?"native":"isolated"} disabled={busy}

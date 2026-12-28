@@ -142,6 +142,33 @@ try {
   await page.waitForFunction(()=>[...document.querySelectorAll(".terminal-container .xterm-rows > div")].some(r=>r.textContent.trim()==="WINKTERM_APPROVED_PASTE"));
   const sessions=await fetch(origin+"/api/sessions",{headers:{"X-Access-Key":key}});
   assert.equal(sessions.status,200);assert.ok((await sessions.json()).sessions?.length>0,"Server session inventory");
+  if(desktop){
+    // Real packaged Rust sidecar, exported UI and foreground PTY, no CLI launch.
+    // The Windows command interpreter itself is covered by Windows CI fixtures.
+    const source='[data-cli-chat-source]', mode='select[aria-label="Codex session mode"]';
+    await page.waitForSelector(source,{visible:true});await page.select(source,'codex');
+    await page.waitForSelector(mode,{visible:true});await page.select(mode,'native');
+    const panel='.native-codex[aria-label="Native Codex terminal"]';
+    await page.waitForSelector(panel+' code',{visible:true});
+    assert.equal(await page.$eval(panel+' code',e=>e.textContent),'codex --sandbox read-only --ask-for-approval on-request');
+    await page.waitForFunction(sel=>[...document.querySelectorAll(sel+' button')].some(b=>!b.disabled&&b.textContent==='Show this terminal here'),{},panel);
+    const socketCount=sockets.length;
+    const clickNativeButton=async label=>{
+      const button=await page.waitForFunction((sel,name)=>[...document.querySelectorAll(sel+' button')].find(b=>!b.disabled&&b.textContent===name),{},panel,label);
+      await button.asElement().click();
+    };
+    await clickNativeButton('Show this terminal here');
+    await page.waitForSelector(panel+' .native-codex-host .xterm',{visible:true});
+    assert.equal(await term.evaluate(el=>!!el.closest('.native-codex-host')),true);
+    await term.focus();await page.keyboard.type("printf '%s\\n' WINKTERM_NATIVE_PROJECTION_OK");await page.keyboard.press("Enter");
+    await page.waitForFunction(()=>[...document.querySelectorAll('.native-codex-host .xterm-rows > div')].some(r=>r.textContent.trim()==='WINKTERM_NATIVE_PROJECTION_OK'));
+    await clickNativeButton('Return terminal to tab');
+    assert.equal(await term.evaluate(el=>el.isConnected&&!el.closest('.native-codex-host')),true);
+    assert.equal(sockets.length,socketCount);
+    assert.ok(!requests.some(r=>/^\/api\/desktop-ai\/agents\/(chat|start|account\/start)$/.test(r.path)));
+    await page.select(mode,'isolated');await page.select(source,'api');
+    console.log('PASS: native Chat projected the live first PTY with working keyboard, restored the same socket, and sent no login or model request.');
+  }
   // Opt-in live Rust inventory uses a single header-authenticated stream,
   // never a permanent URL key or the legacy Python polling endpoint.
   await page.click('.activity-item[title="Settings"]');

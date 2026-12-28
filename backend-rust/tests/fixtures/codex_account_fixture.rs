@@ -1,5 +1,5 @@
 // Offline native fixture for the actual desktop-sidecar account endpoints.
-// No real browser, OAuth URL, credentials, provider or model turn.
+// No real browser, credentials, provider or model turn; a synthetic PKCE URL uses a mock parent.
 use std::{fs,io::{self,BufRead,Write},path::PathBuf,time::Duration};
 
 fn append(path:&std::path::Path, value:&str) {
@@ -37,18 +37,28 @@ fn main() {
         }else if line.contains("\"method\":\"initialized\""){
             append(&events,"initialized");
         }else if line.contains("\"method\":\"account/read\""){
+            if mode=="broker-login" && line.contains("\"id\":4") {
+                assert!(line.contains("\"refreshToken\":false"));
+                append(&events,"post-login-read");
+                reply(r#"{"id":4,"result":{"account":{"type":"chatgpt","email":"private-canary@example.invalid"},"requiresOpenaiAuth":true}}"#);
+                continue;
+            }
             assert!(line.contains("\"refreshToken\":true"));
             append(&events,"account/read");
             if mode=="delay" {std::thread::sleep(Duration::from_secs(60));append(&events,"late");return}
             let response=match mode.as_str(){
                 "connected"=>r#"{"id":2,"result":{"account":{"type":"chatgpt","email":"private-canary@example.invalid"},"requiresOpenaiAuth":true}}"#,
                 "changed"=>r#"{"id":2,"result":{"account":{"type":"chatgpt","email":"changed-canary@example.invalid"},"requiresOpenaiAuth":true}}"#,
-                "logged-out"=>r#"{"id":2,"result":{"account":null,"requiresOpenaiAuth":true}}"#,
+                "logged-out"|"broker-login"=>r#"{"id":2,"result":{"account":null,"requiresOpenaiAuth":true}}"#,
                 _=>panic!("unexpected fixture mode")
             };
             reply(response);
+        }else if mode=="broker-login" && line.contains("\"method\":\"account/login/start\""){
+            append(&events,"login-start");
+            reply(r#"{"id":3,"result":{"type":"chatgpt","loginId":"d3be390e-56cc-4b50-bd51-e574e76106a2","authUrl":"https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&response_type=code&code_challenge_method=S256&code_challenge=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&state=synthetic-state&client_id=test"}}"#);
+            reply(r#"{"method":"account/login/completed","params":{"loginId":"d3be390e-56cc-4b50-bd51-e574e76106a2","success":true}}"#);
         }else{
-            // Any login start, inference/tool call or credential transfer is
+            // Any unexpected login start, inference/tool call or credential transfer is
             // an unexpected failure. Emit only a marker in this disposable fixture.
             append(&events,"unexpected");std::process::exit(91);
         }

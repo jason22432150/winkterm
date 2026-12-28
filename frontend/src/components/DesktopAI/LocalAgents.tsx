@@ -9,7 +9,7 @@ import { Terminal as XTerm } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 
 type Provider = "codex" | "cursor" | "claude";
-type ProviderInfo = { provider: Provider; chat_selection?:string|null;chat_capability?:string; names: string[]; candidates?:string[]; recent_models?:string[]; vendor_aliases?:string[]; available: boolean; version?: string; path?: string; run_supported: boolean; mode: "read_only" | "interactive" };
+type ProviderInfo = { provider: Provider; chat_selection?:string|null;chat_capability?:string; names: string[]; candidates?:string[]; recent_models?:string[]; vendor_aliases?:string[]; available: boolean; version?: string; path?: string; run_supported: boolean; native_terminal_available?:boolean; mode: "read_only" | "interactive" };
 type Project = { id: string; path: string };
 type Task = { id: string; provider: Provider; project_id: string; model: string; state: string; answer?: string; can_resume: boolean; mode: "read_only" | "interactive" };
 type Inventory = { native_picker?:boolean; providers: ProviderInfo[]; projects: Project[]; tasks: Task[] };
@@ -102,10 +102,12 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
   const [error, setError] = useState(false);
   const [pollError, setPollError] = useState(false);
   const selected = inventory?.providers.find(p => p.provider === provider);
+  const nativeOnly=selected?.native_terminal_available===true;
   const verified=!!selected?.available&&(!executable||executable===selected.path);
   const account=useCodexAccount(provider==="codex"&&verified&&selected?.chat_capability==="text_only"?selected.chat_selection:undefined);
   const accountConnected=provider!=="codex"||selected?.chat_capability!=="text_only"||account.state==="connected";
   const paths=[...new Set([...(selected?.path?[selected.path]:[]),...(selected?.candidates||[])])];
+  const pathValue=executable||selected?.path||(nativeOnly?paths[0]:"")||"";
   const choices=[...new Set([...(selected?.vendor_aliases||[]),...catalog,...(selected?.recent_models||[])])];
   const modelLabel=(id:string)=>id===vendorDefault?tr("Vendor default (chosen by CLI)","使用官方 CLI 預設模型"):id;
   const changeExecutable=(value:string)=>{setExecutable(value);setLogin(null);setCatalog([]);setCatalogNote("");setModel("");setCustomModel(false);};
@@ -153,7 +155,7 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
       </select>
     </label>
     <label className="block rust-field"><span>{tr("Installed CLI location", "已安裝 CLI 位置")}<FieldTag zh={zh} kind="verify"/></span>
-      <select data-cli-path-select className="settings-select" value={paths.includes(executable||selected?.path||"")?(executable||selected?.path||""):""} onChange={e=>changeExecutable(e.target.value)} disabled={disabled||!paths.length}>
+      <select data-cli-path-select className="settings-select" value={paths.includes(pathValue)?pathValue:""} onChange={e=>changeExecutable(e.target.value)} disabled={disabled||!paths.length}>
         <option value="">{paths.length?tr("Choose a detected path", "選擇偵測到的路徑"):tr("No automatically detected CLI", "沒有自動偵測到 CLI")}</option>
         {paths.map(path=><option key={path} value={path}>{path}{path===selected?.path&&selected.available?tr(" · verified"," · 已驗證"):""}</option>)}
       </select>
@@ -162,22 +164,22 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
       <button type="button" className="settings-btn settings-btn-secondary" disabled={disabled||!inventory} onClick={()=>void perform(()=>refresh())}>{tr("Rescan installed CLI","重新偵測已安裝 CLI")}</button>
       <button type="button" data-browse-executable className="settings-btn settings-btn-secondary" disabled={disabled||!inventory?.native_picker}
         onClick={()=>void perform(async()=>{const result=await request<{path:string|null}>(base+"/pick-path","POST",{kind:"executable",provider,confirmed:true});if(result.path)changeExecutable(result.path);})}>{tr("Browse executable…","瀏覽執行檔…")}</button>
-    <button className="settings-btn settings-btn-secondary" disabled={disabled || !executable.trim()} onClick={async()=>{
-      if (disabled||!await confirm(tr("Run --version on this trusted executable? Only choose the official CLI you installed.", "確認在這個信任的程式執行 --version？請只選你安裝的官方 CLI。"),{title:tr("Verify installed CLI","驗證已安裝 CLI"),detail:labels[provider]+"\n"+executable,confirmLabel:tr("Verify","確認驗證")})) return;
+    {!nativeOnly&&<button className="settings-btn settings-btn-secondary" disabled={disabled || !executable.trim()} onClick={async()=>{
+      if (disabled||nativeOnly||!await confirm(tr("Run --version on this trusted executable? Only choose the official CLI you installed.", "確認在這個信任的程式執行 --version？請只選你安裝的官方 CLI。"),{title:tr("Verify installed CLI","驗證已安裝 CLI"),detail:labels[provider]+"\n"+executable,confirmLabel:tr("Verify","確認驗證")})) return;
       void perform(async()=>{ const result=await request<{path:string}>(base+"/discover","POST",{provider,path:executable,confirmed:true});changeExecutable(result.path);await refresh();window.dispatchEvent(new Event("winkterm:cli-verified")); });
-    }}>{tr("Verify installed CLI", "驗證已安裝 CLI")}</button>
+    }}>{tr("Verify installed CLI", "驗證已安裝 CLI")}</button>}
     </div>
-    {!inventory?.native_picker&&<p className="ai-field-hint">{tr("Native browsing is not available on this platform. Choose a detected path or enter an absolute path below.","此平台沒有原生瀏覽功能；可選擇偵測到的路徑或手動輸入絕對路徑。")}</p>}
-    <details className="rust-advanced" open={!inventory?.native_picker||undefined}><summary>{tr("Enter a CLI path manually","手動輸入 CLI 路徑")}</summary>
+    {!nativeOnly&&!inventory?.native_picker&&<p className="ai-field-hint">{tr("Native browsing is not available on this platform. Choose a detected path or enter an absolute path below.","此平台沒有原生瀏覽功能；可選擇偵測到的路徑或手動輸入絕對路徑。")}</p>}
+    {!nativeOnly&&<details className="rust-advanced" open={!inventory?.native_picker||undefined}><summary>{tr("Enter a CLI path manually","手動輸入 CLI 路徑")}</summary>
     <label className="block rust-field"><span>{tr("Manual CLI path (if not listed)", "手動 CLI 路徑（清單沒有時）")}<FieldTag zh={zh} kind="optional"/></span>
       <input data-cli-path-input className="settings-input" value={executable} disabled={disabled}
         aria-describedby="cli-path-hint" placeholder={selected?.path || "/path/to/" + (selected?.names[0] || provider)} onChange={event=>changeExecutable(event.target.value)} />
     </label>
-    </details>
+    </details>}
     {executable&&!paths.includes(executable)&&<p className="ai-field-hint">{tr("Selected path: ","已選路徑：")}{executable}</p>}
-    <p id="cli-path-hint" className="ai-field-hint">{tr("Selecting a path does not trust or run it. Verify the exact official executable before starting.","選擇路徑不會自動信任或執行；啟動前仍須驗證確切的官方執行檔。")}</p>
+    <p id="cli-path-hint" className="ai-field-hint">{nativeOnly?tr("Detected locations are not verified or executed. Use your own trusted CLI from the local terminal.","偵測僅顯示路徑，並未驗證或執行。請從本機終端使用你信任的 CLI。"):tr("Selecting a path does not trust or run it. Verify the exact official executable before starting.","選擇路徑不會自動信任或執行；啟動前仍須驗證確切的官方執行檔。")}</p>
 
-    <p className="rust-agent-status">{verified?(selected?.version?tr("Verified · version ","已驗證 · 版本 ")+selected.version:tr("Verified executable","執行檔已驗證")):tr("Selected executable not verified", "所選執行檔尚未驗證")}</p>
+    <p className="rust-agent-status">{nativeOnly?(paths.length?tr("Launcher location detected · uses the existing local terminal and CLI account","已偵測到啟動檔位置 · 使用本機終端機及現有 CLI 帳號"):tr("No launcher found; check agent --version in a local shell","尚未偵測到啟動檔，請在本機終端確認 agent --version")):verified?(selected?.version?tr("Verified · version ","已驗證 · 版本 ")+selected.version:tr("Verified executable","執行檔已驗證")):tr("Selected executable not verified", "所選執行檔尚未驗證")}</p>
     {provider==="codex"&&verified&&selected?.chat_capability==="text_only"&&<CodexAccountPanel account={account} zh={zh} disabled={disabled}/>}
     {verified && selected?.run_supported && <details>
       <summary>{tr("Advanced login options","進階登入選項")}</summary>
@@ -190,7 +192,7 @@ export default function LocalAgents({ zh }: { zh: boolean }) {
       <button className="settings-btn settings-btn-secondary" onClick={()=>void perform(async()=>{await navigator.clipboard.writeText(manualLoginCommand(login));})}>{tr("Copy command", "複製指令")}</button>
     </div>}
     </details>}
-    {selected && !selected.run_supported && <p role="status">{tr("This platform does not support starting this native adapter.", "此平台暫不支援啟動這個本機 Agent。")}</p>}
+    {selected && !selected.run_supported && <p role="status">{nativeOnly?tr("Use right Chat → Cursor CLI → select your local terminal. No separate sign-in is needed if the CLI is already authenticated.","請在右側 Chat 選擇 Cursor CLI，再選擇本機終端機。若 CLI 已登入，不必另外登入。"):tr("This platform does not support starting this native adapter.", "此平台暫不支援啟動這個本機 Agent。")}</p>}
     </fieldset>
     <fieldset className="rust-step"><legend>{tr("2 · Select project and model","2 · 選擇專案與模型")}</legend>
     <label className="block rust-field"><span>{tr("Approved project", "已授權專案")}<FieldTag zh={zh}/></span>

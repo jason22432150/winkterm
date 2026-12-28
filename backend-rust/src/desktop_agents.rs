@@ -233,12 +233,43 @@ fn candidates_in(provider:Provider,dirs:impl IntoIterator<Item=PathBuf>)->Vec<St
         if !dir.is_absolute(){continue}
         for name in provider.names(){
             if let Ok(id)=binary_identity(provider,&dir.join(name)){
-                if let Some(path)=id.path.to_str().filter(|p|p.len()<=4096&&!p.chars().any(char::is_control)){
-                    if !out.iter().any(|old|old==path){out.push(path.to_owned());}
+                #[cfg(windows)]
+                let display=crate::terminal::windows_local_path(&id.path);
+                #[cfg(not(windows))]
+                let display=id.path.to_str().filter(|p|p.len()<=4096&&!p.chars().any(char::is_control)).map(str::to_owned);
+                if let Some(path)=display {
+                    if !out.contains(&path){out.push(path);}
                 }
                 if out.len()>=16{return out}
             }
         }
+    }
+    out
+}
+// Windows Cursor's official installer provides command launchers, not
+// standalone .exe binaries. Discovery is metadata-only: the interactive
+// native terminal is the user's existing shell, never the isolated bridge.
+#[cfg(any(windows,test))]
+fn windows_cursor_candidates(local_app_data:Option<&Path>)->Vec<String>{
+    let Some(local)=local_app_data.filter(|p|p.is_absolute()) else{return Vec::new()};
+    let Ok(local)=local.canonicalize() else{return Vec::new()};
+    let Ok(dir)=local.join("cursor-agent").canonicalize() else{return Vec::new()};
+    if dir.parent()!=Some(local.as_path())||dir.file_name()!=Some(std::ffi::OsStr::new("cursor-agent")){
+        return Vec::new()
+    }
+    let mut out=Vec::new();
+    for name in ["agent.cmd","cursor-agent.cmd"]{
+        let path=dir.join(name);
+        let Ok(meta)=std::fs::symlink_metadata(&path) else{continue};
+        if !meta.is_file()||meta.file_type().is_symlink(){continue}
+        let Ok(target)=path.canonicalize() else{continue};
+        if target.parent()!=Some(dir.as_path())||target.file_name()!=path.file_name(){continue}
+        #[cfg(windows)]
+        let display=crate::terminal::windows_local_path(&target);
+        #[cfg(not(windows))]
+        let display=target.to_str().filter(|p|p.len()<=4096&&!p.chars().any(char::is_control)).map(str::to_owned);
+        if let Some(display)=display{out.push(display);}
+
     }
     out
 }
@@ -284,14 +315,68 @@ fn vendor_aliases(provider:Provider)->&'static [&'static str]{
     // account availability is not guaranteed.
     if provider==Provider::Claude{&["sonnet","opus","haiku"]}else{&[]}
 }
+// These paths are instructions for the user's explicit native CLI command,
+// never active environment variables, and never used to read login files.
+#[cfg(windows)]
+fn operator_dir(key:&str)->Option<PathBuf>{
+    let path=PathBuf::from(std::env::var_os(key)?);
+    path.is_absolute().then_some(())?;
+    let path=path.canonicalize().ok()?;
+    (path.is_dir()&&path.parent().is_some()).then_some(path)
+}
+#[cfg(windows)]
+fn native_codex_info(home:&Path)->Option<(String,Option<String>)>{
+    use crate::terminal::windows_local_path;
+    let display=windows_local_path(home)?;
+    let codex=PathBuf::from(display).join(".codex").to_str()?.to_owned();
+    // Do not inspect the .codex directory (even its existence). Offer only
+    // an already-existing, real project directory. No mkdir or trust.
+    let project=home.join("WinkTerm-chat");
+    let suggested=project.canonicalize().ok()
+        .filter(|p| p==&project&&p.is_dir())
+        .and_then(|p|windows_local_path(&p));
+    Some((codex,suggested))
+}
+#[cfg(windows)]
+fn native_cursor_info(home:&Path,local_app_data:&Path,app_data:&Path)->Option<Value>{
+    use crate::terminal::windows_local_path;
+    Some(json!({"home":windows_local_path(home)?,
+        "local_app_data":windows_local_path(local_app_data)?,
+        "app_data":windows_local_path(app_data)?}))
+}
 async fn list(State(state): State<AppState>, headers: HeaderMap, ext: Ext) -> Result<Json<Value>, Response> {
     let engine = context(&state,&headers,ext).await?;
     let records = engine.lock();
     let providers: Vec<_> = [Provider::Codex,Provider::Cursor,Provider::Claude].into_iter().map(|p| {
         let binary = records.binaries.get(&p).filter(|b| b.identity.valid());
+        #[cfg(windows)]
+        let operator_home=operator_dir("WINKTERM_DESKTOP_OPERATOR_HOME");
+        #[cfg(windows)]
+        let codex_info=(p==Provider::Codex).then(||native_codex_info(operator_home.as_deref()?)).flatten();
+        #[cfg(not(windows))]
+        let codex_info:Option<(String,Option<String>)>=None;
+        #[cfg(windows)]
+        let cursor_info=(p==Provider::Cursor).then(||native_cursor_info(operator_home.as_deref()?,
+            &operator_dir("WINKTERM_DESKTOP_OPERATOR_LOCAL_APP_DATA")?,
+            &operator_dir("WINKTERM_DESKTOP_OPERATOR_APP_DATA")?)).flatten();
+        #[cfg(not(windows))]
+        let cursor_info:Option<Value>=None;
+        #[cfg(windows)]
+        let found=if p==Provider::Cursor {
+            // Follow actual host known-folder metadata, including redirected
+            // AppData. If metadata is absent/unsafe, offer no guessed launchers.
+            windows_cursor_candidates(operator_dir("WINKTERM_DESKTOP_OPERATOR_LOCAL_APP_DATA").as_deref())
+        }else{candidates(p,engine.real_home.as_deref())};
+        #[cfg(not(windows))]
+        let found=candidates(p,engine.real_home.as_deref());
         json!({"provider":p,"names":p.names(),"available":binary.is_some(),
             "chat_capability":cli_chat::capability(p,binary),"chat_selection":binary.map(|b|b.selection),
-            "version":binary.map(|b|&b.version),"path":binary.map(|b|&b.identity.path),"candidates":candidates(p,engine.real_home.as_deref()),
+            "version":binary.map(|b|&b.version),"path":binary.map(|b|&b.identity.path),"candidates":found,
+            "native_terminal_available":cfg!(windows)&&p==Provider::Cursor,
+            "native_windows":cfg!(windows)&&p==Provider::Codex,
+            "native_codex_home":codex_info.as_ref().map(|info|&info.0),
+            "native_project":codex_info.as_ref().and_then(|info|info.1.as_ref()),
+            "native_cursor_profile":cursor_info,
             "recent_models":observed_models(&records,p),"vendor_aliases":vendor_aliases(p),
             "run_supported":p.run_supported(),"mode":p.mode(),"streaming":p.mode()=="interactive"})
     }).collect();
@@ -793,4 +878,27 @@ mod selector_tests {
         {let records=engine.lock();assert!(records.binaries.is_empty()&&records.projects.is_empty());}
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn windows_cursor_launcher_metadata_never_executes_or_accepts_other_names(){
+    let home=std::env::temp_dir().join(format!("cursor-launcher-{}",Uuid::new_v4()));
+    let dir=home.join("AppData/Local/cursor-agent");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("agent.cmd"),"not executed").unwrap();
+    std::fs::write(dir.join("cursor-agent.cmd"),"not executed").unwrap();
+    std::fs::write(dir.join("agent.ps1"),"not executed").unwrap();
+    std::fs::write(dir.join("agent.exe"),"not executed").unwrap();
+    let found=windows_cursor_candidates(dir.parent());
+    assert_eq!(found.len(),2);
+    assert!(found[0].ends_with("agent.cmd")&&found[1].ends_with("cursor-agent.cmd"));
+    #[cfg(windows)] assert!(!found[0].starts_with(r"\\?\"));
+    assert!(windows_cursor_candidates(None).is_empty());
+    assert!(windows_cursor_candidates(Some(Path::new("."))).is_empty());
+    #[cfg(windows)]{
+        assert!(candidates(Provider::Cursor,Some(&home)).is_empty());
+        assert!(!Provider::Cursor.chat_supported()&&!Provider::Cursor.run_supported());
+    }
+    std::fs::remove_dir_all(home).unwrap();
 }

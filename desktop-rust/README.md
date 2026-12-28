@@ -10,7 +10,13 @@ wrapper is an opt-in native desktop migration candidate, not a released app.
 - Starts the packaged adjacent **winkterm-rust** binary (not a PATH search, shell
   plugin, downloaded executable or remote backend). The native backend selects
   a loopback port, returns its single JSON readiness line over stdout, and
-  uses a fresh launcher-generated 256-bit access key.
+  uses a fresh launcher-generated 256-bit access key. Subsequent bounded browser
+  frames use the same private pipe only for validated official OAuth and Cursor
+  task URLs; the normal native desktop host invokes the OS default browser
+  handler and confirms dispatch over the private stdin pipe. The backend and
+  isolated CLI retain their private HOME; browser cookies and tokens are not
+  copied or exposed to the app. The OS/browser decides which existing profile
+  opens the URL; WinkTerm doesn't force a profile or in-app popup.
 - Checks exact loopback origin, public health, anonymous denial and authenticated
   admin status before creating the WebView. The key is placed in existing
   frontend storage only by a guarded **top-level same-origin** initialization
