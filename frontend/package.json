@@ -50,6 +50,7 @@
     "@capacitor/assets": "^3.0.5",
     "@capacitor/cli": "^8.4.1",
     "@capacitor/core": "^8.4.1",
+    "@scarf/scarf": "file:vendor/no-telemetry",
     "@types/node": "26.6.12",
     "@types/react": "19.3.4",
     "@types/react-dom": "19.3.0",
@@ -64,5 +65,8 @@
     "node": ">=26.15.1 <27",
     "npm": ">=11.21.3 <12"
   },
-  "packageManager": "npm@11.21.3"
+  "packageManager": "npm@11.21.3",
+  "overrides": {
+    "@scarf/scarf": "$@scarf/scarf"
+  }
 }

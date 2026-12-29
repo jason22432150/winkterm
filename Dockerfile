@@ -3,6 +3,7 @@ FROM node:26.15.1-alpine AS frontend-builder
 
 WORKDIR /frontend
 COPY frontend/package.json frontend/package-lock.json* ./
+COPY frontend/vendor/no-telemetry/ ./vendor/no-telemetry/
 # Install lockfile-pinned native SWC binaries, without lifecycle scripts.
 # Static export uses images.unoptimized — Next does not need sharp at build time.
 ENV NPM_CONFIG_FETCH_TIMEOUT=300000
