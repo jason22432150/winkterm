@@ -78,6 +78,8 @@ class SettingsModel(BaseModel):
     selected_model: Optional[str] = None
     language: Optional[str] = None
     theme: Optional[str] = None
+    terminal_font_family: Optional[str] = None
+    terminal_font_size: Optional[int] = None
     agent_api_token: Optional[str] = None
     web_access_key: Optional[str] = None
     codex_client_version: Optional[str] = None

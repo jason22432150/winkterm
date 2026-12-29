@@ -3,6 +3,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useState, ReactNode } from "react";
 import { I18nProvider } from "@/lib/i18n";
+import { TerminalFontProvider } from "@/lib/terminalFontContext";
 import { ThemeProvider } from "@/lib/theme";
 import { ToastProvider } from "@/lib/toast";
 import AuthGate from "@/components/AuthGate";
@@ -25,7 +26,7 @@ export function Providers({ children }: { children: ReactNode }) {
       <ThemeProvider>
         <I18nProvider>
           <ToastProvider>
-            <AuthGate>{children}</AuthGate>
+            <AuthGate><TerminalFontProvider>{children}</TerminalFontProvider></AuthGate>
           </ToastProvider>
         </I18nProvider>
       </ThemeProvider>

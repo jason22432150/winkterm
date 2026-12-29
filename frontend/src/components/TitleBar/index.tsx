@@ -24,6 +24,7 @@ declare global {
         get_size: () => Promise<{ width: number; height: number }>;
         get_position: () => Promise<{ x: number; y: number }>;
         get_work_area: () => Promise<{ x: number; y: number; width: number; height: number }>;
+        get_font_families?: () => Promise<string[]>;
         pick_file?: () => Promise<string | null>;
         pick_files?: () => Promise<string[] | null>;
         pick_save_file?: (suggestedName?: string) => Promise<string | null>;

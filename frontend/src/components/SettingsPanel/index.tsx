@@ -8,6 +8,7 @@ import { useTheme } from "@/lib/theme";
 import { getApiBaseUrl } from "@/lib/config";
 import { getAccessKey } from "@/lib/auth";
 import "./SettingsPanel.css";
+import TerminalFontSettings from "./TerminalFontSettings";
 
 interface ModelInfo {
   id: string;
@@ -1726,6 +1727,7 @@ export default function SettingsPanel() {
           <option value="light">{t("settings.themeLight")}</option>
         </select>
       </div>
+      <TerminalFontSettings />
     </div>
   );
 
