@@ -33,7 +33,7 @@ CODEX_TIMEOUT_SECONDS = 180
 CODEX_WS_URL = "wss://chatgpt.com/backend-api/codex/responses"
 CODEX_DEFAULT_MODEL = "gpt-5.4-mini"
 # Reported on Codex WebSocket as codex_cli_rs; WinkTerm implements the protocol in-process.
-# Default matches @openai/codex npm dist-tags.latest; override via env or ~/.winkterm/config.json.
+# Empty env/config follows the local `codex --version`; this constant is the last-resort fallback.
 WINKTERM_CODEX_CLIENT_VERSION = "0.142.5"
 
 
@@ -133,8 +133,8 @@ def _codex_version() -> str:
     for candidate in (
         os.environ.get("WINKTERM_CODEX_CLIENT_VERSION", "").strip(),
         _codex_version_from_user_config(),
-        WINKTERM_CODEX_CLIENT_VERSION,
         _installed_codex_cli_version(),
+        WINKTERM_CODEX_CLIENT_VERSION,
     ):
         if candidate:
             return candidate
@@ -153,9 +153,7 @@ def codex_client_version_info() -> dict:
         source = "env"
     elif cfg_v:
         source = "config"
-    elif effective == WINKTERM_CODEX_CLIENT_VERSION and not cfg_v and not env_v:
-        source = "default"
-    elif cli_v and effective == cli_v:
+    elif cli_v:
         source = "codex_cli"
     else:
         source = "default"

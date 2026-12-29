@@ -454,12 +454,12 @@ export default function SettingsPanel() {
     codexStatus?.oauth?.active,
   ]);
 
-  const buildStreamTestFingerprint = useCallback(() => (
+  const buildStreamTestFingerprint = useCallback((modelId = settings.selected_model) => (
     [
       settings.api_format,
       settings.base_url.trim(),
       settings.api_key,
-      settings.selected_model,
+      modelId,
       codexStatus?.logged_in ? "1" : "0",
     ].join("")
   ), [settings.api_format, settings.base_url, settings.api_key, settings.selected_model, codexStatus?.logged_in]);
@@ -538,9 +538,22 @@ export default function SettingsPanel() {
     if (!done) throw new Error(t("settings.streamTestFailed"));
   };
 
-  const handleStreamTest = async () => {
+  const resolveTestModelId = (fetched: ModelInfo[] = []) => {
+    if (isCodexMode) {
+      const fetchedIds = fetched.map((m) => m.id).filter(isCodexModelId);
+      if (fetchedIds.includes(settings.selected_model)) return settings.selected_model;
+      if (fetchedIds[0]) return fetchedIds[0];
+      if (isCodexModelId(settings.selected_model)) return settings.selected_model;
+      const fromList = (settings.models || []).map((m) => m.id).find(isCodexModelId);
+      return fromList || "gpt-5.4-mini";
+    }
+    return settings.selected_model || fetched[0]?.id || settings.models?.[0]?.id || "";
+  };
+
+  const handleStreamTest = async (modelOverride?: string) => {
     if (!isCodexMode && (!settings.base_url || !settings.api_key)) return;
-    if (!testModel) {
+    const modelId = modelOverride || testModel;
+    if (!modelId) {
       setStreamError(t("settings.streamTestNeedModel"));
       setStreamSuccess(false);
       setStreamOutput("");
@@ -550,7 +563,9 @@ export default function SettingsPanel() {
     streamAbortRef.current?.abort();
     const controller = new AbortController();
     streamAbortRef.current = controller;
-    streamTestFingerprintRef.current = buildStreamTestFingerprint();
+    // Use the model actually under test so a catalog refresh that updates
+    // selected_model does not look like a config change and abort the stream.
+    streamTestFingerprintRef.current = buildStreamTestFingerprint(modelId);
 
     setStreamTesting(true);
     setStreamOutput("");
@@ -570,7 +585,7 @@ export default function SettingsPanel() {
           base_url: settings.base_url,
           api_key: settings.api_key,
           api_format: settings.api_format,
-          model: testModel,
+          model: modelId,
         }),
         signal: controller.signal,
       });
@@ -632,8 +647,10 @@ export default function SettingsPanel() {
     setStreamTesting(false);
   };
 
-  const handleFetchModels = async () => {
-    if (!canDiscoverModels(settings.api_format, settings.base_url, settings.api_key)) return;
+  const handleFetchModels = async (): Promise<{ ok: boolean; models: ModelInfo[] }> => {
+    if (!canDiscoverModels(settings.api_format, settings.base_url, settings.api_key)) {
+      return { ok: false, models: [] };
+    }
     const requestId = ++fetchRequestRef.current;
     setFetching(true);
     setFetchError("");
@@ -645,22 +662,22 @@ export default function SettingsPanel() {
         api_key: settings.api_key,
         api_format: settings.api_format,
       });
-      if (requestId !== fetchRequestRef.current) return;
+      if (requestId !== fetchRequestRef.current) return { ok: false, models: [] };
       if (res.data.error) {
         setFetchError(res.data.error);
-        return;
+        return { ok: false, models: [] };
       }
       const fetched: ModelInfo[] = res.data.models || [];
       if (fetched.length === 0) {
         setFetchError(t(isCodexMode ? "settings.codexCatalogUnavailable" : "settings.noModelsReturned"));
-        return;
+        return { ok: false, models: [] };
       }
       if (isCodexMode) {
         setCatalogSource({ source: res.data.source, fetchedAt: res.data.fetched_at });
         setSettings((prev) => prev.api_format !== "codex" ? prev : ({
           ...prev,
           models: mergeDiscoveredCodexModels(prev.models || [], fetched),
-          selected_model: isCodexModelId(prev.selected_model) ? prev.selected_model : fetched[0].id,
+          selected_model: fetched.some((m) => m.id === prev.selected_model) ? prev.selected_model : fetched[0].id,
         }));
       }
       const existingIds = new Set((settings.models || []).map(m => m.id));
@@ -670,9 +687,11 @@ export default function SettingsPanel() {
         selected: !existingIds.has(m.id),
         status: "unknown",
       })));
+      return { ok: true, models: fetched };
     } catch (e: unknown) {
       const err = e as { response?: { data?: { detail?: string } } };
       if (requestId === fetchRequestRef.current) setFetchError(err.response?.data?.detail || t("settings.fetchFailed"));
+      return { ok: false, models: [] };
     } finally {
       if (requestId === fetchRequestRef.current) setFetching(false);
     }
@@ -986,6 +1005,13 @@ export default function SettingsPanel() {
     setActiveSection("models");
   };
 
+  // Refresh the catalog before the stream test so a stale selected model is not used.
+  const handleTestConnection = async () => {
+    const result = await handleFetchModels();
+    if (!result.ok) return;
+    await handleStreamTest(resolveTestModelId(result.models));
+  };
+
   const sectionTitle = (id: SettingsSectionId) => {
     const map: Record<SettingsSectionId, string> = {
       "ai-setup": t("settings.navAiSetup"),
@@ -1209,7 +1235,7 @@ export default function SettingsPanel() {
               className="settings-input"
               value={settings.codex_client_version}
               onChange={(e) => setSettings({ ...settings, codex_client_version: e.target.value })}
-              placeholder={codexStatus?.client_version?.default || "0.142.5"}
+              placeholder={codexStatus?.client_version?.codex_cli || codexStatus?.client_version?.default || "0.142.5"}
             />
             <div className="settings-help">{t("settings.codexClientVersionHelp")}</div>
             {codexStatus?.client_version?.effective && (
@@ -1281,13 +1307,13 @@ export default function SettingsPanel() {
         ) : (
           <button
             className="settings-btn settings-btn-secondary settings-btn-full"
-            onClick={handleStreamTest}
-            disabled={streamTesting || (!isCodexMode && (!settings.base_url || !settings.api_key))}
+            onClick={handleTestConnection}
+            disabled={fetching || streamTesting || (!isCodexMode && (!settings.base_url || !settings.api_key))}
           >
-            {streamTesting ? (
+            {fetching || streamTesting ? (
               <>
                 <span className="settings-spinner" />
-                {t("settings.aiStatusTesting")}
+                {fetching ? t("settings.fetching") : t("settings.aiStatusTesting")}
               </>
             ) : (
               t("settings.testConnection")
@@ -1299,6 +1325,13 @@ export default function SettingsPanel() {
       {!testModel && (
         <div className="settings-help" style={{ marginTop: "8px" }}>
           {canFetchModelsInSetup ? t("settings.aiSetupNeedModelHint") : t("settings.aiSetupCompleteAuthFirst")}
+        </div>
+      )}
+
+      {fetchError && testModel && (
+        <div className="settings-error" style={{ marginTop: "12px" }}>
+          <span className="settings-error-icon"><ErrorIcon /></span>
+          {fetchError}
         </div>
       )}
 
@@ -1363,7 +1396,7 @@ export default function SettingsPanel() {
         </button>
         <button
           className="settings-btn settings-btn-secondary settings-btn-full"
-          onClick={handleStreamTest}
+          onClick={() => handleStreamTest()}
           disabled={streamTesting || (!isCodexMode && (!settings.base_url || !settings.api_key)) || !testModel}
         >
           {streamTesting ? (

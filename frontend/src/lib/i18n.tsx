@@ -178,9 +178,9 @@ const translations = {
   },
   "settings.codexClientVersion": { zh: "Codex 客户端版本", en: "Codex client version", fr: "Version du client Codex" },
   "settings.codexClientVersionHelp": {
-    zh: "与 OpenAI Codex WebSocket 握手时上报的版本号（非 WinkTerm 应用版本）。留空则使用内置默认；若 gpt-5.5 提示需升级 Codex，可填 npm 上 @openai/codex 的 latest（如 0.142.5）或本机 codex --version。也可设置环境变量 WINKTERM_CODEX_CLIENT_VERSION。",
-    en: "Version string sent to OpenAI Codex WebSocket (not the WinkTerm app version). Leave empty for the built-in default. If gpt-5.5 says a newer Codex is required, set this to @openai/codex latest on npm (e.g. 0.142.5) or your local `codex --version`. Or use env WINKTERM_CODEX_CLIENT_VERSION.",
-    fr: "Chaîne de version envoyée au WebSocket Codex OpenAI (pas la version de l'app WinkTerm). Laissez vide pour la valeur par défaut intégrée. Si gpt-5.5 indique qu'un Codex plus récent est requis, définissez ceci sur la dernière version de @openai/codex sur npm (ex. 0.142.5) ou votre `codex --version` local. Ou utilisez la variable d'env WINKTERM_CODEX_CLIENT_VERSION.",
+    zh: "与 OpenAI Codex WebSocket 握手时上报的版本号（非 WinkTerm 应用版本）。留空则跟随本机 codex --version；找不到 CLI 时才使用内置默认。也可设置环境变量 WINKTERM_CODEX_CLIENT_VERSION。",
+    en: "Version string sent to OpenAI Codex WebSocket (not the WinkTerm app version). Leave empty to follow local `codex --version`; the built-in default is used only when the CLI is missing. Or use env WINKTERM_CODEX_CLIENT_VERSION.",
+    fr: "Chaîne de version envoyée au WebSocket Codex OpenAI (pas la version de l'app WinkTerm). Laissez vide pour suivre `codex --version` local ; la valeur par défaut n'est utilisée que si la CLI est absente. Ou utilisez la variable d'env WINKTERM_CODEX_CLIENT_VERSION.",
   },
   "settings.codexClientVersionEffective": {
     zh: "当前生效：{version}（来源：{source}）",

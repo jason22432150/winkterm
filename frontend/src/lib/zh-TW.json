@@ -96,7 +96,7 @@
   "settings.codexOpenInBrowser": "在瀏覽器中開啟",
   "settings.codexHelp": "Codex OAuth 使用 OpenAI 授權碼 + PKCE。授權後使用 ChatGPT/Codex 額度，不需要 API Key。WinkTerm 的 Token 單獨儲存在後端執行的電腦的 ~/.winkterm/codex_auth.json，不會改動本機 Codex CLI 登入。遠端部署時瀏覽器會重新導向到本機 localhost，請複製完整回呼 URL 貼上到下方。",
   "settings.codexClientVersion": "Codex 用戶端版本",
-  "settings.codexClientVersionHelp": "與 OpenAI Codex WebSocket 握手時回報的版本號（非 WinkTerm 應用版本）。留空則使用內建預設值；若 gpt-5.5 提示需升級 Codex，可填 npm 上 @openai/codex 的 latest（如 0.142.5）或本機 codex --version。也可設定環境變數 WINKTERM_CODEX_CLIENT_VERSION。",
+  "settings.codexClientVersionHelp": "與 OpenAI Codex WebSocket 握手時回報的版本號（非 WinkTerm 應用版本）。留空則跟隨本機 codex --version；找不到 CLI 時才使用內建預設。也可設定環境變數 WINKTERM_CODEX_CLIENT_VERSION。",
   "settings.codexClientVersionEffective": "目前生效：{version}（來源：{source}）",
   "settings.codexCallbackLabel": "回呼 URL",
   "settings.codexCallbackPlaceholder": "http://localhost:1455/auth/callback?code=...&state=...",
