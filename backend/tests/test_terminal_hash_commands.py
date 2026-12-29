@@ -34,6 +34,9 @@ class _AgentPty(_FakePty):
 
 
 class _FinalMessageGraph:
+    def __init__(self, waiting_user: bool = False) -> None:
+        self.waiting_user = waiting_user
+
     async def astream_events(self, state, config, version):
         yield {"event": "on_chain_start", "name": "LangGraph"}
         yield {
@@ -42,7 +45,7 @@ class _FinalMessageGraph:
             "data": {
                 "output": {
                     "messages": [AIMessage(content="fallback reply")],
-                    "waiting_user": False,
+                    "waiting_user": self.waiting_user,
                 }
             },
         }
@@ -142,4 +145,21 @@ async def test_final_ai_message_is_written_when_provider_has_no_stream_events(mo
 
     await handler.agent_invoke("hello")
 
-    assert pty.writes == [b"# winkterm: ", b"fallback reply", b"\x03"]
+    # Commit the reply as a shell comment so it stays in scrollback.
+    # Ctrl+C would erase the echoed line before the user can read it.
+    assert pty.writes == [b"# winkterm: ", b"fallback reply", b"\r"]
+    assert b"\x03" not in pty.writes
+
+
+@pytest.mark.asyncio
+async def test_suggested_command_is_not_submitted_after_ai_reply(monkeypatch) -> None:
+    handler = TerminalWSHandler(_FakeWebSocket())  # type: ignore[arg-type]
+    pty = _AgentPty()
+    handler.pty = pty  # type: ignore[assignment]
+    monkeypatch.setattr(ws_handler, "get_graph", lambda: _FinalMessageGraph(waiting_user=True))
+
+    await handler.agent_invoke("hello")
+
+    assert pty.writes == [b"# winkterm: ", b"fallback reply"]
+    assert b"\r" not in pty.writes
+    assert b"\x03" not in pty.writes

@@ -501,11 +501,15 @@ class TerminalWSHandler:
                             self.pty.write("# winkterm: ".encode("utf-8"))
                             self.pty.write(clean_content.encode("utf-8"))
 
-            # Decide whether to send Ctrl+C based on the state
+            # Commit the AI reply as a shell comment so it stays in scrollback.
+            # Ctrl+C clears the echoed line (and can race ahead of echo), which
+            # made Codex/non-streaming replies visible only in debug logs.
+            # When write_command is waiting for the user, leave the input line
+            # untouched so the suggested command is not executed.
             waiting_user = final_state.get("waiting_user", False) if final_state else False
             logger.info(f"[AGENT] 处理完成, waiting_user={waiting_user}")
             if has_output and not waiting_user:
-                self.pty.write(b"\x03")  # Ctrl+C
+                self.pty.write(b"\r")
 
         except Exception as e:
             logger.exception(f"[AGENT] 调用失败: {e}")
