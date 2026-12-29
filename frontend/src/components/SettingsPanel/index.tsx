@@ -9,13 +9,17 @@ import { getApiBaseUrl } from "@/lib/config";
 import { getAccessKey } from "@/lib/auth";
 import "./SettingsPanel.css";
 import TerminalFontSettings from "./TerminalFontSettings";
-import { isCodexModelId, mergeDiscoveredCodexModels, canDiscoverModels } from "@/lib/codexModels";
+import {
+  isCodexModelId,
+  mergeDiscoveredCodexModels,
+  canDiscoverModels,
+  uiReasoningEfforts,
+  resolveReasoningEffort,
+  REASONING_EFFORT_LABEL_KEYS,
+  type CatalogModel,
+} from "@/lib/codexModels";
 
-interface ModelInfo {
-  id: string;
-  name: string;
-  provider?: string;
-}
+interface ModelInfo extends CatalogModel {}
 
 type CandidateStatus = "unknown" | "testing" | "ok" | "failed";
 
@@ -35,6 +39,8 @@ interface Settings {
   web_access_key: string;
   theme: string;
   codex_client_version: string;
+  reasoning_effort: string;
+  effective_reasoning_effort: string;
 }
 
 interface CodexClientVersionInfo {
@@ -195,6 +201,8 @@ function sanitizeSettingsFromApi(data: Record<string, unknown>): Settings {
     web_access_key: (data.web_access_key as string) || "",
     theme: (data.theme as string) || "system",
     codex_client_version: (data.codex_client_version as string) || "",
+    reasoning_effort: (data.reasoning_effort as string) || "",
+    effective_reasoning_effort: (data.effective_reasoning_effort as string) || "",
   };
 }
 
@@ -233,6 +241,8 @@ export default function SettingsPanel() {
     web_access_key: "",
     theme: "system",
     codex_client_version: "",
+    reasoning_effort: "",
+    effective_reasoning_effort: "",
   });
   const [newModelId, setNewModelId] = useState("");
   const [newModelName, setNewModelName] = useState("");
@@ -667,11 +677,17 @@ export default function SettingsPanel() {
       }
       if (isCodexMode) {
         setCatalogSource({ source: res.data.source, fetchedAt: res.data.fetched_at });
-        setSettings((prev) => prev.api_format !== "codex" ? prev : ({
-          ...prev,
-          models: mergeDiscoveredCodexModels(prev.models || [], fetched),
-          selected_model: fetched.some((m) => m.id === prev.selected_model) ? prev.selected_model : fetched[0].id,
-        }));
+        setSettings((prev) => {
+          if (prev.api_format !== "codex") return prev;
+          const models = mergeDiscoveredCodexModels(prev.models || [], fetched);
+          const selected_model = fetched.some((m) => m.id === prev.selected_model) ? prev.selected_model : fetched[0].id;
+          const selected = models.find((m) => m.id === selected_model);
+          const options = uiReasoningEfforts(selected?.supported_reasoning_levels);
+          const reasoning_effort = prev.reasoning_effort && !options.includes(prev.reasoning_effort)
+            ? resolveReasoningEffort("", selected, prev.effective_reasoning_effort)
+            : prev.reasoning_effort;
+          return { ...prev, models, selected_model, reasoning_effort };
+        });
       }
       const existingIds = new Set((settings.models || []).map(m => m.id));
       setCandidateModels(fetched.map((m) => ({
@@ -873,6 +889,9 @@ export default function SettingsPanel() {
       id: m.id,
       name: m.name,
       provider: m.provider,
+      default_reasoning_level: m.default_reasoning_level,
+      supported_reasoning_levels: m.supported_reasoning_levels,
+      supports_reasoning_effort_updates: m.supports_reasoning_effort_updates,
     })));
   };
 
@@ -1486,7 +1505,15 @@ export default function SettingsPanel() {
           <select
             className="settings-select"
             value={settings.selected_model}
-            onChange={(e) => setSettings({ ...settings, selected_model: e.target.value })}
+            onChange={(e) => {
+              const selected_model = e.target.value;
+              const selected = settings.models.find((m) => m.id === selected_model);
+              const options = uiReasoningEfforts(selected?.supported_reasoning_levels);
+              const reasoning_effort = settings.reasoning_effort && !options.includes(settings.reasoning_effort)
+                ? resolveReasoningEffort("", selected, settings.effective_reasoning_effort)
+                : settings.reasoning_effort;
+              setSettings({ ...settings, selected_model, reasoning_effort });
+            }}
           >
             <option value="">{t("settings.selectModel")}</option>
             {settings.models?.map((m) => (
@@ -1497,6 +1524,39 @@ export default function SettingsPanel() {
           </select>
         </div>
       )}
+
+      {isCodexMode && hasModels && (() => {
+        const selected = settings.models.find((m) => m.id === settings.selected_model);
+        const options = uiReasoningEfforts(selected?.supported_reasoning_levels);
+        const displayEffort = settings.reasoning_effort && options.includes(settings.reasoning_effort)
+          ? settings.reasoning_effort
+          : resolveReasoningEffort("", selected, settings.effective_reasoning_effort);
+        const locked = selected?.supports_reasoning_effort_updates === false;
+        const effortLabel = (effort: string) => {
+          const key = REASONING_EFFORT_LABEL_KEYS[effort as keyof typeof REASONING_EFFORT_LABEL_KEYS];
+          return key ? t(key) : effort;
+        };
+        return (
+          <div className="settings-field" style={{ marginTop: "16px" }}>
+            <label className="settings-label">{t("settings.reasoningEffort")}</label>
+            <select
+              className="settings-select"
+              value={displayEffort}
+              disabled={locked || options.length === 0}
+              onChange={(e) => setSettings({ ...settings, reasoning_effort: e.target.value })}
+            >
+              {options.map((effort) => (
+                <option key={effort} value={effort}>
+                  {effortLabel(effort)}
+                </option>
+              ))}
+            </select>
+            <div className="settings-help">
+              {locked ? t("settings.reasoningEffortLocked") : t("settings.reasoningEffortHelp")}
+            </div>
+          </div>
+        );
+      })()}
 
       <div className="settings-field" style={{ marginTop: "16px" }}>
         <label className="settings-label">

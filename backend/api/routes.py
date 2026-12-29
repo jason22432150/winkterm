@@ -39,6 +39,11 @@ from backend.agent.codex_provider import (
     validate_codex_model,
 )
 from backend.agent.codex_catalog import discover_codex_models
+from backend.agent.codex_reasoning import (
+    KNOWN_REASONING_EFFORTS,
+    enrich_models_with_reasoning,
+    resolve_codex_reasoning_effort,
+)
 from backend.agent.graph import get_graph
 from backend.agent.tools.terminal_legacy import get_terminal_context_raw
 from backend.config import UserConfig, AgentDocs, settings
@@ -67,6 +72,10 @@ class ModelInfo(BaseModel):
     id: str
     name: str = ""
     provider: str = ""
+    default_reasoning_level: Optional[str] = None
+    supported_reasoning_levels: Optional[list[str]] = None
+    supports_reasoning_effort_updates: Optional[bool] = None
+    multi_agent_reasoning_effort: Optional[str] = None
 
 
 class SettingsModel(BaseModel):
@@ -84,6 +93,7 @@ class SettingsModel(BaseModel):
     agent_api_token: Optional[str] = None
     web_access_key: Optional[str] = None
     codex_client_version: Optional[str] = None
+    reasoning_effort: Optional[str] = None
 
 
 class ModelsRequest(BaseModel):
@@ -168,7 +178,12 @@ def _run_update_download(job_id: str, url: str, target: Path, version: str, tota
 async def get_settings() -> dict:
     """Return settings with API keys masked."""
     UserConfig.repair_codex_models_if_needed()
-    return UserConfig.get_masked()
+    data = UserConfig.get_masked()
+    if data.get("api_format") == "codex":
+        data.setdefault("reasoning_effort", "")
+        data["models"] = enrich_models_with_reasoning(data.get("models"))
+        data["effective_reasoning_effort"] = resolve_codex_reasoning_effort(data.get("selected_model"))
+    return data
 
 
 @router.get("/app/update/check")
@@ -320,6 +335,18 @@ async def save_settings(payload: SettingsModel) -> dict:
                 m for m in data["models"]
                 if isinstance(m, dict) and is_codex_model_allowed(m.get("id"))
             ]
+    if "reasoning_effort" in data:
+        effort = (data.get("reasoning_effort") or "").strip()
+        allowed = set(KNOWN_REASONING_EFFORTS)
+        for model in data.get("models") or original.get("models") or []:
+            if isinstance(model, dict):
+                allowed.update(
+                    value for value in (model.get("supported_reasoning_levels") or [])
+                    if isinstance(value, str)
+                )
+        if effort and effort not in allowed:
+            raise HTTPException(status_code=422, detail="Invalid reasoning effort")
+        data["reasoning_effort"] = effort
 
     UserConfig.merge_save(data)
     return {"success": True}

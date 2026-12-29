@@ -811,6 +811,10 @@
   flex: 1 1 96px;
 }
 
+.ai-effort-selector {
+  flex: 0 0 88px;
+}
+
 .ai-mode-btn {
   display: inline-flex;
   align-items: center;

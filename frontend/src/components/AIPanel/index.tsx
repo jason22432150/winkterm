@@ -6,12 +6,15 @@ import axios from "@/lib/axios";
 import { useI18n } from "@/lib/i18n";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import {
+  resolveReasoningEffort,
+  uiReasoningEfforts,
+  REASONING_EFFORT_LABEL_KEYS,
+  type CatalogModel,
+} from "@/lib/codexModels";
 import "./AIPanel.css";
 
-interface ModelInfo {
-  id: string;
-  name: string;
-}
+interface ModelInfo extends CatalogModel {}
 
 function formatTokens(n: number): string {
   if (n >= 1000000) return (n / 1000000).toFixed(1) + "M";
@@ -385,15 +388,23 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [modeDropdownOpen, setModeDropdownOpen] = useState(false);
   const [modelDropdownOpen, setModelDropdownOpen] = useState(false);
+  const [effortDropdownOpen, setEffortDropdownOpen] = useState(false);
   const [models, setModels] = useState<ModelInfo[]>([]);
+  const [apiFormat, setApiFormat] = useState("");
+  const [reasoningEffort, setReasoningEffort] = useState("");
+  const [effectiveReasoningEffort, setEffectiveReasoningEffort] = useState("");
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const modeDropdownRef = useRef<HTMLDivElement>(null);
   const modelDropdownRef = useRef<HTMLDivElement>(null);
+  const effortDropdownRef = useRef<HTMLDivElement>(null);
   const isComposingRef = useRef(false);
 
   const fetchModels = useCallback(() => {
     axios.get("/api/settings").then((res) => {
       setModels(res.data.models || []);
+      setApiFormat(res.data.api_format || "");
+      setReasoningEffort(res.data.reasoning_effort || "");
+      setEffectiveReasoningEffort(res.data.effective_reasoning_effort || "");
       if (!model && res.data.selected_model) {
         switchModel(res.data.selected_model);
       }
@@ -442,6 +453,9 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
       if (modelDropdownRef.current && !modelDropdownRef.current.contains(e.target as Node)) {
         setModelDropdownOpen(false);
       }
+      if (effortDropdownRef.current && !effortDropdownRef.current.contains(e.target as Node)) {
+        setEffortDropdownOpen(false);
+      }
     };
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
@@ -489,13 +503,41 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
     setModeDropdownOpen(false);
   };
 
+  const persistReasoningEffort = (effort: string) => {
+    setReasoningEffort(effort);
+    setEffectiveReasoningEffort(effort);
+    axios.post("/api/settings", { reasoning_effort: effort }).catch(() => {});
+  };
+
   const handleModelSelect = (m: string) => {
     switchModel(m);
     setModelDropdownOpen(false);
+    const selected = models.find((item) => item.id === m);
+    const options = uiReasoningEfforts(selected?.supported_reasoning_levels);
+    if (reasoningEffort && !options.includes(reasoningEffort)) {
+      persistReasoningEffort(resolveReasoningEffort("", selected, effectiveReasoningEffort));
+    }
+  };
+
+  const handleEffortSelect = (effort: string) => {
+    persistReasoningEffort(effort);
+    setEffortDropdownOpen(false);
+  };
+
+  const effortLabel = (effort: string) => {
+    const key = REASONING_EFFORT_LABEL_KEYS[effort as keyof typeof REASONING_EFFORT_LABEL_KEYS];
+    return key ? t(key) : effort;
   };
 
   const modeKeys = MODE_KEYS[mode];
-  const currentModelName = model ? (models.find(m => m.id === model)?.name || model) : null;
+  const currentModel = models.find((m) => m.id === model);
+  const currentModelName = model ? (currentModel?.name || model) : null;
+  const effortOptions = uiReasoningEfforts(currentModel?.supported_reasoning_levels);
+  const displayEffort = reasoningEffort && effortOptions.includes(reasoningEffort)
+    ? reasoningEffort
+    : resolveReasoningEffort("", currentModel, effectiveReasoningEffort);
+  const effortLocked = currentModel?.supports_reasoning_effort_updates === false;
+  const displayEffortLabel = effortLabel(displayEffort);
 
   return (
     <div className="ai-panel">
@@ -734,6 +776,39 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
             <span className="ai-mode-arrow">▼</span>
           </button>
         </div>
+
+        {apiFormat === "codex" && effortOptions.length > 0 && (
+          <>
+            <div className="ai-toolbar-divider" />
+            <div className="ai-mode-selector ai-effort-selector" ref={effortDropdownRef}>
+              {effortDropdownOpen && !effortLocked && (
+                <div className="ai-mode-dropdown">
+                  {effortOptions.map((effort) => (
+                    <div
+                      key={effort}
+                      className={`ai-mode-option ${effort === displayEffort ? "active" : ""}`}
+                      onClick={() => handleEffortSelect(effort)}
+                    >
+                      <span className="ai-mode-option-name">
+                        {effortLabel(effort)}
+                      </span>
+                      {effort === displayEffort && <span className="ai-mode-check">✓</span>}
+                    </div>
+                  ))}
+                </div>
+              )}
+              <button
+                className="ai-mode-btn"
+                onClick={() => !effortLocked && setEffortDropdownOpen(!effortDropdownOpen)}
+                disabled={effortLocked}
+                title={t("ai.reasoningEffort")}
+              >
+                <span className="ai-mode-btn-text">{displayEffortLabel}</span>
+                <span className="ai-mode-arrow">▼</span>
+              </button>
+            </div>
+          </>
+        )}
 
         <div className="ai-toolbar-right">
           <ContextMeter inputTokens={inputTokens} outputTokens={outputTokens} maxContext={maxContext} />

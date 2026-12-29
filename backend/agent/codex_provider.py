@@ -27,6 +27,7 @@ import websockets
 from langchain_core.messages import HumanMessage
 
 from backend.agent.codex_protocol import codex_input_from_messages
+from backend.agent.codex_reasoning import resolve_codex_reasoning_effort, wire_codex_reasoning_effort
 
 
 CODEX_TIMEOUT_SECONDS = 180
@@ -889,9 +890,16 @@ def _codex_headers(tokens: dict) -> tuple[dict, str]:
     return headers, user_agent
 
 
+def _with_reasoning(body: dict, model: str) -> dict:
+    effort = wire_codex_reasoning_effort(model)
+    if effort:
+        body["reasoning"] = {"effort": effort}
+    return body
+
+
 def _codex_request(prompt: str, model: str | None) -> dict:
     model_name = validate_codex_model(model)
-    return {
+    return _with_reasoning({
         "type": "response.create",
         "model": model_name,
         "instructions": prompt,
@@ -902,7 +910,7 @@ def _codex_request(prompt: str, model: str | None) -> dict:
         "store": False,
         "stream": True,
         "include": ["reasoning.encrypted_content"],
-    }
+    }, model_name)
 
 
 async def _stream_codex_response_once(
@@ -913,7 +921,7 @@ async def _stream_codex_response_once(
     tools: list | None,
 ) -> AsyncIterator[dict]:
     tokens = _load_codex_tokens()
-    body = {
+    body = _with_reasoning({
         "type": "response.create",
         "model": model,
         "instructions": instructions,
@@ -924,7 +932,7 @@ async def _stream_codex_response_once(
         "store": False,
         "stream": True,
         "include": ["reasoning.encrypted_content"],
-    }
+    }, model)
     ssl_context = ssl.create_default_context(cafile=certifi.where())
 
     last_error: Exception | None = None

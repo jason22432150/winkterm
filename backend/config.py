@@ -101,6 +101,7 @@ class UserConfig:
             "theme": "system",
             "web_access_key": "",
             "codex_client_version": "",
+            "reasoning_effort": "",
         }
 
     @staticmethod

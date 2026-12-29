@@ -8,6 +8,7 @@ import shutil
 from pathlib import Path
 
 from backend.agent.codex_provider import is_codex_model_allowed
+from backend.agent.codex_reasoning import effort_ids
 
 CATALOG_TIMEOUT = 15
 MAX_MODELS = 500
@@ -33,7 +34,28 @@ def _visible_models(items: list, *, cache: bool) -> list[dict]:
         if not visible or not isinstance(model, str) or not is_codex_model_allowed(model):
             continue
         name = item.get("display_name" if cache else "displayName")
-        result.setdefault(model, {"id": model, "name": name if isinstance(name, str) and name else model, "provider": "codex"})
+        entry = {"id": model, "name": name if isinstance(name, str) and name else model, "provider": "codex"}
+        default = item.get("default_reasoning_level" if cache else "defaultReasoningEffort")
+        if not isinstance(default, str):
+            default = item.get("defaultReasoningEffort") or item.get("default_reasoning_level")
+        supported = effort_ids(
+            item.get("supported_reasoning_levels" if cache else "supportedReasoningEfforts")
+            or item.get("supportedReasoningEfforts")
+            or item.get("supported_reasoning_levels")
+        )
+        updates = item.get("supports_reasoning_effort_updates")
+        if updates is None:
+            updates = item.get("supportsReasoningEffortUpdates")
+        multi = item.get("multi_agent_reasoning_effort") or item.get("multiAgentReasoningEffort")
+        if isinstance(default, str) and default:
+            entry["default_reasoning_level"] = default
+        if supported:
+            entry["supported_reasoning_levels"] = supported
+        if isinstance(updates, bool):
+            entry["supports_reasoning_effort_updates"] = updates
+        if isinstance(multi, str) and multi:
+            entry["multi_agent_reasoning_effort"] = multi
+        result.setdefault(model, entry)
     return list(result.values())
 
 
@@ -96,6 +118,46 @@ async def _cli_models(binary: str) -> list[dict]:
                 await process.wait()
 
 
+def _cache_reasoning_extras() -> dict[str, dict]:
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    path = home / "models_cache.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    extras = {}
+    for item in data.get("models") or []:
+        if not isinstance(item, dict):
+            continue
+        slug = item.get("slug")
+        if not isinstance(slug, str):
+            continue
+        extra = {}
+        updates = item.get("supports_reasoning_effort_updates")
+        multi = item.get("multi_agent_reasoning_effort")
+        if isinstance(updates, bool):
+            extra["supports_reasoning_effort_updates"] = updates
+        if isinstance(multi, str) and multi:
+            extra["multi_agent_reasoning_effort"] = multi
+        if extra:
+            extras[slug] = extra
+    return extras
+
+
+def _overlay_cache_reasoning(models: list[dict]) -> list[dict]:
+    # The app-server catalog currently omits some cache-only reasoning fields.
+    extras = _cache_reasoning_extras()
+    if not extras:
+        return models
+    for model in models:
+        extra = extras.get(model.get("id"))
+        if not extra:
+            continue
+        for key, value in extra.items():
+            model.setdefault(key, value)
+    return models
+
+
 def _cached_catalog() -> dict:
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     path = home / "models_cache.json"
@@ -120,7 +182,7 @@ async def discover_codex_models() -> dict:
         try:
             models = await _cli_models(binary)
             if models:
-                return {"models": models, "source": "cli"}
+                return {"models": _overlay_cache_reasoning(models), "source": "cli"}
         except (OSError, ValueError, NotImplementedError, asyncio.TimeoutError):
             pass
     cached = _cached_catalog()
