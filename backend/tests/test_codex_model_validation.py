@@ -12,8 +12,13 @@ from backend.agent.codex_provider import (
 def test_validate_codex_model_allows_gpt():
     assert validate_codex_model("gpt-5.5") == "gpt-5.5"
     assert validate_codex_model("gpt-5.4-mini") == "gpt-5.4-mini"
-    assert validate_codex_model("") == "gpt-5.4-mini"
-    assert validate_codex_model(None) == "gpt-5.4-mini"
+
+
+def test_validate_codex_model_requires_explicit_selection():
+    with pytest.raises(CodexProviderError, match="No Codex model selected"):
+        validate_codex_model("")
+    with pytest.raises(CodexProviderError, match="No Codex model selected"):
+        validate_codex_model(None)
 
 
 def test_validate_codex_model_rejects_glm():

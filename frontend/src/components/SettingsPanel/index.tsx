@@ -9,13 +9,17 @@ import { getApiBaseUrl } from "@/lib/config";
 import { getAccessKey } from "@/lib/auth";
 import "./SettingsPanel.css";
 import TerminalFontSettings from "./TerminalFontSettings";
-import { isCodexModelId, mergeDiscoveredCodexModels, canDiscoverModels } from "@/lib/codexModels";
+import {
+  isCodexModelId,
+  mergeDiscoveredCodexModels,
+  canDiscoverModels,
+  uiReasoningEfforts,
+  resolveReasoningEffort,
+  REASONING_EFFORT_LABEL_KEYS,
+  type CatalogModel,
+} from "@/lib/codexModels";
 
-interface ModelInfo {
-  id: string;
-  name: string;
-  provider?: string;
-}
+interface ModelInfo extends CatalogModel {}
 
 type CandidateStatus = "unknown" | "testing" | "ok" | "failed";
 
@@ -35,6 +39,8 @@ interface Settings {
   web_access_key: string;
   theme: string;
   codex_client_version: string;
+  reasoning_effort: string;
+  effective_reasoning_effort: string;
 }
 
 interface CodexClientVersionInfo {
@@ -175,21 +181,14 @@ const CheckIcon = () => (
 
 const GITHUB_REPO_URL = "https://github.com/Cznorth/winkterm";
 
-const CODEX_MODEL_PRESETS: ModelInfo[] = [
-  { id: "gpt-5.4-mini", name: "GPT-5.4 mini (Codex)", provider: "codex" },
-  { id: "gpt-5.5", name: "GPT-5.5 (Codex)", provider: "codex" },
-];
-
-
 function sanitizeSettingsFromApi(data: Record<string, unknown>): Settings {
   const apiFormat = (data.api_format as Settings["api_format"]) || "openai";
   let models = (data.models as ModelInfo[]) || [];
   let selectedModel = (data.selected_model as string) || "";
   if (apiFormat === "codex") {
-    const codexModels = models.filter((m) => isCodexModelId(m.id));
-    models = codexModels.length ? codexModels : [...CODEX_MODEL_PRESETS];
+    models = models.filter((m) => isCodexModelId(m.id));
     if (!isCodexModelId(selectedModel)) {
-      selectedModel = "gpt-5.4-mini";
+      selectedModel = "";
     }
   }
   return {
@@ -202,6 +201,8 @@ function sanitizeSettingsFromApi(data: Record<string, unknown>): Settings {
     web_access_key: (data.web_access_key as string) || "",
     theme: (data.theme as string) || "system",
     codex_client_version: (data.codex_client_version as string) || "",
+    reasoning_effort: (data.reasoning_effort as string) || "",
+    effective_reasoning_effort: (data.effective_reasoning_effort as string) || "",
   };
 }
 
@@ -214,6 +215,144 @@ type SettingsSectionId =
   | "about";
 
 type DocEditorId = "agents" | "memory" | null;
+
+type SkillSummary = {
+  name: string;
+  description: string;
+  enabled: boolean;
+  valid: boolean;
+  error: string;
+};
+
+/** A null name means a new skill. A string sentinel such as "new" could collide with a real skill name. */
+type SkillEditorTarget = { name: string | null };
+
+/** Mirrors SKILL_NAME_RE in backend/agent/skills.py; the API rejects every other name. */
+const SKILL_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+/** Mirrors _FRONTMATTER_RE in backend/agent/skills.py. */
+const SKILL_FRONTMATTER_RE = /^---\s*\n([\s\S]*?)\n---\s*(?:\n|$)/;
+
+/**
+ * Reads the top-level frontmatter `name`, or "" if there is none.
+ * Handles plain and quoted scalars only; the backend parses the YAML and rejects any mismatch.
+ */
+const getSkillFrontmatterName = (content: string): string => {
+  const frontmatter = SKILL_FRONTMATTER_RE.exec(content)?.[1] ?? "";
+  const match = /^name:[ \t]+(?:"([^"]*)"|'([^']*)'|(.*?))[ \t]*(?:[ \t]#.*)?$/m.exec(frontmatter);
+  return (match?.[1] ?? match?.[2] ?? match?.[3] ?? "").trim();
+};
+
+const DEFAULT_SKILL = `---
+name: new-skill
+description: Describe when the agent should use this skill.
+---
+
+Write the procedure here.
+`;
+
+type McpTransport = "stdio" | "http";
+
+type McpStatus = "connected" | "needs_login" | "error" | "disabled" | "connecting";
+
+type McpServerSummary = {
+  name: string;
+  transport: McpTransport;
+  enabled: boolean;
+  require_approval: boolean;
+  status: McpStatus;
+  error: string;
+  tool_count: number;
+  oauth_logged_in: boolean;
+};
+
+/** Editable fields of one server, as sent to and returned by the API. */
+type McpServerConfig = {
+  name: string;
+  transport: McpTransport;
+  enabled: boolean;
+  require_approval: boolean;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  url: string;
+  headers: Record<string, string>;
+};
+
+/** One env variable or header. `masked` is the masked value of an entry the backend already stores. */
+type McpEntry = { key: string; value: string; masked?: string };
+
+type McpForm = Omit<McpServerConfig, "env" | "headers"> & { env: McpEntry[]; headers: McpEntry[] };
+
+/** A null name means a new server. */
+type McpEditorTarget = { name: string | null };
+
+const EMPTY_MCP_FORM: McpForm = {
+  name: "",
+  transport: "stdio",
+  enabled: true,
+  require_approval: false,
+  command: "",
+  args: [],
+  env: [],
+  url: "",
+  headers: [],
+};
+
+/**
+ * Saving waits for the connection attempt (20 s) plus closing the old connection and OAuth checks,
+ * and starting a login may take 60 s, so the default 30 s axios timeout is too short.
+ */
+const MCP_REQUEST_OPTIONS = { timeout: 120_000 };
+
+const MCP_POLL_INTERVAL_MS = 2000;
+
+const MCP_STATUS_LABEL_KEYS = {
+  connected: "settings.mcpStatusConnected",
+  needs_login: "settings.mcpStatusNeedsLogin",
+  error: "settings.mcpStatusError",
+  disabled: "settings.mcpStatusDisabled",
+  connecting: "settings.mcpStatusConnecting",
+} as const;
+
+/** Builds the form state; `stored` marks entries whose values are masked and kept by the backend. */
+const toMcpForm = (config: McpServerConfig, stored: boolean): McpForm => {
+  const toEntries = (values: Record<string, string>): McpEntry[] =>
+    Object.entries(values).map(([key, value]) => (stored ? { key, value, masked: value } : { key, value }));
+  return {
+    name: config.name,
+    transport: config.transport,
+    enabled: config.enabled,
+    require_approval: config.require_approval,
+    command: config.command,
+    args: config.args,
+    env: toEntries(config.env),
+    url: config.url,
+    headers: toEntries(config.headers),
+  };
+};
+
+/** Drops untouched blank rows; returns null if a name is missing or used twice. */
+const fromMcpEntries = (entries: McpEntry[]): Record<string, string> | null => {
+  const used = entries.filter((entry) => entry.key || entry.value);
+  const keys = new Set(used.map((entry) => entry.key));
+  if (keys.has("") || keys.size !== used.length) return null;
+  return Object.fromEntries(used.map((entry) => [entry.key, entry.value]));
+};
+
+/** Ignores blank lines at the end of the textarea; other blank arguments are kept. */
+const trimMcpArgs = (args: string[]): string[] => {
+  let end = args.length;
+  while (end > 0 && !args[end - 1].trim()) end -= 1;
+  return args.slice(0, end);
+};
+
+/** Returns the backend's error text, or "" if there is none that can be shown. */
+const getApiErrorDetail = (e: unknown): string => {
+  // FastAPI validation errors carry an array in `detail`, which cannot be shown as text.
+  const detail = (e as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+  return typeof detail === "string" ? detail : "";
+};
 
 type AiSetupStatus = "not-configured" | "needs-auth" | "testing" | "ready" | "error";
 
@@ -240,6 +379,8 @@ export default function SettingsPanel() {
     web_access_key: "",
     theme: "system",
     codex_client_version: "",
+    reasoning_effort: "",
+    effective_reasoning_effort: "",
   });
   const [newModelId, setNewModelId] = useState("");
   const [newModelName, setNewModelName] = useState("");
@@ -277,6 +418,31 @@ export default function SettingsPanel() {
   const [activeSection, setActiveSection] = useState<SettingsSectionId>("ai-setup");
   const [editingDoc, setEditingDoc] = useState<DocEditorId>(null);
   const [modelsAdvancedOpen, setModelsAdvancedOpen] = useState(false);
+  const [skills, setSkills] = useState<SkillSummary[]>([]);
+  const [editingSkill, setEditingSkill] = useState<SkillEditorTarget | null>(null);
+  const [skillsStatus, setSkillsStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [retryingSkills, setRetryingSkills] = useState(false);
+  const [skillContent, setSkillContent] = useState(DEFAULT_SKILL);
+  const [savingSkill, setSavingSkill] = useState(false);
+  const [mcpServers, setMcpServers] = useState<McpServerSummary[]>([]);
+  const [mcpStatus, setMcpStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [mcpLoadError, setMcpLoadError] = useState("");
+  const [mcpBusy, setMcpBusy] = useState<string[]>([]);
+  const [editingMcp, setEditingMcp] = useState<McpEditorTarget | null>(null);
+  const [mcpForm, setMcpForm] = useState<McpForm>(EMPTY_MCP_FORM);
+  const [mcpFormError, setMcpFormError] = useState("");
+  const [mcpPasteText, setMcpPasteText] = useState("");
+  const [mcpInputMode, setMcpInputMode] = useState<"form" | "paste">("form");
+  const [mcpPending, setMcpPending] = useState<"parsing" | "saving" | null>(null);
+  const [mcpLoginName, setMcpLoginName] = useState<string | null>(null);
+  const [mcpAuthUrl, setMcpAuthUrl] = useState("");
+  const [mcpCallbackUrl, setMcpCallbackUrl] = useState("");
+  const [mcpCallbackError, setMcpCallbackError] = useState("");
+  const [mcpCallbackSubmitting, setMcpCallbackSubmitting] = useState(false);
+  // Numbers the list requests so that a slow, older response cannot replace newer data.
+  const mcpRequestsRef = useRef({ sent: 0, applied: 0 });
+  /** Changes whenever an editor opens, so a slow skill or MCP load cannot open a second one. */
+  const editorLoadRef = useRef(0);
 
   const copyToClipboard = (text: string) => {
     if (navigator.clipboard?.writeText) {
@@ -372,9 +538,10 @@ export default function SettingsPanel() {
     }
   };
 
-  const openCodexAuthInBrowser = (url: string) => {
+  const openAuthUrlInBrowser = (url: string) => {
     const trimmed = url.trim();
-    if (!trimmed) return;
+    // An MCP server influences its login URL, so never open other schemes such as javascript:.
+    if (!/^https?:\/\//i.test(trimmed)) return;
     const pyApi = window.pywebview?.api as { open_external_url?: (u: string) => boolean } | undefined;
     if (pyApi?.open_external_url) {
       pyApi.open_external_url(trimmed);
@@ -383,7 +550,7 @@ export default function SettingsPanel() {
     window.open(trimmed, "_blank", "noopener,noreferrer");
   };
 
-  const handleCopyCodexAuthUrl = async (url: string) => {
+  const handleCopyAuthUrl = async (url: string) => {
     if (!url.trim()) return;
     await copyToClipboard(url.trim());
     toast.success(t("toast.copied"));
@@ -393,10 +560,77 @@ export default function SettingsPanel() {
     refreshCodexStatus().catch(() => {});
   }, []);
 
+  const reloadSkills = () =>
+    axios
+      .get("/api/settings/skills")
+      .then((res) => {
+        setSkills(res.data.skills || []);
+        setSkillsStatus("ready");
+      })
+      .catch((e) => {
+        console.error("Load skills failed:", e);
+        setSkillsStatus("error");
+      });
+
+  const handleRetrySkills = async () => {
+    setRetryingSkills(true);
+    await reloadSkills();
+    setRetryingSkills(false);
+  };
+
   useEffect(() => {
+    reloadSkills();
     axios.get("/api/settings/agents-md").then((res) => setAgentsMd(res.data.content || "")).catch(() => {});
     axios.get("/api/settings/memory-md").then((res) => setMemoryMd(res.data.content || "")).catch(() => {});
   }, []);
+
+  /** Refreshes the MCP list; never rejects. */
+  const reloadMcp = useCallback(async () => {
+    const requests = mcpRequestsRef.current;
+    const requestId = ++requests.sent;
+    const isOutdated = () => requestId <= requests.applied;
+    try {
+      const res = await axios.get("/api/settings/mcp");
+      if (isOutdated()) return;
+      requests.applied = requestId;
+      const servers: McpServerSummary[] = res.data.servers || [];
+      setMcpServers(servers);
+      setMcpStatus("ready");
+      // The browser may have finished the login without a pasted URL, so close its panel here.
+      setMcpLoginName((name) => {
+        const status = servers.find((server) => server.name === name)?.status;
+        return status === "needs_login" || status === "connecting" ? name : null;
+      });
+    } catch (e) {
+      if (isOutdated()) return;
+      requests.applied = requestId;
+      console.error("Load MCP servers failed:", (e as Error).message);
+      setMcpLoadError(getApiErrorDetail(e));
+      setMcpStatus("error");
+    }
+  }, []);
+
+  const mcpSectionActive = activeSection === "agent-behavior";
+
+  // Reload on every visit, because an agent's tool call can change a server's status.
+  useEffect(() => {
+    if (mcpSectionActive) void reloadMcp();
+  }, [mcpSectionActive, reloadMcp]);
+
+  const shouldPollMcp = mcpSectionActive
+    && (mcpLoginName !== null || mcpBusy.length > 0 || mcpServers.some((server) => server.status === "connecting"));
+
+  useEffect(() => {
+    if (!shouldPollMcp) return;
+    const refresh = () => void reloadMcp();
+    const timer = window.setInterval(refresh, MCP_POLL_INTERVAL_MS);
+    // Browsers slow down timers in background tabs, so also refresh when the user returns.
+    window.addEventListener("focus", refresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [shouldPollMcp, reloadMcp]);
 
   useEffect(() => {
     return () => {
@@ -415,7 +649,7 @@ export default function SettingsPanel() {
     if (isCodexMode) {
       if (isCodexModelId(settings.selected_model)) return settings.selected_model;
       const fromList = (settings.models || []).map((m) => m.id).find(isCodexModelId);
-      return fromList || "gpt-5.4-mini";
+      return fromList || "";
     }
     return settings.selected_model || settings.models?.[0]?.id || "";
   })();
@@ -454,12 +688,12 @@ export default function SettingsPanel() {
     codexStatus?.oauth?.active,
   ]);
 
-  const buildStreamTestFingerprint = useCallback(() => (
+  const buildStreamTestFingerprint = useCallback((modelId = settings.selected_model) => (
     [
       settings.api_format,
       settings.base_url.trim(),
       settings.api_key,
-      settings.selected_model,
+      modelId,
       codexStatus?.logged_in ? "1" : "0",
     ].join("")
   ), [settings.api_format, settings.base_url, settings.api_key, settings.selected_model, codexStatus?.logged_in]);
@@ -538,9 +772,22 @@ export default function SettingsPanel() {
     if (!done) throw new Error(t("settings.streamTestFailed"));
   };
 
-  const handleStreamTest = async () => {
+  const resolveTestModelId = (fetched: ModelInfo[] = []) => {
+    if (isCodexMode) {
+      const fetchedIds = fetched.map((m) => m.id).filter(isCodexModelId);
+      if (fetchedIds.includes(settings.selected_model)) return settings.selected_model;
+      if (fetchedIds[0]) return fetchedIds[0];
+      if (isCodexModelId(settings.selected_model)) return settings.selected_model;
+      const fromList = (settings.models || []).map((m) => m.id).find(isCodexModelId);
+      return fromList || "";
+    }
+    return settings.selected_model || fetched[0]?.id || settings.models?.[0]?.id || "";
+  };
+
+  const handleStreamTest = async (modelOverride?: string) => {
     if (!isCodexMode && (!settings.base_url || !settings.api_key)) return;
-    if (!testModel) {
+    const modelId = modelOverride || testModel;
+    if (!modelId) {
       setStreamError(t("settings.streamTestNeedModel"));
       setStreamSuccess(false);
       setStreamOutput("");
@@ -550,7 +797,9 @@ export default function SettingsPanel() {
     streamAbortRef.current?.abort();
     const controller = new AbortController();
     streamAbortRef.current = controller;
-    streamTestFingerprintRef.current = buildStreamTestFingerprint();
+    // Use the model actually under test so a catalog refresh that updates
+    // selected_model does not look like a config change and abort the stream.
+    streamTestFingerprintRef.current = buildStreamTestFingerprint(modelId);
 
     setStreamTesting(true);
     setStreamOutput("");
@@ -570,7 +819,7 @@ export default function SettingsPanel() {
           base_url: settings.base_url,
           api_key: settings.api_key,
           api_format: settings.api_format,
-          model: testModel,
+          model: modelId,
         }),
         signal: controller.signal,
       });
@@ -632,8 +881,10 @@ export default function SettingsPanel() {
     setStreamTesting(false);
   };
 
-  const handleFetchModels = async () => {
-    if (!canDiscoverModels(settings.api_format, settings.base_url, settings.api_key)) return;
+  const handleFetchModels = async (): Promise<{ ok: boolean; models: ModelInfo[] }> => {
+    if (!canDiscoverModels(settings.api_format, settings.base_url, settings.api_key)) {
+      return { ok: false, models: [] };
+    }
     const requestId = ++fetchRequestRef.current;
     setFetching(true);
     setFetchError("");
@@ -645,23 +896,29 @@ export default function SettingsPanel() {
         api_key: settings.api_key,
         api_format: settings.api_format,
       });
-      if (requestId !== fetchRequestRef.current) return;
+      if (requestId !== fetchRequestRef.current) return { ok: false, models: [] };
       if (res.data.error) {
         setFetchError(res.data.error);
-        return;
+        return { ok: false, models: [] };
       }
       const fetched: ModelInfo[] = res.data.models || [];
       if (fetched.length === 0) {
         setFetchError(t(isCodexMode ? "settings.codexCatalogUnavailable" : "settings.noModelsReturned"));
-        return;
+        return { ok: false, models: [] };
       }
       if (isCodexMode) {
         setCatalogSource({ source: res.data.source, fetchedAt: res.data.fetched_at });
-        setSettings((prev) => prev.api_format !== "codex" ? prev : ({
-          ...prev,
-          models: mergeDiscoveredCodexModels(prev.models || [], fetched),
-          selected_model: isCodexModelId(prev.selected_model) ? prev.selected_model : fetched[0].id,
-        }));
+        setSettings((prev) => {
+          if (prev.api_format !== "codex") return prev;
+          const models = mergeDiscoveredCodexModels(prev.models || [], fetched);
+          const selected_model = fetched.some((m) => m.id === prev.selected_model) ? prev.selected_model : fetched[0].id;
+          const selected = models.find((m) => m.id === selected_model);
+          const options = uiReasoningEfforts(selected?.supported_reasoning_levels);
+          const reasoning_effort = prev.reasoning_effort && !options.includes(prev.reasoning_effort)
+            ? resolveReasoningEffort("", selected, prev.effective_reasoning_effort)
+            : prev.reasoning_effort;
+          return { ...prev, models, selected_model, reasoning_effort };
+        });
       }
       const existingIds = new Set((settings.models || []).map(m => m.id));
       setCandidateModels(fetched.map((m) => ({
@@ -670,9 +927,11 @@ export default function SettingsPanel() {
         selected: !existingIds.has(m.id),
         status: "unknown",
       })));
+      return { ok: true, models: fetched };
     } catch (e: unknown) {
       const err = e as { response?: { data?: { detail?: string } } };
       if (requestId === fetchRequestRef.current) setFetchError(err.response?.data?.detail || t("settings.fetchFailed"));
+      return { ok: false, models: [] };
     } finally {
       if (requestId === fetchRequestRef.current) setFetching(false);
     }
@@ -861,6 +1120,9 @@ export default function SettingsPanel() {
       id: m.id,
       name: m.name,
       provider: m.provider,
+      default_reasoning_level: m.default_reasoning_level,
+      supported_reasoning_levels: m.supported_reasoning_levels,
+      supports_reasoning_effort_updates: m.supports_reasoning_effort_updates,
     })));
   };
 
@@ -901,6 +1163,270 @@ export default function SettingsPanel() {
     } finally {
       setSavingMemoryMd(false);
     }
+  };
+
+  const toastSkillError = (e: unknown) => {
+    console.error("Skill request failed:", e);
+    toast.error(getApiErrorDetail(e) || t("toast.settingsSaveFailed"));
+  };
+
+  const handleEditDoc = (doc: DocEditorId) => {
+    editorLoadRef.current++;
+    setEditingDoc(doc);
+  };
+
+  const handleAddSkill = () => {
+    editorLoadRef.current++;
+    setSkillContent(DEFAULT_SKILL);
+    setEditingSkill({ name: null });
+  };
+
+  const handleEditSkill = async (name: string) => {
+    // Ignore a slow response once the user has opened another editor.
+    const requestId = ++editorLoadRef.current;
+    try {
+      const res = await axios.get(`/api/settings/skills/${name}`);
+      if (requestId !== editorLoadRef.current) return;
+      setSkillContent(res.data.content || "");
+      setEditingSkill({ name });
+    } catch (e) {
+      if (requestId === editorLoadRef.current) toastSkillError(e);
+    }
+  };
+
+  const handleSaveSkill = async () => {
+    if (!editingSkill) return;
+    setSavingSkill(true);
+    try {
+      if (editingSkill.name === null) {
+        // A missing name is still sent so the backend can report the error.
+        await axios.post("/api/settings/skills", {
+          name: getSkillFrontmatterName(skillContent),
+          content: skillContent,
+        });
+      } else {
+        await axios.put(`/api/settings/skills/${editingSkill.name}`, { content: skillContent });
+      }
+      toast.success(t("toast.skillSaved"));
+      setEditingSkill(null);
+      await reloadSkills();
+    } catch (e) {
+      toastSkillError(e);
+    } finally {
+      setSavingSkill(false);
+    }
+  };
+
+  const handleToggleSkill = async (name: string, enabled: boolean) => {
+    try {
+      await axios.put(`/api/settings/skills/${name}/enabled`, { enabled });
+    } catch (e) {
+      toastSkillError(e);
+    }
+    // Reload after a failure too, since the skill may have changed on disk.
+    await reloadSkills();
+  };
+
+  const handleDeleteSkill = async (name: string) => {
+    if (!window.confirm(t("settings.skillDeleteConfirm"))) return;
+    try {
+      await axios.delete(`/api/settings/skills/${name}`);
+      toast.success(t("toast.skillDeleted"));
+    } catch (e) {
+      toastSkillError(e);
+    }
+    await reloadSkills();
+  };
+
+  /** Logs an MCP request error without its request body, which can hold secrets, and returns the text to show. */
+  const describeMcpError = (e: unknown) => {
+    console.error("MCP request failed:", (e as Error).message);
+    return getApiErrorDetail(e) || t("settings.mcpRequestFailed");
+  };
+
+  const handleRetryMcp = () => {
+    setMcpStatus("loading");
+    void reloadMcp();
+  };
+
+  const openMcpEditor = (name: string | null, form: McpForm) => {
+    setMcpForm(form);
+    setMcpFormError("");
+    setMcpPasteText("");
+    setMcpInputMode("form");
+    setEditingMcp({ name });
+  };
+
+  const closeMcpEditor = () => {
+    // Do not keep pasted or typed secrets in memory.
+    setMcpForm(EMPTY_MCP_FORM);
+    setMcpPasteText("");
+    setMcpInputMode("form");
+    setEditingMcp(null);
+  };
+
+  const switchMcpInputMode = (mode: "form" | "paste") => {
+    setMcpInputMode(mode);
+    setMcpFormError("");
+  };
+
+  const handleAddMcp = () => {
+    editorLoadRef.current++;
+    openMcpEditor(null, EMPTY_MCP_FORM);
+  };
+
+  const handleEditMcp = async (name: string) => {
+    const requestId = ++editorLoadRef.current;
+    try {
+      const res = await axios.get(`/api/settings/mcp/${name}`);
+      if (requestId === editorLoadRef.current) openMcpEditor(name, toMcpForm(res.data, true));
+    } catch (e) {
+      if (requestId === editorLoadRef.current) toast.error(describeMcpError(e));
+    }
+  };
+
+  /** Runs one save from the editor; a failure keeps the editor and its contents. */
+  const saveFromMcpEditor = async (save: () => Promise<unknown>) => {
+    setMcpPending("saving");
+    setMcpFormError("");
+    try {
+      await save();
+      toast.success(t("toast.mcpSaved"));
+      closeMcpEditor();
+      await reloadMcp();
+    } catch (e) {
+      const message = describeMcpError(e);
+      setMcpFormError(message);
+      toast.error(message);
+    } finally {
+      setMcpPending(null);
+    }
+  };
+
+  const handleSaveMcp = async () => {
+    if (!editingMcp) return;
+    const isLocal = mcpForm.transport === "stdio";
+    const env = fromMcpEntries(isLocal ? mcpForm.env : []);
+    const headers = fromMcpEntries(isLocal ? [] : mcpForm.headers);
+    if (!env || !headers) {
+      setMcpFormError(t("settings.mcpInvalidEntries"));
+      return;
+    }
+    const { name } = editingMcp;
+    // The backend rejects fields of the other transport, so clear them after a switch.
+    const payload: McpServerConfig = {
+      // PUT cannot rename; keep the stored name even if paste filled a different one.
+      name: name === null ? mcpForm.name.trim() : name,
+      transport: mcpForm.transport,
+      enabled: mcpForm.enabled,
+      require_approval: mcpForm.require_approval,
+      command: isLocal ? mcpForm.command.trim() : "",
+      args: isLocal ? trimMcpArgs(mcpForm.args) : [],
+      env,
+      url: isLocal ? "" : mcpForm.url.trim(),
+      headers,
+    };
+    await saveFromMcpEditor(async () => {
+      if (name === null) {
+        await axios.post("/api/settings/mcp", payload, MCP_REQUEST_OPTIONS);
+      } else {
+        await axios.put(`/api/settings/mcp/${name}`, payload, MCP_REQUEST_OPTIONS);
+        // A pending login is bound to the previous URL.
+        setMcpLoginName((current) => (current === name ? null : current));
+      }
+    });
+  };
+
+  const handleParseMcp = async () => {
+    setMcpPending("parsing");
+    setMcpFormError("");
+    let servers: McpServerConfig[];
+    try {
+      const res = await axios.post("/api/settings/mcp/parse", { text: mcpPasteText });
+      servers = res.data.servers;
+    } catch (e) {
+      setMcpFormError(describeMcpError(e));
+      return;
+    } finally {
+      setMcpPending(null);
+    }
+    if (servers.length === 1) {
+      const form = toMcpForm(servers[0], false);
+      // PUT cannot rename, so a pasted server keeps the name already being edited.
+      if (editingMcp?.name) form.name = editingMcp.name;
+      setMcpForm(form);
+      setMcpPasteText("");
+      setMcpInputMode("form");
+      return;
+    }
+    const question = t("settings.mcpImportConfirm")
+      .replace("{count}", String(servers.length))
+      .replace("{names}", servers.map((server) => server.name).join(", "));
+    if (!window.confirm(question)) return;
+    const mcpServers = Object.fromEntries(servers.map(({ name, ...config }) => [name, config]));
+    await saveFromMcpEditor(() => axios.post("/api/settings/mcp", { mcpServers }, MCP_REQUEST_OPTIONS));
+  };
+
+  /** Runs one action on a listed server, blocks its row meanwhile, and reloads the list afterwards. */
+  const runMcpAction = async (name: string, action: () => Promise<unknown>) => {
+    setMcpBusy((names) => [...names, name]);
+    try {
+      await action();
+    } catch (e) {
+      toast.error(describeMcpError(e));
+    }
+    await reloadMcp();
+    setMcpBusy((names) => names.filter((item) => item !== name));
+  };
+
+  const handleToggleMcp = (name: string, change: { enabled: boolean } | { require_approval: boolean }) => {
+    // Show the change at once, and ignore list responses requested before it.
+    mcpRequestsRef.current.applied = mcpRequestsRef.current.sent;
+    setMcpServers((servers) => servers.map((server) => (server.name === name ? { ...server, ...change } : server)));
+    const path = "enabled" in change ? "enabled" : "require-approval";
+    return runMcpAction(name, () => axios.put(`/api/settings/mcp/${name}/${path}`, change, MCP_REQUEST_OPTIONS));
+  };
+
+  const handleDeleteMcp = async (name: string) => {
+    if (!window.confirm(t("settings.mcpDeleteConfirm"))) return;
+    await runMcpAction(name, async () => {
+      await axios.delete(`/api/settings/mcp/${name}`, MCP_REQUEST_OPTIONS);
+      toast.success(t("toast.mcpDeleted"));
+    });
+  };
+
+  const handleMcpLogin = (name: string) =>
+    runMcpAction(name, async () => {
+      const res = await axios.post(`/api/settings/mcp/${name}/oauth/start`, undefined, MCP_REQUEST_OPTIONS);
+      setMcpAuthUrl(res.data.auth_url);
+      setMcpCallbackUrl("");
+      setMcpCallbackError("");
+      setMcpLoginName(name);
+    });
+
+  const handleMcpCallbackSubmit = async (name: string) => {
+    setMcpCallbackSubmitting(true);
+    setMcpCallbackError("");
+    try {
+      await axios.post(
+        `/api/settings/mcp/${name}/oauth/callback`,
+        { callback_url: mcpCallbackUrl.trim() },
+        MCP_REQUEST_OPTIONS,
+      );
+      setMcpCallbackUrl("");
+      setMcpLoginName((current) => (current === name ? null : current));
+    } catch (e) {
+      setMcpCallbackError(describeMcpError(e));
+    } finally {
+      setMcpCallbackSubmitting(false);
+    }
+    await reloadMcp();
+  };
+
+  const handleMcpLogout = async (name: string) => {
+    if (!window.confirm(t("settings.mcpLogoutConfirm"))) return;
+    await runMcpAction(name, () =>
+      axios.post(`/api/settings/mcp/${name}/oauth/logout`, undefined, MCP_REQUEST_OPTIONS));
   };
 
   const handleCheckUpdate = async () => {
@@ -986,6 +1512,13 @@ export default function SettingsPanel() {
     setActiveSection("models");
   };
 
+  // Refresh the catalog before the stream test so a stale selected model is not used.
+  const handleTestConnection = async () => {
+    const result = await handleFetchModels();
+    if (!result.ok) return;
+    await handleStreamTest(resolveTestModelId(result.models));
+  };
+
   const sectionTitle = (id: SettingsSectionId) => {
     const map: Record<SettingsSectionId, string> = {
       "ai-setup": t("settings.navAiSetup"),
@@ -1008,12 +1541,12 @@ export default function SettingsPanel() {
       if (format !== "codex") {
         return { ...prev, api_format: format };
       }
-      const selected = isCodexModelId(prev.selected_model) ? prev.selected_model : "gpt-5.4-mini";
+      const selected = isCodexModelId(prev.selected_model) ? prev.selected_model : "";
       const models = (prev.models || []).filter((m) => isCodexModelId(m.id));
       return {
         ...prev,
         api_format: format,
-        models: models.length ? models : [...CODEX_MODEL_PRESETS],
+        models,
         selected_model: selected,
       };
     });
@@ -1155,7 +1688,7 @@ export default function SettingsPanel() {
                 <button
                   type="button"
                   className="settings-btn settings-btn-secondary"
-                  onClick={() => handleCopyCodexAuthUrl(displayedCodexAuthUrl)}
+                  onClick={() => handleCopyAuthUrl(displayedCodexAuthUrl)}
                   disabled={!displayedCodexAuthUrl.trim()}
                 >
                   {t("settings.codexCopyAuthUrl")}
@@ -1163,7 +1696,7 @@ export default function SettingsPanel() {
                 <button
                   type="button"
                   className="settings-btn settings-btn-secondary"
-                  onClick={() => openCodexAuthInBrowser(displayedCodexAuthUrl)}
+                  onClick={() => openAuthUrlInBrowser(displayedCodexAuthUrl)}
                   disabled={!displayedCodexAuthUrl.trim()}
                 >
                   {t("settings.codexOpenInBrowser")}
@@ -1209,7 +1742,7 @@ export default function SettingsPanel() {
               className="settings-input"
               value={settings.codex_client_version}
               onChange={(e) => setSettings({ ...settings, codex_client_version: e.target.value })}
-              placeholder={codexStatus?.client_version?.default || "0.142.5"}
+              placeholder={codexStatus?.client_version?.codex_cli || codexStatus?.client_version?.default || "0.142.5"}
             />
             <div className="settings-help">{t("settings.codexClientVersionHelp")}</div>
             {codexStatus?.client_version?.effective && (
@@ -1281,13 +1814,13 @@ export default function SettingsPanel() {
         ) : (
           <button
             className="settings-btn settings-btn-secondary settings-btn-full"
-            onClick={handleStreamTest}
-            disabled={streamTesting || (!isCodexMode && (!settings.base_url || !settings.api_key))}
+            onClick={handleTestConnection}
+            disabled={fetching || streamTesting || (!isCodexMode && (!settings.base_url || !settings.api_key))}
           >
-            {streamTesting ? (
+            {fetching || streamTesting ? (
               <>
                 <span className="settings-spinner" />
-                {t("settings.aiStatusTesting")}
+                {fetching ? t("settings.fetching") : t("settings.aiStatusTesting")}
               </>
             ) : (
               t("settings.testConnection")
@@ -1299,6 +1832,13 @@ export default function SettingsPanel() {
       {!testModel && (
         <div className="settings-help" style={{ marginTop: "8px" }}>
           {canFetchModelsInSetup ? t("settings.aiSetupNeedModelHint") : t("settings.aiSetupCompleteAuthFirst")}
+        </div>
+      )}
+
+      {fetchError && testModel && (
+        <div className="settings-error" style={{ marginTop: "12px" }}>
+          <span className="settings-error-icon"><ErrorIcon /></span>
+          {fetchError}
         </div>
       )}
 
@@ -1363,7 +1903,7 @@ export default function SettingsPanel() {
         </button>
         <button
           className="settings-btn settings-btn-secondary settings-btn-full"
-          onClick={handleStreamTest}
+          onClick={() => handleStreamTest()}
           disabled={streamTesting || (!isCodexMode && (!settings.base_url || !settings.api_key)) || !testModel}
         >
           {streamTesting ? (
@@ -1460,7 +2000,15 @@ export default function SettingsPanel() {
           <select
             className="settings-select"
             value={settings.selected_model}
-            onChange={(e) => setSettings({ ...settings, selected_model: e.target.value })}
+            onChange={(e) => {
+              const selected_model = e.target.value;
+              const selected = settings.models.find((m) => m.id === selected_model);
+              const options = uiReasoningEfforts(selected?.supported_reasoning_levels);
+              const reasoning_effort = settings.reasoning_effort && !options.includes(settings.reasoning_effort)
+                ? resolveReasoningEffort("", selected, settings.effective_reasoning_effort)
+                : settings.reasoning_effort;
+              setSettings({ ...settings, selected_model, reasoning_effort });
+            }}
           >
             <option value="">{t("settings.selectModel")}</option>
             {settings.models?.map((m) => (
@@ -1471,6 +2019,39 @@ export default function SettingsPanel() {
           </select>
         </div>
       )}
+
+      {isCodexMode && hasModels && (() => {
+        const selected = settings.models.find((m) => m.id === settings.selected_model);
+        const options = uiReasoningEfforts(selected?.supported_reasoning_levels);
+        const displayEffort = settings.reasoning_effort && options.includes(settings.reasoning_effort)
+          ? settings.reasoning_effort
+          : resolveReasoningEffort("", selected, settings.effective_reasoning_effort);
+        const locked = selected?.supports_reasoning_effort_updates === false;
+        const effortLabel = (effort: string) => {
+          const key = REASONING_EFFORT_LABEL_KEYS[effort as keyof typeof REASONING_EFFORT_LABEL_KEYS];
+          return key ? t(key) : effort;
+        };
+        return (
+          <div className="settings-field" style={{ marginTop: "16px" }}>
+            <label className="settings-label">{t("settings.reasoningEffort")}</label>
+            <select
+              className="settings-select"
+              value={displayEffort}
+              disabled={locked || options.length === 0}
+              onChange={(e) => setSettings({ ...settings, reasoning_effort: e.target.value })}
+            >
+              {options.map((effort) => (
+                <option key={effort} value={effort}>
+                  {effortLabel(effort)}
+                </option>
+              ))}
+            </select>
+            <div className="settings-help">
+              {locked ? t("settings.reasoningEffortLocked") : t("settings.reasoningEffortHelp")}
+            </div>
+          </div>
+        );
+      })()}
 
       <div className="settings-field" style={{ marginTop: "16px" }}>
         <label className="settings-label">
@@ -1564,9 +2145,473 @@ export default function SettingsPanel() {
     </div>
   );
 
+  const renderSkillEditor = (target: SkillEditorTarget) => (
+    <div className="settings-field">
+      <button
+        className="settings-btn settings-btn-secondary"
+        style={{ marginBottom: "12px" }}
+        onClick={() => setEditingSkill(null)}
+        disabled={savingSkill}
+      >
+        {t("settings.closeEditor")}
+      </button>
+      <div className="settings-label">{target.name ?? t("settings.addSkill")}</div>
+      <textarea
+        className="settings-textarea"
+        aria-label="SKILL.md"
+        value={skillContent}
+        onChange={(e) => setSkillContent(e.target.value)}
+        readOnly={savingSkill}
+      />
+      <button className="settings-btn settings-btn-primary settings-btn-full" onClick={handleSaveSkill} disabled={savingSkill}>
+        {savingSkill ? t("settings.saving") : t("settings.saveDoc")}
+      </button>
+    </div>
+  );
+
+  const renderSkillRow = (skill: SkillSummary) => (
+    <div key={skill.name} className="settings-doc-row settings-skill-row">
+      <div className="settings-skill-info">
+        <div className="settings-doc-row-title">
+          {skill.name}
+          {!skill.valid && <span className="settings-skill-invalid">{t("settings.skillInvalid")}</span>}
+        </div>
+        {skill.description && <div className="settings-doc-row-meta">{skill.description}</div>}
+        {skill.error && <div className="settings-doc-row-meta settings-skill-error">{skill.error}</div>}
+      </div>
+      <div className="settings-skill-actions">
+        <label className="settings-skill-toggle">
+          <input
+            type="checkbox"
+            checked={skill.enabled}
+            disabled={!skill.valid}
+            onChange={(e) => handleToggleSkill(skill.name, e.target.checked)}
+          />
+          {t("settings.skillEnabled")}
+        </label>
+        {/* The API rejects these names, so the folder can only be fixed on disk. */}
+        {SKILL_NAME_RE.test(skill.name) && (
+          <>
+            <button className="settings-btn settings-btn-secondary" onClick={() => handleEditSkill(skill.name)}>
+              {t("settings.editDoc")}
+            </button>
+            <button className="settings-btn settings-btn-secondary" onClick={() => handleDeleteSkill(skill.name)}>
+              {t("ssh.delete")}
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+
+  const renderMcpEntries = (field: "env" | "headers", label: string) => {
+    const entries = mcpForm[field];
+    const setEntries = (next: McpEntry[]) => setMcpForm((form) => ({ ...form, [field]: next }));
+    const updateEntry = (index: number, change: Partial<McpEntry>) =>
+      setEntries(entries.map((entry, i) => (i === index ? { ...entry, ...change } : entry)));
+    return (
+      <div className="settings-field" role="group" aria-label={label}>
+        <div className="settings-label">{label}</div>
+        {entries.map((entry, index) => (
+          <div key={index} className="settings-mcp-entry">
+            {/* Renaming a stored entry would save its masked value as the new secret. */}
+            <input
+              type="text"
+              className="settings-input"
+              aria-label={t("settings.mcpEntryName")}
+              placeholder={t("settings.mcpEntryName")}
+              value={entry.key}
+              readOnly={entry.masked !== undefined}
+              onChange={(e) => updateEntry(index, { key: e.target.value.trim() })}
+            />
+            <input
+              type="text"
+              className="settings-input"
+              aria-label={t("settings.mcpEntryValue")}
+              placeholder={t("settings.mcpEntryValue")}
+              autoComplete="off"
+              spellCheck={false}
+              value={entry.value}
+              onChange={(e) => updateEntry(index, { value: e.target.value })}
+              // Typing then replaces the whole mask instead of editing part of it.
+              onFocus={(e) => {
+                if (entry.value === entry.masked) e.target.select();
+              }}
+            />
+            <button
+              type="button"
+              className="settings-model-remove settings-model-delete"
+              title={t("settings.mcpRemoveEntry")}
+              aria-label={`${t("settings.mcpRemoveEntry")} ${entry.key}`}
+              onClick={() => setEntries(entries.filter((_, i) => i !== index))}
+            >
+              <TrashIcon />
+            </button>
+          </div>
+        ))}
+        <button
+          type="button"
+          className="settings-btn settings-btn-secondary"
+          onClick={() => setEntries([...entries, { key: "", value: "" }])}
+        >
+          <PlusIcon />
+          {t("settings.mcpAddEntry")}
+        </button>
+        {entries.some((entry) => entry.masked !== undefined) && (
+          <div className="settings-help">{t("settings.mcpSecretHelp")}</div>
+        )}
+      </div>
+    );
+  };
+
+  const renderMcpEditor = (target: McpEditorTarget) => {
+    const isLocal = mcpForm.transport === "stdio";
+    const updateForm = (change: Partial<McpForm>) => setMcpForm((form) => ({ ...form, ...change }));
+    return (
+      <fieldset className="settings-mcp-editor" disabled={mcpPending !== null}>
+        <button
+          className="settings-btn settings-btn-secondary"
+          style={{ marginBottom: "12px" }}
+          onClick={closeMcpEditor}
+        >
+          {t("settings.closeEditor")}
+        </button>
+        <div className="settings-doc-row-title" style={{ marginBottom: "12px" }}>
+          {target.name ?? t("settings.addMcp")}
+        </div>
+
+        <div className="settings-mcp-input-switch" role="group" aria-label={t("settings.mcpInputMode")}>
+          <button
+            type="button"
+            className={`settings-btn ${mcpInputMode === "form" ? "settings-btn-primary" : "settings-btn-secondary"}`}
+            aria-pressed={mcpInputMode === "form"}
+            onClick={() => switchMcpInputMode("form")}
+          >
+            {t("settings.mcpForm")}
+          </button>
+          <button
+            type="button"
+            className={`settings-btn ${mcpInputMode === "paste" ? "settings-btn-primary" : "settings-btn-secondary"}`}
+            aria-pressed={mcpInputMode === "paste"}
+            onClick={() => switchMcpInputMode("paste")}
+          >
+            {t("settings.mcpPaste")}
+          </button>
+        </div>
+
+        {mcpInputMode === "paste" ? (
+          <div className="settings-field">
+            <label className="settings-label" htmlFor="mcp-paste">{t("settings.mcpPaste")}</label>
+            <textarea
+              id="mcp-paste"
+              className="settings-textarea settings-mcp-textarea"
+              value={mcpPasteText}
+              onChange={(e) => setMcpPasteText(e.target.value)}
+              placeholder={'{ "mcpServers": { ... } }'}
+              spellCheck={false}
+            />
+            <div className="settings-help">
+              {t(target.name === null ? "settings.mcpPasteHelp" : "settings.mcpPasteHelpEdit")}
+            </div>
+            <button
+              className="settings-btn settings-btn-secondary"
+              style={{ marginTop: "8px" }}
+              onClick={handleParseMcp}
+              disabled={!mcpPasteText.trim()}
+            >
+              {mcpPending === "parsing" && <span className="settings-spinner" />}
+              {t("settings.mcpParse")}
+            </button>
+          </div>
+        ) : (
+          <>
+            {target.name === null && (
+              <div className="settings-field">
+                <label className="settings-label" htmlFor="mcp-name">{t("settings.mcpName")}</label>
+                <input
+                  id="mcp-name"
+                  type="text"
+                  className="settings-input"
+                  value={mcpForm.name}
+                  onChange={(e) => updateForm({ name: e.target.value })}
+                  placeholder="context7"
+                />
+                <div className="settings-help">{t("settings.mcpNameHelp")}</div>
+              </div>
+            )}
+
+            <div className="settings-field">
+              <label className="settings-label" htmlFor="mcp-transport">{t("settings.mcpTransport")}</label>
+              <select
+                id="mcp-transport"
+                className="settings-select"
+                value={mcpForm.transport}
+                onChange={(e) => updateForm({ transport: e.target.value as McpTransport })}
+              >
+                <option value="stdio">{t("settings.mcpLocal")}</option>
+                <option value="http">{t("settings.mcpRemote")}</option>
+              </select>
+            </div>
+
+            {isLocal ? (
+              <>
+                <div className="settings-field">
+                  <label className="settings-label" htmlFor="mcp-command">{t("settings.mcpCommand")}</label>
+                  <input
+                    id="mcp-command"
+                    type="text"
+                    className="settings-input"
+                    value={mcpForm.command}
+                    onChange={(e) => updateForm({ command: e.target.value })}
+                    placeholder="npx"
+                  />
+                </div>
+                <div className="settings-field">
+                  <label className="settings-label" htmlFor="mcp-args">{t("settings.mcpArgs")}</label>
+                  <textarea
+                    id="mcp-args"
+                    className="settings-textarea settings-mcp-textarea"
+                    value={mcpForm.args.join("\n")}
+                    onChange={(e) => updateForm({ args: e.target.value.split("\n") })}
+                    spellCheck={false}
+                  />
+                </div>
+                {renderMcpEntries("env", t("settings.mcpEnv"))}
+              </>
+            ) : (
+              <>
+                <div className="settings-field">
+                  <label className="settings-label" htmlFor="mcp-url">{t("settings.mcpUrl")}</label>
+                  <input
+                    id="mcp-url"
+                    type="text"
+                    className="settings-input"
+                    value={mcpForm.url}
+                    onChange={(e) => updateForm({ url: e.target.value })}
+                    placeholder="https://example.com/mcp"
+                  />
+                </div>
+                {renderMcpEntries("headers", t("settings.mcpHeaders"))}
+              </>
+            )}
+
+            <div className="settings-field settings-skill-actions">
+              <label className="settings-skill-toggle">
+                <input
+                  type="checkbox"
+                  checked={mcpForm.enabled}
+                  onChange={(e) => updateForm({ enabled: e.target.checked })}
+                />
+                {t("settings.mcpEnabled")}
+              </label>
+              <label className="settings-skill-toggle">
+                <input
+                  type="checkbox"
+                  checked={mcpForm.require_approval}
+                  onChange={(e) => updateForm({ require_approval: e.target.checked })}
+                />
+                {t("settings.mcpRequireApproval")}
+              </label>
+            </div>
+          </>
+        )}
+
+        {mcpFormError && (
+          <div className="settings-error settings-mcp-error" role="alert">
+            <span className="settings-error-icon"><ErrorIcon /></span>
+            {mcpFormError}
+          </div>
+        )}
+        {mcpInputMode === "form" && (
+          <button className="settings-btn settings-btn-primary settings-btn-full" onClick={handleSaveMcp}>
+            {mcpPending === "saving" && <span className="settings-spinner" />}
+            {mcpPending === "saving" ? t("settings.saving") : t("settings.saveDoc")}
+          </button>
+        )}
+        {mcpPending === "saving" && (
+          <div className="settings-help" role="status">{t("settings.mcpConnectWait")}</div>
+        )}
+      </fieldset>
+    );
+  };
+
+  const renderMcpLoginPanel = (name: string) => (
+    <div className="settings-codex-auth-panel settings-mcp-login">
+      <label className="settings-label" htmlFor="mcp-auth-url">{t("settings.mcpAuthUrl")}</label>
+      <input
+        id="mcp-auth-url"
+        type="text"
+        className="settings-input settings-codex-auth-url"
+        value={mcpAuthUrl}
+        readOnly
+        onFocus={(e) => e.target.select()}
+      />
+      <div className="settings-help">{t("settings.mcpAuthUrlHelp")}</div>
+      <div className="settings-codex-auth-actions">
+        <button className="settings-btn settings-btn-primary" onClick={() => openAuthUrlInBrowser(mcpAuthUrl)}>
+          {t("settings.codexOpenInBrowser")}
+        </button>
+        <button className="settings-btn settings-btn-secondary" onClick={() => handleCopyAuthUrl(mcpAuthUrl)}>
+          {t("settings.codexCopyAuthUrl")}
+        </button>
+      </div>
+      <label className="settings-label" htmlFor="mcp-callback" style={{ marginTop: "12px" }}>
+        {t("settings.mcpCallback")}
+      </label>
+      <textarea
+        id="mcp-callback"
+        className="settings-textarea settings-mcp-textarea"
+        value={mcpCallbackUrl}
+        onChange={(e) => setMcpCallbackUrl(e.target.value)}
+        readOnly={mcpCallbackSubmitting}
+        spellCheck={false}
+      />
+      <div className="settings-help">{t("settings.mcpCallbackHelp")}</div>
+      {mcpCallbackError && (
+        <div className="settings-error settings-mcp-error" role="alert" style={{ marginTop: "8px" }}>
+          {mcpCallbackError}
+        </div>
+      )}
+      <div className="settings-codex-auth-actions">
+        <button
+          className="settings-btn settings-btn-primary"
+          onClick={() => handleMcpCallbackSubmit(name)}
+          disabled={mcpCallbackSubmitting || !mcpCallbackUrl.trim()}
+        >
+          {mcpCallbackSubmitting && <span className="settings-spinner" />}
+          {mcpCallbackSubmitting ? t("settings.codexCallbackSubmitting") : t("settings.codexCallbackSubmit")}
+        </button>
+        <button
+          className="settings-btn settings-btn-secondary"
+          onClick={() => setMcpLoginName(null)}
+          disabled={mcpCallbackSubmitting}
+        >
+          {t("ssh.cancel")}
+        </button>
+      </div>
+    </div>
+  );
+
+  const renderMcpRow = (server: McpServerSummary) => {
+    const loginOpen = mcpLoginName === server.name;
+    const busy = mcpBusy.includes(server.name) || (loginOpen && mcpCallbackSubmitting);
+    return (
+      <div key={server.name} className="settings-doc-row settings-skill-row" aria-busy={busy}>
+        <div className="settings-skill-info">
+          <div className="settings-doc-row-title">
+            {server.name}
+            <span className={`settings-mcp-status settings-mcp-status-${server.status}`}>
+              {t(MCP_STATUS_LABEL_KEYS[server.status])}
+            </span>
+          </div>
+          <div className="settings-doc-row-meta">
+            {t(server.transport === "stdio" ? "settings.mcpLocal" : "settings.mcpRemote")}
+            {server.status === "connected"
+              && ` · ${t("settings.mcpToolCount").replace("{count}", String(server.tool_count))}`}
+          </div>
+          {server.error && <div className="settings-doc-row-meta settings-skill-error">{server.error}</div>}
+        </div>
+        <div className="settings-skill-actions">
+          {busy && <span className="settings-spinner" />}
+          <label className="settings-skill-toggle">
+            <input
+              type="checkbox"
+              checked={server.enabled}
+              disabled={busy}
+              onChange={(e) => handleToggleMcp(server.name, { enabled: e.target.checked })}
+            />
+            {t("settings.mcpEnabled")}
+          </label>
+          <label className="settings-skill-toggle">
+            <input
+              type="checkbox"
+              checked={server.require_approval}
+              disabled={busy}
+              onChange={(e) => handleToggleMcp(server.name, { require_approval: e.target.checked })}
+            />
+            {t("settings.mcpRequireApproval")}
+          </label>
+          {server.status === "needs_login" && (
+            <button
+              className="settings-btn settings-btn-primary"
+              onClick={() => handleMcpLogin(server.name)}
+              disabled={busy}
+            >
+              {t("settings.mcpLogin")}
+            </button>
+          )}
+          {server.oauth_logged_in && (
+            <button
+              className="settings-btn settings-btn-secondary"
+              onClick={() => handleMcpLogout(server.name)}
+              disabled={busy}
+            >
+              {t("settings.mcpLogout")}
+            </button>
+          )}
+          <button
+            className="settings-btn settings-btn-secondary"
+            onClick={() => handleEditMcp(server.name)}
+            disabled={busy}
+          >
+            {t("settings.editDoc")}
+          </button>
+          <button
+            className="settings-btn settings-btn-secondary"
+            onClick={() => handleDeleteMcp(server.name)}
+            disabled={busy}
+          >
+            {t("ssh.delete")}
+          </button>
+        </div>
+        {loginOpen && renderMcpLoginPanel(server.name)}
+      </div>
+    );
+  };
+
+  const renderMcpList = () => (
+    <>
+      <div className="settings-skills-header">
+        <div>
+          <div className="settings-doc-row-title">{t("settings.mcp")}</div>
+          <div className="settings-help">{t("settings.mcpHelp")}</div>
+        </div>
+        <button className="settings-btn settings-btn-secondary" onClick={handleAddMcp}>
+          {t("settings.addMcp")}
+        </button>
+      </div>
+      {mcpStatus === "loading" && (
+        <div className="settings-loading" role="status">
+          <span className="settings-spinner" />
+          {t("settings.fetching")}
+        </div>
+      )}
+      {mcpStatus === "error" && (
+        <div className="settings-error" role="alert">
+          <span>
+            {t("settings.mcpLoadFailed")}
+            {mcpLoadError && ` (${mcpLoadError})`}
+          </span>
+          <button className="settings-btn settings-btn-secondary" onClick={handleRetryMcp}>
+            {t("settings.mcpRetry")}
+          </button>
+        </div>
+      )}
+      {mcpStatus === "ready" && mcpServers.length === 0 && (
+        <div className="settings-help">{t("settings.noMcp")}</div>
+      )}
+      {/* A failed reload keeps the last loaded rows below the error. */}
+      {mcpServers.length > 0 && <div className="settings-doc-list">{mcpServers.map(renderMcpRow)}</div>}
+    </>
+  );
+
   const renderAgentBehaviorSection = () => (
     <div className="settings-section-body">
-      {!editingDoc ? (
+      {editingSkill ? (
+        renderSkillEditor(editingSkill)
+      ) : editingMcp ? (
+        renderMcpEditor(editingMcp)
+      ) : !editingDoc ? (
         <>
           <p className="settings-section-desc" style={{ padding: 0, marginBottom: "12px" }}>
             {t("settings.docListIntro")}
@@ -1577,7 +2622,7 @@ export default function SettingsPanel() {
                 <div className="settings-doc-row-title">{t("settings.agentsMd")}</div>
                 <div className="settings-doc-row-meta">agents.md</div>
               </div>
-              <button className="settings-btn settings-btn-secondary" onClick={() => setEditingDoc("agents")}>
+              <button className="settings-btn settings-btn-secondary" onClick={() => handleEditDoc("agents")}>
                 {t("settings.editDoc")}
               </button>
             </div>
@@ -1586,11 +2631,38 @@ export default function SettingsPanel() {
                 <div className="settings-doc-row-title">{t("settings.memoryMd")}</div>
                 <div className="settings-doc-row-meta">memory.md</div>
               </div>
-              <button className="settings-btn settings-btn-secondary" onClick={() => setEditingDoc("memory")}>
+              <button className="settings-btn settings-btn-secondary" onClick={() => handleEditDoc("memory")}>
                 {t("settings.editDoc")}
               </button>
             </div>
           </div>
+          <div className="settings-skills-header">
+            <div>
+              <div className="settings-doc-row-title">{t("settings.skills")}</div>
+              <div className="settings-help">{t("settings.skillsHelp")}</div>
+            </div>
+            <button className="settings-btn settings-btn-secondary" onClick={handleAddSkill}>
+              {t("settings.addSkill")}
+            </button>
+          </div>
+          {skillsStatus === "error" && (
+            <div className="settings-error" role="alert">
+              <span>{t("settings.skillsLoadFailed")}</span>
+              <button
+                className="settings-btn settings-btn-secondary"
+                onClick={handleRetrySkills}
+                disabled={retryingSkills}
+              >
+                {t("settings.skillsRetry")}
+              </button>
+            </div>
+          )}
+          {skillsStatus === "ready" && skills.length === 0 && (
+            <div className="settings-help">{t("settings.noSkills")}</div>
+          )}
+          {/* A failed reload keeps the last loaded rows below the error. */}
+          {skills.length > 0 && <div className="settings-doc-list">{skills.map(renderSkillRow)}</div>}
+          {renderMcpList()}
         </>
       ) : editingDoc === "agents" ? (
         <div className="settings-field">

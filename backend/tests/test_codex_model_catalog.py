@@ -46,6 +46,15 @@ async def test_save_and_reload_keeps_discovered_model(monkeypatch):
     assert config["models"][0]["id"] == "gpt-6.2-astra"
 
 
+def test_repair_does_not_inject_default_codex_models(monkeypatch):
+    config = {"api_format": "codex", "selected_model": "", "models": []}
+    monkeypatch.setattr(UserConfig, "load", staticmethod(lambda: dict(config)))
+    monkeypatch.setattr(UserConfig, "save", staticmethod(lambda value: config.update(value)))
+    UserConfig.repair_codex_models_if_needed()
+    assert config["selected_model"] == ""
+    assert config["models"] == []
+
+
 @pytest.mark.asyncio
 async def test_app_server_protocol_pagination_and_hidden_models(monkeypatch, tmp_path):
     import os

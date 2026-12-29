@@ -740,6 +740,7 @@
 
 /* ========== 输入区域（统一容器） ========== */
 .ai-input-area {
+  position: relative;
   margin: 8px 12px 12px;
   background: var(--bg-input);
   border: 1px solid var(--border-default);
@@ -809,6 +810,10 @@
 
 .ai-model-selector {
   flex: 1 1 96px;
+}
+
+.ai-effort-selector {
+  flex: 0 0 88px;
 }
 
 .ai-mode-btn {
@@ -1358,4 +1363,51 @@
   .ai-tabs-scroll-btn {
     width: 16px;
   }
+}
+
+/* ========== Skill mention picker ========== */
+.ai-skill-mention {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 100%;
+  margin-bottom: 4px;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  padding: 4px;
+  max-height: 220px;
+  overflow-y: auto;
+  box-shadow: var(--shadow-lg);
+  z-index: 110;
+}
+
+.ai-skill-mention-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: var(--radius-sm, 6px);
+  background: transparent;
+  color: var(--fg-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.ai-skill-mention-item.active,
+.ai-skill-mention-item:hover {
+  background: var(--bg-hover);
+}
+
+.ai-skill-mention-name {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ai-skill-mention-desc {
+  font-size: 11px;
+  color: var(--fg-muted);
 }

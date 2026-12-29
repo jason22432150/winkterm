@@ -351,20 +351,15 @@ export default function TitleBar({ onToggleAI, aiVisible }: TitleBarProps) {
 
   const handleClose = async () => {
     try {
-      // Try pywebview API first
-      if (window.pywebview?.api?.close) {
-        await window.pywebview.api.close();
-      } else {
-        // Fall back to HTTP request
-        await fetch("/exit", { method: "POST" });
-      }
+      // POST /exit stops MCP stdio children and terminal sessions before os._exit.
+      // pywebview.api.close() used to skip that cleanup.
+      await fetch("/exit", { method: "POST" });
     } catch (e) {
       console.error("Close failed:", e);
-      // Try HTTP request as fallback
       try {
-        await fetch("/exit", { method: "POST" });
+        await window.pywebview?.api?.close?.();
       } catch (e2) {
-        console.error("HTTP exit also failed:", e2);
+        console.error("pywebview close also failed:", e2);
       }
     }
   };

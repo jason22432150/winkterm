@@ -27,13 +27,13 @@ import websockets
 from langchain_core.messages import HumanMessage
 
 from backend.agent.codex_protocol import codex_input_from_messages
+from backend.agent.codex_reasoning import resolve_codex_reasoning_effort, wire_codex_reasoning_effort
 
 
 CODEX_TIMEOUT_SECONDS = 180
 CODEX_WS_URL = "wss://chatgpt.com/backend-api/codex/responses"
-CODEX_DEFAULT_MODEL = "gpt-5.4-mini"
 # Reported on Codex WebSocket as codex_cli_rs; WinkTerm implements the protocol in-process.
-# Default matches @openai/codex npm dist-tags.latest; override via env or ~/.winkterm/config.json.
+# Empty env/config follows the local `codex --version`; this constant is the last-resort fallback.
 WINKTERM_CODEX_CLIENT_VERSION = "0.142.5"
 
 
@@ -50,7 +50,7 @@ def is_codex_model_allowed(model: str | None) -> bool:
 
 
 def normalize_codex_model(model: str | None) -> str:
-    """Return the selected model, defaulting only when no model was selected."""
+    """Return the selected model; empty selection is rejected."""
     return validate_codex_model(model)
 
 
@@ -58,7 +58,9 @@ def validate_codex_model(model: str | None) -> str:
     """Like normalize_codex_model but raises when the user picked a non-Codex model id."""
     name = (model or "").strip()
     if not name:
-        return CODEX_DEFAULT_MODEL
+        raise CodexProviderError(
+            "No Codex model selected. Choose a visible model from the Codex catalog."
+        )
     if is_codex_model_allowed(name):
         return name
     raise CodexProviderError(
@@ -133,8 +135,8 @@ def _codex_version() -> str:
     for candidate in (
         os.environ.get("WINKTERM_CODEX_CLIENT_VERSION", "").strip(),
         _codex_version_from_user_config(),
-        WINKTERM_CODEX_CLIENT_VERSION,
         _installed_codex_cli_version(),
+        WINKTERM_CODEX_CLIENT_VERSION,
     ):
         if candidate:
             return candidate
@@ -153,9 +155,7 @@ def codex_client_version_info() -> dict:
         source = "env"
     elif cfg_v:
         source = "config"
-    elif effective == WINKTERM_CODEX_CLIENT_VERSION and not cfg_v and not env_v:
-        source = "default"
-    elif cli_v and effective == cli_v:
+    elif cli_v:
         source = "codex_cli"
     else:
         source = "default"
@@ -890,9 +890,16 @@ def _codex_headers(tokens: dict) -> tuple[dict, str]:
     return headers, user_agent
 
 
+def _with_reasoning(body: dict, model: str) -> dict:
+    effort = wire_codex_reasoning_effort(model)
+    if effort:
+        body["reasoning"] = {"effort": effort}
+    return body
+
+
 def _codex_request(prompt: str, model: str | None) -> dict:
-    model_name = model or CODEX_DEFAULT_MODEL
-    return {
+    model_name = validate_codex_model(model)
+    return _with_reasoning({
         "type": "response.create",
         "model": model_name,
         "instructions": prompt,
@@ -903,7 +910,7 @@ def _codex_request(prompt: str, model: str | None) -> dict:
         "store": False,
         "stream": True,
         "include": ["reasoning.encrypted_content"],
-    }
+    }, model_name)
 
 
 async def _stream_codex_response_once(
@@ -914,7 +921,7 @@ async def _stream_codex_response_once(
     tools: list | None,
 ) -> AsyncIterator[dict]:
     tokens = _load_codex_tokens()
-    body = {
+    body = _with_reasoning({
         "type": "response.create",
         "model": model,
         "instructions": instructions,
@@ -925,7 +932,7 @@ async def _stream_codex_response_once(
         "store": False,
         "stream": True,
         "include": ["reasoning.encrypted_content"],
-    }
+    }, model)
     ssl_context = ssl.create_default_context(cafile=certifi.where())
 
     last_error: Exception | None = None

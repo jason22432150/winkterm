@@ -19,6 +19,8 @@ from backend.agent.codex_protocol import (
 )
 from backend.agent.core.approval import request_approval
 from backend.agent.core.state import AgentState
+from backend.agent.mcp_manager import get_mcp_manager
+from backend.agent.skills import get_skill_store
 from backend.config import settings, UserConfig
 from backend.terminal.session_manager import get_session_manager
 
@@ -91,15 +93,21 @@ def _render_user_docs() -> str:
 
 
 def _codex_tool_schema(tool) -> dict:
-    schema = tool.args_schema.model_json_schema() if getattr(tool, "args_schema", None) else {
-        "type": "object",
-        "properties": {},
-    }
+    """Describe a tool in the format of the Codex Responses API."""
+    args_schema = getattr(tool, "args_schema", None)
+    if isinstance(args_schema, dict):
+        # MCP tools share this dict with the manager's cache, so change a copy.
+        schema = dict(args_schema)
+    elif args_schema:
+        schema = args_schema.model_json_schema()
+    else:
+        schema = {}
     schema.pop("title", None)
     schema.setdefault("type", "object")
     schema.setdefault("properties", {})
     schema.setdefault("required", [])
-    schema["additionalProperties"] = False
+    # Keep a declared value: some MCP tools take free-form arguments.
+    schema.setdefault("additionalProperties", False)
     return {
         "type": "function",
         "name": tool.name,
@@ -155,7 +163,12 @@ class AgentBuilder:
         messages = list(state["messages"])
 
         # Re-render the system prompt each round (terminal list refreshed live)
-        system_content = self.prompt + _render_user_docs() + _render_terminal_block()
+        system_content = (
+            self.prompt
+            + _render_user_docs()
+            + get_skill_store().render_catalog()
+            + _render_terminal_block()
+        )
 
         # Lightweight agent (terminal) compat: if state carries the active terminal's raw context, inject it too
         terminal_output = state.get("terminal_output", "")
@@ -243,7 +256,8 @@ class AgentBuilder:
             tool_args = tool_call.get("args", {})
             tool_call_id = tool_call.get("id", "")
 
-            # ask mode: get user consent before each tool runs. On a denial,
+            # Get user consent before each tool in ask mode, and before tools of
+            # an MCP server with require_approval in every mode. On a denial,
             # skip the rest of this batch (each tool_call still needs a matching
             # ToolMessage) but DON'T halt — feed the denial back so the model can
             # acknowledge and keep the conversation going.
@@ -254,7 +268,21 @@ class AgentBuilder:
                 ))
                 continue
 
-            if ask_mode and approval_emit is not None:
+            mcp_approval = get_mcp_manager().requires_approval(tool_name)
+            if mcp_approval and approval_emit is None:
+                # The in-terminal agent cannot ask, and running anyway would
+                # ignore the user's setting.
+                logger.info(f"[{self.name}] no approval channel for tool: {tool_name}")
+                new_messages.append(ToolMessage(
+                    content=(
+                        "This MCP tool requires user approval, "
+                        "but no approval channel is available."
+                    ),
+                    tool_call_id=tool_call_id,
+                ))
+                continue
+
+            if (ask_mode or mcp_approval) and approval_emit is not None:
                 approved = await request_approval(approval_emit, tool_name, tool_args)
                 if not approved:
                     logger.info(f"[{self.name}] user denied tool: {tool_name}")

@@ -14,23 +14,11 @@ from typing import Optional
 
 from langchain_core.tools import tool
 
+from backend.agent.tools.truncate import truncate_tool_result
 from backend.terminal._term_utils import UnknownKeyError
 from backend.terminal.session_manager import get_session_manager
 
 logger = logging.getLogger("agent.tools.terminal")
-
-
-def _truncate(value: object, limit: int = 4000) -> object:
-    """Truncate tool results to avoid flooding the LLM context in one return."""
-    if isinstance(value, str) and len(value) > limit:
-        return value[:limit] + f"...(已截断,原长 {len(value)})"
-    if isinstance(value, dict):
-        out = dict(value)
-        for k in ("output", "stdout"):
-            if isinstance(out.get(k), str) and len(out[k]) > limit:
-                out[k] = out[k][:limit] + f"...(已截断,原长 {len(out[k])})"
-        return out
-    return value
 
 
 # ---------------------------------------------------------------------------
@@ -131,7 +119,7 @@ def terminal_snapshot(
         )
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
-    return _truncate(result)  # type: ignore[return-value]
+    return truncate_tool_result(result)  # type: ignore[return-value]
 
 
 @tool
@@ -178,7 +166,7 @@ async def terminal_input(
         return {"ok": False, "error": str(exc)}
     if halt_for_user:
         result["_halt_for_user"] = True
-    return _truncate(result)  # type: ignore[return-value]
+    return truncate_tool_result(result)  # type: ignore[return-value]
 
 
 @tool
@@ -212,7 +200,7 @@ async def terminal_exec(
         )
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
-    return _truncate(result)  # type: ignore[return-value]
+    return truncate_tool_result(result)  # type: ignore[return-value]
 
 
 # ---------------------------------------------------------------------------
@@ -309,7 +297,7 @@ async def ssh_run(
         )
     finally:
         sm.close(session.id)
-    return _truncate(result)  # type: ignore[return-value]
+    return truncate_tool_result(result)  # type: ignore[return-value]
 
 
 # ---------------------------------------------------------------------------

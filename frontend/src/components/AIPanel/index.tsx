@@ -1,17 +1,28 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback } from "react";
+import { useState, useRef, useEffect, useCallback, type JSX } from "react";
 import { useChatWs, ChatMessage, ChatMode, ToolCall, ContentBlock, Conversation } from "@/lib/chatWs";
 import axios from "@/lib/axios";
 import { useI18n } from "@/lib/i18n";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import {
+  resolveReasoningEffort,
+  uiReasoningEfforts,
+  REASONING_EFFORT_LABEL_KEYS,
+  type CatalogModel,
+} from "@/lib/codexModels";
+import {
+  filterSkillsByNamePrefix,
+  findSkillMention,
+  insertSkillMention,
+  usableSkills,
+  type MentionSkill,
+  type SkillMention,
+} from "@/lib/skillMention";
 import "./AIPanel.css";
 
-interface ModelInfo {
-  id: string;
-  name: string;
-}
+interface ModelInfo extends CatalogModel {}
 
 function formatTokens(n: number): string {
   if (n >= 1000000) return (n / 1000000).toFixed(1) + "M";
@@ -385,15 +396,91 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [modeDropdownOpen, setModeDropdownOpen] = useState(false);
   const [modelDropdownOpen, setModelDropdownOpen] = useState(false);
+  const [effortDropdownOpen, setEffortDropdownOpen] = useState(false);
   const [models, setModels] = useState<ModelInfo[]>([]);
+  const [apiFormat, setApiFormat] = useState("");
+  const [reasoningEffort, setReasoningEffort] = useState("");
+  const [effectiveReasoningEffort, setEffectiveReasoningEffort] = useState("");
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const modeDropdownRef = useRef<HTMLDivElement>(null);
   const modelDropdownRef = useRef<HTMLDivElement>(null);
+  const effortDropdownRef = useRef<HTMLDivElement>(null);
   const isComposingRef = useRef(false);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const mentionMenuRef = useRef<HTMLDivElement>(null);
+  const mentionRequestRef = useRef(0);
+  const [mention, setMention] = useState<SkillMention | null>(null);
+  const [mentionSkills, setMentionSkills] = useState<MentionSkill[]>([]);
+  const [mentionIndex, setMentionIndex] = useState(0);
+
+  const mentionMatches = mention
+    ? filterSkillsByNamePrefix(mentionSkills, mention.query)
+    : [];
+  const mentionOpen = mention !== null && mentionMatches.length > 0;
+
+  /** Close the picker and invalidate any in-flight skill list request. */
+  const closeMention = useCallback(() => {
+    mentionRequestRef.current += 1;
+    setMention(null);
+    // Keep the same empty array so closing an already closed picker does not re-render.
+    setMentionSkills((skills) => (skills.length > 0 ? [] : skills));
+    setMentionIndex(0);
+  }, []);
+
+  const loadMentionSkills = async () => {
+    const requestId = mentionRequestRef.current + 1;
+    mentionRequestRef.current = requestId;
+    try {
+      const res = await axios.get("/api/settings/skills");
+      if (requestId !== mentionRequestRef.current) return;
+      setMentionSkills(usableSkills(Array.isArray(res.data.skills) ? res.data.skills : []));
+      setMentionIndex(0);
+    } catch {
+      // The picker is optional: on failure, close it and leave typing and sending usable.
+      if (requestId !== mentionRequestRef.current) return;
+      closeMention();
+    }
+  };
+
+  const syncMention = (text: string, caret: number) => {
+    const next = isComposingRef.current ? null : findSkillMention(text, caret);
+    if (!next) {
+      closeMention();
+      return;
+    }
+    setMention(next);
+    // Reset with the query update so the index never points past the filtered list.
+    if (next.query !== mention?.query) setMentionIndex(0);
+    if (mention === null) void loadMentionSkills();
+  };
+
+  const applyMention = (name: string) => {
+    if (!mention) return;
+    const next = insertSkillMention(input, mention, name);
+    setInput(next.text);
+    closeMention();
+    // Restore the caret after React has written the new value to the textarea.
+    requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(next.caret, next.caret);
+    });
+  };
+
+  // The menu has a max height, so keep the keyboard highlight inside its visible area.
+  useEffect(() => {
+    mentionMenuRef.current
+      ?.querySelector('[aria-selected="true"]')
+      ?.scrollIntoView({ block: "nearest" });
+  }, [mentionIndex]);
 
   const fetchModels = useCallback(() => {
     axios.get("/api/settings").then((res) => {
       setModels(res.data.models || []);
+      setApiFormat(res.data.api_format || "");
+      setReasoningEffort(res.data.reasoning_effort || "");
+      setEffectiveReasoningEffort(res.data.effective_reasoning_effort || "");
       if (!model && res.data.selected_model) {
         switchModel(res.data.selected_model);
       }
@@ -442,13 +529,24 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
       if (modelDropdownRef.current && !modelDropdownRef.current.contains(e.target as Node)) {
         setModelDropdownOpen(false);
       }
+      if (effortDropdownRef.current && !effortDropdownRef.current.contains(e.target as Node)) {
+        setEffortDropdownOpen(false);
+      }
+      // The menu is not mounted while skills load; still cancel the pending open.
+      if (
+        !mentionMenuRef.current?.contains(e.target as Node)
+        && !inputRef.current?.contains(e.target as Node)
+      ) {
+        closeMention();
+      }
     };
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, []);
+  }, [closeMention]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    closeMention();
     if (isComposingRef.current) return;
     const text = input.trim();
     if (!text) return;
@@ -489,13 +587,41 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
     setModeDropdownOpen(false);
   };
 
+  const persistReasoningEffort = (effort: string) => {
+    setReasoningEffort(effort);
+    setEffectiveReasoningEffort(effort);
+    axios.post("/api/settings", { reasoning_effort: effort }).catch(() => {});
+  };
+
   const handleModelSelect = (m: string) => {
     switchModel(m);
     setModelDropdownOpen(false);
+    const selected = models.find((item) => item.id === m);
+    const options = uiReasoningEfforts(selected?.supported_reasoning_levels);
+    if (reasoningEffort && !options.includes(reasoningEffort)) {
+      persistReasoningEffort(resolveReasoningEffort("", selected, effectiveReasoningEffort));
+    }
+  };
+
+  const handleEffortSelect = (effort: string) => {
+    persistReasoningEffort(effort);
+    setEffortDropdownOpen(false);
+  };
+
+  const effortLabel = (effort: string) => {
+    const key = REASONING_EFFORT_LABEL_KEYS[effort as keyof typeof REASONING_EFFORT_LABEL_KEYS];
+    return key ? t(key) : effort;
   };
 
   const modeKeys = MODE_KEYS[mode];
-  const currentModelName = model ? (models.find(m => m.id === model)?.name || model) : null;
+  const currentModel = models.find((m) => m.id === model);
+  const currentModelName = model ? (currentModel?.name || model) : null;
+  const effortOptions = uiReasoningEfforts(currentModel?.supported_reasoning_levels);
+  const displayEffort = reasoningEffort && effortOptions.includes(reasoningEffort)
+    ? reasoningEffort
+    : resolveReasoningEffort("", currentModel, effectiveReasoningEffort);
+  const effortLocked = currentModel?.supports_reasoning_effort_updates === false;
+  const displayEffortLabel = effortLabel(displayEffort);
 
   return (
     <div className="ai-panel">
@@ -651,18 +777,80 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
       )}
 
       <div className="ai-input-area">
+        {mentionOpen && (
+          <div className="ai-skill-mention" ref={mentionMenuRef} role="listbox">
+            {mentionMatches.map((skill, index) => (
+              <button
+                key={skill.name}
+                type="button"
+                role="option"
+                aria-selected={index === mentionIndex}
+                className={`ai-skill-mention-item ${index === mentionIndex ? "active" : ""}`}
+                onMouseDown={(e) => {
+                  // Keep focus in the textarea while inserting.
+                  e.preventDefault();
+                  applyMention(skill.name);
+                }}
+              >
+                <span className="ai-skill-mention-name">{skill.name}</span>
+                <span className="ai-skill-mention-desc">{skill.description}</span>
+              </button>
+            ))}
+          </div>
+        )}
         <form className="ai-input-form" onSubmit={handleSubmit}>
           <textarea
+            ref={inputRef}
             className="ai-input"
             value={input}
-            onChange={(e) => setInput(e.target.value)}
+            onChange={(e) => {
+              const value = e.target.value;
+              setInput(value);
+              syncMention(value, e.target.selectionStart ?? value.length);
+            }}
+            onClick={(e) => {
+              const el = e.currentTarget;
+              syncMention(el.value, el.selectionStart ?? el.value.length);
+            }}
+            onKeyUp={(e) => {
+              if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Home" || e.key === "End") {
+                const el = e.currentTarget;
+                syncMention(el.value, el.selectionStart ?? el.value.length);
+              }
+            }}
             onCompositionStart={() => {
               isComposingRef.current = true;
+              closeMention();
             }}
-            onCompositionEnd={() => {
+            onCompositionEnd={(e) => {
               isComposingRef.current = false;
+              const el = e.currentTarget;
+              syncMention(el.value, el.selectionStart ?? el.value.length);
             }}
             onKeyDown={(e) => {
+              if (mentionOpen) {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  setMentionIndex((index) => (index + 1) % mentionMatches.length);
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setMentionIndex((index) => (index - 1 + mentionMatches.length) % mentionMatches.length);
+                  return;
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  closeMention();
+                  return;
+                }
+                if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+                  if (shouldIgnoreEnterForIme(e, isComposingRef)) return;
+                  e.preventDefault();
+                  applyMention(mentionMatches[mentionIndex].name);
+                  return;
+                }
+              }
               if (e.key === "Enter" && !e.shiftKey) {
                 if (shouldIgnoreEnterForIme(e, isComposingRef)) return;
                 e.preventDefault();
@@ -734,6 +922,39 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
             <span className="ai-mode-arrow">▼</span>
           </button>
         </div>
+
+        {apiFormat === "codex" && effortOptions.length > 0 && (
+          <>
+            <div className="ai-toolbar-divider" />
+            <div className="ai-mode-selector ai-effort-selector" ref={effortDropdownRef}>
+              {effortDropdownOpen && !effortLocked && (
+                <div className="ai-mode-dropdown">
+                  {effortOptions.map((effort) => (
+                    <div
+                      key={effort}
+                      className={`ai-mode-option ${effort === displayEffort ? "active" : ""}`}
+                      onClick={() => handleEffortSelect(effort)}
+                    >
+                      <span className="ai-mode-option-name">
+                        {effortLabel(effort)}
+                      </span>
+                      {effort === displayEffort && <span className="ai-mode-check">✓</span>}
+                    </div>
+                  ))}
+                </div>
+              )}
+              <button
+                className="ai-mode-btn"
+                onClick={() => !effortLocked && setEffortDropdownOpen(!effortDropdownOpen)}
+                disabled={effortLocked}
+                title={t("ai.reasoningEffort")}
+              >
+                <span className="ai-mode-btn-text">{displayEffortLabel}</span>
+                <span className="ai-mode-arrow">▼</span>
+              </button>
+            </div>
+          </>
+        )}
 
         <div className="ai-toolbar-right">
           <ContextMeter inputTokens={inputTokens} outputTokens={outputTokens} maxContext={maxContext} />

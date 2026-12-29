@@ -18,3 +18,6 @@
 - 中文回复
 - 结构化输出
 - 代码块使用正确的语法高亮
+
+## Skills
+如果系统提示中有 <skills> 目录，先按 description 判断是否相关，再用 read_skill(name) 读取全文。如果用户消息含有与目录名称相符的 @name，先调用 read_skill(name)。不要编造 skill 名称。

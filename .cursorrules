@@ -1,0 +1,5 @@
+## Git 與 /cmzh
+- 每個 Commit 專注單一變更，避免直接提交至 main 或 master。保留使用者其他修改。
+- 產生 Commit Message 時先用 git diff --staged 檢查暫存內容。若沒有暫存變更，明確告知。依 /cmzh 專屬規範產生訊息，先展示並等我確認後才執行 Commit。
+- 嚴格使用 type: scope - description。type 選用 feat、fix、refactor、docs 或 test。scope 放在冒號後，description 用繁體中文說明變更和目的，專業術語保留英文。
+- 範例：fix: auth - 避免 Token 過期時重複送出登入請求

@@ -4,7 +4,7 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 
 ## Project Overview
 
-WinkTerm is an AI + terminal "human-machine fusion" ops tool. The AI and the user share the same pty session, and all interaction happens inside the terminal. The user talks to the AI by typing a `# message`; the AI can suggest commands and write them into the input line, where the user presses Enter to run or Backspace to edit.
+WinkTerm is an AI + terminal "human-machine fusion" ops tool. The AI and the user share the same pty session. The user talks to the AI in the sidebar Chat / Craft / Ask panel. Craft can suggest commands and write them into the input line, where the user presses Enter to run or Backspace to edit.
 
 ## Common Commands
 
@@ -40,7 +40,7 @@ target; use `-RunVnc` only when that target is available.
 ### Frontend Development
 ```bash
 cd frontend
-npm install
+npm ci --ignore-scripts
 npm run dev           # Development mode
 npm run build         # Build (output to frontend/out/)
 npm run lint          # Lint check
@@ -49,11 +49,11 @@ npm run gen:api       # Generate TypeScript types and react-query hooks from Ope
 
 When `frontend/package.json` or frontend dependencies change, always commit the
 matching `frontend/package-lock.json`. Before pushing, verify the Docker install
-path with the same npm major used by the Docker image:
+path with the pinned Node and npm versions (see .nvmrc and frontend/package.json):
 
 ```bash
 cd frontend
-npx npm@10.8.2 ci --omit=optional --ignore-scripts
+npm ci --include=optional --ignore-scripts --no-audit --no-fund
 ```
 
 This prevents `docker compose up -d --build` and the GitHub Actions Docker
@@ -85,16 +85,14 @@ Frontend Terminal (xterm.js)
     ▼
 ws_handler.py
     │
-    ├── Normal input ──► pty_manager.write() ──► shell process
-    │
-    └── Lines starting with # ──► intercept ──► Agent (LangGraph)
+    └── Keyboard input ──► pty_manager.write() ──► shell process
 ```
 
 ### Key Modules
 
 | Module | Path | Responsibility |
 |--------|------|----------------|
-| WebSocket handling | `backend/terminal/ws_handler.py` | Message dispatch, `#` detection, Agent invocation |
+| WebSocket handling | `backend/terminal/ws_handler.py` | Message dispatch and PTY forwarding |
 | PTY management | `backend/terminal/pty_manager.py` | Shell process wrapper, read/write, context retrieval |
 | Session management | `backend/terminal/session_manager.py` | Multi-terminal sessions, active state |
 | Agent graph | `backend/agent/graph.py` | LangGraph StateGraph definition |
@@ -115,7 +113,7 @@ ws_handler.py
 | Frontend → Backend | resize | Terminal size change |
 | Backend → Frontend | output | Raw pty output |
 
-AI messages are returned via pty output, preserving the human-machine fusion experience.
+Sidebar replies stay in the chat panel. Craft can write a suggested command into the PTY input line.
 
 ### Frontend Structure
 
@@ -260,7 +258,7 @@ await new Promise((r) => setTimeout(r, 2500));  // wait for SplitContainer fit +
 
 - **Cursor** with the built-in browser does not need the puppeteer temp directory.
 - **puppeteer path**: delete `/c/Users/$USER/AppData/Local/Temp/winkterm-test` when done to avoid buildup.
-- The frontend dev server is Next.js + Turbopack — file changes hot-reload instantly, no restart needed.
+- The frontend dev server is Next.js + Webpack — file changes hot-reload instantly, no restart needed.
 - The backend `--reload` mode also hot-reloads, but the pty child process is not restarted.
 
 ## Code Comments

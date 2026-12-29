@@ -255,6 +255,115 @@
   margin-top: 2px;
 }
 
+.settings-skills-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 20px 0 12px;
+}
+
+.settings-skills-header .settings-btn {
+  flex-shrink: 0;
+}
+
+.settings-skill-row {
+  flex-wrap: wrap;
+}
+
+.settings-skill-info {
+  flex: 1 1 200px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.settings-skill-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.settings-skill-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--fg-secondary);
+}
+
+.settings-skill-invalid {
+  margin-left: 8px;
+  font-size: 11px;
+  color: var(--error);
+}
+
+.settings-skill-error {
+  color: var(--error);
+}
+
+/* MCP servers */
+.settings-mcp-editor {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+
+.settings-textarea.settings-mcp-textarea {
+  min-height: 72px;
+}
+
+.settings-mcp-input-switch {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.settings-mcp-entry {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) auto;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.settings-mcp-entry .settings-input:read-only {
+  color: var(--fg-muted);
+}
+
+.settings-mcp-error {
+  overflow-wrap: anywhere;
+}
+
+.settings-mcp-status {
+  margin-left: 8px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--fg-muted);
+}
+
+.settings-mcp-status-connected {
+  color: var(--success);
+}
+
+.settings-mcp-status-needs_login,
+.settings-mcp-status-connecting {
+  color: #e6b422;
+}
+
+.settings-mcp-status-error {
+  color: var(--error);
+}
+
+.settings-doc-row .settings-mcp-login {
+  flex: 1 1 100%;
+  min-width: 0;
+  margin-top: 0;
+  /* The row already uses the input color, which would hide the fields in this panel. */
+  background: var(--bg-secondary);
+}
+
 .settings-advanced-toggle {
   display: flex;
   align-items: center;

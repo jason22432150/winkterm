@@ -1,11 +1,11 @@
-"""Lightweight terminal tools (for the terminal agent).
+"""Lightweight terminal tools for the unused in-terminal agent.
 
-The terminal agent is the quick conversation triggered when the user types
-`# ...` in the terminal: it only operates on the currently active terminal,
-and the toolset is deliberately kept minimal to reduce token usage and latency.
-This corresponds to the "human-machine fusion" scenario.
+These tools operate only on the currently active terminal. The terminal
+WebSocket handler no longer starts this agent from `# ...` input.
 
-Cross-terminal orchestration uses the full toolset of craft agent + tools/terminal.py.
+`get_terminal_context_raw` is still used by the sidebar chat WebSocket
+and HTTP routes. Cross-terminal orchestration uses the full toolset of
+craft agent + tools/terminal.py.
 """
 
 from __future__ import annotations
@@ -14,7 +14,8 @@ from langchain_core.tools import tool
 
 from backend.terminal.session_manager import get_session_manager
 
-# Flag for whether the AI has produced output (used by ws_handler to decide whether to clear the line before writing a command)
+# Flag for whether the AI has produced output. Kept because write_command
+# still reads it; the terminal WebSocket handler no longer sets it.
 _has_ai_output: bool = False
 
 

@@ -9,6 +9,21 @@ from typing import Callable, Optional
 
 logger = logging.getLogger("pty_manager")
 
+# xterm.js on the frontend needs a capable TERM. GUI/IDE launches often inherit
+# TERM=dumb from the parent process, which makes commands like `clear` no-ops.
+_PTY_TERM = "xterm-256color"
+
+
+def _unix_pty_env() -> dict[str, str]:
+    """Return a Unix PTY environment that always advertises xterm capabilities."""
+    import os
+
+    env = os.environ.copy()
+    env["TERM"] = _PTY_TERM
+    env.setdefault("LANG", "en_US.UTF-8")
+    env.setdefault("LC_ALL", "en_US.UTF-8")
+    return env
+
 # Windows: pywinpty | Unix: ptyprocess
 if sys.platform == "win32":
     try:
@@ -92,11 +107,7 @@ class PtyManager:
             # Unix: ptyprocess
             import os
             shell = shell or os.environ.get("SHELL", "/bin/bash")
-            # Set the necessary environment variables
-            env = os.environ.copy()
-            env.setdefault("TERM", "xterm-256color")
-            env.setdefault("LANG", "en_US.UTF-8")
-            env.setdefault("LC_ALL", "en_US.UTF-8")
+            env = _unix_pty_env()
             logger.info(f"[SPAWN] Unix: 启动 {shell}, dimensions=({rows}, {cols})")
             self._proc = ptyprocess.PtyProcess.spawn(
                 [shell],
@@ -172,13 +183,8 @@ class PtyManager:
             )
         else:
             # Unix: ptyprocess needs a list
-            import os
             ssh_cmd = SSHPtySpawner.build_ssh_command(conn)
-            # Set the necessary environment variables
-            env = os.environ.copy()
-            env.setdefault("TERM", "xterm-256color")
-            env.setdefault("LANG", "en_US.UTF-8")
-            env.setdefault("LC_ALL", "en_US.UTF-8")
+            env = _unix_pty_env()
             logger.info(f"[SPAWN SSH] Unix: 启动 SSH {conn.username}@{conn.host}:{conn.port}")
             self._proc = ptyprocess.PtyProcess.spawn(
                 ssh_cmd,

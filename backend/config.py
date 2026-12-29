@@ -101,6 +101,7 @@ class UserConfig:
             "theme": "system",
             "web_access_key": "",
             "codex_client_version": "",
+            "reasoning_effort": "",
         }
 
     @staticmethod
@@ -136,30 +137,22 @@ class UserConfig:
     @staticmethod
     def repair_codex_models_if_needed() -> bool:
         """When api_format is codex, fix invalid selected_model/models on disk. Returns True if saved."""
-        from backend.agent.codex_provider import (
-            CODEX_DEFAULT_MODEL,
-            is_codex_model_allowed,
-        )
+        from backend.agent.codex_provider import is_codex_model_allowed
 
         config = UserConfig.load()
         if config.get("api_format") != "codex":
             return False
         changed = False
-        if not is_codex_model_allowed(config.get("selected_model")):
-            config["selected_model"] = CODEX_DEFAULT_MODEL
+        selected = config.get("selected_model") or ""
+        if selected and not is_codex_model_allowed(selected):
+            config["selected_model"] = ""
             changed = True
         models = config.get("models") or []
         filtered = [
             m for m in models
             if isinstance(m, dict) and is_codex_model_allowed(m.get("id"))
         ]
-        if not filtered:
-            config["models"] = [
-                {"id": "gpt-5.4-mini", "name": "GPT-5.4 mini (Codex)", "provider": "codex"},
-                {"id": "gpt-5.5", "name": "GPT-5.5 (Codex)", "provider": "codex"},
-            ]
-            changed = True
-        elif len(filtered) != len(models):
+        if len(filtered) != len(models):
             config["models"] = filtered
             changed = True
         if changed:

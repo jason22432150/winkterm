@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import html
 import logging
 import os
 import platform
@@ -11,6 +13,7 @@ import uuid
 from urllib.parse import urlsplit
 import webbrowser
 import httpx
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -19,14 +22,13 @@ logger = logging.getLogger("routes")
 
 import json
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from langchain_anthropic import ChatAnthropic
 
 from backend.agent.codex_provider import (
-    CODEX_DEFAULT_MODEL,
     CodexProviderError,
     codex_login,
     codex_logout,
@@ -40,7 +42,22 @@ from backend.agent.codex_provider import (
     validate_codex_model,
 )
 from backend.agent.codex_catalog import discover_codex_models
+from backend.agent.codex_reasoning import (
+    KNOWN_REASONING_EFFORTS,
+    enrich_models_with_reasoning,
+    resolve_codex_reasoning_effort,
+)
+from backend.agent.factory import AgentFactory
 from backend.agent.graph import get_graph
+from backend.agent.mcp_manager import McpServerStatus, get_mcp_manager
+from backend.agent.mcp_oauth import OAUTH_CALLBACK_PATH, McpOAuth
+from backend.agent.mcp_store import (
+    McpServerConfig,
+    McpStoreCorruptError,
+    McpStoreError,
+    get_mcp_store,
+)
+from backend.agent.skills import SkillRecord, get_skill_store
 from backend.agent.tools.terminal_legacy import get_terminal_context_raw
 from backend.config import UserConfig, AgentDocs, settings
 
@@ -68,6 +85,10 @@ class ModelInfo(BaseModel):
     id: str
     name: str = ""
     provider: str = ""
+    default_reasoning_level: Optional[str] = None
+    supported_reasoning_levels: Optional[list[str]] = None
+    supports_reasoning_effort_updates: Optional[bool] = None
+    multi_agent_reasoning_effort: Optional[str] = None
 
 
 class SettingsModel(BaseModel):
@@ -85,6 +106,7 @@ class SettingsModel(BaseModel):
     agent_api_token: Optional[str] = None
     web_access_key: Optional[str] = None
     codex_client_version: Optional[str] = None
+    reasoning_effort: Optional[str] = None
 
 
 class ModelsRequest(BaseModel):
@@ -169,7 +191,12 @@ def _run_update_download(job_id: str, url: str, target: Path, version: str, tota
 async def get_settings() -> dict:
     """Return settings with API keys masked."""
     UserConfig.repair_codex_models_if_needed()
-    return UserConfig.get_masked()
+    data = UserConfig.get_masked()
+    if data.get("api_format") == "codex":
+        data.setdefault("reasoning_effort", "")
+        data["models"] = enrich_models_with_reasoning(data.get("models"))
+        data["effective_reasoning_effort"] = resolve_codex_reasoning_effort(data.get("selected_model"))
+    return data
 
 
 @router.get("/app/update/check")
@@ -315,12 +342,24 @@ async def save_settings(payload: SettingsModel) -> dict:
         if selected and not is_codex_model_allowed(selected) and "selected_model" in data:
             raise HTTPException(status_code=422, detail="Invalid Codex model ID")
         if not is_codex_model_allowed(selected):
-            data["selected_model"] = CODEX_DEFAULT_MODEL
+            data["selected_model"] = ""
         if "models" in data and data["models"] is not None:
             data["models"] = [
                 m for m in data["models"]
                 if isinstance(m, dict) and is_codex_model_allowed(m.get("id"))
             ]
+    if "reasoning_effort" in data:
+        effort = (data.get("reasoning_effort") or "").strip()
+        allowed = set(KNOWN_REASONING_EFFORTS)
+        for model in data.get("models") or original.get("models") or []:
+            if isinstance(model, dict):
+                allowed.update(
+                    value for value in (model.get("supported_reasoning_levels") or [])
+                    if isinstance(value, str)
+                )
+        if effort and effort not in allowed:
+            raise HTTPException(status_code=422, detail="Invalid reasoning effort")
+        data["reasoning_effort"] = effort
 
     UserConfig.merge_save(data)
     return {"success": True}
@@ -417,6 +456,393 @@ async def put_memory_md(payload: DocContent) -> dict:
     return {"success": True}
 
 
+class SkillCreate(BaseModel):
+    name: str
+    content: str
+
+
+class SkillUpdate(BaseModel):
+    content: str
+
+
+class SkillEnabled(BaseModel):
+    enabled: bool
+
+
+def _skill_payload(record: SkillRecord, include_content: bool = False) -> dict:
+    payload = {
+        "name": record.name,
+        "description": record.description,
+        "enabled": record.enabled,
+        "valid": record.valid,
+        "error": record.error,
+    }
+    if include_content:
+        payload["content"] = record.content
+    return payload
+
+
+def _skill_write_error(action: str, name: str, exc: OSError) -> HTTPException:
+    """Log a failed store write and build a 500 whose detail the UI can toast."""
+    logger.error("Failed to %s skill %r", action, name, exc_info=exc)
+    # strerror omits the server path that str(exc) includes; the log keeps it.
+    return HTTPException(
+        status_code=500, detail=f"Failed to {action} skill: {exc.strerror or exc}"
+    )
+
+
+@router.get("/settings/skills")
+async def list_skills() -> dict:
+    """List all skills, including invalid ones, without their content."""
+    return {"skills": [_skill_payload(item) for item in get_skill_store().list_skills()]}
+
+
+@router.post("/settings/skills")
+async def create_skill(payload: SkillCreate) -> dict:
+    """Create a skill; the frontmatter name must match the requested name."""
+    try:
+        record = get_skill_store().create_skill(payload.name, payload.content)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise _skill_write_error("create", payload.name, exc) from exc
+    return _skill_payload(record, include_content=True)
+
+
+@router.get("/settings/skills/{name}")
+async def get_skill(name: str) -> dict:
+    """Return one skill with its content; an invalid name is reported as not found."""
+    try:
+        record = get_skill_store().get_skill(name)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return _skill_payload(record, include_content=True)
+
+
+@router.put("/settings/skills/{name}")
+async def update_skill(name: str, payload: SkillUpdate) -> dict:
+    """Replace a skill's content; renaming through the frontmatter is rejected."""
+    try:
+        record = get_skill_store().update_skill(name, payload.content)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise _skill_write_error("update", name, exc) from exc
+    return _skill_payload(record, include_content=True)
+
+
+@router.put("/settings/skills/{name}/enabled")
+async def set_skill_enabled(name: str, payload: SkillEnabled) -> dict:
+    """Enable or disable a valid skill."""
+    try:
+        record = get_skill_store().set_enabled(name, payload.enabled)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise _skill_write_error("update", name, exc) from exc
+    return _skill_payload(record)
+
+
+@router.delete("/settings/skills/{name}")
+async def delete_skill(name: str) -> dict:
+    """Delete a skill and its enabled state; deleting a missing skill succeeds."""
+    try:
+        get_skill_store().delete_skill(name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise _skill_write_error("delete", name, exc) from exc
+    return {"success": True}
+
+
+class McpCreate(BaseModel):
+    """One server, or a Cursor-style `mcpServers` block that is imported as a batch."""
+
+    # Required values default to empty so the store rejects them with a 400, not a 422.
+    name: str = ""
+    transport: str = ""
+    enabled: bool = True
+    require_approval: bool = False
+    command: str = ""
+    args: list[str] = []
+    env: dict[str, str] = {}
+    url: str = ""
+    headers: dict[str, str] = {}
+    mcpServers: Optional[dict[str, Any]] = None
+
+
+class McpUpdate(BaseModel):
+    """Partial update; only fields present in the request are changed."""
+
+    # Accepted only so that the store can reject a rename.
+    name: Optional[str] = None
+    transport: Optional[str] = None
+    enabled: Optional[bool] = None
+    require_approval: Optional[bool] = None
+    command: Optional[str] = None
+    args: Optional[list[str]] = None
+    env: Optional[dict[str, str]] = None
+    url: Optional[str] = None
+    headers: Optional[dict[str, str]] = None
+
+
+class McpEnabled(BaseModel):
+    enabled: bool
+
+
+class McpRequireApproval(BaseModel):
+    require_approval: bool
+
+
+class McpParse(BaseModel):
+    text: str
+
+
+class McpOAuthCallback(BaseModel):
+    callback_url: str
+
+
+def _mcp_status(config: McpServerConfig) -> McpServerStatus:
+    """Return the connection status to show for one stored server."""
+    manager = get_mcp_manager()
+    known = next((item for item in manager.list_status() if item.name == config.name), None)
+    if not config.enabled:
+        logged_in = known is not None and known.oauth_logged_in
+        return McpServerStatus(name=config.name, status="disabled", oauth_logged_in=logged_in)
+    if known is not None:
+        return known
+    # Not known to the manager: startup has not reached it, or could not read mcp.json.
+    return McpServerStatus(
+        name=config.name,
+        status="error" if manager.store_error else "connecting",
+        error=manager.store_error,
+    )
+
+
+def _mcp_summary(config: McpServerConfig, status: McpServerStatus | None = None) -> dict:
+    """Build a list entry; it leaves out every field that can hold a secret."""
+    status = status or _mcp_status(config)
+    return {
+        "name": config.name,
+        "transport": config.transport,
+        "enabled": config.enabled,
+        "require_approval": config.require_approval,
+        "status": status.status,
+        "error": status.error,
+        "tool_count": status.tool_count,
+        "oauth_logged_in": status.oauth_logged_in,
+    }
+
+
+def _mcp_detail(name: str) -> dict:
+    """Build the full payload of one stored server, with masked secrets."""
+    store = get_mcp_store()
+    return {**store.masked_server(name), **_mcp_summary(store.get_server(name))}
+
+
+def _mcp_error(action: str, exc: McpStoreError | OSError) -> HTTPException:
+    """Map a store error to a response whose detail the UI can toast."""
+    if isinstance(exc, McpStoreError):
+        return HTTPException(status_code=400, detail=str(exc))
+    # Must come before the generic OSError case, which it is a subclass of.
+    if isinstance(exc, FileNotFoundError):
+        return HTTPException(status_code=404, detail=str(exc))
+    logger.error("Failed to %s mcp server", action, exc_info=exc)
+    if isinstance(exc, McpStoreCorruptError):
+        return HTTPException(status_code=500, detail=str(exc))
+    # strerror omits the server path that str(exc) includes; the log keeps it.
+    return HTTPException(
+        status_code=500, detail=f"Failed to {action} mcp server: {exc.strerror or exc}"
+    )
+
+
+async def _reload_mcp(*names: str) -> None:
+    """Reconnect servers after a stored change and rebuild the agents' tool lists."""
+    try:
+        await asyncio.gather(*(get_mcp_manager().reload_server(name) for name in names))
+    finally:
+        # The stored change stands even if reconnecting failed, so drop the old graphs.
+        AgentFactory().reload()
+
+
+@router.get("/settings/mcp")
+async def list_mcp_servers() -> dict:
+    """List all MCP servers with their connection status, without secrets."""
+    try:
+        servers = get_mcp_store().list_servers()
+    except OSError as exc:
+        raise _mcp_error("list", exc) from exc
+    return {"servers": [_mcp_summary(config) for config in servers]}
+
+
+@router.post("/settings/mcp")
+async def create_mcp_server(payload: McpCreate) -> dict:
+    """Create one server, or import an `mcpServers` block as a whole or not at all."""
+    store = get_mcp_store()
+    try:
+        if payload.mcpServers is not None:
+            configs = store.parse_pasted(json.dumps({"mcpServers": payload.mcpServers}))
+            store.create_servers(configs)
+            await _reload_mcp(*(config.name for config in configs))
+            return {"servers": [_mcp_summary(config) for config in configs]}
+        config = store.create_server(
+            McpServerConfig(**payload.model_dump(exclude={"mcpServers"}))
+        )
+        await _reload_mcp(config.name)
+        return _mcp_detail(config.name)
+    except (McpStoreError, OSError) as exc:
+        raise _mcp_error("create", exc) from exc
+
+
+# Must stay above the /settings/mcp/{name} routes so "parse" is not taken as a name.
+@router.post("/settings/mcp/parse")
+async def parse_mcp_config(payload: McpParse) -> dict:
+    """Parse pasted JSON without saving; values are unmasked because the client sent them."""
+    try:
+        servers = get_mcp_store().parse_pasted(payload.text)
+    except McpStoreError as exc:
+        raise _mcp_error("parse", exc) from exc
+    return {"servers": [asdict(config) for config in servers]}
+
+
+@router.get("/settings/mcp/{name}")
+async def get_mcp_server(name: str) -> dict:
+    """Return one server with masked secrets."""
+    try:
+        return _mcp_detail(name)
+    except OSError as exc:
+        raise _mcp_error("read", exc) from exc
+
+
+@router.put("/settings/mcp/{name}")
+async def update_mcp_server(name: str, payload: McpUpdate) -> dict:
+    """Update one server and reconnect; blank or masked secrets keep their stored value."""
+    store = get_mcp_store()
+    try:
+        old = store.get_server(name)
+        new = store.update_server(name, payload.model_dump(exclude_unset=True))
+        await _reload_mcp(name)
+        if new.url != old.url:
+            await McpOAuth(store).forget(old)  # A login is only valid for the URL it was made for.
+        return _mcp_detail(name)
+    except (McpStoreError, OSError) as exc:
+        raise _mcp_error("update", exc) from exc
+
+
+@router.put("/settings/mcp/{name}/enabled")
+async def set_mcp_server_enabled(name: str, payload: McpEnabled) -> dict:
+    """Enable and connect, or disable and disconnect, one server."""
+    try:
+        config = get_mcp_store().set_enabled(name, payload.enabled)
+        await _reload_mcp(name)
+    except (McpStoreError, OSError) as exc:
+        raise _mcp_error("update", exc) from exc
+    return _mcp_summary(config)
+
+
+@router.put("/settings/mcp/{name}/require-approval")
+async def set_mcp_server_require_approval(name: str, payload: McpRequireApproval) -> dict:
+    """Set whether tool calls need approval; read on each call, so nothing is reloaded."""
+    try:
+        config = get_mcp_store().set_require_approval(name, payload.require_approval)
+    except (McpStoreError, OSError) as exc:
+        raise _mcp_error("update", exc) from exc
+    return _mcp_summary(config)
+
+
+@router.delete("/settings/mcp/{name}")
+async def delete_mcp_server(name: str) -> dict:
+    """Delete one server with its saved login, and close its connection."""
+    store = get_mcp_store()
+    try:
+        config = store.get_server(name)
+    except OSError as exc:
+        raise _mcp_error("delete", exc) from exc
+    try:
+        await McpOAuth(store).forget(config)
+    except Exception:
+        # A broken login store must not keep the server listed in Settings.
+        logger.exception("Failed to clear the saved login of mcp server %s", name)
+    try:
+        store.delete_server(name)
+    except OSError as exc:
+        raise _mcp_error("delete", exc) from exc
+    try:
+        await get_mcp_manager().disconnect_server(name)
+    finally:
+        AgentFactory().reload()
+    return {"success": True}
+
+
+@router.post("/settings/mcp/{name}/oauth/start")
+async def start_mcp_oauth(name: str, request: Request) -> dict:
+    """Start an OAuth login and return the URL to open in the user's browser."""
+    manager = get_mcp_manager()
+    # The desktop app picks a free port at startup, so take the one this request arrived on.
+    if (server := request.scope.get("server")) and server[1]:
+        manager.oauth_callback_port = server[1]
+    try:
+        return await manager.start_oauth(name)
+    except (McpStoreError, OSError) as exc:
+        raise _mcp_error("log in to", exc) from exc
+
+
+async def _finish_mcp_oauth(name: str, callback_url: str) -> dict:
+    try:
+        status = await get_mcp_manager().finish_oauth(name, callback_url)
+        return _mcp_summary(get_mcp_store().get_server(name), status)
+    except (McpStoreError, OSError) as exc:
+        raise _mcp_error("log in to", exc) from exc
+    finally:
+        AgentFactory().reload()
+
+
+@router.post("/settings/mcp/{name}/oauth/callback")
+async def finish_mcp_oauth(name: str, payload: McpOAuthCallback) -> dict:
+    """Finish a login with the callback URL the user pasted, and reconnect."""
+    return await _finish_mcp_oauth(name, payload.callback_url)
+
+
+@router.get(OAUTH_CALLBACK_PATH)
+async def finish_mcp_oauth_in_browser(request: Request) -> HTMLResponse:
+    """Finish a login when the browser can reach this backend, and tell the user the result."""
+    callback_url = str(request.url)
+    status_code, message = 200, "WinkTerm MCP login complete. You can close this tab."
+    try:
+        name = await McpOAuth(get_mcp_store()).server_for(callback_url)
+        if name is None:
+            raise McpStoreError(
+                "this login was not started here or has expired. If you started it in WinkTerm on "
+                "another machine, copy this page's address and paste it there"
+            )
+        await _finish_mcp_oauth(name, callback_url)
+    except (HTTPException, McpStoreError, OSError) as exc:
+        error = exc if isinstance(exc, HTTPException) else _mcp_error("log in to", exc)
+        status_code, message = error.status_code, f"WinkTerm MCP login failed: {error.detail}"
+    return HTMLResponse(
+        "<!doctype html><meta charset='utf-8'><title>WinkTerm MCP login</title>"
+        f"<body style='font:14px system-ui;padding:32px'>{html.escape(message)}</body>",
+        status_code=status_code,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.post("/settings/mcp/{name}/oauth/logout")
+async def logout_mcp_oauth(name: str) -> dict:
+    """Delete the saved login of one server, and reconnect without it."""
+    try:
+        status = await get_mcp_manager().logout_oauth(name)
+        return _mcp_summary(get_mcp_store().get_server(name), status)
+    except (McpStoreError, OSError) as exc:
+        raise _mcp_error("log out of", exc) from exc
+    finally:
+        AgentFactory().reload()
+
+
 @router.post("/models/fetch")
 async def fetch_models(req: ModelsRequest) -> dict:
     """Fetch available model list from the API."""
@@ -484,8 +910,10 @@ async def stream_test(req: StreamTestRequest) -> StreamingResponse:
     model = req.model.strip()
     if not model:
         user_config = UserConfig.load()
-        model = user_config.get("selected_model") or (CODEX_DEFAULT_MODEL if req.api_format == "codex" else settings.effective_model)
+        model = user_config.get("selected_model") or ("" if req.api_format == "codex" else settings.effective_model)
 
+    if req.api_format == "codex" and not model:
+        raise HTTPException(status_code=400, detail="缺少 model")
     if req.api_format != "codex" and (not api_key or not req.base_url or not model):
         raise HTTPException(status_code=400, detail="缺少 base_url、api_key 或 model")
 
