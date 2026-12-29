@@ -47,7 +47,7 @@
 
 ![WinkTerm Demo](assets/demo.gif)
 
-*GIF — real SSH session: a mistaken command (`ipconfig`), then `# what's wrong`; the AI answers in the same PTY and can pre-fill the fix.*
+*GIF — real SSH session in the shared PTY. Ask in the sidebar; Craft can pre-fill the fix on the input line.*
 
 [▶️ Watch Promo Video](assets/promo.mp4)
 
@@ -56,8 +56,6 @@
 ```
 $ ipconfig
 Command 'ipconfig' not found, did you mean: ...
-$ # what's wrong
-[WinkTerm] `ipconfig` is a Windows command — on Linux use `ip addr` (or `ifconfig`).
 $ ip addr█   ← AI wrote this. Press Enter to run. Backspace to edit. Ctrl+C to cancel.
 ```
 
@@ -69,7 +67,6 @@ The AI writes directly into your terminal's input line. You stay in control — 
 ## ✨ Features
 
 - **Shared PTY Session** — AI and user operate in the same terminal process. No copy-paste, no "run this command" without context.
-- **In-Terminal Chat** — Type `#` followed by your question, right where your shell prompt is. No need to alt-tab.
 - **Sidebar AI Panel** — Full conversational interface with multi-conversation tabs, AI-generated titles, and chat/craft mode switching.
 - **Persistent Chat History** — Conversations are saved to `~/.winkterm/chat_history.json` and restored on page load; survives WebSocket reconnects and backend restarts.
 - **Streaming Resume** — Refresh or reconnect mid-response without losing in-flight tokens; active streams are tracked server-side and replayed to new WebSocket clients.
@@ -97,7 +94,7 @@ WinkTerm can talk to OpenAI **Codex** through an official OAuth flow — no API 
 | **ChatGPT / Codex subscription** | Use models like `gpt-5.5` with the account you already pay for — no separate OpenAI API billing. |
 | **Zero API config** | In **Settings → API format**, choose **Codex OAuth**, click login, pick a model. No `base_url` or `api_key` fields. |
 | **Official OAuth, local tokens** | Browser authorization; tokens land in `~/.codex/auth.json` on the machine running WinkTerm. |
-| **Native WebSocket transport** | Sidebar chat and the in-terminal `#` agent stream over Codex Responses — full tool calls (`list_terminals`, `ssh_run`, …), multi-turn history, no fallback to shelling out to the CLI. |
+| **Native WebSocket transport** | Sidebar Chat / Craft / Ask stream over Codex Responses — full tool calls (`list_terminals`, `ssh_run`, …), multi-turn history, no fallback to shelling out to the CLI. |
 | **Same human-in-the-loop UX** | Craft / chat / ask modes, streaming, queued follow-ups, and tool approval all work the same as with a BYO endpoint. |
 | **Desktop-friendly** | OAuth URL can be copied when the embedded WebView cannot open a browser tab automatically. |
 
@@ -105,7 +102,7 @@ WinkTerm can talk to OpenAI **Codex** through an official OAuth flow — no API 
 
 1. Open **Settings** → set **API format** to **Codex OAuth**.
 2. Click **Login with ChatGPT** (or copy the auth URL into your browser).
-3. Select a Codex model (e.g. `gpt-5.5`) and start chatting in the sidebar or with `#` in any terminal tab.
+3. Select a Codex model (e.g. `gpt-5.5`) and start chatting in the sidebar.
 
 You can switch back to OpenAI / Anthropic / a custom base URL anytime — Codex OAuth is an option, not a lock-in.
 
@@ -248,16 +245,10 @@ Frontend Terminal (xterm.js)
     ▼
 ws_handler.py
     │
-    ├── Normal input ──► pty_manager.write() ──► shell process
-    │
-    └── Lines starting with # ──► intercept ──► Agent (LangGraph)
-                                                    │
-                                                    ├── get_terminal_context()
-                                                    ├── terminal_input()
-                                                    └── write_command() ──► pty ──► terminal input line
+    └── keyboard input ──► pty_manager.write() ──► shell process
 ```
 
-**Key insight**: AI messages are written directly into the PTY output stream, so they appear seamlessly in your terminal. No separate UI chrome, no context switching.
+**Key insight**: Craft can write a suggested command into the same PTY input line. You stay in control — press Enter to execute, edit freely, or cancel.
 
 ### Tech Stack
 

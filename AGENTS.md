@@ -4,7 +4,7 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 
 ## Project Overview
 
-WinkTerm is an AI + terminal "human-machine fusion" ops tool. The AI and the user share the same pty session, and all interaction happens inside the terminal. The user talks to the AI by typing a `# message`; the AI can suggest commands and write them into the input line, where the user presses Enter to run or Backspace to edit.
+WinkTerm is an AI + terminal "human-machine fusion" ops tool. The AI and the user share the same pty session. The user talks to the AI in the sidebar Chat / Craft / Ask panel. Craft can suggest commands and write them into the input line, where the user presses Enter to run or Backspace to edit.
 
 ## Common Commands
 
@@ -85,16 +85,14 @@ Frontend Terminal (xterm.js)
     ▼
 ws_handler.py
     │
-    ├── Normal input ──► pty_manager.write() ──► shell process
-    │
-    └── Lines starting with # ──► intercept ──► Agent (LangGraph)
+    └── Keyboard input ──► pty_manager.write() ──► shell process
 ```
 
 ### Key Modules
 
 | Module | Path | Responsibility |
 |--------|------|----------------|
-| WebSocket handling | `backend/terminal/ws_handler.py` | Message dispatch, `#` detection, Agent invocation |
+| WebSocket handling | `backend/terminal/ws_handler.py` | Message dispatch and PTY forwarding |
 | PTY management | `backend/terminal/pty_manager.py` | Shell process wrapper, read/write, context retrieval |
 | Session management | `backend/terminal/session_manager.py` | Multi-terminal sessions, active state |
 | Agent graph | `backend/agent/graph.py` | LangGraph StateGraph definition |
@@ -115,7 +113,7 @@ ws_handler.py
 | Frontend → Backend | resize | Terminal size change |
 | Backend → Frontend | output | Raw pty output |
 
-AI messages are returned via pty output, preserving the human-machine fusion experience.
+Sidebar replies stay in the chat panel. Craft can write a suggested command into the PTY input line.
 
 ### Frontend Structure
 

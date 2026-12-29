@@ -422,8 +422,8 @@
       <div class="demo-frame">
         <img src="https://raw.githubusercontent.com/Cznorth/winkterm/master/assets/demo.gif" alt="WinkTerm demo" loading="lazy">
       </div>
-      <p class="demo-caption" data-lang="en">Real SSH session — AI answers in the same terminal and pre-fills the fix.</p>
-      <p class="demo-caption" data-lang="zh">真实 SSH 会话 — AI 在同一终端中回答并预填修复命令。</p>
+      <p class="demo-caption" data-lang="en">Real SSH session in the shared PTY. Ask in the sidebar; Craft can pre-fill the fix on the input line.</p>
+      <p class="demo-caption" data-lang="zh">真实 SSH 共用 PTY。在侧边栏提问；Craft 可以把修复命令预填到输入行。</p>
     </section>
 
     <section class="features-section wrap" id="features">
@@ -437,10 +437,10 @@
           <p data-lang="zh">AI 与用户在同一终端进程中协作，无需复制粘贴，也不会出现脱离上下文的建议。</p>
         </div>
         <div class="feature-item">
-          <h3 data-lang="en">In-Terminal Chat</h3>
-          <h3 data-lang="zh">终端内对话</h3>
-          <p data-lang="en">Type # followed by your question right at the shell prompt. No alt-tab needed.</p>
-          <p data-lang="zh">在 shell 提示符处输入 # 加问题即可，无需切换窗口。</p>
+          <h3 data-lang="en">Sidebar Chat / Craft / Ask</h3>
+          <h3 data-lang="zh">侧边栏 Chat / Craft / Ask</h3>
+          <p data-lang="en">Talk to the AI in the sidebar beside the same PTY. Chat, Craft, and Ask modes; Craft can pre-fill the input line.</p>
+          <p data-lang="zh">在同一 PTY 旁的侧边栏与 AI 对话。支持 Chat、Craft、Ask 模式；Craft 可以把命令预填到输入行。</p>
         </div>
         <div class="feature-item">
           <h3 data-lang="en">SSH &amp; File Transfer</h3>
@@ -475,8 +475,6 @@
       <div class="terminal">
         <div><span class="prompt">$ </span><span class="cmd">ipconfig</span></div>
         <div class="comment">Command 'ipconfig' not found, did you mean: ...</div>
-        <div><span class="prompt">$ </span><span class="cmd"># what's wrong</span></div>
-        <div class="ai">[WinkTerm] `ipconfig` is a Windows command — on Linux use `ip addr`.</div>
         <div><span class="prompt">$ </span><span class="cmd">ip addr</span><span class="comment">█  ← AI wrote this. Enter to run. Backspace to edit.</span></div>
       </div>
       <p class="snippet-note" data-lang="en">The AI writes directly into your input line. You stay in control.</p>

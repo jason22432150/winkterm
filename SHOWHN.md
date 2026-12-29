@@ -40,7 +40,7 @@ The core idea is simple: instead of having AI suggest commands that you copy-pas
 
 **Key features:**
 - Shared PTY session — AI and user in the same terminal process
-- In-terminal chat — type `#` followed by your question at your prompt
+- Sidebar Chat / Craft / Ask — talk to the AI beside the same PTY session
 - SSH remote connections with file transfer
 - Multi-model support
 - Web UI + Desktop app (Windows/macOS)
@@ -96,7 +96,7 @@ Stack: Python + FastAPI + LangGraph backend, Next.js + xterm.js frontend, Docker
 **Features:**
 - Shared PTY between user and AI
 - SSH remote connections with file transfer
-- In-terminal `#chat`
+- Sidebar Chat / Craft / Ask
 - Multi-model (OpenAI, Anthropic, Ollama)
 - Web UI + Desktop app
 
@@ -130,7 +130,7 @@ WinkTerm is an open-source AI terminal. Instead of suggesting commands for you t
 
 Key features:
 - Shared PTY session between AI and user
-- In-terminal #chat
+- Sidebar Chat / Craft / Ask
 - SSH remote connections with file transfer
 - Multi-model (OpenAI, Anthropic, Ollama)
 - Web UI + Desktop app (Windows/macOS)

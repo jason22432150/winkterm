@@ -47,7 +47,7 @@
 
 ![WinkTerm Demo](assets/demo.gif)
 
-*GIF — 真实 SSH：先敲错命令（`ipconfig`），再 `# what's wrong`，AI 在同一 PTY 里回复并可预填修复命令。*
+*GIF — 真实 SSH 共用 PTY。在侧边栏提问；Craft 可以把修复命令预填到输入行。*
 
 [▶️ 观看宣传视频](assets/promo.mp4)
 
@@ -56,8 +56,6 @@
 ```
 $ ipconfig
 Command 'ipconfig' not found, did you mean: ...
-$ # what's wrong
-[WinkTerm] `ipconfig` 是 Windows 命令 —— Linux 上请用 `ip addr`（或 `ifconfig`）。
 $ ip addr█   ← AI 写入的。按回车执行。退格修改。Ctrl+C 取消。
 ```
 
@@ -69,7 +67,6 @@ AI 直接写入你的终端输入行。你始终掌控一切 — 按回车执行
 ## ✨ 功能特性
 
 - **共享 PTY 会话** — AI 和用户在同一个终端进程中操作。无需复制粘贴，没有脱离上下文的"运行这个命令"。
-- **终端内对话** — 在 shell 提示符处直接输入 `#` 加你的问题，无需切换窗口。
 - **侧边栏 AI 面板** — 完整的对话界面，支持多对话标签、AI 自动生成标题，以及 chat/craft 模式切换。
 - **对话历史持久化** — 会话写入 `~/.winkterm/chat_history.json`，页面加载时自动恢复；WS 重连与后端重启不丢记录。
 - **流式输出可续传** — 回复过程中刷新或重连不会丢已生成内容；服务端跟踪进行中的流并向新 WS 回放。
@@ -97,7 +94,7 @@ WinkTerm 支持通过官方 OAuth 直连 OpenAI **Codex** —— 无需 API Key�
 | **用已有 ChatGPT / Codex 订阅** | 直接使用 `gpt-5.5` 等模型，不必再单独开通 OpenAI API 计费。 |
 | **零 API 配置** | **设置 → API 格式** 选 **Codex OAuth**，点登录、选模型即可；不用填 `base_url` / `api_key`。 |
 | **官方 OAuth，令牌本地落盘** | 浏览器授权后，令牌写入运行 WinkTerm 的机器上的 `~/.codex/auth.json`。 |
-| **原生 WebSocket 传输** | 侧边栏对话与终端内 `#` Agent 走 Codex Responses 协议流式通信；完整 tool calls（`list_terminals`、`ssh_run` 等）、多轮上下文，不回落到 CLI 子进程。 |
+| **原生 WebSocket 传输** | 侧边栏 Chat / Craft / Ask 走 Codex Responses 协议流式通信；完整 tool calls（`list_terminals`、`ssh_run` 等）、多轮上下文，不回落到 CLI 子进程。 |
 | **人机协同体验不变** | Craft / chat / ask 模式、流式输出、排队续问、工具审批与 BYO 端点完全一致。 |
 | **适配桌面 WebView** | 内嵌浏览器无法自动开标签时，可复制 OAuth 链接到系统浏览器完成登录。 |
 
@@ -105,7 +102,7 @@ WinkTerm 支持通过官方 OAuth 直连 OpenAI **Codex** —— 无需 API Key�
 
 1. 打开 **设置** → **API 格式** 选 **Codex OAuth**。
 2. 点击 **使用 ChatGPT 登录**（或复制授权链接到浏览器）。
-3. 选择 Codex 模型（如 `gpt-5.5`），在侧边栏或任意终端 tab 用 `#` 开始对话。
+3. 选择 Codex 模型（如 `gpt-5.5`），在侧边栏开始对话。
 
 随时可切回 OpenAI / Anthropic / 自定义端点 —— Codex OAuth 是一种可选接入方式，不是绑定。
 
@@ -238,16 +235,10 @@ docker compose up -d
     ▼
 ws_handler.py
     │
-    ├── 普通输入 ──► pty_manager.write() ──► shell 进程
-    │
-    └── 以 # 开头的行 ──► 拦截 ──► Agent (LangGraph)
-                                                    │
-                                                    ├── get_terminal_context()
-                                                    ├── terminal_input()
-                                                    └── write_command() ──► pty ──► 终端输入行
+    └── 键盘输入 ──► pty_manager.write() ──► shell 进程
 ```
 
-**关键洞察**：AI 消息直接写入 PTY 输出流，因此会无缝显示在你的终端中。无需独立的 UI 界面，无需上下文切换。
+**关键洞察**：Craft 可以把建议命令写入同一个 PTY 输入行。你始终掌控 — 按回车执行、自由编辑、或取消。
 
 ### 技术栈
 

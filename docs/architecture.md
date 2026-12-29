@@ -2,7 +2,7 @@
 
 ## Overview
 
-WinkTerm is an AI + terminal human-machine integrated operations tool. The AI and user share the same PTY session, supporting both in-terminal interaction and sidebar conversation modes.
+WinkTerm is an AI + terminal human-machine integrated operations tool. The AI and user share the same PTY session. Users talk to the AI in the sidebar; Craft can write a suggested command into the terminal input line.
 
 ## Core Design: Human-Machine Unified Terminal
 
@@ -15,13 +15,7 @@ Frontend Terminal (xterm.js)
     ▼
 ws_handler.py
     │
-    ├── Normal input ──► pty_manager.write() ──► shell process
-    │
-    └── Lines starting with # ──► intercept ──► Agent (LangGraph)
-                                                    │
-                                                    ├── get_terminal_context()
-                                                    ├── terminal_input()
-                                                    └── write_command() ──► pty ──► terminal input line (not executed)
+    └── keyboard input ──► pty_manager.write() ──► shell process
 ```
 
 ## Directory Structure
@@ -47,7 +41,7 @@ winkterm/
 │   ├── terminal/           # PTY management
 │   │   ├── pty_manager.py  # PTY process wrapper
 │   │   ├── session_manager.py # Multi-session management
-│   │   └── ws_handler.py   # WebSocket handler with # detection logic
+│   │   └── ws_handler.py   # Terminal WebSocket handler
 │   ├── ssh/                # SSH connection management
 │   │   ├── connection_manager.py # SSH connection manager
 │   │   ├── pty_spawner.py  # SSH PTY spawner
@@ -89,7 +83,7 @@ winkterm/
 | Frontend → Backend | resize   | Terminal resize event      |
 | Backend → Frontend | output   | Raw PTY output             |
 
-**Note**: AI messages are written directly to the PTY output stream, appearing in the terminal as if they came from the shell itself — this ensures the human-machine unified experience.
+**Note**: Craft can write a suggested command into the PTY input line. Sidebar replies stay in the chat panel.
 
 ### Sidebar Chat WebSocket
 
