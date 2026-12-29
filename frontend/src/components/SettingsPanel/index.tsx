@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef, useCallback } from "react";
 import axios from "@/lib/axios";
-import { useI18n } from "@/lib/i18n";
+import { useI18n, isLocale } from "@/lib/i18n";
 import { useToast } from "@/lib/toast";
 import { useTheme } from "@/lib/theme";
 import { getApiBaseUrl } from "@/lib/config";
@@ -1697,12 +1697,14 @@ export default function SettingsPanel() {
           className="settings-select"
           value={locale}
           onChange={(e) => {
-            const lang = e.target.value as "zh" | "en" | "fr";
+            const lang = e.target.value;
+            if (!isLocale(lang)) return;
             setLocale(lang);
             axios.post("/api/settings", { language: lang }).catch(() => {});
           }}
         >
-          <option value="zh">中文</option>
+          <option value="zh">简体中文</option>
+          <option value="zh-TW">繁體中文</option>
           <option value="en">English</option>
           <option value="fr">Français</option>
         </select>

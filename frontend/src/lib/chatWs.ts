@@ -147,7 +147,7 @@ export function useChatWs() {
     ws.onerror = () => {
       console.error("[ChatWS] Error");
       const lang = localStorage.getItem("winkterm-language");
-      setState((s) => ({ ...s, error: lang === "zh" ? "连接失败" : lang === "fr" ? "Échec de la connexion" : "Connection failed" }));
+      setState((s) => ({ ...s, error: lang === "zh-TW" ? "連線失敗" : lang === "zh" ? "连接失败" : lang === "fr" ? "Échec de la connexion" : "Connection failed" }));
     };
 
     ws.onmessage = (event) => {
@@ -433,7 +433,7 @@ export function useChatWs() {
   const sendMessage = useCallback((content: string) => {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
       const lang = localStorage.getItem("winkterm-language");
-      setState((s) => ({ ...s, error: lang === "zh" ? "未连接" : lang === "fr" ? "Non connecté" : "Not connected" }));
+      setState((s) => ({ ...s, error: lang === "zh-TW" ? "尚未連線" : lang === "zh" ? "未连接" : lang === "fr" ? "Non connecté" : "Not connected" }));
       return;
     }
 
@@ -541,7 +541,7 @@ export function useChatWs() {
   const switchMode = useCallback((mode: ChatMode) => {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
       const lang = localStorage.getItem("winkterm-language");
-      setState((s) => ({ ...s, error: lang === "zh" ? "未连接" : lang === "fr" ? "Non connecté" : "Not connected" }));
+      setState((s) => ({ ...s, error: lang === "zh-TW" ? "尚未連線" : lang === "zh" ? "未连接" : lang === "fr" ? "Non connecté" : "Not connected" }));
       return;
     }
     wsRef.current.send(JSON.stringify({ type: "switch_mode", mode }));
@@ -551,7 +551,7 @@ export function useChatWs() {
   const switchModel = useCallback((model: string) => {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
       const lang = localStorage.getItem("winkterm-language");
-      setState((s) => ({ ...s, error: lang === "zh" ? "未连接" : lang === "fr" ? "Non connecté" : "Not connected" }));
+      setState((s) => ({ ...s, error: lang === "zh-TW" ? "尚未連線" : lang === "zh" ? "未连接" : lang === "fr" ? "Non connecté" : "Not connected" }));
       return;
     }
     wsRef.current.send(JSON.stringify({ type: "switch_model", model }));

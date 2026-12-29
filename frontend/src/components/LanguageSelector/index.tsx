@@ -1,9 +1,10 @@
 "use client";
 
 import "./LanguageSelector.css";
+import type { Locale } from "../../lib/i18n";
 
 interface LanguageSelectorProps {
-  onSelect: (language: "zh" | "en" | "fr") => void;
+  onSelect: (language: Locale) => void;
 }
 
 const GlobeIcon = () => (
@@ -23,7 +24,7 @@ export default function LanguageSelector({ onSelect }: LanguageSelectorProps) {
             <GlobeIcon />
           </div>
           <div className="language-selector-title">
-            Select Language / 选择语言 / Choisir la langue
+            Select Language / 選擇語言 / Choisir la langue
           </div>
           <div className="language-selector-subtitle">
             Choose your preferred language
@@ -36,8 +37,18 @@ export default function LanguageSelector({ onSelect }: LanguageSelectorProps) {
           >
             <span className="language-selector-flag">🇨🇳</span>
             <div className="language-selector-label">
-              <span className="language-selector-label-primary">中文</span>
+              <span className="language-selector-label-primary">简体中文</span>
               <span className="language-selector-label-secondary">Chinese (Simplified)</span>
+            </div>
+          </button>
+          <button
+            className="language-selector-option"
+            onClick={() => onSelect("zh-TW")}
+          >
+            <span className="language-selector-flag">🇹🇼</span>
+            <div className="language-selector-label">
+              <span className="language-selector-label-primary">繁體中文</span>
+              <span className="language-selector-label-secondary">Chinese (Traditional, Taiwan)</span>
             </div>
           </button>
           <button

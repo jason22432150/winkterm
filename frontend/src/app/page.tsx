@@ -5,7 +5,7 @@ import SplitLayout from "@/components/Layout";
 import AIPanel from "@/components/AIPanel";
 import LanguageSelector from "@/components/LanguageSelector";
 import axios from "@/lib/axios";
-import { useI18n } from "@/lib/i18n";
+import { useI18n, isLocale, type Locale } from "@/lib/i18n";
 import { useTheme } from "@/lib/theme";
 
 interface UpdateInfo {
@@ -65,11 +65,12 @@ export default function Home() {
   const [isDesktop, setIsDesktop] = useState(false);
 
   useEffect(() => {
-    const savedLang = localStorage.getItem("winkterm-language");
+    const storedLang = localStorage.getItem("winkterm-language");
+    const savedLang = isLocale(storedLang) ? storedLang : null;
     const savedTheme = localStorage.getItem("winkterm-theme");
 
     if (savedLang) {
-      setLocale(savedLang as "zh" | "en" | "fr");
+      setLocale(savedLang);
     }
 
     if (savedLang && savedTheme) {
@@ -80,8 +81,8 @@ export default function Home() {
     axios.get("/api/settings").then((res) => {
       if (!savedLang) {
         const lang = res.data.language;
-        if (lang) {
-          setLocale(lang as "zh" | "en" | "fr");
+        if (isLocale(lang)) {
+          setLocale(lang);
         } else {
           setShowLangSelector(true);
         }
@@ -112,7 +113,7 @@ export default function Home() {
     return () => window.clearTimeout(timer);
   }, []);
 
-  const handleLanguageSelect = (language: "zh" | "en" | "fr") => {
+  const handleLanguageSelect = (language: Locale) => {
     setLocale(language);
     setShowLangSelector(false);
     // Save to backend config
