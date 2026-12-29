@@ -26,7 +26,7 @@ try {
   const env = { ...process.env };
   delete env.NEXT_PUBLIC_API_URL;
   delete env.NEXT_PUBLIC_WS_URL;
-  result = spawnSync(process.execPath, [nextBin, "build"], {
+  result = spawnSync(process.execPath, [nextBin, "build", "--webpack"], {
     cwd: frontendDir,
     env,
     stdio: "inherit",

@@ -40,7 +40,7 @@ target; use `-RunVnc` only when that target is available.
 ### Frontend Development
 ```bash
 cd frontend
-npm install
+npm ci --ignore-scripts
 npm run dev           # Development mode
 npm run build         # Build (output to frontend/out/)
 npm run lint          # Lint check
@@ -49,11 +49,11 @@ npm run gen:api       # Generate TypeScript types and react-query hooks from Ope
 
 When `frontend/package.json` or frontend dependencies change, always commit the
 matching `frontend/package-lock.json`. Before pushing, verify the Docker install
-path with the same npm major used by the Docker image:
+path with the pinned Node and npm versions (see .nvmrc and frontend/package.json):
 
 ```bash
 cd frontend
-npx npm@10.8.2 ci --omit=optional --ignore-scripts
+npm ci --include=optional --ignore-scripts --no-audit --no-fund
 ```
 
 This prevents `docker compose up -d --build` and the GitHub Actions Docker
@@ -260,7 +260,7 @@ await new Promise((r) => setTimeout(r, 2500));  // wait for SplitContainer fit +
 
 - **Cursor** with the built-in browser does not need the puppeteer temp directory.
 - **puppeteer path**: delete `/c/Users/$USER/AppData/Local/Temp/winkterm-test` when done to avoid buildup.
-- The frontend dev server is Next.js + Turbopack — file changes hot-reload instantly, no restart needed.
+- The frontend dev server is Next.js + Webpack — file changes hot-reload instantly, no restart needed.
 - The backend `--reload` mode also hot-reloads, but the pty child process is not restarted.
 
 ## Code Comments

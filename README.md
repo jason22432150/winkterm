@@ -264,7 +264,7 @@ ws_handler.py
 | Layer | Technology |
 |-------|-----------|
 | Backend | Python + FastAPI + LangGraph + LangChain |
-| Frontend | Next.js 14 + TypeScript + xterm.js |
+| Frontend | Next.js 16 + TypeScript + xterm.js |
 | Database-less | `~/.winkterm/config.json` + `chat_history.json` on disk |
 | Deployment | Docker Compose / PyInstaller desktop app |
 
@@ -275,7 +275,7 @@ ws_handler.py
 ### Prerequisites
 
 - Python 3.12+
-- Node.js 20+
+- Node.js 26.15.1 LTS (see `.nvmrc`)
 - Docker (optional)
 
 ### Backend

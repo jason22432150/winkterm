@@ -254,7 +254,7 @@ ws_handler.py
 | 层 | 技术 |
 |-----|------|
 | 后端 | Python + FastAPI + LangGraph + LangChain |
-| 前端 | Next.js 14 + TypeScript + xterm.js |
+| 前端 | Next.js 16 + TypeScript + xterm.js |
 | 无数据库 | `~/.winkterm/config.json` + `chat_history.json` 落盘 |
 | 部署 | Docker Compose / PyInstaller 桌面应用 |
 
@@ -265,7 +265,7 @@ ws_handler.py
 ### 前置要求
 
 - Python 3.12+
-- Node.js 20+
+- Node.js 26.15.1 LTS (see `.nvmrc`)
 - Docker（可选）
 
 ### 后端

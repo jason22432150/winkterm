@@ -153,6 +153,6 @@ agents:
 ## Tech Stack
 
 - **Backend**: Python 3.12 + FastAPI + LangGraph + LangChain (OpenAI protocol compatible) + ptyprocess + paramiko
-- **Frontend**: Next.js 14 + TypeScript + xterm.js + TanStack Query + axios
+- **Frontend**: Next.js 16 + TypeScript + xterm.js + TanStack Query + axios
 - **API Code Generation**: orval (auto-generates react-query hooks from OpenAPI spec)
 - **Deployment**: Docker Compose / PyInstaller desktop app
