@@ -23,6 +23,7 @@ _is_maximized = False
 _is_fullscreen = False
 _saved_rect = None
 _backend_started = False  # 防止重复启动后端
+_backend_address: tuple[str, int] | None = None
 _drag_stop_event = None
 
 # Windows API 常量和导入
@@ -201,12 +202,23 @@ class WindowAPI:
             self.maximize()
 
     def close(self):
-        """关闭窗口"""
-        global _window
+        """Close the window after asking the backend to stop MCP children and sessions."""
         logger.info("close() called, exiting...")
         if IS_WINDOWS:
             stop_window_drag()
-        # 强制退出进程
+        # /exit already stops MCP and terminals; os._exit is the last resort if that fails.
+        if _backend_address is not None:
+            host, port = _backend_address
+            try:
+                import httpx
+
+                httpx.post(
+                    f"http://{host}:{port}/exit",
+                    timeout=30.0,
+                    trust_env=False,
+                )
+            except Exception:
+                logger.exception("backend /exit failed during window close")
         import os
         os._exit(0)
 
@@ -603,7 +615,8 @@ def run_desktop_app(host: str, port: int, width: int, height: int):
     """启动桌面应用"""
     import webview
 
-    global _window
+    global _window, _backend_address
+    _backend_address = (host, port)
     url = f"http://{host}:{port}"
 
     _window = webview.create_window(
@@ -653,7 +666,8 @@ def run_desktop_app_with_loading(host: str, port: int, width: int, height: int):
     the background, then swap to the main UI once /health is ready."""
     import webview
 
-    global _window
+    global _window, _backend_address
+    _backend_address = (host, port)
 
     url = f"http://{host}:{port}"
 
@@ -690,6 +704,8 @@ def run_desktop_app_with_loading(host: str, port: int, width: int, height: int):
 
 def start_backend(host: str, port: int):
     """启动后端服务"""
+    global _backend_address
+    _backend_address = (host, port)
     import uvicorn
     from backend.main import app
 
