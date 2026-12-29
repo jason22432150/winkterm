@@ -216,6 +216,41 @@ type SettingsSectionId =
 
 type DocEditorId = "agents" | "memory" | null;
 
+type SkillSummary = {
+  name: string;
+  description: string;
+  enabled: boolean;
+  valid: boolean;
+  error: string;
+};
+
+/** A null name means a new skill. A string sentinel such as "new" could collide with a real skill name. */
+type SkillEditorTarget = { name: string | null };
+
+/** Mirrors SKILL_NAME_RE in backend/agent/skills.py; the API rejects every other name. */
+const SKILL_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+/** Mirrors _FRONTMATTER_RE in backend/agent/skills.py. */
+const SKILL_FRONTMATTER_RE = /^---\s*\n([\s\S]*?)\n---\s*(?:\n|$)/;
+
+/**
+ * Reads the top-level frontmatter `name`, or "" if there is none.
+ * Handles plain and quoted scalars only; the backend parses the YAML and rejects any mismatch.
+ */
+const getSkillFrontmatterName = (content: string): string => {
+  const frontmatter = SKILL_FRONTMATTER_RE.exec(content)?.[1] ?? "";
+  const match = /^name:[ \t]+(?:"([^"]*)"|'([^']*)'|(.*?))[ \t]*(?:[ \t]#.*)?$/m.exec(frontmatter);
+  return (match?.[1] ?? match?.[2] ?? match?.[3] ?? "").trim();
+};
+
+const DEFAULT_SKILL = `---
+name: new-skill
+description: Describe when the agent should use this skill.
+---
+
+Write the procedure here.
+`;
+
 type AiSetupStatus = "not-configured" | "needs-auth" | "testing" | "ready" | "error";
 
 const SECTION_IDS: SettingsSectionId[] = [
@@ -280,6 +315,13 @@ export default function SettingsPanel() {
   const [activeSection, setActiveSection] = useState<SettingsSectionId>("ai-setup");
   const [editingDoc, setEditingDoc] = useState<DocEditorId>(null);
   const [modelsAdvancedOpen, setModelsAdvancedOpen] = useState(false);
+  const [skills, setSkills] = useState<SkillSummary[]>([]);
+  const [editingSkill, setEditingSkill] = useState<SkillEditorTarget | null>(null);
+  const [skillsStatus, setSkillsStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [retryingSkills, setRetryingSkills] = useState(false);
+  const [skillContent, setSkillContent] = useState(DEFAULT_SKILL);
+  const [savingSkill, setSavingSkill] = useState(false);
+  const skillLoadRef = useRef(0);
 
   const copyToClipboard = (text: string) => {
     if (navigator.clipboard?.writeText) {
@@ -396,7 +438,26 @@ export default function SettingsPanel() {
     refreshCodexStatus().catch(() => {});
   }, []);
 
+  const reloadSkills = () =>
+    axios
+      .get("/api/settings/skills")
+      .then((res) => {
+        setSkills(res.data.skills || []);
+        setSkillsStatus("ready");
+      })
+      .catch((e) => {
+        console.error("Load skills failed:", e);
+        setSkillsStatus("error");
+      });
+
+  const handleRetrySkills = async () => {
+    setRetryingSkills(true);
+    await reloadSkills();
+    setRetryingSkills(false);
+  };
+
   useEffect(() => {
+    reloadSkills();
     axios.get("/api/settings/agents-md").then((res) => setAgentsMd(res.data.content || "")).catch(() => {});
     axios.get("/api/settings/memory-md").then((res) => setMemoryMd(res.data.content || "")).catch(() => {});
   }, []);
@@ -932,6 +993,76 @@ export default function SettingsPanel() {
     } finally {
       setSavingMemoryMd(false);
     }
+  };
+
+  const toastSkillError = (e: unknown) => {
+    console.error("Skill request failed:", e);
+    // FastAPI validation errors carry an array in `detail`, which cannot be shown as text.
+    const detail = (e as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+    toast.error(typeof detail === "string" && detail ? detail : t("toast.settingsSaveFailed"));
+  };
+
+  const handleAddSkill = () => {
+    skillLoadRef.current++;
+    setSkillContent(DEFAULT_SKILL);
+    setEditingSkill({ name: null });
+  };
+
+  const handleEditSkill = async (name: string) => {
+    // Ignore a slow response once the user has opened another editor.
+    const requestId = ++skillLoadRef.current;
+    try {
+      const res = await axios.get(`/api/settings/skills/${name}`);
+      if (requestId !== skillLoadRef.current) return;
+      setSkillContent(res.data.content || "");
+      setEditingSkill({ name });
+    } catch (e) {
+      if (requestId === skillLoadRef.current) toastSkillError(e);
+    }
+  };
+
+  const handleSaveSkill = async () => {
+    if (!editingSkill) return;
+    setSavingSkill(true);
+    try {
+      if (editingSkill.name === null) {
+        // A missing name is still sent so the backend can report the error.
+        await axios.post("/api/settings/skills", {
+          name: getSkillFrontmatterName(skillContent),
+          content: skillContent,
+        });
+      } else {
+        await axios.put(`/api/settings/skills/${editingSkill.name}`, { content: skillContent });
+      }
+      toast.success(t("toast.skillSaved"));
+      setEditingSkill(null);
+      await reloadSkills();
+    } catch (e) {
+      toastSkillError(e);
+    } finally {
+      setSavingSkill(false);
+    }
+  };
+
+  const handleToggleSkill = async (name: string, enabled: boolean) => {
+    try {
+      await axios.put(`/api/settings/skills/${name}/enabled`, { enabled });
+    } catch (e) {
+      toastSkillError(e);
+    }
+    // Reload after a failure too, since the skill may have changed on disk.
+    await reloadSkills();
+  };
+
+  const handleDeleteSkill = async (name: string) => {
+    if (!window.confirm(t("settings.skillDeleteConfirm"))) return;
+    try {
+      await axios.delete(`/api/settings/skills/${name}`);
+      toast.success(t("toast.skillDeleted"));
+    } catch (e) {
+      toastSkillError(e);
+    }
+    await reloadSkills();
   };
 
   const handleCheckUpdate = async () => {
@@ -1650,9 +1781,70 @@ export default function SettingsPanel() {
     </div>
   );
 
+  const renderSkillEditor = (target: SkillEditorTarget) => (
+    <div className="settings-field">
+      <button
+        className="settings-btn settings-btn-secondary"
+        style={{ marginBottom: "12px" }}
+        onClick={() => setEditingSkill(null)}
+        disabled={savingSkill}
+      >
+        {t("settings.closeEditor")}
+      </button>
+      <div className="settings-label">{target.name ?? t("settings.addSkill")}</div>
+      <textarea
+        className="settings-textarea"
+        aria-label="SKILL.md"
+        value={skillContent}
+        onChange={(e) => setSkillContent(e.target.value)}
+        readOnly={savingSkill}
+      />
+      <button className="settings-btn settings-btn-primary settings-btn-full" onClick={handleSaveSkill} disabled={savingSkill}>
+        {savingSkill ? t("settings.saving") : t("settings.saveDoc")}
+      </button>
+    </div>
+  );
+
+  const renderSkillRow = (skill: SkillSummary) => (
+    <div key={skill.name} className="settings-doc-row settings-skill-row">
+      <div className="settings-skill-info">
+        <div className="settings-doc-row-title">
+          {skill.name}
+          {!skill.valid && <span className="settings-skill-invalid">{t("settings.skillInvalid")}</span>}
+        </div>
+        {skill.description && <div className="settings-doc-row-meta">{skill.description}</div>}
+        {skill.error && <div className="settings-doc-row-meta settings-skill-error">{skill.error}</div>}
+      </div>
+      <div className="settings-skill-actions">
+        <label className="settings-skill-toggle">
+          <input
+            type="checkbox"
+            checked={skill.enabled}
+            disabled={!skill.valid}
+            onChange={(e) => handleToggleSkill(skill.name, e.target.checked)}
+          />
+          {t("settings.skillEnabled")}
+        </label>
+        {/* The API rejects these names, so the folder can only be fixed on disk. */}
+        {SKILL_NAME_RE.test(skill.name) && (
+          <>
+            <button className="settings-btn settings-btn-secondary" onClick={() => handleEditSkill(skill.name)}>
+              {t("settings.editDoc")}
+            </button>
+            <button className="settings-btn settings-btn-secondary" onClick={() => handleDeleteSkill(skill.name)}>
+              {t("ssh.delete")}
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+
   const renderAgentBehaviorSection = () => (
     <div className="settings-section-body">
-      {!editingDoc ? (
+      {editingSkill ? (
+        renderSkillEditor(editingSkill)
+      ) : !editingDoc ? (
         <>
           <p className="settings-section-desc" style={{ padding: 0, marginBottom: "12px" }}>
             {t("settings.docListIntro")}
@@ -1677,6 +1869,32 @@ export default function SettingsPanel() {
               </button>
             </div>
           </div>
+          <div className="settings-skills-header">
+            <div>
+              <div className="settings-doc-row-title">{t("settings.skills")}</div>
+              <div className="settings-help">{t("settings.skillsHelp")}</div>
+            </div>
+            <button className="settings-btn settings-btn-secondary" onClick={handleAddSkill}>
+              {t("settings.addSkill")}
+            </button>
+          </div>
+          {skillsStatus === "error" && (
+            <div className="settings-error" role="alert">
+              <span>{t("settings.skillsLoadFailed")}</span>
+              <button
+                className="settings-btn settings-btn-secondary"
+                onClick={handleRetrySkills}
+                disabled={retryingSkills}
+              >
+                {t("settings.skillsRetry")}
+              </button>
+            </div>
+          )}
+          {skillsStatus === "ready" && skills.length === 0 && (
+            <div className="settings-help">{t("settings.noSkills")}</div>
+          )}
+          {/* A failed reload keeps the last loaded rows below the error. */}
+          {skills.length > 0 && <div className="settings-doc-list">{skills.map(renderSkillRow)}</div>}
         </>
       ) : editingDoc === "agents" ? (
         <div className="settings-field">

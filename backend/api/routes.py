@@ -45,6 +45,7 @@ from backend.agent.codex_reasoning import (
     resolve_codex_reasoning_effort,
 )
 from backend.agent.graph import get_graph
+from backend.agent.skills import SkillRecord, get_skill_store
 from backend.agent.tools.terminal_legacy import get_terminal_context_raw
 from backend.config import UserConfig, AgentDocs, settings
 
@@ -440,6 +441,109 @@ async def get_memory_md() -> dict:
 async def put_memory_md(payload: DocContent) -> dict:
     """Save AI long-term memory (memory.md); auto-backup to .bak before write."""
     AgentDocs.write_memory(payload.content)
+    return {"success": True}
+
+
+class SkillCreate(BaseModel):
+    name: str
+    content: str
+
+
+class SkillUpdate(BaseModel):
+    content: str
+
+
+class SkillEnabled(BaseModel):
+    enabled: bool
+
+
+def _skill_payload(record: SkillRecord, include_content: bool = False) -> dict:
+    payload = {
+        "name": record.name,
+        "description": record.description,
+        "enabled": record.enabled,
+        "valid": record.valid,
+        "error": record.error,
+    }
+    if include_content:
+        payload["content"] = record.content
+    return payload
+
+
+def _skill_write_error(action: str, name: str, exc: OSError) -> HTTPException:
+    """Log a failed store write and build a 500 whose detail the UI can toast."""
+    logger.error("Failed to %s skill %r", action, name, exc_info=exc)
+    # strerror omits the server path that str(exc) includes; the log keeps it.
+    return HTTPException(
+        status_code=500, detail=f"Failed to {action} skill: {exc.strerror or exc}"
+    )
+
+
+@router.get("/settings/skills")
+async def list_skills() -> dict:
+    """List all skills, including invalid ones, without their content."""
+    return {"skills": [_skill_payload(item) for item in get_skill_store().list_skills()]}
+
+
+@router.post("/settings/skills")
+async def create_skill(payload: SkillCreate) -> dict:
+    """Create a skill; the frontmatter name must match the requested name."""
+    try:
+        record = get_skill_store().create_skill(payload.name, payload.content)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise _skill_write_error("create", payload.name, exc) from exc
+    return _skill_payload(record, include_content=True)
+
+
+@router.get("/settings/skills/{name}")
+async def get_skill(name: str) -> dict:
+    """Return one skill with its content; an invalid name is reported as not found."""
+    try:
+        record = get_skill_store().get_skill(name)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return _skill_payload(record, include_content=True)
+
+
+@router.put("/settings/skills/{name}")
+async def update_skill(name: str, payload: SkillUpdate) -> dict:
+    """Replace a skill's content; renaming through the frontmatter is rejected."""
+    try:
+        record = get_skill_store().update_skill(name, payload.content)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise _skill_write_error("update", name, exc) from exc
+    return _skill_payload(record, include_content=True)
+
+
+@router.put("/settings/skills/{name}/enabled")
+async def set_skill_enabled(name: str, payload: SkillEnabled) -> dict:
+    """Enable or disable a valid skill."""
+    try:
+        record = get_skill_store().set_enabled(name, payload.enabled)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise _skill_write_error("update", name, exc) from exc
+    return _skill_payload(record)
+
+
+@router.delete("/settings/skills/{name}")
+async def delete_skill(name: str) -> dict:
+    """Delete a skill and its enabled state; deleting a missing skill succeeds."""
+    try:
+        get_skill_store().delete_skill(name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise _skill_write_error("delete", name, exc) from exc
     return {"success": True}
 
 

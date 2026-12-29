@@ -19,6 +19,7 @@ from backend.agent.codex_protocol import (
 )
 from backend.agent.core.approval import request_approval
 from backend.agent.core.state import AgentState
+from backend.agent.skills import get_skill_store
 from backend.config import settings, UserConfig
 from backend.terminal.session_manager import get_session_manager
 
@@ -155,7 +156,12 @@ class AgentBuilder:
         messages = list(state["messages"])
 
         # Re-render the system prompt each round (terminal list refreshed live)
-        system_content = self.prompt + _render_user_docs() + _render_terminal_block()
+        system_content = (
+            self.prompt
+            + _render_user_docs()
+            + get_skill_store().render_catalog()
+            + _render_terminal_block()
+        )
 
         # Lightweight agent (terminal) compat: if state carries the active terminal's raw context, inject it too
         terminal_output = state.get("terminal_output", "")

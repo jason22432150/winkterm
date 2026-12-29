@@ -25,6 +25,7 @@ from backend.agent.core.approval import cancel_all as cancel_all_approvals, reso
 from backend.agent.core.approval import request_approval
 from backend.agent.core.state import AgentState
 from backend.agent.registry.loader import AgentRegistry
+from backend.agent.skills import get_skill_store
 from backend.agent.tools import get_tools
 from backend.agent.tools.terminal_legacy import get_terminal_context_raw
 from backend.api import chat_store
@@ -383,6 +384,9 @@ class ChatWSHandler:
                 )
                 agent_config = AgentRegistry().get(agent_key)
                 instructions = agent_config.load_prompt(lang="en") if agent_config else ""
+                # This path bypasses the graph's _llm_call, so inject the skill catalog
+                # here too. Re-read each turn; it is "" when no skill is enabled.
+                instructions += get_skill_store().render_catalog()
                 if terminal_output:
                     instructions += f"\n\nTERMINAL CONTEXT:\n{terminal_output}"
 

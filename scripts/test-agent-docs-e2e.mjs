@@ -70,7 +70,8 @@ async function getAgentDocsView(page) {
   return page.evaluate(() => {
     const panel = document.querySelector(".settings-section-panel");
     if (!panel) return null;
-    const rows = [...panel.querySelectorAll(".settings-doc-row")].map((row) => ({
+    // Skill rows share the .settings-doc-row class but are not documents.
+    const rows = [...panel.querySelectorAll(".settings-doc-row:not(.settings-skill-row)")].map((row) => ({
       title: row.querySelector(".settings-doc-row-title")?.textContent?.trim() || "",
       meta: row.querySelector(".settings-doc-row-meta")?.textContent?.trim() || "",
       button: row.querySelector("button")?.textContent?.trim() || "",
@@ -93,7 +94,7 @@ async function getAgentDocsView(page) {
 
 async function openDocEditor(page, filename) {
   await page.evaluate((expectedFilename) => {
-    const rows = [...document.querySelectorAll(".settings-doc-row")];
+    const rows = [...document.querySelectorAll(".settings-doc-row:not(.settings-skill-row)")];
     const row = rows.find(
       (item) => item.querySelector(".settings-doc-row-meta")?.textContent?.trim() === expectedFilename
     );
