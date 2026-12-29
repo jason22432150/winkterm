@@ -147,6 +147,8 @@ class SkillStore:
             "\n\n<skills>\n"
             "Use a skill when its description matches the task. "
             "Call read_skill(name) before following it.\n"
+            "If the user message contains @name matching a catalog entry, "
+            "call read_skill(name) first.\n"
             f"{body}\n</skills>"
         )
 

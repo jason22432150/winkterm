@@ -203,3 +203,24 @@ def test_update_and_delete_skill(store: SkillStore) -> None:
     assert store.list_skills() == []
     # Recreating must not inherit the deleted skill's disabled state.
     assert store.create_skill("nginx-502", VALID).enabled is True
+
+
+MENTION_RULE = (
+    "If the user message contains @name matching a catalog entry, "
+    "call read_skill(name) first."
+)
+
+
+def test_catalog_includes_mention_rule(store: SkillStore) -> None:
+    store.create_skill("nginx-502", VALID)
+    catalog = store.render_catalog()
+    assert MENTION_RULE in catalog
+    assert "Use a skill when its description matches the task." in catalog
+    assert "- nginx-502:" in catalog
+
+
+def test_empty_catalog_omits_mention_rule(store: SkillStore) -> None:
+    assert store.render_catalog() == ""
+    store.create_skill("nginx-502", VALID)
+    store.set_enabled("nginx-502", False)
+    assert store.render_catalog() == ""

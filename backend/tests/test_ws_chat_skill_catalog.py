@@ -86,6 +86,10 @@ def test_codex_sidebar_includes_catalog(
     assert len(captured) == 1
     assert captured[0].count(store.render_catalog()) == 1
     assert CATALOG_LINE in captured[0]
+    assert (
+        "If the user message contains @name matching a catalog entry, "
+        "call read_skill(name) first."
+    ) in captured[0]
     assert "Check nginx -t first." not in captured[0]
     assert TERMINAL_OUTPUT in captured[0]
 
