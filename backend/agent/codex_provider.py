@@ -31,7 +31,6 @@ from backend.agent.codex_protocol import codex_input_from_messages
 
 CODEX_TIMEOUT_SECONDS = 180
 CODEX_WS_URL = "wss://chatgpt.com/backend-api/codex/responses"
-CODEX_DEFAULT_MODEL = "gpt-5.4-mini"
 # Reported on Codex WebSocket as codex_cli_rs; WinkTerm implements the protocol in-process.
 # Empty env/config follows the local `codex --version`; this constant is the last-resort fallback.
 WINKTERM_CODEX_CLIENT_VERSION = "0.142.5"
@@ -50,7 +49,7 @@ def is_codex_model_allowed(model: str | None) -> bool:
 
 
 def normalize_codex_model(model: str | None) -> str:
-    """Return the selected model, defaulting only when no model was selected."""
+    """Return the selected model; empty selection is rejected."""
     return validate_codex_model(model)
 
 
@@ -58,7 +57,9 @@ def validate_codex_model(model: str | None) -> str:
     """Like normalize_codex_model but raises when the user picked a non-Codex model id."""
     name = (model or "").strip()
     if not name:
-        return CODEX_DEFAULT_MODEL
+        raise CodexProviderError(
+            "No Codex model selected. Choose a visible model from the Codex catalog."
+        )
     if is_codex_model_allowed(name):
         return name
     raise CodexProviderError(
@@ -889,7 +890,7 @@ def _codex_headers(tokens: dict) -> tuple[dict, str]:
 
 
 def _codex_request(prompt: str, model: str | None) -> dict:
-    model_name = model or CODEX_DEFAULT_MODEL
+    model_name = validate_codex_model(model)
     return {
         "type": "response.create",
         "model": model_name,

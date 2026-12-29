@@ -175,21 +175,14 @@ const CheckIcon = () => (
 
 const GITHUB_REPO_URL = "https://github.com/Cznorth/winkterm";
 
-const CODEX_MODEL_PRESETS: ModelInfo[] = [
-  { id: "gpt-5.4-mini", name: "GPT-5.4 mini (Codex)", provider: "codex" },
-  { id: "gpt-5.5", name: "GPT-5.5 (Codex)", provider: "codex" },
-];
-
-
 function sanitizeSettingsFromApi(data: Record<string, unknown>): Settings {
   const apiFormat = (data.api_format as Settings["api_format"]) || "openai";
   let models = (data.models as ModelInfo[]) || [];
   let selectedModel = (data.selected_model as string) || "";
   if (apiFormat === "codex") {
-    const codexModels = models.filter((m) => isCodexModelId(m.id));
-    models = codexModels.length ? codexModels : [...CODEX_MODEL_PRESETS];
+    models = models.filter((m) => isCodexModelId(m.id));
     if (!isCodexModelId(selectedModel)) {
-      selectedModel = "gpt-5.4-mini";
+      selectedModel = "";
     }
   }
   return {
@@ -415,7 +408,7 @@ export default function SettingsPanel() {
     if (isCodexMode) {
       if (isCodexModelId(settings.selected_model)) return settings.selected_model;
       const fromList = (settings.models || []).map((m) => m.id).find(isCodexModelId);
-      return fromList || "gpt-5.4-mini";
+      return fromList || "";
     }
     return settings.selected_model || settings.models?.[0]?.id || "";
   })();
@@ -545,7 +538,7 @@ export default function SettingsPanel() {
       if (fetchedIds[0]) return fetchedIds[0];
       if (isCodexModelId(settings.selected_model)) return settings.selected_model;
       const fromList = (settings.models || []).map((m) => m.id).find(isCodexModelId);
-      return fromList || "gpt-5.4-mini";
+      return fromList || "";
     }
     return settings.selected_model || fetched[0]?.id || settings.models?.[0]?.id || "";
   };
@@ -1034,12 +1027,12 @@ export default function SettingsPanel() {
       if (format !== "codex") {
         return { ...prev, api_format: format };
       }
-      const selected = isCodexModelId(prev.selected_model) ? prev.selected_model : "gpt-5.4-mini";
+      const selected = isCodexModelId(prev.selected_model) ? prev.selected_model : "";
       const models = (prev.models || []).filter((m) => isCodexModelId(m.id));
       return {
         ...prev,
         api_format: format,
-        models: models.length ? models : [...CODEX_MODEL_PRESETS],
+        models,
         selected_model: selected,
       };
     });

@@ -26,7 +26,6 @@ from langchain_openai import ChatOpenAI
 from langchain_anthropic import ChatAnthropic
 
 from backend.agent.codex_provider import (
-    CODEX_DEFAULT_MODEL,
     CodexProviderError,
     codex_login,
     codex_logout,
@@ -315,7 +314,7 @@ async def save_settings(payload: SettingsModel) -> dict:
         if selected and not is_codex_model_allowed(selected) and "selected_model" in data:
             raise HTTPException(status_code=422, detail="Invalid Codex model ID")
         if not is_codex_model_allowed(selected):
-            data["selected_model"] = CODEX_DEFAULT_MODEL
+            data["selected_model"] = ""
         if "models" in data and data["models"] is not None:
             data["models"] = [
                 m for m in data["models"]
@@ -484,8 +483,10 @@ async def stream_test(req: StreamTestRequest) -> StreamingResponse:
     model = req.model.strip()
     if not model:
         user_config = UserConfig.load()
-        model = user_config.get("selected_model") or (CODEX_DEFAULT_MODEL if req.api_format == "codex" else settings.effective_model)
+        model = user_config.get("selected_model") or ("" if req.api_format == "codex" else settings.effective_model)
 
+    if req.api_format == "codex" and not model:
+        raise HTTPException(status_code=400, detail="缺少 model")
     if req.api_format != "codex" and (not api_key or not req.base_url or not model):
         raise HTTPException(status_code=400, detail="缺少 base_url、api_key 或 model")
 
