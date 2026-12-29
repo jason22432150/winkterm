@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 import uuid
+from urllib.parse import urlsplit
 import webbrowser
 import httpx
 from datetime import datetime
@@ -38,6 +39,7 @@ from backend.agent.codex_provider import (
     validate_codex_authorization,
     validate_codex_model,
 )
+from backend.agent.codex_catalog import discover_codex_models
 from backend.agent.graph import get_graph
 from backend.agent.tools.terminal_legacy import get_terminal_context_raw
 from backend.config import UserConfig, AgentDocs, settings
@@ -310,6 +312,8 @@ async def save_settings(payload: SettingsModel) -> dict:
     merged_format = data.get("api_format", original.get("api_format", "openai"))
     if merged_format == "codex":
         selected = data.get("selected_model", original.get("selected_model"))
+        if selected and not is_codex_model_allowed(selected) and "selected_model" in data:
+            raise HTTPException(status_code=422, detail="Invalid Codex model ID")
         if not is_codex_model_allowed(selected):
             data["selected_model"] = CODEX_DEFAULT_MODEL
         if "models" in data and data["models"] is not None:
@@ -417,18 +421,24 @@ async def put_memory_md(payload: DocContent) -> dict:
 async def fetch_models(req: ModelsRequest) -> dict:
     """Fetch available model list from the API."""
     if req.api_format == "codex":
-        return {
-            "models": [
-                {"id": "gpt-5.4-mini", "name": "GPT-5.4 mini (Codex，推荐)", "provider": "codex"},
-                {"id": "gpt-5.5", "name": "GPT-5.5 (Codex)", "provider": "codex"},
-            ]
-        }
+        return await discover_codex_models()
 
     # If api_key contains ****, use the original key from the config file
     api_key = req.api_key
     if "****" in api_key:
         config = UserConfig.load()
         api_key = config.get("api_key", "")
+
+    if not api_key.strip():
+        try:
+            parsed = urlsplit(req.base_url)
+            local = (req.api_format == "openai" and parsed.scheme in {"http", "https"}
+                     and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+                     and not parsed.username and not parsed.password)
+        except ValueError:
+            local = False
+        if not local:
+            return {"models": [], "error": "API key required for non-local providers"}
 
     try:
         if req.api_format == "anthropic":
@@ -437,7 +447,7 @@ async def fetch_models(req: ModelsRequest) -> dict:
             headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
         else:
             url = req.base_url.rstrip("/") + "/models"
-            headers = {"Authorization": f"Bearer {api_key}"}
+            headers = {"Authorization": f"Bearer {api_key}"} if api_key.strip() else {}
 
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.get(url, headers=headers)
@@ -474,7 +484,7 @@ async def stream_test(req: StreamTestRequest) -> StreamingResponse:
     model = req.model.strip()
     if not model:
         user_config = UserConfig.load()
-        model = user_config.get("selected_model") or settings.effective_model
+        model = user_config.get("selected_model") or (CODEX_DEFAULT_MODEL if req.api_format == "codex" else settings.effective_model)
 
     if req.api_format != "codex" and (not api_key or not req.base_url or not model):
         raise HTTPException(status_code=400, detail="缺少 base_url、api_key 或 model")

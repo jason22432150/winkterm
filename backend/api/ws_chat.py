@@ -379,7 +379,7 @@ class ChatWSHandler:
             user_config = UserConfig.load()
             if user_config.get("api_format") == "codex":
                 model_name = normalize_codex_model(
-                    user_config.get("selected_model") or settings.effective_model
+                    user_config.get("selected_model")
                 )
                 agent_config = AgentRegistry().get(agent_key)
                 instructions = agent_config.load_prompt(lang="en") if agent_config else ""

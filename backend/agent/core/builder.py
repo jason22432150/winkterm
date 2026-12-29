@@ -125,7 +125,7 @@ class AgentBuilder:
         selected_model = user_config.get("selected_model")
 
         model_name = selected_model or (
-            settings.effective_model if self.model == "default" else self.model
+            None if self.model == "default" else self.model
         )
 
         if api_format == "anthropic":

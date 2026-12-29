@@ -6,6 +6,7 @@ import hashlib
 import http.server
 import json
 import platform
+import re
 import secrets
 import shutil
 import ssl
@@ -31,9 +32,6 @@ from backend.agent.codex_protocol import codex_input_from_messages
 CODEX_TIMEOUT_SECONDS = 180
 CODEX_WS_URL = "wss://chatgpt.com/backend-api/codex/responses"
 CODEX_DEFAULT_MODEL = "gpt-5.4-mini"
-CODEX_PREMIUM_MODEL = "gpt-5.5"
-CODEX_FALLBACK_MODEL = "gpt-5.4-mini"
-CODEX_ALLOWED_MODEL_IDS: frozenset[str] = frozenset({"gpt-5.5", "gpt-5.4-mini"})
 # Reported on Codex WebSocket as codex_cli_rs; WinkTerm implements the protocol in-process.
 # Default matches @openai/codex npm dist-tags.latest; override via env or ~/.winkterm/config.json.
 WINKTERM_CODEX_CLIENT_VERSION = "0.142.5"
@@ -47,15 +45,13 @@ def _is_codex_version_gate_error(message: str) -> bool:
 def is_codex_model_allowed(model: str | None) -> bool:
     if not model or not str(model).strip():
         return False
-    return str(model).strip() in CODEX_ALLOWED_MODEL_IDS
+    # Validate identifier shape, not account entitlement. The provider decides availability.
+    return bool(re.fullmatch(r"gpt-[0-9][a-z0-9.-]{0,79}", str(model).strip()))
 
 
 def normalize_codex_model(model: str | None) -> str:
-    """Return a Codex WebSocket model id; fall back to default when missing or invalid."""
-    name = (model or "").strip()
-    if name in CODEX_ALLOWED_MODEL_IDS:
-        return name
-    return CODEX_DEFAULT_MODEL
+    """Return the selected model, defaulting only when no model was selected."""
+    return validate_codex_model(model)
 
 
 def validate_codex_model(model: str | None) -> str:
@@ -63,12 +59,11 @@ def validate_codex_model(model: str | None) -> str:
     name = (model or "").strip()
     if not name:
         return CODEX_DEFAULT_MODEL
-    if name in CODEX_ALLOWED_MODEL_IDS:
+    if is_codex_model_allowed(name):
         return name
-    allowed = ", ".join(sorted(CODEX_ALLOWED_MODEL_IDS))
     raise CodexProviderError(
         f"The '{name}' model is not supported when using Codex with a ChatGPT account. "
-        f"Use one of: {allowed}."
+        "Choose a visible model from the Codex catalog."
     )
 
 
@@ -979,25 +974,14 @@ async def stream_codex_response(
     tools: list | None = None,
 ) -> AsyncIterator[dict]:
     model_name = normalize_codex_model(model)
-    try:
-        async for event in _stream_codex_response_once(
-            instructions=instructions,
-            input_items=input_items,
-            model=model_name,
-            tools=tools,
-        ):
-            yield event
-    except CodexProviderError as e:
-        if model_name == CODEX_PREMIUM_MODEL and _is_codex_version_gate_error(str(e)):
-            async for event in _stream_codex_response_once(
-                instructions=instructions,
-                input_items=input_items,
-                model=CODEX_FALLBACK_MODEL,
-                tools=tools,
-            ):
-                yield event
-        else:
-            raise
+    async for event in _stream_codex_response_once(
+        instructions=instructions,
+        input_items=input_items,
+        model=model_name,
+        tools=tools,
+    ):
+        yield event
+
 
 
 async def stream_codex(prompt: str, model: str | None = None) -> AsyncIterator[str]:
@@ -1023,10 +1007,4 @@ async def _run_codex_websocket(prompt: str, model: str | None = None) -> str:
 
 
 async def run_codex(prompt: str, model: str | None = None) -> str:
-    name = normalize_codex_model(model)
-    try:
-        return await _run_codex_websocket(prompt, name)
-    except CodexProviderError as e:
-        if name == CODEX_PREMIUM_MODEL and _is_codex_version_gate_error(str(e)):
-            return await _run_codex_websocket(prompt, CODEX_FALLBACK_MODEL)
-        raise
+    return await _run_codex_websocket(prompt, normalize_codex_model(model))

@@ -379,5 +379,12 @@
   "settings.terminalFontApply": "套用",
   "settings.terminalFontSize": "終端機字體大小",
   "settings.terminalFontAutoSize": "自動（桌面 14／手機 11）",
-  "settings.terminalFontPreview": "字體預覽"
+  "settings.terminalFontPreview": "字體預覽",
+  "settings.codexCatalogCli": "來源：本機 Codex CLI 模型目錄。",
+  "settings.codexCatalogCache": "來源：本機 Codex 快取，可能不是最新資料。",
+  "settings.codexCatalogEntitlement": "目錄不代表 WinkTerm 登入帳號的模型使用權限；實際使用時由服務端驗證。",
+  "settings.codexCatalogUnavailable": "無法讀取 Codex 模型目錄。請安裝或更新本機 Codex CLI 後重試；已設定的模型會保留。",
+  "settings.codexCatalogImported": "模型已加入待儲存清單；核取方塊僅供手動測試。",
+  "settings.codexCatalogPreviouslySaved": "先前已儲存，未出現在本次目錄",
+  "settings.codexModelInvalid": "Codex 模型 ID 無效，請從目錄選擇。"
 }
