@@ -23,10 +23,13 @@ from backend.agent.codex_protocol import (
 )
 from backend.agent.core.approval import cancel_all as cancel_all_approvals, resolve_approval
 from backend.agent.core.approval import request_approval
+from backend.agent.core.builder import _codex_tool_schema
 from backend.agent.core.state import AgentState
+from backend.agent.mcp_manager import get_mcp_manager
 from backend.agent.registry.loader import AgentRegistry
 from backend.agent.skills import get_skill_store
 from backend.agent.tools import get_tools
+from backend.agent.tools.mcp_tools import build_mcp_langchain_tools
 from backend.agent.tools.terminal_legacy import get_terminal_context_raw
 from backend.api import chat_store
 from backend.config import UserConfig, settings
@@ -36,24 +39,6 @@ if TYPE_CHECKING:
     from langgraph.graph import CompiledGraph
 
 logger = logging.getLogger("ws_chat")
-
-
-def _codex_tool_schema(tool: Any) -> dict:
-    schema = tool.args_schema.model_json_schema() if getattr(tool, "args_schema", None) else {
-        "type": "object",
-        "properties": {},
-    }
-    schema.pop("title", None)
-    schema.setdefault("type", "object")
-    schema.setdefault("properties", {})
-    schema.setdefault("required", [])
-    schema["additionalProperties"] = False
-    return {
-        "type": "function",
-        "name": tool.name,
-        "description": getattr(tool, "description", "") or tool.name,
-        "parameters": schema,
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -301,8 +286,7 @@ class ChatWSHandler:
         # ask mode reuses craft's full toolset, but confirms each tool before running
         ask_mode = self.current_mode == "ask"
         agent_key = "craft" if ask_mode else self.current_mode
-        agent = self.agents.get(agent_key)
-        if not agent:
+        if agent_key not in self.agents:
             await self._send_error(f"Agent 未加载: {agent_key}")
             return
 
@@ -341,7 +325,8 @@ class ChatWSHandler:
         # Build messages: history + the current user message
         messages = list(history)
 
-        # ask-mode approval broadcast: push tool_approval to all subscribers of this conv
+        # Approval broadcast: push tool_approval to all subscribers of this conv.
+        # Needed in every mode, because an MCP server can require approval by itself.
         async def _approval_emit(msg: dict) -> None:
             await _broadcast(conv_id, msg)
 
@@ -353,7 +338,7 @@ class ChatWSHandler:
             "llm_calls": 0,
             "waiting_user": False,
             "ask_mode": ask_mode,
-            "approval_emit": _approval_emit if ask_mode else None,
+            "approval_emit": _approval_emit,
         }
 
         # Send the start marker (broadcast to all subscribers)
@@ -391,6 +376,7 @@ class ChatWSHandler:
                     instructions += f"\n\nTERMINAL CONTEXT:\n{terminal_output}"
 
                 codex_tool_list = get_tools(agent_config.tool_modules if agent_config else [])
+                codex_tool_list.extend(build_mcp_langchain_tools())
                 codex_tool_map = {tool.name: tool for tool in codex_tool_list}
                 codex_tool_schemas = [_codex_tool_schema(tool) for tool in codex_tool_list]
                 codex_input = codex_input_from_messages(messages)
@@ -461,7 +447,7 @@ class ChatWSHandler:
                             tool_result = f"Tool {tool_name} does not exist."
                         else:
                             approved = True
-                            if ask_mode:
+                            if ask_mode or get_mcp_manager().requires_approval(tool_name):
                                 approved = await request_approval(_approval_emit, tool_name, tool_args)
                             if not approved:
                                 tool_result = "Skipped: the user denied this tool call."
@@ -516,6 +502,9 @@ class ChatWSHandler:
                             output=tool_result,
                         )
             else:
+                # Not the graph from connect time: MCP changes rebuild graphs while
+                # this socket stays open.
+                agent = get_agent(agent_key, lang="en")
                 async for event in agent.astream_events(state, config=config, version="v2"):
                     # Check the stop flag
                     if self._stop_requested:

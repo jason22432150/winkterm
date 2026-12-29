@@ -10,6 +10,8 @@ from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
+from backend.agent.factory import AgentFactory
+from backend.agent.mcp_manager import get_mcp_manager
 from backend.config import settings
 from backend.api.routes import APP_VERSION, router as http_router
 from backend.api.ws_routes import router as ws_router
@@ -19,8 +21,29 @@ from backend.api.sessions_routes import router as sessions_router
 from backend.api.auth_routes import router as auth_router, require_web_auth
 from backend.terminal.session_manager import get_session_manager
 
+logger = logging.getLogger("main")
+
 # Check if running in PyInstaller bundle
 IS_FROZEN = getattr(sys, 'frozen', False)
+
+
+async def _start_mcp() -> None:
+    """Connect the MCP servers; the app also works without them, so never raise."""
+    manager = get_mcp_manager()
+    # The manager cannot import the factory, which depends on it through the tools.
+    manager.on_tools_changed = AgentFactory().reload
+    try:
+        await manager.start()
+    except Exception:
+        logger.exception("MCP servers could not be started")
+
+
+async def _stop_mcp() -> None:
+    """Close the MCP servers; never raise, so the terminals are still shut down."""
+    try:
+        await get_mcp_manager().stop()
+    except Exception:
+        logger.exception("MCP servers could not be stopped cleanly")
 
 
 @asynccontextmanager
@@ -44,8 +67,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     print(f"  Loki        : {settings.loki_url}")
     print("=" * 50)
     try:
+        await _start_mcp()
         yield
     finally:
+        await _stop_mcp()
         # A reload replaces the entire backend process. WebSocket disconnects keep
         # terminals alive during normal reconnects, but process shutdown must not
         # leave their shell children orphaned.
@@ -91,6 +116,8 @@ async def exit_app():
     import os
     import threading
 
+    # os._exit skips the lifespan cleanup, so stop the child processes here.
+    await _stop_mcp()
     await get_session_manager().shutdown()
 
     def do_exit():
