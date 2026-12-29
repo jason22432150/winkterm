@@ -15,7 +15,8 @@
   border: 1px solid var(--border-default);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-lg);
-  overflow: hidden;
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
 }
 
 .language-selector-header {

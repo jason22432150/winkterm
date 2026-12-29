@@ -2,7 +2,17 @@
 
 import { createContext, useContext, useState, useEffect, useCallback, ReactNode } from "react";
 
-export type Locale = "zh" | "en" | "fr";
+import zhTW from "./zh-TW.json";
+
+export type Locale = "zh" | "zh-TW" | "en" | "fr";
+
+export function isLocale(value: unknown): value is Locale {
+  return value === "zh" || value === "zh-TW" || value === "en" || value === "fr";
+}
+
+export function localeTag(locale: Locale): string {
+  return locale === "zh" ? "zh-CN" : locale;
+}
 
 const translations = {
   // === Layout ===
@@ -602,6 +612,13 @@ const translations = {
 } as const;
 
 type TranslationKey = keyof typeof translations;
+const traditionalTranslations: Record<TranslationKey, string> = zhTW;
+
+export function translate(key: TranslationKey, locale: Locale): string {
+  const entry = translations[key];
+  if (!entry) return key;
+  return locale === "zh-TW" ? traditionalTranslations[key] : entry[locale] || entry.en || key;
+}
 
 interface I18nContextType {
   locale: Locale;
@@ -619,23 +636,22 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   const [locale, setLocaleState] = useState<Locale>("en");
 
   useEffect(() => {
-    const saved = localStorage.getItem("winkterm-language") as Locale | null;
-    if (saved && (saved === "zh" || saved === "en" || saved === "fr")) {
+    const saved = localStorage.getItem("winkterm-language");
+    if (isLocale(saved)) {
       setLocaleState(saved);
+      document.documentElement.lang = localeTag(saved);
     }
   }, []);
 
   const setLocale = useCallback((lang: Locale) => {
     setLocaleState(lang);
     localStorage.setItem("winkterm-language", lang);
-    document.documentElement.lang = lang === "zh" ? "zh-CN" : lang === "fr" ? "fr" : "en";
+    document.documentElement.lang = localeTag(lang);
   }, []);
 
   const t = useCallback(
     (key: TranslationKey): string => {
-      const entry = translations[key];
-      if (!entry) return key;
-      return entry[locale] || entry["en"] || key;
+      return translate(key, locale);
     },
     [locale]
   );
