@@ -5,23 +5,23 @@ import type { SerializeAddon } from "@xterm/addon-serialize";
 import { getWebSocket } from "@/lib/websocket";
 import { xtermDarkTheme, xtermLightTheme } from "@/lib/theme";
 import { useI18n } from "@/lib/i18n";
+import { useTerminalFont } from "@/lib/terminalFontContext";
+import { terminalFontStack, terminalFontSize } from "@/lib/terminalFonts";
 import { useToast } from "@/lib/toast";
 import axios from "@/lib/axios";
 
 const DEBUG = process.env.NODE_ENV === "development";
 const SCREEN_SYNC_DELAY = 200; // Debounce delay (ms)
 
-const DESKTOP_FONT_SIZE = 14;
-const MOBILE_FONT_SIZE = 11;
 const DESKTOP_LINE_HEIGHT = 1.4;
 const MOBILE_LINE_HEIGHT = 1.15;
 
-function getTerminalFontSettings(isCompact: boolean) {
+function getTerminalFontSettings(isCompact: boolean, size: number) {
   const mobile =
     isCompact ||
     (typeof window !== "undefined" && window.matchMedia("(max-width: 768px)").matches);
   return {
-    fontSize: mobile ? MOBILE_FONT_SIZE : DESKTOP_FONT_SIZE,
+    fontSize: terminalFontSize(size, mobile),
     lineHeight: mobile ? MOBILE_LINE_HEIGHT : DESKTOP_LINE_HEIGHT,
   };
 }
@@ -62,6 +62,9 @@ export function useTerminal(
   // i18n + toast for connection-failure notifications.
   const { t } = useI18n();
   const toast = useToast();
+  const { preferences } = useTerminalFont();
+  const fontPrefsRef = useRef(preferences);
+  fontPrefsRef.current = preferences;
   // Store cleanup functions
   const unsubRef = useRef<{ msg?: () => void; status?: () => void; reconnectFailed?: () => void }>({});
 
@@ -100,10 +103,10 @@ export function useTerminal(
       return;
     }
 
-    const { fontSize, lineHeight } = getTerminalFontSettings(isCompact);
+    const { fontSize, lineHeight } = getTerminalFontSettings(isCompact, fontPrefsRef.current.size);
     const term = new Terminal({
       theme: resolvedTheme === "light" ? xtermLightTheme : xtermDarkTheme,
-      fontFamily: "'Cascadia Code', 'Fira Code', 'JetBrains Mono', Consolas, monospace",
+      fontFamily: terminalFontStack(fontPrefsRef.current.family),
       fontSize,
       lineHeight,
       cursorBlink: true,
@@ -225,15 +228,18 @@ export function useTerminal(
     DEBUG && console.log(`[useTerminal] 初始化完成, sessionId=${sessionId}, type=${terminalType}, cols=`, cols, "rows=", rows);
   }, [containerRef, sessionId, terminalType, sshConnectionId, isCompact, resolvedTheme]);
 
-  // Update font size and refit on mobile/desktop switch
+  // Update existing terminals without recreating the PTY or discarding scrollback.
   useEffect(() => {
     const term = termRef.current;
     const fitAddon = fitAddonRef.current;
     const el = containerRef.current;
     if (!term || !fitAddon || !el) return;
 
-    const { fontSize, lineHeight } = getTerminalFontSettings(isCompact);
-    if (term.options.fontSize === fontSize && term.options.lineHeight === lineHeight) return;
+    const { fontSize, lineHeight } = getTerminalFontSettings(isCompact, preferences.size);
+    const fontFamily = terminalFontStack(preferences.family);
+    if (term.options.fontFamily === fontFamily && term.options.fontSize === fontSize && term.options.lineHeight === lineHeight) return;
+
+    term.options.fontFamily = fontFamily;
 
     term.options.fontSize = fontSize;
     term.options.lineHeight = lineHeight;
@@ -248,7 +254,7 @@ export function useTerminal(
     } catch {
       // ignore fit errors during transitions
     }
-  }, [isCompact, containerRef]);
+  }, [isCompact, containerRef, preferences.family, preferences.size]);
 
   // Update xterm theme when theme changes
   useEffect(() => {

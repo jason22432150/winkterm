@@ -99,6 +99,29 @@ if IS_WINDOWS:
 class WindowAPI:
     """暴露给前端的窗口控制 API"""
 
+    def get_font_families(self) -> list[str]:
+        """Return font families installed on this desktop, never on a remote host."""
+        try:
+            if IS_MACOS:
+                from AppKit import NSFontManager
+                values = NSFontManager.sharedFontManager().availableFontFamilies()
+            elif IS_WINDOWS:
+                import clr
+                clr.AddReference("System.Drawing")
+                from System.Drawing.Text import InstalledFontCollection
+                collection = InstalledFontCollection()
+                try:
+                    values = [str(font.Name) for font in collection.Families]
+                finally:
+                    collection.Dispose()
+            else:
+                import subprocess
+                result = subprocess.run(["fc-list", "--format=%{family}\n"], capture_output=True, text=True, timeout=3, check=True)
+                values = [name for line in result.stdout.splitlines() for name in line.split(",")]
+            return sorted({str(name).strip() for name in values if str(name).strip()}, key=str.casefold)
+        except Exception:
+            return []
+
     def minimize(self):
         """最小化窗口"""
         global _window

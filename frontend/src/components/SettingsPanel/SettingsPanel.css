@@ -957,3 +957,7 @@
     padding: 0 12px;
   }
 }
+
+.settings-font-custom { display: flex; gap: 8px; margin-top: 8px; }
+.settings-font-custom .settings-input { flex: 1; min-width: 0; }
+.settings-font-preview { padding: 12px; border: 1px solid var(--border-default); border-radius: 6px; background: var(--terminal-bg); overflow-x: auto; white-space: pre; line-height: 1.5; }

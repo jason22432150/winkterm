@@ -8,6 +8,8 @@ import { useTheme } from "@/lib/theme";
 import { getApiBaseUrl } from "@/lib/config";
 import { getAccessKey } from "@/lib/auth";
 import "./SettingsPanel.css";
+import TerminalFontSettings from "./TerminalFontSettings";
+import { isCodexModelId, mergeDiscoveredCodexModels, canDiscoverModels } from "@/lib/codexModels";
 
 interface ModelInfo {
   id: string;
@@ -178,7 +180,6 @@ const CODEX_MODEL_PRESETS: ModelInfo[] = [
   { id: "gpt-5.5", name: "GPT-5.5 (Codex)", provider: "codex" },
 ];
 
-const isCodexModelId = (id: string) => CODEX_MODEL_PRESETS.some((m) => m.id === id);
 
 function sanitizeSettingsFromApi(data: Record<string, unknown>): Settings {
   const apiFormat = (data.api_format as Settings["api_format"]) || "openai";
@@ -246,6 +247,8 @@ export default function SettingsPanel() {
   const [fetching, setFetching] = useState(false);
   const [candidateModels, setCandidateModels] = useState<CandidateModel[]>([]);
   const [fetchError, setFetchError] = useState("");
+  const [catalogSource, setCatalogSource] = useState<{ source: string; fetchedAt?: string } | null>(null);
+  const fetchRequestRef = useRef(0);
   const [streamTesting, setStreamTesting] = useState(false);
   const [streamOutput, setStreamOutput] = useState("");
   const [streamError, setStreamError] = useState("");
@@ -630,32 +633,34 @@ export default function SettingsPanel() {
   };
 
   const handleFetchModels = async () => {
-    if (!isCodexMode && (!settings.base_url || !settings.api_key)) return;
+    if (!canDiscoverModels(settings.api_format, settings.base_url, settings.api_key)) return;
+    const requestId = ++fetchRequestRef.current;
     setFetching(true);
     setFetchError("");
+    setCatalogSource(null);
+    setCandidateModels([]);
     try {
       const res = await axios.post("/api/models/fetch", {
         base_url: settings.base_url,
         api_key: settings.api_key,
         api_format: settings.api_format,
       });
+      if (requestId !== fetchRequestRef.current) return;
       if (res.data.error) {
         setFetchError(res.data.error);
         return;
       }
       const fetched: ModelInfo[] = res.data.models || [];
       if (fetched.length === 0) {
-        setFetchError(t("settings.noModelsReturned"));
+        setFetchError(t(isCodexMode ? "settings.codexCatalogUnavailable" : "settings.noModelsReturned"));
         return;
       }
       if (isCodexMode) {
-        const selected = isCodexModelId(settings.selected_model)
-          ? settings.selected_model
-          : (fetched[0]?.id || "gpt-5.4-mini");
-        setSettings((prev) => ({
+        setCatalogSource({ source: res.data.source, fetchedAt: res.data.fetched_at });
+        setSettings((prev) => prev.api_format !== "codex" ? prev : ({
           ...prev,
-          models: fetched,
-          selected_model: selected,
+          models: mergeDiscoveredCodexModels(prev.models || [], fetched),
+          selected_model: isCodexModelId(prev.selected_model) ? prev.selected_model : fetched[0].id,
         }));
       }
       const existingIds = new Set((settings.models || []).map(m => m.id));
@@ -667,9 +672,9 @@ export default function SettingsPanel() {
       })));
     } catch (e: unknown) {
       const err = e as { response?: { data?: { detail?: string } } };
-      setFetchError(err.response?.data?.detail || t("settings.fetchFailed"));
+      if (requestId === fetchRequestRef.current) setFetchError(err.response?.data?.detail || t("settings.fetchFailed"));
     } finally {
-      setFetching(false);
+      if (requestId === fetchRequestRef.current) setFetching(false);
     }
   };
 
@@ -774,6 +779,10 @@ export default function SettingsPanel() {
 
   const handleAddModel = () => {
     if (!newModelId.trim()) return;
+    if (isCodexMode && !isCodexModelId(newModelId)) {
+      setFetchError(t("settings.codexModelInvalid"));
+      return;
+    }
     setSettings(prev => ({
       ...prev,
       models: [...(prev.models || []), {
@@ -970,9 +979,7 @@ export default function SettingsPanel() {
       : t("settings.aiStatusNeedsAuth");
   };
 
-  const canFetchModelsInSetup = isCodexMode
-    ? !!codexStatus?.logged_in
-    : !!(settings.base_url?.trim() && settings.api_key?.trim());
+  const canFetchModelsInSetup = canDiscoverModels(settings.api_format, settings.base_url, settings.api_key);
 
   const handleFetchModelsFromSetup = async () => {
     await handleFetchModels();
@@ -992,6 +999,11 @@ export default function SettingsPanel() {
   };
 
   const setProviderFormat = (format: Settings["api_format"]) => {
+    fetchRequestRef.current++;
+    setFetching(false);
+    setCandidateModels([]);
+    setCatalogSource(null);
+    setFetchError("");
     setSettings((prev) => {
       if (format !== "codex") {
         return { ...prev, api_format: format };
@@ -1335,7 +1347,7 @@ export default function SettingsPanel() {
         <button
           className="settings-btn settings-btn-secondary settings-btn-full"
           onClick={handleFetchModels}
-          disabled={fetching || (!isCodexMode && (!settings.base_url || !settings.api_key))}
+          disabled={fetching || !canFetchModelsInSetup}
         >
           {fetching ? (
             <>
@@ -1365,6 +1377,14 @@ export default function SettingsPanel() {
         </button>
       </div>
 
+      {isCodexMode && catalogSource && (
+        <div className="settings-help" style={{ marginTop: "12px" }}>
+          {t(catalogSource.source === "cache" ? "settings.codexCatalogCache" : "settings.codexCatalogCli")}
+          {catalogSource.fetchedAt ? ` (${catalogSource.fetchedAt})` : ""}{" "}
+          {t("settings.codexCatalogEntitlement")}{" "}
+          {t("settings.codexCatalogImported")}
+        </div>
+      )}
       {fetchError && (
         <div className="settings-error" style={{ marginTop: "12px" }}>
           <span className="settings-error-icon"><ErrorIcon /></span>
@@ -1389,20 +1409,20 @@ export default function SettingsPanel() {
             >
               {t("settings.testSelectedModels")}
             </button>
-            <button
+            {!isCodexMode && <button
               className="settings-btn settings-btn-secondary"
               onClick={handleAddAvailableCandidates}
               disabled={!candidateModels.some(m => m.status === "ok")}
             >
               {t("settings.addAvailableModels")}
-            </button>
-            <button
+            </button>}
+            {!isCodexMode && <button
               className="settings-btn settings-btn-primary"
               onClick={handleAddSelectedCandidates}
               disabled={!candidateModels.some(m => m.selected)}
             >
               {t("settings.addSelectedModels")}
-            </button>
+            </button>}
           </div>
           <div className="settings-candidate-list">
             {candidateModels.map((m) => (
@@ -1474,6 +1494,9 @@ export default function SettingsPanel() {
                   <span className="settings-model-id">{m.id}</span>
                   {m.name && m.name !== m.id && <span className="settings-model-name">{m.name}</span>}
                   <span className="settings-model-provider">{m.provider || "unknown"}</span>
+                  {isCodexMode && catalogSource && !candidateModels.some((candidate) => candidate.id === m.id) && (
+                    <span className="settings-model-name">{t("settings.codexCatalogPreviouslySaved")}</span>
+                  )}
                 </div>
                 <button
                   className="settings-model-remove settings-model-delete"
@@ -1726,6 +1749,7 @@ export default function SettingsPanel() {
           <option value="light">{t("settings.themeLight")}</option>
         </select>
       </div>
+      <TerminalFontSettings />
     </div>
   );
 
