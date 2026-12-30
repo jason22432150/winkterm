@@ -15,6 +15,7 @@ from typing import Optional
 from langchain_core.tools import tool
 
 from backend.agent.tools.truncate import truncate_tool_result
+from backend.utils.diagnostic_locale import diagnostic
 from backend.terminal._term_utils import UnknownKeyError
 from backend.terminal.session_manager import get_session_manager
 
@@ -108,7 +109,7 @@ def terminal_snapshot(
     """
     session = get_session_manager().get_session(terminal_id)
     if not session:
-        return {"ok": False, "error": f"终端不存在: {terminal_id}"}
+        return {"ok": False, "error": diagnostic("终端不存在: ", "終端機不存在: ") + terminal_id}
     try:
         result = session.snapshot(
             since=since,
@@ -149,7 +150,7 @@ async def terminal_input(
     """
     session = get_session_manager().get_session(terminal_id)
     if not session:
-        return {"ok": False, "error": f"终端不存在: {terminal_id}"}
+        return {"ok": False, "error": diagnostic("终端不存在: ", "終端機不存在: ") + terminal_id}
     try:
         result = await session.send(
             data=data,
@@ -190,7 +191,7 @@ async def terminal_exec(
     """
     session = get_session_manager().get_session(terminal_id)
     if not session:
-        return {"ok": False, "error": f"终端不存在: {terminal_id}"}
+        return {"ok": False, "error": diagnostic("终端不存在: ", "終端機不存在: ") + terminal_id}
     try:
         result = await session.exec(
             command=command,
@@ -231,7 +232,7 @@ def get_ssh_runbook(connection_id: str) -> dict:
 
     data = SSHConnectionManager.get_runbook(connection_id)
     if data is None:
-        return {"ok": False, "error": f"SSH 连接不存在: {connection_id}"}
+        return {"ok": False, "error": diagnostic("SSH 连接不存在: ", "SSH 連線不存在: ") + connection_id}
     return {"ok": True, **data}
 
 
@@ -247,7 +248,7 @@ def update_ssh_runbook(connection_id: str, runbook: str) -> dict:
 
     result = SSHConnectionManager.update_runbook(connection_id, runbook)
     if not result.get("success"):
-        return {"ok": False, "error": f"SSH 连接不存在: {connection_id}"}
+        return {"ok": False, "error": diagnostic("SSH 连接不存在: ", "SSH 連線不存在: ") + connection_id}
     return {"ok": True, "connection_id": connection_id}
 
 
@@ -269,7 +270,7 @@ async def ssh_run(
     from backend.ssh.connection_manager import SSHConnectionManager
 
     if not SSHConnectionManager.get_connection(connection_id):
-        return {"ok": False, "error": f"SSH 连接不存在: {connection_id}"}
+        return {"ok": False, "error": diagnostic("SSH 连接不存在: ", "SSH 連線不存在: ") + connection_id}
 
     sm = get_session_manager()
     try:

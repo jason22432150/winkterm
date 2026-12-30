@@ -104,3 +104,27 @@ async def test_shutdown_rejects_new_terminal_sessions() -> None:
 
     with pytest.raises(RuntimeError, match="shutting down"):
         manager.create_session("too-late")
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale, expected", [
+    ("zh-TW", "終端機啟動失敗: SSH 驗證失敗：使用者名稱或密碼錯誤"),
+    ("zh", "终端启动失败: SSH 认证失败：用户名或密码错误"),
+])
+async def test_terminal_startup_diagnostic_respects_client_locale(locale, expected):
+    class FailingPty(_RacePty):
+        def spawn(self, **kwargs):
+            raise RuntimeError("SSH 认证失败：用户名或密码错误")
+
+    class RecordingWebSocket(_FakeWebSocket):
+        async def send_text(self, text):
+            self.output = text
+
+    manager = _manager()
+    handler, _ = _delayed_handler(manager, "failed-terminal", FailingPty())
+    handler.ws = RecordingWebSocket()
+    handler.locale = locale
+    try:
+        await handler._spawn_after_settle(0)
+        assert expected in handler.ws.output
+    finally:
+        await manager.shutdown()

@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef, useCallback } from "react";
 import axios from "@/lib/axios";
-import { useI18n, isLocalePreference } from "@/lib/i18n";
+import { useI18n, localizeDiagnostic, isLocalePreference } from "@/lib/i18n";
 import { useToast } from "@/lib/toast";
 import { useTheme } from "@/lib/theme";
 import { useVisualMode } from "@/lib/visualMode";
@@ -395,7 +395,7 @@ const SECTION_IDS: SettingsSectionId[] = [
 ];
 
 export default function SettingsPanel() {
-  const { t, preference, setLocale } = useI18n();
+  const { t, locale, preference, setLocale } = useI18n();
   const toast = useToast();
   const { themeMode, setThemeMode } = useTheme();
   const visual = useVisualMode();
@@ -1464,7 +1464,7 @@ export default function SettingsPanel() {
 
   const toastSkillError = (e: unknown) => {
     console.error("Skill request failed:", e);
-    toast.error(getApiErrorDetail(e) || t("toast.settingsSaveFailed"));
+    toast.error(localizeDiagnostic(getApiErrorDetail(e) || t("toast.settingsSaveFailed"), locale));
   };
 
   const handleEditDoc = (doc: DocEditorId) => {
@@ -1578,7 +1578,7 @@ export default function SettingsPanel() {
       const res = await axios.get(`/api/settings/mcp/${name}`);
       if (requestId === editorLoadRef.current) openMcpEditor(name, toMcpForm(res.data, true));
     } catch (e) {
-      if (requestId === editorLoadRef.current) toast.error(describeMcpError(e));
+      if (requestId === editorLoadRef.current) toast.error(localizeDiagnostic(describeMcpError(e), locale));
     }
   };
 
@@ -1594,7 +1594,7 @@ export default function SettingsPanel() {
     } catch (e) {
       const message = describeMcpError(e);
       setMcpFormError(message);
-      toast.error(message);
+      toast.error(localizeDiagnostic(message, locale));
     } finally {
       setMcpPending(null);
     }
@@ -1670,7 +1670,7 @@ export default function SettingsPanel() {
     try {
       await action();
     } catch (e) {
-      toast.error(describeMcpError(e));
+      toast.error(localizeDiagnostic(describeMcpError(e), locale));
     }
     await reloadMcp();
     setMcpBusy((names) => names.filter((item) => item !== name));
@@ -1906,7 +1906,7 @@ export default function SettingsPanel() {
         <span className="settings-status-dot-lg" />
         <div>
           <div style={{ fontWeight: 600, marginBottom: "4px" }}>{t("settings.aiStatusTitle")}</div>
-          <div style={{ color: "var(--fg-secondary)", fontSize: "12px" }}>{aiStatusMessage()}</div>
+          <div style={{ color: "var(--fg-secondary)", fontSize: "12px" }}>{localizeDiagnostic(aiStatusMessage(), locale)}</div>
         </div>
       </div>
 
@@ -1946,10 +1946,10 @@ export default function SettingsPanel() {
         <div className="settings-field">
           <label className="settings-label">{t("settings.codexLogin")}</label>
           <div className={codexStatus?.credential_valid === false ? "settings-error" : codexStatus?.logged_in ? "settings-success" : "settings-help"}>
-            {codexStatusText()}
+            {localizeDiagnostic(codexStatusText(), locale)}
           </div>
           {codexOAuthError && (
-            <div className="settings-error" style={{ marginTop: "8px" }}>{codexOAuthError}</div>
+            <div className="settings-error" style={{ marginTop: "8px" }}>{localizeDiagnostic(codexOAuthError, locale)}</div>
           )}
           <div className="settings-inline-actions" style={{ marginTop: "8px" }}>
             <button
@@ -2040,7 +2040,7 @@ export default function SettingsPanel() {
               />
               <div className="settings-help">{t("settings.codexCallbackHelp")}</div>
               {codexCallbackError && (
-                <div className="settings-error" style={{ marginTop: "8px" }}>{codexCallbackError}</div>
+                <div className="settings-error" style={{ marginTop: "8px" }}>{localizeDiagnostic(codexCallbackError, locale)}</div>
               )}
               <button
                 className="settings-btn settings-btn-primary settings-btn-full"
@@ -2102,7 +2102,7 @@ export default function SettingsPanel() {
                   : t("settings.cursorNotLoggedIn")}
           </div>
           {cursorLoginError && (
-            <div className="settings-error" style={{ marginTop: "8px" }}>{cursorLoginError}</div>
+            <div className="settings-error" style={{ marginTop: "8px" }}>{localizeDiagnostic(cursorLoginError, locale)}</div>
           )}
           <div className="settings-inline-actions" style={{ marginTop: "8px" }}>
             <button
@@ -2267,7 +2267,7 @@ export default function SettingsPanel() {
       {fetchError && testModel && (
         <div className="settings-error" style={{ marginTop: "12px" }}>
           <span className="settings-error-icon"><ErrorIcon /></span>
-          {fetchError}
+          {localizeDiagnostic(fetchError, locale)}
         </div>
       )}
 
@@ -2286,7 +2286,7 @@ export default function SettingsPanel() {
           {streamError ? (
             <div className="settings-error">
               <span className="settings-error-icon"><ErrorIcon /></span>
-              {streamError}
+              {localizeDiagnostic(streamError, locale)}
             </div>
           ) : (
             <>
@@ -2362,7 +2362,7 @@ export default function SettingsPanel() {
       {fetchError && (
         <div className="settings-error" style={{ marginTop: "12px" }}>
           <span className="settings-error-icon"><ErrorIcon /></span>
-          {fetchError}
+          {localizeDiagnostic(fetchError, locale)}
         </div>
       )}
 
@@ -2418,7 +2418,7 @@ export default function SettingsPanel() {
                     {m.provider || providerLabel}
                     {m.name && m.name !== m.id ? ` · ${m.name}` : ""}
                   </span>
-                  {m.error && <span className="settings-model-error">{m.error}</span>}
+                  {m.error && <span className="settings-model-error">{localizeDiagnostic(m.error, locale)}</span>}
                 </div>
                 <span className={`settings-model-status settings-model-status-${m.status}`}>
                   {candidateStatusLabel(m.status)}
@@ -2619,7 +2619,7 @@ export default function SettingsPanel() {
           {!skill.valid && <span className="settings-skill-invalid">{t("settings.skillInvalid")}</span>}
         </div>
         {skill.description && <div className="settings-doc-row-meta">{skill.description}</div>}
-        {skill.error && <div className="settings-doc-row-meta settings-skill-error">{skill.error}</div>}
+        {skill.error && <div className="settings-doc-row-meta settings-skill-error">{localizeDiagnostic(skill.error, locale)}</div>}
       </div>
       <div className="settings-skill-actions">
         <label className="settings-skill-toggle">
@@ -2861,7 +2861,7 @@ export default function SettingsPanel() {
         {mcpFormError && (
           <div className="settings-error settings-mcp-error" role="alert">
             <span className="settings-error-icon"><ErrorIcon /></span>
-            {mcpFormError}
+            {localizeDiagnostic(mcpFormError, locale)}
           </div>
         )}
         {mcpInputMode === "form" && (
@@ -2911,7 +2911,7 @@ export default function SettingsPanel() {
       <div className="settings-help">{t("settings.mcpCallbackHelp")}</div>
       {mcpCallbackError && (
         <div className="settings-error settings-mcp-error" role="alert" style={{ marginTop: "8px" }}>
-          {mcpCallbackError}
+          {localizeDiagnostic(mcpCallbackError, locale)}
         </div>
       )}
       <div className="settings-codex-auth-actions">
@@ -2951,7 +2951,7 @@ export default function SettingsPanel() {
             {server.status === "connected"
               && ` · ${t("settings.mcpToolCount").replace("{count}", String(server.tool_count))}`}
           </div>
-          {server.error && <div className="settings-doc-row-meta settings-skill-error">{server.error}</div>}
+          {server.error && <div className="settings-doc-row-meta settings-skill-error">{localizeDiagnostic(server.error, locale)}</div>}
         </div>
         <div className="settings-skill-actions">
           {busy && <span className="settings-spinner" />}
@@ -3032,7 +3032,7 @@ export default function SettingsPanel() {
         <div className="settings-error" role="alert">
           <span>
             {t("settings.mcpLoadFailed")}
-            {mcpLoadError && ` (${mcpLoadError})`}
+            {mcpLoadError && ` (${localizeDiagnostic(mcpLoadError, locale)})`}
           </span>
           <button className="settings-btn settings-btn-secondary" onClick={handleRetryMcp}>
             {t("settings.mcpRetry")}
@@ -3241,7 +3241,7 @@ export default function SettingsPanel() {
           }}
         >
           <option value="system">{t("settings.themeSystem")}</option>
-          <option value="zh">简体中文</option>
+          <option value="zh">{locale === "zh-TW" ? "簡體中文" : "简体中文"}</option>
           <option value="zh-TW">繁體中文</option>
           <option value="en">English</option>
           <option value="fr">Français</option>
@@ -3305,7 +3305,7 @@ export default function SettingsPanel() {
         {updateInfo && (
           <div className={updateInfo.update_available ? "settings-update-available" : "settings-help"}>
             {updateInfo.error ? (
-              updateInfo.error
+              localizeDiagnostic(updateInfo.error, locale)
             ) : updateInfo.update_available ? (
               <>
                 {t("settings.updateAvailable")} {updateInfo.latest_version}
@@ -3332,7 +3332,7 @@ export default function SettingsPanel() {
                 {updateJob?.error && (
                   <div className="settings-error" style={{ marginTop: "8px" }}>
                     <span className="settings-error-icon"><ErrorIcon /></span>
-                    {updateJob.error}
+                    {localizeDiagnostic(updateJob.error, locale)}
                   </div>
                 )}
                 {isDesktop ? (

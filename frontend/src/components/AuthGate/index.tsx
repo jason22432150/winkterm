@@ -4,7 +4,7 @@ import { useState, useEffect, useCallback, ReactNode } from "react";
 import axios from "@/lib/axios";
 import { setAccessKey } from "@/lib/auth";
 import { isNativeApp, getBackendUrl, setBackendUrl } from "@/lib/backend";
-import { useI18n } from "@/lib/i18n";
+import { useI18n, localizeDiagnostic } from "@/lib/i18n";
 
 type Phase = "loading" | "ok" | "setup" | "login" | "neterror" | "server";
 
@@ -15,7 +15,7 @@ interface AuthStatus {
 }
 
 export default function AuthGate({ children }: { children: ReactNode }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [phase, setPhase] = useState<Phase>("loading");
   const [key, setKey] = useState("");
   const [confirm, setConfirm] = useState("");
@@ -123,7 +123,7 @@ export default function AuthGate({ children }: { children: ReactNode }) {
             if (e.key === "Enter") handleSaveServer();
           }}
         />
-        {error && <div style={errorStyle}>{error}</div>}
+        {error && <div style={errorStyle}>{localizeDiagnostic(error, locale)}</div>}
         <button style={btnStyle} onClick={handleSaveServer}>
           {t("auth.submitServer")}
         </button>
@@ -183,7 +183,7 @@ export default function AuthGate({ children }: { children: ReactNode }) {
         </>
       )}
 
-      {error && <div style={errorStyle}>{error}</div>}
+      {error && <div style={errorStyle}>{localizeDiagnostic(error, locale)}</div>}
 
       <button style={btnStyle} onClick={handleSubmit} disabled={submitting}>
         {submitting ? "..." : isSetup ? t("auth.submitSetup") : t("auth.submitLogin")}

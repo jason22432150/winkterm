@@ -50,3 +50,19 @@ test('explicit language overrides system and invalid preferences follow system',
   assert.equal(i18n.resolveLocale(null, ['fr-FR']), 'fr');
   assert.equal(i18n.resolveLocale('invalid', ['zh-Hant']), 'zh-TW');
 });
+
+// Server-owned diagnostics used to bypass the translation catalog.
+test('Traditional Chinese diagnostics translate known errors without altering identifiers or paths', () => {
+  for (const [input, expected] of [
+    ['文件传输失败', '檔案傳輸失敗'],
+    ['目标文件已存在: /home/用户/文件.txt', '目標檔案已存在: /home/用户/文件.txt'],
+    ['会话 abc 已有生成进行中,请等待完成', '工作階段 abc 正在產生回覆，請等待完成'],
+    ['SSH 认证失败：用户名或密码错误', 'SSH 驗證失敗：使用者名稱或密碼錯誤'],
+    ['缺少 model', '缺少 model'],
+    ['创建终端失败: SSH 认证失败：用户名或密码错误', '建立終端機失敗: SSH 驗證失敗：使用者名稱或密碼錯誤'],
+    ['目标文件已存在: SSH 认证失败：用户名或密码错误', '目標檔案已存在: SSH 认证失败：用户名或密码错误'],
+    ['未找到对应的 Codex 登录会话（可能已过期）。请先点击「生成授权链接」，在浏览器完成授权后立刻粘贴回调 URL，不要再次点击生成以免 state 失效。', '找不到對應的 Codex 登入工作階段（可能已過期）。請先點選「產生授權連結」，在瀏覽器完成授權後立即貼上回呼 URL，不要再次產生，以免 state 失效。'],
+  ]) assert.equal(i18n.localizeDiagnostic(input, 'zh-TW'), expected);
+  assert.equal(i18n.localizeDiagnostic('文件传输失败', 'zh'), '文件传输失败');
+  assert.equal(i18n.localizeDiagnostic('外部服务返回的原始内容', 'zh-TW'), '外部服务返回的原始内容');
+});

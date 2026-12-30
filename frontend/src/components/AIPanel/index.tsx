@@ -3,7 +3,7 @@
 import { useState, useRef, useEffect, useLayoutEffect, useCallback, type JSX } from "react";
 import { useChatWs, ChatMessage, ChatMode, ToolCall, ContentBlock, Conversation } from "@/lib/chatWs";
 import axios from "@/lib/axios";
-import { useI18n } from "@/lib/i18n";
+import { useI18n, localizeDiagnostic } from "@/lib/i18n";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -392,7 +392,7 @@ function ConvTabs({
 }
 
 export default function AIPanel({ onClose }: { onClose?: () => void }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const { conversations, activeConvId, messages, isStreaming, isConnected, error, mode, model, inputTokens, outputTokens, maxContext, messageQueue, pendingApproval, sendMessage, stopGeneration, sendToolDecision, interruptAndSend, removeFromQueue, newConversation, switchConversation, deleteConversation, updateConvTitle, switchMode, switchModel, reconnect } = useChatWs();
   const { mode: visualMode, active: motionActive } = useVisualMode();
   const modern = visualMode === "modern";
@@ -917,7 +917,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
 
       {error && (
         <div className="ai-error">
-          <span>{error}</span>
+          <span>{localizeDiagnostic(error, locale)}</span>
           <button className="ai-error-retry" onClick={reconnect}>
             Reconnect
           </button>

@@ -4,7 +4,7 @@ import { useState, useEffect } from "react";
 import SplitLayout from "@/components/Layout";
 import AIPanel from "@/components/AIPanel";
 import axios from "@/lib/axios";
-import { useI18n, isLocalePreference, readLocalePreference } from "@/lib/i18n";
+import { useI18n, localizeDiagnostic, isLocalePreference, readLocalePreference } from "@/lib/i18n";
 import { useTheme } from "@/lib/theme";
 
 interface UpdateInfo {
@@ -54,7 +54,7 @@ const formatBytes = (bytes: number) => {
 };
 
 export default function Home() {
-  const { t, setLocale } = useI18n();
+  const { t, locale, setLocale } = useI18n();
   const { setThemeMode } = useTheme();
   const [ready, setReady] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
@@ -173,7 +173,7 @@ export default function Home() {
                 </div>
               </div>
             )}
-            {updateJob?.error && <span className="update-error">{updateJob.error}</span>}
+            {updateJob?.error && <span className="update-error">{localizeDiagnostic(updateJob.error, locale)}</span>}
           </div>
           {isDesktop ? (
             <button className="update-primary" onClick={handleInstallUpdate} disabled={updating}>

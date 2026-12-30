@@ -3,6 +3,7 @@
 import { createContext, useContext, useState, useEffect, useCallback, ReactNode } from "react";
 
 import zhTW from "./zh-TW.json";
+import diagnostics from "./diagnostics.zh-TW.json";
 
 export type Locale = "zh" | "zh-TW" | "en" | "fr";
 export type LocalePreference = Locale | "system";
@@ -850,6 +851,28 @@ export function translate(key: TranslationKey, locale: Locale): string {
   const entry = translations[key];
   if (!entry) return key;
   return locale === "zh-TW" ? traditionalTranslations[key] : entry[locale] || entry.en || key;
+}
+
+/** Localize only known application diagnostics, never user text, paths, or model output. */
+export function localizeDiagnostic(message: string, locale: Locale, depth = 0): string {
+  if (typeof message !== "string") return locale === "zh-TW" ? "發生錯誤" : "An error occurred";
+  if (locale !== "zh-TW") return message;
+  const exact: Record<string, string> = diagnostics.exact;
+  if (Object.prototype.hasOwnProperty.call(exact, message)) return exact[message];
+  const busy = /^会话 (.+) 已有生成进行中,请等待完成$/.exec(message);
+  if (busy) return `工作階段 ${busy[1]} 正在產生回覆，請等待完成`;
+  const oauthSuffix = " 授权码可能已被本机 localhost 回调用过。请先点「检查状态」；若仍未登录，再点「生成授权链接」重新授权并粘贴新的回调 URL。";
+  if (message.endsWith(oauthSuffix)) {
+    return message.slice(0, -oauthSuffix.length) + " 授權碼可能已被本機 localhost 回呼使用過。請先點選「檢查狀態」；若仍未登入，再點選「產生授權連結」重新授權並貼上新的回呼 URL。";
+  }
+  for (const [source, translated] of Object.entries(diagnostics.prefix)) {
+    if (!message.startsWith(source)) continue;
+    const remainder = message.slice(source.length);
+    // Only these wrappers carry nested diagnostics; other suffixes are opaque paths/IDs.
+    const nested = source === "创建终端失败: " || source === "工具执行错误: " || source === "SSH 连接失败：";
+    return translated + (nested && depth < 8 ? localizeDiagnostic(remainder, locale, depth + 1) : remainder);
+  }
+  return message;
 }
 
 interface I18nContextType {

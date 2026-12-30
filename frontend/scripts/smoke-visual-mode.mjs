@@ -54,12 +54,20 @@ if(window.AudioContext){const OriginalAudioContext=window.AudioContext;window.Au
   await wait("document.documentElement.lang==='zh-TW'");
   assert.equal(await ev("!!document.querySelector('.language-selector-overlay')"),false);
   assert.equal(await ev("localStorage.getItem('winkterm-language')"),null);
+  // Server errors are delivered unchanged; the active locale localizes the displayed diagnostic.
+  await wait("!!window.__chatSocket");
+  await ev("window.__chatSocket.emit({type:'error',message:'Agent 加载失败'});true");
+  await wait("document.querySelector('.ai-error')?.textContent.includes('Agent 載入失敗')");
+  assert.equal(await ev("document.querySelector('.ai-error').textContent.includes('Agent 加载失败')"),false);
+
   await click("document.querySelector('.activity-item[title=設定]')");
   await wait("!!document.querySelector('.settings-nav')");
   await click("[...document.querySelectorAll('.settings-nav-item')].find(x=>x.textContent.includes('外觀'))");
   const selector="[...document.querySelectorAll('select')].find(x=>[...x.options].some(o=>o.value==='zh-TW'))";
   await wait(`!!(${selector})`);
   assert.equal(await ev(`(${selector}).value`),"system");
+  await wait(`[...(${selector}).options].some(o=>o.value==='zh'&&o.textContent==='簡體中文')`);
+
   const choose=async value=>ev(`(()=>{const x=${selector};x.value=${JSON.stringify(value)};x.dispatchEvent(new Event('change',{bubbles:true}));return true})()`);
   await choose("fr");await wait("document.documentElement.lang==='fr'");
   await ev("window.__preferredLanguages=['en-US'];window.dispatchEvent(new Event('languagechange'));true");

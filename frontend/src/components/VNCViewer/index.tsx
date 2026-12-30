@@ -3,7 +3,7 @@
 import { useEffect, useRef, useCallback, forwardRef, useImperativeHandle, useState } from "react";
 import { getVncWsBaseUrl } from "@/lib/config";
 import { getAccessKey } from "@/lib/auth";
-import { useI18n } from "@/lib/i18n";
+import { useI18n, localizeDiagnostic } from "@/lib/i18n";
 import "./VNCViewer.css";
 
 interface VNCViewerProps {
@@ -76,7 +76,7 @@ const VNCViewer = forwardRef<VNCViewerRef, VNCViewerProps>(
     { sessionId, sshConnectionId, vncPort, vncPassword, isActive, isCompact = false },
     ref
   ) {
-    const { t } = useI18n();
+    const { t, locale } = useI18n();
     const containerRef = useRef<HTMLDivElement>(null);
     const rfbRef = useRef<InstanceType<RFBClass> | null>(null);
     const mountedRef = useRef(true);
@@ -311,7 +311,7 @@ const VNCViewer = forwardRef<VNCViewerRef, VNCViewerProps>(
             {status === "connecting" && <p className="vnc-overlay-text">{t("vnc.connecting")}</p>}
             {status === "error" && errorMessage && (
               <>
-                <p className="vnc-overlay-text">{errorMessage}</p>
+                <p className="vnc-overlay-text">{localizeDiagnostic(errorMessage, locale)}</p>
                 <button type="button" className="vnc-reconnect-btn" onClick={reconnect}>
                   {t("vnc.reconnect")}
                 </button>

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from langchain_core.tools import tool
+from backend.utils.diagnostic_locale import diagnostic
 
 
 @tool
@@ -14,7 +15,7 @@ def query_prometheus(query: str) -> str:
     """
     # TODO: integrate with a real Prometheus
     # This is a demo implementation
-    return f"[Mock Prometheus] 查询: {query}\n结果: CPU使用率 45%, 内存使用率 62%"
+    return diagnostic(f"[Mock Prometheus] 查询: {query}\n结果: CPU使用率 45%, 内存使用率 62%", f"[Mock Prometheus] 查詢: {query}\n結果: CPU 使用率 45%, 記憶體使用率 62%")
 
 
 @tool
@@ -26,7 +27,7 @@ def search_logs(service: str, keywords: str = "") -> str:
         keywords: search keywords
     """
     # TODO: integrate with a real logging system
-    return f"[Mock Logs] 服务: {service}, 关键词: {keywords}\n最近日志: [INFO] 服务正常运行"
+    return diagnostic(f"[Mock Logs] 服务: {service}, 关键词: {keywords}\n最近日志: [INFO] 服务正常运行", f"[Mock Logs] 服務: {service}, 關鍵字: {keywords}\n最近記錄: [INFO] 服務正常執行")
 
 
 # List of tools exported by this module

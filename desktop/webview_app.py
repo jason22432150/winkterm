@@ -535,8 +535,11 @@ def find_free_port(start_port: int = 8000, max_attempts: int = 100) -> int:
     raise RuntimeError(f"无法找到可用端口 (尝试范围: {start_port}-{start_port + max_attempts})")
 
 
-def get_loading_html() -> str:
-    """返回加载页面 HTML。"""
+def get_loading_html(preference: str = "system") -> str:
+    """Render the splash with the saved locale, or resolve the WebView language."""
+    labels = {"zh": "正在启动服务...", "zh-TW": "正在啟動服務...",
+              "en": "Starting service...", "fr": "Démarrage du service..."}
+    fixed = preference if preference in labels else "system"
     return """
 <!DOCTYPE html>
 <html>
@@ -604,11 +607,31 @@ def get_loading_html() -> str:
         </svg>
     </div>
     <div class="title">WinkTerm</div>
-    <div class="status">正在启动服务...</div>
+    <div class="status">__STARTUP_STATUS__</div>
+    <script>
+      if ("__STARTUP_LOCALE__" === "system") {
+        const labels = { "zh": "正在启动服务...", "zh-TW": "正在啟動服務...",
+                         en: "Starting service...", fr: "Démarrage du service..." };
+        let locale = "en";
+        for (const language of navigator.languages?.length ? navigator.languages : [navigator.language || "en"]) {
+          const parts = language.toLowerCase().replace(/_/g, "-").split("-");
+          if (parts[0] === "zh") {
+            locale = parts.includes("hans") ? "zh" :
+              (parts.includes("hant") || parts.some(p => ["tw", "hk", "mo"].includes(p)) ? "zh-TW" : "zh");
+            break;
+          }
+          if (parts[0] === "en" || parts[0] === "fr") { locale = parts[0]; break; }
+        }
+        document.querySelector(".status").textContent = labels[locale];
+        document.documentElement.lang = locale === "zh" ? "zh-CN" : locale;
+      } else {
+        document.documentElement.lang = "__STARTUP_LOCALE__" === "zh" ? "zh-CN" : "__STARTUP_LOCALE__";
+      }
+    </script>
     <div class="spinner"></div>
 </body>
 </html>
-"""
+""".replace("__STARTUP_STATUS__", labels.get(fixed, labels["en"])).replace("__STARTUP_LOCALE__", fixed)
 
 
 def run_desktop_app(host: str, port: int, width: int, height: int):
@@ -684,9 +707,18 @@ def run_desktop_app_with_loading(host: str, port: int, width: int, height: int):
         else:
             logger.error("Backend failed to start")
 
+    # The splash appears before the web app can read its saved preference.
+    from backend.config import UserConfig
+    try:
+        startup_locale = UserConfig.load().get("language") or "system"
+    except Exception:
+        startup_locale = "system"
+    if not isinstance(startup_locale, str):
+        startup_locale = "system"
+
     _window = webview.create_window(
         title="WinkTerm",
-        html=get_loading_html(),
+        html=get_loading_html(startup_locale),
         width=width,
         height=height,
         resizable=True,

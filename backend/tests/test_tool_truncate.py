@@ -34,3 +34,14 @@ def test_dict_short_or_non_string_fields_are_unchanged() -> None:
 @pytest.mark.parametrize("value", [None, 42, ["x" * 5000]])
 def test_other_types_are_returned_unchanged(value: object) -> None:
     assert truncate_tool_result(value) is value
+
+
+def test_traditional_locale_preserves_terminal_text_and_only_translates_marker():
+    from backend.utils.diagnostic_locale import diagnostic_locale
+    raw = "实际输出文件" * 900
+    token = diagnostic_locale.set("zh-TW")
+    try:
+        assert truncate_tool_result(raw) == raw[:4000] + f"...(已截斷，原長 {len(raw)})"
+    finally:
+        diagnostic_locale.reset(token)
+    assert truncate_tool_result(raw).endswith(f"...(已截断,原长 {len(raw)})")

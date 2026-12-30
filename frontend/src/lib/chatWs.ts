@@ -409,7 +409,7 @@ export function useChatWs() {
   const rawSend = useCallback((content: string) => {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return false;
     try {
-      wsRef.current.send(JSON.stringify({ type: "chat", content, conv_id: activeConvIdRef.current }));
+      wsRef.current.send(JSON.stringify({ type: "chat", content, conv_id: activeConvIdRef.current, locale: currentLocale() }));
     } catch { return false; }
 
     // Bind this stream to the initiating conversation to avoid cross-talk after new/switch

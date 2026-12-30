@@ -1,4 +1,5 @@
 import { getWsBaseUrl } from "./config";
+import { currentLocale } from "./i18n";
 import { getAccessKey } from "./auth";
 
 type MessageHandler = (data: string) => void;
@@ -64,7 +65,7 @@ export class TerminalWebSocket {
     // Resolve the base lazily (not at module load) so desktop runtime
     // detection and same-origin resolution are accurate at connect time.
     const baseUrl = `${getWsBaseUrl()}/${this.sessionId}`;
-    const params = new URLSearchParams();
+    const params = new URLSearchParams({ locale: currentLocale() });
 
     if (this.terminalType === "ssh" && this.sshConnectionId) {
       params.set("type", "ssh");

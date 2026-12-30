@@ -5,6 +5,7 @@ from __future__ import annotations
 from langchain_core.tools import tool
 
 from backend.config import AgentDocs
+from backend.utils.diagnostic_locale import diagnostic
 
 
 @tool
@@ -16,7 +17,7 @@ def save_memory(content: str) -> str:
     add, remove, or change entries while keeping still-useful ones to avoid losing information.
     """
     AgentDocs.write_memory(content)
-    return "记忆已更新"
+    return diagnostic("记忆已更新", "記憶已更新")
 
 
 MEMORY_TOOLS = [save_memory]

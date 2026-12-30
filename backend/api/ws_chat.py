@@ -14,6 +14,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from backend.agent.factory import get_agent
+from backend.utils.diagnostic_locale import diagnostic, diagnostic_locale
 from backend.agent.codex_provider import normalize_codex_model, stream_codex_response
 from backend.agent.cursor_provider import CursorProviderError, stream_cursor_turn
 from backend.agent.codex_protocol import (
@@ -178,7 +179,7 @@ class ChatWSHandler:
                         continue
                     # Run handling in a separate task to support interruption
                     self._current_task = asyncio.create_task(
-                        self._handle_chat(msg.get("content", ""), conv_id)
+                        self._handle_chat_localized(msg.get("content", ""), conv_id, msg.get("locale"))
                     )
                 elif msg_type == "stop":
                     # Stop generation
@@ -267,6 +268,14 @@ class ChatWSHandler:
                         })
             # Subscribe so subsequent tokens are automatically pushed to this WS
             _add_subscriber(conv_id, self._send)
+
+    async def _handle_chat_localized(self, content: str, conv_id: str, locale: object) -> None:
+        # Each generation has its own context, including tools invoked by it.
+        token = diagnostic_locale.set("zh-TW" if locale == "zh-TW" else "zh")
+        try:
+            await self._handle_chat(content, conv_id)
+        finally:
+            diagnostic_locale.reset(token)
 
     async def _handle_chat(self, content: str, conv_id: str) -> None:
         """Handle a chat message, streaming the output."""
@@ -542,7 +551,7 @@ class ChatWSHandler:
                                 try:
                                     raw_result = await tool_func.ainvoke(tool_args)
                                 except Exception as e:
-                                    raw_result = f"工具执行错误: {e}"
+                                    raw_result = diagnostic("工具执行错误: ", "工具執行錯誤: ") + str(e)
                                     logger.exception(f"[TOOL] Codex tool failed: {tool_name}")
                                 if isinstance(raw_result, str):
                                     tool_result = raw_result
@@ -552,7 +561,7 @@ class ChatWSHandler:
                                     except Exception:
                                         tool_result = str(raw_result)
                                 if len(tool_result) > 5000:
-                                    tool_result = tool_result[:5000] + "...(已截断)"
+                                    tool_result = tool_result[:5000] + diagnostic("...(已截断)", "...(已截斷)")
                                 for block in stream["blocks"]:
                                     if (
                                         block.get("type") == "tool"
@@ -642,7 +651,7 @@ class ChatWSHandler:
                         else:
                             tool_result = str(raw) if raw is not None else ""
                         if isinstance(tool_result, str) and len(tool_result) > 5000:
-                            tool_result = tool_result[:5000] + "...(已截断)"
+                            tool_result = tool_result[:5000] + diagnostic("...(已截断)", "...(已截斷)")
                         logger.debug(f"[TOOL_END] {tool_name}, result_len={len(tool_result) if isinstance(tool_result, str) else 'n/a'}")
                         for b in stream["blocks"]:
                             if (

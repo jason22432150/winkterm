@@ -23,6 +23,7 @@ async def terminal_ws(
     type: str = Query(default="local"),
     connection_id: Optional[str] = Query(default=None),
     key: Optional[str] = Query(default=None),
+    locale: str = Query(default="zh"),
 ) -> None:
     """WebSocket terminal connection entry.
 
@@ -42,6 +43,7 @@ async def terminal_ws(
         session_id,
         terminal_type=type,
         ssh_connection_id=connection_id,
+        locale=locale,
     )
     await handler.handle()
 

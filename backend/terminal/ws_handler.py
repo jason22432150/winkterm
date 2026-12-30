@@ -64,11 +64,13 @@ class TerminalWSHandler:
         session_id: str = "default",
         terminal_type: str = "local",
         ssh_connection_id: str | None = None,
+        locale: str = "zh",
     ) -> None:
         self.ws = websocket
         self.session_id = session_id
         self.terminal_type = terminal_type
         self.ssh_connection_id = ssh_connection_id
+        self.locale = locale
         self.session_manager = get_session_manager()
         self.session: TerminalSession | None = None
         self.pty: PtyManager | None = None
@@ -105,7 +107,8 @@ class TerminalWSHandler:
             conn = SSHConnectionManager.get_connection(self.ssh_connection_id)
             if not conn:
                 logger.error(f"[SPAWN SSH] SSH 连接不存在: {self.ssh_connection_id}")
-                await self._send(f"\r\n\033[31m❌ SSH 连接不存在: {self.ssh_connection_id}\033[0m\r\n")
+                message = "SSH 連線不存在" if self.locale == "zh-TW" else "SSH 连接不存在"
+                await self._send(f"\r\n\033[31m❌ {message}: {self.ssh_connection_id}\033[0m\r\n")
                 return
             ssh_config = conn.to_dict()
             SSHConnectionManager.update_last_connected(self.ssh_connection_id)
@@ -250,7 +253,15 @@ class TerminalWSHandler:
             logger.info(f"[SPAWN] pty 启动 cols={cols} rows={rows} pid={getattr(self.pty, '_pid', 'N/A')}")
         except Exception as e:
             logger.exception(f"[SPAWN] 启动失败: {e}")
-            await self._send(f"\r\n\033[31m❌ 终端启动失败: {e}\033[0m\r\n")
+            message = "终端启动失败"
+            detail = str(e)
+            if self.locale == "zh-TW":
+                message = "終端機啟動失敗"
+                if detail == "SSH 认证失败：用户名或密码错误":
+                    detail = "SSH 驗證失敗：使用者名稱或密碼錯誤"
+                elif detail.startswith("SSH 连接失败："):
+                    detail = "SSH 連線失敗：" + detail.removeprefix("SSH 连接失败：")
+            await self._send(f"\r\n\033[31m❌ {message}: {detail}\033[0m\r\n")
             return
         self.pty.add_output_callback(self._on_pty_output)
         self.session.ensure_read_loop()

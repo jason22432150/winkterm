@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import axios from "@/lib/axios";
-import { useI18n, currentLocale } from "@/lib/i18n";
+import { useI18n, localizeDiagnostic, currentLocale } from "@/lib/i18n";
 import "./FileTransferDialog.css";
 
 interface FileTransferDialogProps {
@@ -270,7 +270,7 @@ export default function FileTransferDialog({
   onClose,
   inline = false,
 }: FileTransferDialogProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
   const confirmActionRef = useRef<(() => void) | null>(null);
@@ -1181,7 +1181,7 @@ export default function FileTransferDialog({
       return (
         <div className="file-transfer-preview-placeholder">
           <strong>{t("ft.cannotEditOnline")}</strong>
-          <span>{previewState.message}</span>
+          <span>{localizeDiagnostic(previewState.message, locale)}</span>
         </div>
       );
     }
@@ -1190,7 +1190,7 @@ export default function FileTransferDialog({
       return (
         <div className="file-transfer-preview-placeholder error">
           <strong>{t("ft.previewFailed")}</strong>
-          <span>{previewState.message}</span>
+          <span>{localizeDiagnostic(previewState.message, locale)}</span>
         </div>
       );
     }
@@ -1397,7 +1397,7 @@ export default function FileTransferDialog({
               />
             </div>
             {transferProgress.message && (
-              <div className="file-transfer-progress-message">{transferProgress.message}</div>
+              <div className="file-transfer-progress-message">{localizeDiagnostic(transferProgress.message, locale)}</div>
             )}
           </div>
         )}
@@ -1525,7 +1525,7 @@ export default function FileTransferDialog({
           <div className="file-transfer-selection">{selectedSummary}</div>
           {status && (
             <div className={`file-transfer-status ${status.type}`}>
-              {status.message}
+              {localizeDiagnostic(status.message, locale)}
             </div>
           )}
         </div>
