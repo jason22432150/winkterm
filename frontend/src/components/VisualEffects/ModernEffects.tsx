@@ -5,12 +5,14 @@ import { BorderBeam } from "border-beam";
 import { ThinkingOrb } from "thinking-orbs";
 import { DistortionWave, type DistortionWaveHandle } from "distortion-waves";
 import { BotAvatar } from "bot-avatars";
+import { VoiceBeam } from "voice-glow";
 import { useTheme } from "@/lib/theme";
 import { useI18n } from "@/lib/i18n";
 
-export type EffectKind = "metal" | "beam" | "orb" | "avatar";
+export type EffectKind = "metal" | "beam" | "orb" | "avatar" | "voice";
 export function ModernAdornment({ kind, busy = false, provider = "" }: { kind: EffectKind; busy?: boolean; provider?: string }) {
   const { resolvedTheme } = useTheme();
+  if (kind === "voice") return <div className="ai-voice-beam" aria-hidden="true"><VoiceBeam theme={resolvedTheme} processing level={0.35} idle={0} strength={0.6} distortion={0} borderRadius={20}><span /></VoiceBeam></div>;
   if (kind === "metal") return <div aria-hidden="true" className="visual-metal-layer"><MetalFx preset="chromatic" variant="circle" strength={0.78} theme={resolvedTheme} innerShadow><span className="visual-metal-shape" /></MetalFx></div>;
   if (kind === "beam") return <div aria-hidden="true" className="visual-beam-layer"><BorderBeam size="md" strength={0.55} active theme={resolvedTheme} colorVariant="colorful" borderRadius={12}><div className="visual-beam-shape" /></BorderBeam></div>;
   if (kind === "orb") return <span aria-hidden="true" className="visual-orb"><ThinkingOrb state="working" size={20} color="#9aaaf5" theme={resolvedTheme} /></span>;

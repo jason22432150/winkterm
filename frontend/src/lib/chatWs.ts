@@ -406,7 +406,10 @@ export function useChatWs() {
 
   // Send immediately (does not check streaming state)
   const rawSend = useCallback((content: string) => {
-    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return false;
+    try {
+      wsRef.current.send(JSON.stringify({ type: "chat", content, conv_id: activeConvIdRef.current }));
+    } catch { return false; }
 
     // Bind this stream to the initiating conversation to avoid cross-talk after new/switch
     streamingConvIdRef.current = activeConvIdRef.current;
@@ -426,7 +429,7 @@ export function useChatWs() {
     );
     setState((s) => ({ ...s, error: null }));
 
-    wsRef.current.send(JSON.stringify({ type: "chat", content, conv_id: activeConvIdRef.current }));
+    return true;
   }, []);
 
   // Send message: queue if streaming, otherwise send directly
@@ -434,29 +437,35 @@ export function useChatWs() {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
       const lang = localStorage.getItem("winkterm-language");
       setState((s) => ({ ...s, error: lang === "zh-TW" ? "尚未連線" : lang === "zh" ? "未连接" : lang === "fr" ? "Non connecté" : "Not connected" }));
-      return;
+      return false;
     }
 
     if (isStreamingRef.current) {
       const next = [...messageQueueRef.current, content];
       messageQueueRef.current = next;
       setState((s) => ({ ...s, messageQueue: next }));
-      return;
+      return true;
     }
 
-    rawSend(content);
+    const accepted = rawSend(content);
+    if (!accepted) {
+      const lang = localStorage.getItem("winkterm-language");
+      setState((s) => ({ ...s, error: lang === "zh-TW" ? "尚未連線" : lang === "zh" ? "未连接" : lang === "fr" ? "Non connecté" : "Not connected" }));
+    }
+    return accepted;
   }, [rawSend]);
 
   // Auto-send first queued message when streaming ends
   useEffect(() => {
-    if (!state.isStreaming && messageQueueRef.current.length > 0) {
+    if (state.isConnected && !state.isStreaming && messageQueueRef.current.length > 0) {
       const [next, ...rest] = messageQueueRef.current;
-      messageQueueRef.current = rest;
-      setState((s) => ({ ...s, messageQueue: rest }));
-      rawSend(next);
+      if (rawSend(next)) {
+        messageQueueRef.current = rest;
+        setState((s) => ({ ...s, messageQueue: rest }));
+      }
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.isStreaming]);
+  }, [state.isStreaming, state.isConnected]);
 
   // Interrupt generation and send the given message (it takes priority over other queued items)
   const interruptAndSend = useCallback((content: string) => {

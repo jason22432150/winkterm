@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback, type JSX } from "react";
+import { useState, useRef, useEffect, useLayoutEffect, useCallback, type JSX } from "react";
 import { useChatWs, ChatMessage, ChatMode, ToolCall, ContentBlock, Conversation } from "@/lib/chatWs";
 import axios from "@/lib/axios";
 import { useI18n } from "@/lib/i18n";
@@ -22,6 +22,7 @@ import {
 } from "@/lib/skillMention";
 import "./AIPanel.css";
 import { VisualAdornment } from "@/components/VisualEffects";
+import { useVisualMode } from "@/lib/visualMode";
 
 interface ModelInfo extends CatalogModel {}
 
@@ -393,7 +394,42 @@ function ConvTabs({
 export default function AIPanel({ onClose }: { onClose?: () => void }) {
   const { t } = useI18n();
   const { conversations, activeConvId, messages, isStreaming, isConnected, error, mode, model, inputTokens, outputTokens, maxContext, messageQueue, pendingApproval, sendMessage, stopGeneration, sendToolDecision, interruptAndSend, removeFromQueue, newConversation, switchConversation, deleteConversation, updateConvTitle, switchMode, switchModel, reconnect } = useChatWs();
-  const [input, setInput] = useState("");
+  const { mode: visualMode, active: motionActive } = useVisualMode();
+  const modern = visualMode === "modern";
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [sendPulse, setSendPulse] = useState(0);
+  const pulseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const historyMenuRef = useRef<HTMLButtonElement>(null);
+  const approvalRef = useRef<HTMLDivElement>(null);
+  const wasHistoryVisible = useRef(false);
+  // Keep the original chat subtree mounted. Approval always takes priority.
+  const showingHistory = modern && historyOpen && !pendingApproval;
+  const sessionLocked = isStreaming || !!pendingApproval || messageQueue.length > 0;
+  if (historyOpen && (!modern || pendingApproval)) setHistoryOpen(false);
+  useLayoutEffect(() => {
+    if (wasHistoryVisible.current && pendingApproval) approvalRef.current?.focus({ preventScroll: true });
+    wasHistoryVisible.current = showingHistory;
+  }, [showingHistory, pendingApproval]);
+  useEffect(() => () => {
+    if (pulseTimer.current) clearTimeout(pulseTimer.current);
+  }, []);
+  const closeHistory = () => {
+    setHistoryOpen(false);
+    historyMenuRef.current?.focus();
+  };
+  // Bind drafts to the conversation, not the card's page. This also prevents
+  // a draft from being sent to a different conversation after a style switch.
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const input = drafts[activeConvId] || "";
+  const setInput = (text: string) => setDrafts((current) => ({ ...current, [activeConvId]: text }));
+  const removeConversation = (id: string) => {
+    setDrafts((current) => {
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
+    deleteConversation(id);
+  };
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [modeDropdownOpen, setModeDropdownOpen] = useState(false);
   const [modelDropdownOpen, setModelDropdownOpen] = useState(false);
@@ -500,8 +536,14 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
   }, [fetchModels]);
 
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
+    if (showingHistory) return;
+    if (modern) {
+      const list = messagesEndRef.current?.parentElement;
+      list?.scrollTo({ top: list.scrollHeight, behavior: motionActive ? "smooth" : "auto" });
+    } else {
+      messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [messages, showingHistory, modern, motionActive]);
 
   const prevIsStreamingRef = useRef(false);
   useEffect(() => {
@@ -556,7 +598,13 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
     const isFirstMessage = activeConv?.messages.length === 0;
     const convId = activeConvId;
 
-    sendMessage(text);
+    // Send synchronously; the cosmetic pulse never copies or delays the message.
+    if (!sendMessage(text)) return;
+    if (modern && motionActive) {
+      if (pulseTimer.current) clearTimeout(pulseTimer.current);
+      setSendPulse((value) => value + 1);
+      pulseTimer.current = setTimeout(() => setSendPulse(0), 1000);
+    }
     setInput("");
     setSuggestions([]);
 
@@ -583,9 +631,17 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
       .catch(() => {});
   }, [conversations, updateConvTitle]);
 
+  useEffect(() => {
+    if (!modern) return;
+    const ref = modeDropdownOpen ? modeDropdownRef : modelDropdownOpen ? modelDropdownRef : effortDropdownOpen ? effortDropdownRef : null;
+    const selected = ref?.current?.querySelector<HTMLButtonElement>(".ai-mode-option.active, .ai-mode-option");
+    selected?.focus({ preventScroll: true });
+  }, [modern, modeDropdownOpen, modelDropdownOpen, effortDropdownOpen]);
+
   const handleModeSelect = (m: ChatMode) => {
     switchMode(m);
     setModeDropdownOpen(false);
+    if (modern) modeDropdownRef.current?.querySelector<HTMLButtonElement>(".ai-mode-btn")?.focus();
   };
 
   const persistReasoningEffort = (effort: string) => {
@@ -597,6 +653,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
   const handleModelSelect = (m: string) => {
     switchModel(m);
     setModelDropdownOpen(false);
+    if (modern) modelDropdownRef.current?.querySelector<HTMLButtonElement>(".ai-mode-btn")?.focus();
     const selected = models.find((item) => item.id === m);
     const options = uiReasoningEfforts(selected?.supported_reasoning_levels);
     if (reasoningEffort && !options.includes(reasoningEffort)) {
@@ -607,6 +664,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
   const handleEffortSelect = (effort: string) => {
     persistReasoningEffort(effort);
     setEffortDropdownOpen(false);
+    if (modern) effortDropdownRef.current?.querySelector<HTMLButtonElement>(".ai-mode-btn")?.focus();
   };
 
   const effortLabel = (effort: string) => {
@@ -624,24 +682,67 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
   const effortLocked = currentModel?.supports_reasoning_effort_updates === false;
   const displayEffortLabel = effortLabel(displayEffort);
 
+  const activeTitle = conversations.find((conv) => conv.id === activeConvId)?.title
+    || `${t("ai.conversation")} ${Math.max(1, conversations.findIndex((conv) => conv.id === activeConvId) + 1)}`;
+
   return (
-    <div className="ai-panel">
+    <div className="ai-panel" data-chat-style={visualMode} data-chat-page={showingHistory ? "history" : "chat"} data-chat-motion={motionActive ? "on" : "off"}
+      onKeyDown={(e) => {
+        if (showingHistory && e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          closeHistory();
+        } else if (modern && e.key === "Escape") {
+          const ref = modeDropdownOpen ? modeDropdownRef : modelDropdownOpen ? modelDropdownRef : effortDropdownOpen ? effortDropdownRef : null;
+          if (ref) {
+            e.preventDefault(); e.stopPropagation();
+            setModeDropdownOpen(false); setModelDropdownOpen(false); setEffortDropdownOpen(false);
+            ref.current?.querySelector<HTMLButtonElement>(".ai-mode-btn")?.focus();
+          }
+        }
+      }}>
       <div className="ai-header">
         <div className="ai-header-left">
+          {modern && (
+            <button ref={historyMenuRef} type="button" className="ai-modern-menu"
+              aria-label={t(showingHistory ? "ai.closeHistory" : "ai.openHistory")}
+              aria-expanded={showingHistory} aria-controls="ai-conversation-history"
+              disabled={!!pendingApproval}
+              onClick={() => {
+                if (showingHistory) closeHistory();
+                else { closeMention(); setModeDropdownOpen(false); setModelDropdownOpen(false); setEffortDropdownOpen(false); setHistoryOpen(true); }
+              }}>
+              <svg viewBox="0 0 16 16" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
+                <line x1="2.5" y1="4" x2="13.5" y2="4" />
+                <line x1="2.5" y1="8" x2="13.5" y2="8" />
+                <line x1="2.5" y1="12" x2="13.5" y2="12" />
+              </svg>
+            </button>
+          )}
           <span className="ai-header-icon"><VisualAdornment kind="avatar" provider={apiFormat} busy={isStreaming} fallback={MODE_ICONS[mode]} /></span>
-          <span className="ai-header-title">{t(modeKeys.label)}</span>
+          <span className="ai-header-title">{modern
+            ? <span className="ai-modern-heading" key={showingHistory ? "history" : activeConvId}>
+                <span>{showingHistory ? t("ai.history") : t(modeKeys.label)}</span>
+                <span className="ai-modern-subtitle">{showingHistory ? `${conversations.length} · ${t("ai.history")}` : activeTitle}</span>
+              </span>
+            : t(modeKeys.label)}</span>
         </div>
         <div className="ai-header-actions">
           <div className="ai-status">
             <span className={`ai-status-dot ${isConnected ? "" : "disconnected"}`} />
-            {isConnected ? t("ai.connected") : t("ai.disconnected")}
+            <span aria-live="polite">{modern
+              ? <span className="ai-status-swap" key={isConnected ? (pendingApproval ? "approval" : isStreaming ? "streaming" : "ready") : "offline"}>
+                  {t(!isConnected ? "ai.disconnected" : pendingApproval ? "ai.awaitingApproval" : isStreaming ? "ai.thinking" : "ai.connected")}
+                </span>
+              : isConnected ? t("ai.connected") : t("ai.disconnected")}</span>
           </div>
           {onClose && (
             <>
               <button
                 type="button"
                 className="ai-header-icon-btn"
-                onClick={newConversation}
+                onClick={() => { newConversation(); if (modern) closeHistory(); }}
+                disabled={modern && sessionLocked}
                 aria-label={t("ai.newConversation")}
                 title={t("ai.newConversation")}
               >
@@ -663,12 +764,46 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
         </div>
       </div>
 
+      <div className="ai-card-pages">
+        {modern && (
+          <section className="ai-history-page" id="ai-conversation-history"
+            aria-label={t("ai.history")} inert={!showingHistory} aria-hidden={!showingHistory}>
+            <div className="ai-history-list">
+              <button type="button" className="ai-history-new" disabled={sessionLocked}
+                onClick={() => { newConversation(); closeHistory(); }}>+ {t("ai.newConversation")}</button>
+              <ul>
+                {conversations.map((conv, index) => (
+                  <li key={conv.id} className={conv.id === activeConvId ? "active" : ""}>
+                    <button type="button" className="ai-history-row" aria-current={conv.id === activeConvId ? "true" : undefined}
+                      disabled={sessionLocked && conv.id !== activeConvId}
+                      onClick={() => { if (conv.id !== activeConvId) switchConversation(conv.id); closeHistory(); }}>
+                      <span>{conv.title || `${t("ai.conversation")} ${index + 1}`}</span>
+                      <small>{conv.messages.length} · {t("ai.messages")}</small>
+                    </button>
+                    {conv.messages.length > 0 && (
+                      <button type="button" className="ai-history-action" disabled={sessionLocked}
+                        aria-label={t("ai.regenerateTitle")} title={t("ai.regenerateTitle")}
+                        onClick={() => handleRegenerateTitle(conv.id)}>↻</button>
+                    )}
+                    {conversations.length > 1 && (
+                      <button type="button" className="ai-history-action" disabled={sessionLocked}
+                        aria-label={t("ai.deleteConversation")} title={t("ai.deleteConversation")}
+                        onClick={() => removeConversation(conv.id)}>×</button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+              {sessionLocked && <p className="ai-history-note">{t("ai.historyLocked")}</p>}
+            </div>
+          </section>
+        )}
+        <div className="ai-chat-page" inert={showingHistory} aria-hidden={showingHistory}>
       <ConvTabs
         conversations={conversations}
         activeConvId={activeConvId}
         onSwitch={switchConversation}
         onNew={newConversation}
-        onDelete={deleteConversation}
+        onDelete={removeConversation}
         onRegenerateTitle={handleRegenerateTitle}
       />
 
@@ -729,8 +864,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
               key={i}
               className="ai-suggestion-chip"
               onClick={() => {
-                sendMessage(s);
-                setSuggestions([]);
+                if (sendMessage(s)) setSuggestions([]);
               }}
             >
               {s}
@@ -740,7 +874,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
       )}
 
       {pendingApproval && (
-        <div className="ai-approval">
+        <div className="ai-approval" ref={approvalRef} tabIndex={modern ? -1 : undefined}>
           <VisualAdornment kind="beam" />
           <div className="ai-approval-header">
             <span className="ai-approval-icon"><ToolIcon /></span>
@@ -777,6 +911,8 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
       )}
 
       <div className="ai-input-area">
+        {modern && motionActive && sendPulse > 0 && <div key={sendPulse} className="ai-send-dissolve" aria-hidden="true" />}
+        {modern && isStreaming && !showingHistory && <VisualAdornment kind="voice" />}
         {mentionOpen && (
           <div className="ai-skill-mention" ref={mentionMenuRef} role="listbox">
             {mentionMatches.map((skill, index) => (
@@ -868,7 +1004,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
           {modeDropdownOpen && isConnected && (
             <div className="ai-mode-dropdown">
               {(Object.keys(MODE_KEYS) as ChatMode[]).map((m) => (
-                <div
+                <button type="button"
                   key={m}
                   className={`ai-mode-option ${m === mode ? "active" : ""}`}
                   onClick={() => handleModeSelect(m)}
@@ -878,7 +1014,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
                     <span className="ai-mode-option-name">{t(MODE_KEYS[m].label)}</span>
                   </div>
                   {m === mode && <span className="ai-mode-check">✓</span>}
-                </div>
+                </button>
               ))}
             </div>
           )}
@@ -899,14 +1035,14 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
           {modelDropdownOpen && models.length > 0 && (
             <div className="ai-mode-dropdown">
               {models.map((m) => (
-                <div
+                <button type="button"
                   key={m.id}
                   className={`ai-mode-option ${m.id === model ? "active" : ""}`}
                   onClick={() => handleModelSelect(m.id)}
                 >
                   <span className="ai-mode-option-name">{m.name || m.id}</span>
                   {m.id === model && <span className="ai-mode-check">✓</span>}
-                </div>
+                </button>
               ))}
             </div>
           )}
@@ -930,7 +1066,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
               {effortDropdownOpen && !effortLocked && (
                 <div className="ai-mode-dropdown">
                   {effortOptions.map((effort) => (
-                    <div
+                    <button type="button"
                       key={effort}
                       className={`ai-mode-option ${effort === displayEffort ? "active" : ""}`}
                       onClick={() => handleEffortSelect(effort)}
@@ -939,7 +1075,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
                         {effortLabel(effort)}
                       </span>
                       {effort === displayEffort && <span className="ai-mode-check">✓</span>}
-                    </div>
+                    </button>
                   ))}
                 </div>
               )}
@@ -979,7 +1115,8 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
                 disabled={!isConnected || !input.trim() || isStreaming}
                 onClick={handleSubmit}
               >
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" width="14" height="14">
+                {modern && <span className="ai-send-idle" aria-hidden="true" data-ready={!!input.trim()}>···</span>}
+                <svg className={modern ? "ai-send-arrow" : undefined} data-ready={modern ? !!input.trim() : undefined} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" width="14" height="14">
                   <line x1="22" y1="2" x2="11" y2="13" />
                   <polygon points="22 2 15 22 11 13 2 9 22 2" />
                 </svg>
@@ -988,6 +1125,8 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
           )}
         </div>
       </div>
+      </div>
+        </div>
       </div>
     </div>
   );

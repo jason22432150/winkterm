@@ -1411,3 +1411,99 @@
   font-size: 11px;
   color: var(--fg-muted);
 }
+
+/* Modern text chat card: original conversation/form remain mounted. */
+.ai-card-pages, .ai-chat-page { display: contents; }
+.ai-panel[data-chat-style="modern"] {
+  --chat-ease: cubic-bezier(.22, 1, .36, 1);
+  --chat-slide-ms: 250ms;
+  --chat-swap-ms: 150ms;
+}
+.ai-panel[data-chat-style="modern"] .ai-header {
+  height: auto; min-height: 56px; gap: 6px;
+  padding: 8px 10px; background: var(--bg-secondary);
+}
+.ai-panel[data-chat-style="modern"] .ai-header-left { flex: 1; min-width: 0; gap: 6px; }
+.ai-panel[data-chat-style="modern"] .ai-header-actions { gap: 5px; flex-shrink: 0; }
+.ai-panel[data-chat-style="modern"] .ai-status { padding: 4px; background: transparent; }
+.ai-panel[data-chat-style="modern"] .ai-header-title { min-width: 0; text-transform: none; letter-spacing: 0; }
+.ai-modern-heading { display: flex; flex-direction: column; min-width: 0; font-size: 14px; line-height: 20px; }
+.ai-modern-subtitle { color: var(--fg-muted); font-size: 11px; font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ai-modern-menu {
+  width: 32px; height: 32px; flex: none; display: grid; place-items: center;
+  border: 1px solid var(--border-default); background: var(--bg-input);
+  color: var(--fg-primary); border-radius: 50%; cursor: pointer; padding: 0;
+}
+.ai-modern-menu:disabled, .ai-history-list button:disabled { opacity: .5; cursor: not-allowed; }
+.ai-modern-menu:hover:not(:disabled) { background: var(--bg-hover); }
+.ai-modern-menu line { transform-box: view-box; transform-origin: 8px 8px; }
+.ai-modern-menu[aria-expanded="true"] line:nth-child(1) { transform: rotate(45deg) translateY(4px); }
+.ai-modern-menu[aria-expanded="true"] line:nth-child(2) { opacity: 0; }
+.ai-modern-menu[aria-expanded="true"] line:nth-child(3) { transform: rotate(-45deg) translateY(-4px); }
+.ai-panel[data-chat-style="modern"] .ai-tabs { display: none; }
+.ai-panel[data-chat-style="modern"] .ai-card-pages { display: block; position: relative; flex: 1; min-height: 0; overflow: hidden; }
+.ai-panel[data-chat-style="modern"] :is(.ai-chat-page,.ai-history-page) {
+  display: flex; flex-direction: column; position: absolute; inset: 0; min-width: 0; min-height: 0;
+}
+.ai-panel[data-chat-style="modern"] :is(.ai-chat-page,.ai-history-page)[aria-hidden="true"] {
+  opacity: 0; pointer-events: none; visibility: hidden;
+}
+.ai-history-page { transform: translateX(-8px); }
+.ai-chat-page { transform: translateX(0); }
+.ai-panel[data-chat-page="history"] .ai-chat-page { transform: translateX(8px); }
+.ai-panel[data-chat-page="history"] .ai-history-page { transform: translateX(0); }
+.ai-history-list { overflow: auto; flex: 1; padding: 12px; min-height: 0; }
+.ai-history-list ul { list-style: none; margin: 12px 0; padding: 0; display: grid; gap: 6px; }
+.ai-history-list li { border-radius: 12px; display: flex; align-items: center; gap: 4px; padding-right: 6px; border: 1px solid transparent; }
+.ai-history-list li.active { background: var(--bg-input); border-color: var(--border-default); }
+.ai-history-list li:hover { background: var(--bg-hover); }
+.ai-history-list button { color: var(--fg-primary); cursor: pointer; }
+.ai-history-new { width: 100%; padding: 10px; border: 1px solid var(--border-default); background: var(--bg-input); border-radius: 12px; text-align: left; }
+.ai-history-row { display: flex; flex: 1; min-width: 0; flex-direction: column; align-items: flex-start; text-align: left; gap: 4px; background: transparent; border: 0; padding: 10px; }
+.ai-history-row span { max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 13px; }
+.ai-history-row small, .ai-history-note { color: var(--fg-muted); font-size: 12px; }
+.ai-history-action { min-width: 28px; min-height: 28px; background: transparent; border: 0; border-radius: 8px; }
+.ai-history-action:hover:not(:disabled) { background: var(--bg-active); }
+.ai-panel[data-chat-style="modern"] button:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
+.ai-panel[data-chat-style="modern"] .ai-input-area { border-radius: 20px; margin: 8px 12px 12px; }
+.ai-panel[data-chat-style="modern"] .ai-input-form { position: relative; min-width: 0; }
+.ai-panel[data-chat-style="modern"] .ai-input { min-width: 0; padding: 14px 14px 10px; }
+.ai-panel[data-chat-style="modern"] .ai-message-bubble { border-radius: 16px; }
+.ai-send-dissolve, .ai-voice-beam { position: absolute; inset: 0; border-radius: inherit; pointer-events: none !important; user-select: none; }
+.ai-send-dissolve { background: radial-gradient(ellipse 65% 30% at 50% 100%, color-mix(in srgb, var(--accent-primary) 75%, transparent), transparent); opacity: 0; }
+.ai-voice-beam, .ai-voice-beam * { pointer-events: none !important; }
+.ai-voice-beam > [data-voice-beam] { width: 100%; height: 100%; border-radius: inherit; }
+.ai-voice-beam style { display: none !important; }
+.ai-panel[data-chat-style="modern"] .ai-toolbar { position: relative; }
+.ai-send-idle, .ai-send-arrow { position: absolute; inset: 0; margin: auto; }
+.ai-send-idle { height: 18px; width: 20px; text-align: center; font-size: 20px; line-height: 14px; }
+.ai-send-idle[data-ready="true"], .ai-send-arrow[data-ready="false"] { opacity: 0; transform: scale(.25); }
+.ai-panel[data-chat-motion="on"] .ai-modern-menu line,
+.ai-panel[data-chat-motion="on"] :is(.ai-send-idle,.ai-send-arrow) { transition: opacity var(--chat-slide-ms) var(--chat-ease), transform var(--chat-slide-ms) var(--chat-ease); }
+.ai-panel[data-chat-motion="on"] :is(.ai-chat-page,.ai-history-page) { transition: opacity var(--chat-slide-ms) var(--chat-ease), transform var(--chat-slide-ms) var(--chat-ease), visibility 0s; }
+.ai-panel[data-chat-motion="on"] :is(.ai-chat-page,.ai-history-page)[aria-hidden="true"] { transition: opacity var(--chat-slide-ms) var(--chat-ease), transform var(--chat-slide-ms) var(--chat-ease), visibility 0s var(--chat-slide-ms); }
+.ai-panel[data-chat-motion="on"] :is(.ai-modern-heading,.ai-status-swap) { animation: ai-status-in var(--chat-swap-ms) ease-in-out both; }
+.ai-panel[data-chat-motion="on"] .ai-send-dissolve { animation: ai-composer-glow 1000ms var(--chat-ease) both; }
+@keyframes ai-status-in { from { opacity: 0; transform: translateY(4px); filter: blur(2px); } to { opacity: 1; transform: translateY(0); filter: blur(0); } }
+@keyframes ai-composer-glow { 0%, 5% { opacity: 0; transform: translateY(3px); } 19% { opacity: .66; } 100% { opacity: 0; transform: translateY(0); } }
+.ai-panel[data-chat-style="modern"][data-chat-motion="off"] :is(.ai-modern-menu, .ai-modern-menu *, .ai-chat-page, .ai-history-page, .ai-thinking-dots span, .ai-send-btn, .ai-input-area) { animation: none; transition: none; }
+@media (prefers-reduced-motion: reduce) {
+  .ai-panel[data-chat-style="modern"] :is(.ai-modern-menu, .ai-modern-menu *, .ai-chat-page, .ai-history-page, .ai-thinking-dots span, .ai-send-btn, .ai-input-area, .ai-status-swap, .ai-modern-heading, .ai-send-dissolve, .ai-send-idle, .ai-send-arrow) { animation: none !important; transition: none !important; }
+}
+
+/* Native buttons keep the existing dropdown appearance and expose keyboard activation. */
+button.ai-mode-option { width: 100%; border: 0; background: transparent; font: inherit; font-size: 12px; text-align: left; color: inherit; }
+button.ai-mode-option:hover { background: var(--bg-hover); }
+button.ai-mode-option.active { background: var(--bg-active); }
+.ai-status-swap { display: inline-block; }
+.ai-panel[data-chat-style="modern"] .ai-header { flex-wrap: wrap; }
+.ai-panel[data-chat-style="modern"] .ai-header-left { flex-basis: 114px; }
+.ai-panel[data-chat-style="modern"] .ai-approval:focus { outline: 2px solid var(--accent-primary); outline-offset: 1px; }
+/* Clip pages without creating a programmatically scrollable ancestor. Only
+   the messages/history list owns scrolling; focus must not shift the card. */
+.ai-panel[data-chat-style="modern"],
+.ai-panel[data-chat-style="modern"] .ai-card-pages { overflow: clip; }
+.ai-panel[data-chat-style="modern"] .ai-mode-selector,
+.ai-panel[data-chat-style="modern"] .ctx-meter { position: static; }
+.ai-panel[data-chat-style="modern"] .ai-mode-dropdown { left: 0; right: 0; min-width: 0; }
+.ai-panel[data-chat-style="modern"] .ctx-popup { right: 0; width: min(280px, 100%); min-width: 0; box-sizing: border-box; }
