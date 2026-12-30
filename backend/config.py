@@ -102,6 +102,7 @@ class UserConfig:
             "web_access_key": "",
             "codex_client_version": "",
             "reasoning_effort": "",
+            "cursor_api_key": "",
         }
 
     @staticmethod
@@ -132,6 +133,8 @@ class UserConfig:
             config["agent_api_token"] = UserConfig._mask_secret(config["agent_api_token"])
         if config.get("web_access_key"):
             config["web_access_key"] = UserConfig._mask_secret(config["web_access_key"])
+        if config.get("cursor_api_key"):
+            config["cursor_api_key"] = UserConfig._mask_secret(config["cursor_api_key"])
         return config
 
     @staticmethod

@@ -53,3 +53,6 @@ test('model metadata needs no WinkTerm login or local API key; remote still requ
   assert.equal(canDiscoverModels('openai','https://remote.example/v1',''),false);
   assert.equal(canDiscoverModels('openai','https://remote.example/v1','key'),true);
 });
+test('cursor catalog can be fetched without a base URL',()=>{
+  assert.equal(canDiscoverModels('cursor','',''),true);
+});

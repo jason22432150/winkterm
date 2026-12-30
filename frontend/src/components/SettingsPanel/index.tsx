@@ -18,6 +18,16 @@ import {
   REASONING_EFFORT_LABEL_KEYS,
   type CatalogModel,
 } from "@/lib/codexModels";
+import {
+  isAbortError,
+  restoreAbortedCandidateModels,
+  shouldContinueCandidateBatch,
+  canWriteCandidateTestResult,
+  resolveCandidateTestOutcome,
+  applyCandidateTestOutcome,
+  runSequentialCandidateTests,
+  type CandidateTestOutcome,
+} from "@/lib/candidateModelTest";
 
 interface ModelInfo extends CatalogModel {}
 
@@ -30,9 +40,10 @@ interface CandidateModel extends ModelInfo {
 }
 
 interface Settings {
-  api_format: "openai" | "anthropic" | "codex";
+  api_format: "openai" | "anthropic" | "codex" | "cursor";
   base_url: string;
   api_key: string;
+  cursor_api_key: string;
   models: ModelInfo[];
   selected_model: string;
   agent_api_token: string;
@@ -72,6 +83,15 @@ interface UpdateJob {
   speed: number;
   progress: number;
   error?: string;
+}
+
+interface CursorStatus {
+  installed: boolean;
+  cli_path: string;
+  cli_version: string;
+  logged_in: boolean;
+  message: string;
+  login?: { active: boolean; auth_url: string; state: string; message: string };
 }
 
 interface CodexStatus {
@@ -195,6 +215,7 @@ function sanitizeSettingsFromApi(data: Record<string, unknown>): Settings {
     api_format: apiFormat,
     base_url: (data.base_url as string) || "",
     api_key: (data.api_key as string) || "",
+    cursor_api_key: (data.cursor_api_key as string) || "",
     models,
     selected_model: selectedModel,
     agent_api_token: (data.agent_api_token as string) || "",
@@ -305,6 +326,12 @@ const EMPTY_MCP_FORM: McpForm = {
  */
 const MCP_REQUEST_OPTIONS = { timeout: 120_000 };
 
+/**
+ * POST /api/cursor/login may wait STATUS_TIMEOUT (15s) plus LOGIN_URL_WAIT (20s).
+ * The default 30s axios timeout is too short; keep the same 120s budget as MCP.
+ */
+const CURSOR_LOGIN_REQUEST_OPTIONS = { timeout: 120_000 };
+
 const MCP_POLL_INTERVAL_MS = 2000;
 
 const MCP_STATUS_LABEL_KEYS = {
@@ -373,6 +400,7 @@ export default function SettingsPanel() {
     api_format: "openai",
     base_url: "",
     api_key: "",
+    cursor_api_key: "",
     models: [],
     selected_model: "",
     agent_api_token: "",
@@ -395,6 +423,7 @@ export default function SettingsPanel() {
   const [streamError, setStreamError] = useState("");
   const [streamSuccess, setStreamSuccess] = useState(false);
   const streamAbortRef = useRef<AbortController | null>(null);
+  const candidateAbortRef = useRef<AbortController | null>(null);
   const streamTestFingerprintRef = useRef<string>("");
   const [tokenEditing, setTokenEditing] = useState(false);
   const [agentsMd, setAgentsMd] = useState("");
@@ -407,6 +436,12 @@ export default function SettingsPanel() {
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [isDesktop, setIsDesktop] = useState(false);
   const [codexStatus, setCodexStatus] = useState<CodexStatus | null>(null);
+  const [cursorStatus, setCursorStatus] = useState<CursorStatus | null>(null);
+  const [cursorChecking, setCursorChecking] = useState(false);
+  const [cursorLoggingIn, setCursorLoggingIn] = useState(false);
+  const [cursorLoggingOut, setCursorLoggingOut] = useState(false);
+  const [cursorAuthUrl, setCursorAuthUrl] = useState("");
+  const [cursorLoginError, setCursorLoginError] = useState("");
   const [codexChecking, setCodexChecking] = useState(false);
   const [codexLoggingIn, setCodexLoggingIn] = useState(false);
   const [codexLoggingOut, setCodexLoggingOut] = useState(false);
@@ -514,6 +549,49 @@ export default function SettingsPanel() {
     });
   }, []);
 
+  /** Apply a Cursor status payload and restore an in-flight login URL after refresh. */
+  const applyCursorStatus = (next: CursorStatus) => {
+    setCursorStatus(next);
+    if (next.logged_in) {
+      setCursorAuthUrl("");
+      setCursorLoginError("");
+      setCursorLoggingIn(false);
+      return;
+    }
+    if (next.login?.active) {
+      // An in-flight login supersedes a previous client-side failure.
+      setCursorLoginError("");
+      const snapshotUrl = (next.login.auth_url || "").trim();
+      if (snapshotUrl) {
+        setCursorAuthUrl(snapshotUrl);
+      }
+      return;
+    }
+    if (next.login && !next.login.active) {
+      setCursorAuthUrl("");
+      if (next.login.state === "error" && next.login.message) {
+        setCursorLoginError(next.login.message);
+      }
+    }
+  };
+
+  /**
+   * Refresh Cursor CLI status.
+   * A transient GET failure keeps the previous snapshot so readiness and the
+   * Cursor card do not treat the CLI as missing or logged out.
+   */
+  const refreshCursorStatus = async () => {
+    setCursorChecking(true);
+    try {
+      const res = await axios.get("/api/cursor/status");
+      applyCursorStatus(res.data as CursorStatus);
+    } catch {
+      // Keep the previous cursorStatus snapshot on GET failure.
+    } finally {
+      setCursorChecking(false);
+    }
+  };
+
   const refreshCodexStatus = async (validateToken = false) => {
     if (validateToken) {
       setCodexChecking(true);
@@ -558,6 +636,7 @@ export default function SettingsPanel() {
 
   useEffect(() => {
     refreshCodexStatus().catch(() => {});
+    refreshCursorStatus().catch(() => {});
   }, []);
 
   const reloadSkills = () =>
@@ -635,6 +714,7 @@ export default function SettingsPanel() {
   useEffect(() => {
     return () => {
       streamAbortRef.current?.abort();
+      candidateAbortRef.current?.abort();
     };
   }, []);
 
@@ -645,12 +725,14 @@ export default function SettingsPanel() {
   }, []);
 
   const isCodexMode = settings.api_format === "codex";
+  const isCursorMode = settings.api_format === "cursor";
   const testModel = (() => {
     if (isCodexMode) {
       if (isCodexModelId(settings.selected_model)) return settings.selected_model;
       const fromList = (settings.models || []).map((m) => m.id).find(isCodexModelId);
       return fromList || "";
     }
+    if (isCursorMode) return settings.selected_model || "";
     return settings.selected_model || settings.models?.[0]?.id || "";
   })();
 
@@ -688,6 +770,29 @@ export default function SettingsPanel() {
     codexStatus?.oauth?.active,
   ]);
 
+  useEffect(() => {
+    if (!isCursorMode || cursorStatus?.logged_in) return;
+    const shouldPoll = cursorLoggingIn
+      || !!cursorAuthUrl.trim()
+      || cursorStatus?.login?.active;
+    if (!shouldPoll) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await axios.get("/api/cursor/status");
+        applyCursorStatus(res.data as CursorStatus);
+      } catch {
+        /* ignore */
+      }
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [
+    isCursorMode,
+    cursorLoggingIn,
+    cursorAuthUrl,
+    cursorStatus?.logged_in,
+    cursorStatus?.login?.active,
+  ]);
+
   const buildStreamTestFingerprint = useCallback((modelId = settings.selected_model) => (
     [
       settings.api_format,
@@ -695,8 +800,9 @@ export default function SettingsPanel() {
       settings.api_key,
       modelId,
       codexStatus?.logged_in ? "1" : "0",
+      cursorStatus?.logged_in ? "1" : "0",
     ].join("")
-  ), [settings.api_format, settings.base_url, settings.api_key, settings.selected_model, codexStatus?.logged_in]);
+  ), [settings.api_format, settings.base_url, settings.api_key, settings.selected_model, codexStatus?.logged_in, cursorStatus?.logged_in]);
 
   useEffect(() => {
     const fp = buildStreamTestFingerprint();
@@ -719,7 +825,7 @@ export default function SettingsPanel() {
     return t("settings.modelStatusUnknown");
   };
 
-  const testModelAvailability = async (modelId: string) => {
+  const testModelAvailability = async (modelId: string, signal?: AbortSignal) => {
     const baseUrl = getApiBaseUrl() || (typeof window !== "undefined" ? window.location.origin : "");
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     const accessKey = getAccessKey();
@@ -734,6 +840,7 @@ export default function SettingsPanel() {
         api_format: settings.api_format,
         model: modelId,
       }),
+      signal,
     });
 
     if (!resp.ok) {
@@ -751,6 +858,11 @@ export default function SettingsPanel() {
 
     while (true) {
       const { done: streamDone, value } = await reader.read();
+      if (signal?.aborted) {
+        const abortError = new Error("The operation was aborted");
+        abortError.name = "AbortError";
+        throw abortError;
+      }
       if (streamDone) break;
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split("\n");
@@ -781,11 +893,20 @@ export default function SettingsPanel() {
       const fromList = (settings.models || []).map((m) => m.id).find(isCodexModelId);
       return fromList || "";
     }
+    if (isCursorMode) {
+      if (settings.selected_model && fetched.some((m) => m.id === settings.selected_model)) {
+        return settings.selected_model;
+      }
+      return settings.selected_model || "";
+    }
     return settings.selected_model || fetched[0]?.id || settings.models?.[0]?.id || "";
   };
 
+  const canTestConnection = isCodexMode
+    || (isCursorMode ? Boolean(cursorStatus?.logged_in) : Boolean(settings.base_url && settings.api_key));
+
   const handleStreamTest = async (modelOverride?: string) => {
-    if (!isCodexMode && (!settings.base_url || !settings.api_key)) return;
+    if (!canTestConnection) return;
     const modelId = modelOverride || testModel;
     if (!modelId) {
       setStreamError(t("settings.streamTestNeedModel"));
@@ -885,10 +1006,17 @@ export default function SettingsPanel() {
     if (!canDiscoverModels(settings.api_format, settings.base_url, settings.api_key)) {
       return { ok: false, models: [] };
     }
+    if (isCursorMode && !cursorStatus?.logged_in) {
+      setFetchError(t("settings.cursorNotLoggedIn"));
+      return { ok: false, models: [] };
+    }
     const requestId = ++fetchRequestRef.current;
     setFetching(true);
     setFetchError("");
     setCatalogSource(null);
+    // Clearing the list hides Stop, so abort the in-flight candidate request and drop the ref.
+    candidateAbortRef.current?.abort();
+    candidateAbortRef.current = null;
     setCandidateModels([]);
     try {
       const res = await axios.post("/api/models/fetch", {
@@ -903,8 +1031,23 @@ export default function SettingsPanel() {
       }
       const fetched: ModelInfo[] = res.data.models || [];
       if (fetched.length === 0) {
-        setFetchError(t(isCodexMode ? "settings.codexCatalogUnavailable" : "settings.noModelsReturned"));
+        setFetchError(t(
+          isCodexMode
+            ? "settings.codexCatalogUnavailable"
+            : isCursorMode
+              ? "settings.cursorCatalogUnavailable"
+              : "settings.noModelsReturned",
+        ));
         return { ok: false, models: [] };
+      }
+      if (isCursorMode) {
+        setCatalogSource({ source: res.data.source, fetchedAt: res.data.fetched_at });
+        setSettings((prev) => {
+          if (prev.api_format !== "cursor") return prev;
+          const catalogIds = new Set(fetched.map((m) => m.id));
+          const selected_model = catalogIds.has(prev.selected_model) ? prev.selected_model : "";
+          return { ...prev, models: fetched, selected_model };
+        });
       }
       if (isCodexMode) {
         setCatalogSource({ source: res.data.source, fetchedAt: res.data.fetched_at });
@@ -1085,25 +1228,90 @@ export default function SettingsPanel() {
     setCandidateModels(prev => prev.map(m => ({ ...m, selected: !allSelected })));
   };
 
+  const beginCandidateTestController = () => {
+    // A new run aborts the previous controller. Restore leftover testing rows first
+    // so ids the new run does not claim do not stay stuck on testing.
+    candidateAbortRef.current?.abort();
+    setCandidateModels((prev) => restoreAbortedCandidateModels(prev));
+    const controller = new AbortController();
+    candidateAbortRef.current = controller;
+    return controller;
+  };
+
+  const finishCandidateTestController = (controller: AbortController) => {
+    if (candidateAbortRef.current === controller) {
+      candidateAbortRef.current = null;
+    }
+  };
+
+  const handleStopCandidateTests = () => {
+    candidateAbortRef.current?.abort();
+    candidateAbortRef.current = null;
+    setCandidateModels((prev) => restoreAbortedCandidateModels(prev));
+  };
+
+  const writeCandidateTestOutcome = (
+    controller: AbortController,
+    modelId: string,
+    outcome: CandidateTestOutcome,
+  ) => {
+    if (!canWriteCandidateTestResult(candidateAbortRef.current, controller)) {
+      return;
+    }
+    setCandidateModels((prev) => applyCandidateTestOutcome(prev, modelId, outcome));
+  };
+
   const handleTestCandidate = async (id: string) => {
+    const controller = beginCandidateTestController();
     setCandidateModels(prev => prev.map(m => (
       m.id === id ? { ...m, status: "testing", error: "" } : m
     )));
     try {
-      await testModelAvailability(id);
-      setCandidateModels(prev => prev.map(m => (
-        m.id === id ? { ...m, status: "ok", error: "" } : m
-      )));
+      await testModelAvailability(id, controller.signal);
+      if (!shouldContinueCandidateBatch(controller.signal)) {
+        writeCandidateTestOutcome(controller, id, { status: "aborted" });
+        return;
+      }
+      writeCandidateTestOutcome(controller, id, resolveCandidateTestOutcome(undefined, controller.signal, true));
     } catch (e: unknown) {
-      setCandidateModels(prev => prev.map(m => (
-        m.id === id ? { ...m, status: "failed", error: (e as Error).message } : m
-      )));
+      if (isAbortError(e) || !shouldContinueCandidateBatch(controller.signal)) {
+        writeCandidateTestOutcome(controller, id, { status: "aborted" });
+        return;
+      }
+      writeCandidateTestOutcome(
+        controller,
+        id,
+        resolveCandidateTestOutcome(e, controller.signal, false),
+      );
+    } finally {
+      finishCandidateTestController(controller);
     }
   };
 
   const handleTestCandidates = async () => {
-    for (const model of candidateModels.filter(m => m.selected)) {
-      await handleTestCandidate(model.id);
+    const controller = beginCandidateTestController();
+    try {
+      await runSequentialCandidateTests({
+        modelIds: candidateModels.filter(m => m.selected).map(m => m.id),
+        signal: controller.signal,
+        testOne: (modelId, signal) => testModelAvailability(modelId, signal),
+        onStart: (modelId) => {
+          if (!canWriteCandidateTestResult(candidateAbortRef.current, controller)) {
+            return;
+          }
+          if (!shouldContinueCandidateBatch(controller.signal)) {
+            return;
+          }
+          setCandidateModels(prev => prev.map(m => (
+            m.id === modelId ? { ...m, status: "testing", error: "" } : m
+          )));
+        },
+        onOutcome: (modelId, outcome) => {
+          writeCandidateTestOutcome(controller, modelId, outcome);
+        },
+      });
+    } finally {
+      finishCandidateTestController(controller);
     }
   };
 
@@ -1129,13 +1337,99 @@ export default function SettingsPanel() {
   const handleSave = async () => {
     setLoading(true);
     try {
-      await axios.post("/api/settings", settings);
+      const { cursor_api_key: _cursorApiKey, ...settingsPayload } = settings;
+      void _cursorApiKey;
+      await axios.post("/api/settings", settingsPayload);
+      const res = await axios.get("/api/settings");
+      setSettings(sanitizeSettingsFromApi(res.data));
+      if (settings.api_format === "cursor") {
+        await refreshCursorStatus();
+      }
       toast.success(t("toast.settingsSaved"));
     } catch (e) {
       console.error("Save settings failed:", e);
       toast.error(t("toast.settingsSaveFailed"));
     } finally {
       setLoading(false);
+    }
+  };
+
+  /** Load Cursor status without treating a transient GET failure as logged-out. */
+  const loadCursorStatusSnapshot = async (): Promise<CursorStatus | null> => {
+    try {
+      const res = await axios.get("/api/cursor/status");
+      const next = res.data as CursorStatus;
+      applyCursorStatus(next);
+      return next;
+    } catch {
+      return null;
+    }
+  };
+
+  /**
+   * Keep waiting only while the user is logged in or a login job is still active.
+   * A leftover snapshot URL on an inactive job is not treated as in-flight.
+   * Returns true when the UI should keep polling instead of showing a hard failure.
+   */
+  const resumeCursorLoginIfActive = (next: CursorStatus | null): boolean => {
+    if (!next) return false;
+    if (next.logged_in) {
+      setCursorAuthUrl("");
+      setCursorLoginError("");
+      return true;
+    }
+    if (next.login?.active) {
+      const snapshotUrl = (next.login.auth_url || "").trim();
+      if (snapshotUrl) setCursorAuthUrl(snapshotUrl);
+      setCursorLoginError("");
+      return true;
+    }
+    return false;
+  };
+
+  const handleCursorLogin = async () => {
+    setCursorLoggingIn(true);
+    setCursorLoginError("");
+    try {
+      const res = await axios.post("/api/cursor/login", undefined, CURSOR_LOGIN_REQUEST_OPTIONS);
+      if (res.data?.already_logged_in) {
+        setCursorAuthUrl("");
+        await refreshCursorStatus();
+        return;
+      }
+      const authUrl = (res.data?.auth_url as string) || (res.data?.login?.auth_url as string) || "";
+      if (authUrl) {
+        setCursorAuthUrl(authUrl);
+        await refreshCursorStatus();
+        return;
+      }
+      // Backend may return an in-flight job before the CLI prints a URL.
+      const next = await loadCursorStatusSnapshot();
+      if (resumeCursorLoginIfActive(next)) return;
+      setCursorLoginError(t("settings.cursorLoginFailed"));
+    } catch (e: unknown) {
+      const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      // A client timeout does not cancel the backend login job.
+      const next = await loadCursorStatusSnapshot();
+      if (resumeCursorLoginIfActive(next)) return;
+      setCursorLoginError(typeof detail === "string" ? detail : t("settings.cursorLoginFailed"));
+      setCursorAuthUrl("");
+    } finally {
+      setCursorLoggingIn(false);
+    }
+  };
+
+  const handleCursorLogout = async () => {
+    if (!window.confirm(t("settings.cursorLogoutConfirm"))) return;
+    setCursorLoggingOut(true);
+    try {
+      const res = await axios.post("/api/cursor/logout");
+      applyCursorStatus(res.data as CursorStatus);
+      setCursorAuthUrl("");
+    } catch {
+      toast.error(t("settings.cursorLogoutFailed"));
+    } finally {
+      setCursorLoggingOut(false);
     }
   };
 
@@ -1486,6 +1780,12 @@ export default function SettingsPanel() {
       if (streamResultMatchesConfig && streamSuccess) return "ready";
       return "needs-auth";
     }
+    if (isCursorMode) {
+      if (!cursorStatus?.logged_in) return "needs-auth";
+      if (!testModel) return "needs-auth";
+      if (streamResultMatchesConfig && streamSuccess) return "ready";
+      return "needs-auth";
+    }
     if (!settings.base_url?.trim() && !settings.api_key?.trim()) return "not-configured";
     if (!settings.base_url?.trim() || !settings.api_key?.trim()) return "needs-auth";
     if (streamResultMatchesConfig && streamSuccess) return "ready";
@@ -1500,12 +1800,19 @@ export default function SettingsPanel() {
     if (isCodexMode && codexStatus?.logged_in && !testModel) {
       return t("settings.aiSetupNeedModelHint");
     }
+    if (isCursorMode && cursorStatus?.logged_in && !testModel) {
+      return t("settings.aiSetupNeedModelHint");
+    }
+    if (isCursorMode && !cursorStatus?.logged_in) {
+      return t("settings.cursorNotLoggedIn");
+    }
     return isCodexMode
       ? (codexStatus?.oauth?.message || codexStatus?.message || t("settings.aiStatusNeedsAuth"))
       : t("settings.aiStatusNeedsAuth");
   };
 
-  const canFetchModelsInSetup = canDiscoverModels(settings.api_format, settings.base_url, settings.api_key);
+  const canFetchModelsInSetup = canDiscoverModels(settings.api_format, settings.base_url, settings.api_key)
+    && !(isCursorMode && !cursorStatus?.logged_in);
 
   const handleFetchModelsFromSetup = async () => {
     await handleFetchModels();
@@ -1534,21 +1841,34 @@ export default function SettingsPanel() {
   const setProviderFormat = (format: Settings["api_format"]) => {
     fetchRequestRef.current++;
     setFetching(false);
+    // Clearing the list hides Stop, so abort the in-flight candidate request and drop the ref.
+    candidateAbortRef.current?.abort();
+    candidateAbortRef.current = null;
     setCandidateModels([]);
     setCatalogSource(null);
     setFetchError("");
     setSettings((prev) => {
-      if (format !== "codex") {
-        return { ...prev, api_format: format };
+      if (format === "codex") {
+        const selected = isCodexModelId(prev.selected_model) ? prev.selected_model : "";
+        const models = (prev.models || []).filter((m) => isCodexModelId(m.id));
+        return {
+          ...prev,
+          api_format: format,
+          models,
+          selected_model: selected,
+        };
       }
-      const selected = isCodexModelId(prev.selected_model) ? prev.selected_model : "";
-      const models = (prev.models || []).filter((m) => isCodexModelId(m.id));
-      return {
-        ...prev,
-        api_format: format,
-        models,
-        selected_model: selected,
-      };
+      if (format === "cursor") {
+        const models = (prev.models || []).filter((m) => (m.provider || "") === "cursor");
+        const selected = models.some((m) => m.id === prev.selected_model) ? prev.selected_model : "";
+        return {
+          ...prev,
+          api_format: format,
+          models,
+          selected_model: selected,
+        };
+      }
+      return { ...prev, api_format: format };
     });
   };
 
@@ -1592,6 +1912,7 @@ export default function SettingsPanel() {
         <div className="settings-provider-cards">
           {([
             { id: "codex" as const, title: t("settings.providerCodex"), badge: "recommended" as const },
+            { id: "cursor" as const, title: t("settings.providerCursor"), badge: "advanced" as const },
             { id: "openai" as const, title: t("settings.providerOpenAI"), badge: "advanced" as const },
             { id: "anthropic" as const, title: t("settings.providerAnthropic"), badge: "advanced" as const },
           ]).map((p) => (
@@ -1755,6 +2076,111 @@ export default function SettingsPanel() {
           </div>
           <div className="settings-help" style={{ marginTop: "8px" }}>{t("settings.codexHelp")}</div>
         </div>
+      ) : isCursorMode ? (
+        <div className="settings-field">
+          <label className="settings-label">{t("settings.cursorLogin")}</label>
+          {/* Unknown status is fetching, not a missing CLI. Error styling only after installed: false. */}
+          <div className={cursorStatus && !cursorStatus.installed ? "settings-error" : "settings-help"}>
+            {cursorChecking
+              ? t("settings.cursorCheckingStatus")
+              : !cursorStatus
+                ? t("settings.fetching")
+                : cursorStatus.installed
+                  ? t("settings.cursorCliInstalled").replace("{version}", cursorStatus.cli_version || "")
+                  : t("settings.cursorCliMissing")}
+          </div>
+          <div className={cursorStatus?.logged_in ? "settings-success" : "settings-help"} style={{ marginTop: "4px" }}>
+            {cursorLoggingIn || cursorStatus?.login?.active || cursorAuthUrl
+              ? t("settings.cursorLoggingIn")
+              : !cursorStatus
+                ? (cursorChecking ? t("settings.cursorCheckingStatus") : t("settings.fetching"))
+                : cursorStatus.logged_in
+                  ? t("settings.cursorLoggedIn")
+                  : t("settings.cursorNotLoggedIn")}
+          </div>
+          {cursorLoginError && (
+            <div className="settings-error" style={{ marginTop: "8px" }}>{cursorLoginError}</div>
+          )}
+          <div className="settings-inline-actions" style={{ marginTop: "8px" }}>
+            <button
+              className="settings-btn settings-btn-secondary settings-btn-full"
+              onClick={() => refreshCursorStatus()}
+              disabled={cursorChecking}
+            >
+              {cursorChecking ? <span className="settings-spinner" /> : <RefreshIcon />}
+              {cursorChecking ? t("settings.cursorCheckingStatus") : t("settings.cursorCheckStatus")}
+            </button>
+            {!cursorStatus?.logged_in && (
+              <button
+                className="settings-btn settings-btn-primary settings-btn-full"
+                onClick={handleCursorLogin}
+                disabled={cursorLoggingIn || !!cursorStatus?.login?.active || !cursorStatus?.installed}
+              >
+                {cursorLoggingIn || cursorStatus?.login?.active ? (
+                  <>
+                    <span className="settings-spinner" />
+                    {t("settings.cursorLoggingIn")}
+                  </>
+                ) : (
+                  t("settings.cursorLoginButton")
+                )}
+              </button>
+            )}
+            {cursorStatus?.logged_in && (
+              <button
+                className="settings-btn settings-btn-secondary settings-btn-full"
+                onClick={handleCursorLogout}
+                disabled={cursorLoggingOut}
+              >
+                {cursorLoggingOut ? (
+                  <>
+                    <span className="settings-spinner" />
+                    {t("settings.cursorLoggingOut")}
+                  </>
+                ) : (
+                  t("settings.cursorLogoutButton")
+                )}
+              </button>
+            )}
+          </div>
+          {!!cursorAuthUrl.trim() && (
+            <div className="settings-codex-auth-panel">
+              <label className="settings-label">{t("settings.codexAuthUrlLabel")}</label>
+              <div className="settings-help">{t("settings.cursorAuthUrlHelp")}</div>
+              <input
+                type="text"
+                className="settings-input settings-codex-auth-url"
+                value={cursorAuthUrl.trim()}
+                readOnly
+                placeholder={t("settings.cursorAuthUrlHelp")}
+                onFocus={(e) => e.target.select()}
+                style={{ marginTop: "6px", fontSize: "12px" }}
+              />
+              <div className="settings-codex-auth-actions">
+                <button
+                  type="button"
+                  className="settings-btn settings-btn-secondary"
+                  onClick={() => handleCopyAuthUrl(cursorAuthUrl)}
+                  disabled={!cursorAuthUrl.trim()}
+                >
+                  {t("settings.codexCopyAuthUrl")}
+                </button>
+                <button
+                  type="button"
+                  className="settings-btn settings-btn-secondary"
+                  onClick={() => openAuthUrlInBrowser(cursorAuthUrl)}
+                  disabled={!cursorAuthUrl.trim()}
+                >
+                  {t("settings.codexOpenInBrowser")}
+                </button>
+              </div>
+            </div>
+          )}
+          <div className="settings-help" style={{ marginTop: "8px" }}>{t("settings.cursorHelp")}</div>
+          {cursorStatus?.logged_in && (
+            <div className="settings-help" style={{ marginTop: "4px" }}>{t("settings.cursorLogoutConfirm")}</div>
+          )}
+        </div>
       ) : (
         <>
           <div className="settings-field">
@@ -1815,7 +2241,7 @@ export default function SettingsPanel() {
           <button
             className="settings-btn settings-btn-secondary settings-btn-full"
             onClick={handleTestConnection}
-            disabled={fetching || streamTesting || (!isCodexMode && (!settings.base_url || !settings.api_key))}
+            disabled={fetching || streamTesting || !canTestConnection}
           >
             {fetching || streamTesting ? (
               <>
@@ -1904,7 +2330,7 @@ export default function SettingsPanel() {
         <button
           className="settings-btn settings-btn-secondary settings-btn-full"
           onClick={() => handleStreamTest()}
-          disabled={streamTesting || (!isCodexMode && (!settings.base_url || !settings.api_key)) || !testModel}
+          disabled={streamTesting || !canTestConnection || !testModel}
         >
           {streamTesting ? (
             <>
@@ -1923,6 +2349,11 @@ export default function SettingsPanel() {
           {catalogSource.fetchedAt ? ` (${catalogSource.fetchedAt})` : ""}{" "}
           {t("settings.codexCatalogEntitlement")}{" "}
           {t("settings.codexCatalogImported")}
+        </div>
+      )}
+      {isCursorMode && catalogSource && (
+        <div className="settings-help" style={{ marginTop: "12px" }}>
+          {t("settings.cursorCatalogCli")}
         </div>
       )}
       {fetchError && (
@@ -1949,14 +2380,22 @@ export default function SettingsPanel() {
             >
               {t("settings.testSelectedModels")}
             </button>
-            {!isCodexMode && <button
+            {candidateModels.some(m => m.status === "testing") && (
+              <button
+                className="settings-btn settings-btn-secondary"
+                onClick={handleStopCandidateTests}
+              >
+                {t("settings.streamTestStop")}
+              </button>
+            )}
+            {!isCodexMode && !isCursorMode && <button
               className="settings-btn settings-btn-secondary"
               onClick={handleAddAvailableCandidates}
               disabled={!candidateModels.some(m => m.status === "ok")}
             >
               {t("settings.addAvailableModels")}
             </button>}
-            {!isCodexMode && <button
+            {!isCodexMode && !isCursorMode && <button
               className="settings-btn settings-btn-primary"
               onClick={handleAddSelectedCandidates}
               disabled={!candidateModels.some(m => m.selected)}
@@ -1984,7 +2423,7 @@ export default function SettingsPanel() {
                 <button
                   className="settings-model-remove"
                   onClick={() => handleTestCandidate(m.id)}
-                  disabled={m.status === "testing"}
+                  disabled={candidateModels.some(item => item.status === "testing")}
                 >
                   {t("settings.testModel")}
                 </button>

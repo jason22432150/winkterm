@@ -47,6 +47,20 @@ from backend.agent.codex_reasoning import (
     enrich_models_with_reasoning,
     resolve_codex_reasoning_effort,
 )
+from backend.agent.cursor_cli import (
+    cancel_cursor_login,
+    cursor_cli_logout,
+    cursor_cli_status,  # re-exported for settings tests to monkeypatch
+    cursor_login_snapshot,
+    find_cursor_cli,
+    start_cursor_login,
+)
+from backend.agent.cursor_provider import (
+    CursorProviderError,
+    cursor_status,
+    discover_cursor_models,
+    run_cursor_prompt,
+)
 from backend.agent.factory import AgentFactory
 from backend.agent.graph import get_graph
 from backend.agent.mcp_manager import McpServerStatus, get_mcp_manager
@@ -94,9 +108,10 @@ class ModelInfo(BaseModel):
 class SettingsModel(BaseModel):
     # All fields optional: only update fields explicitly provided in the request,
     # so partial saves (e.g. language only) do not clear other fields
-    api_format: Optional[Literal["openai", "anthropic", "codex"]] = None
+    api_format: Optional[Literal["openai", "anthropic", "codex", "cursor"]] = None
     base_url: Optional[str] = None
     api_key: Optional[str] = None
+    cursor_api_key: Optional[str] = None
     models: Optional[list[ModelInfo]] = None
     selected_model: Optional[str] = None
     language: Optional[str] = None
@@ -112,13 +127,15 @@ class SettingsModel(BaseModel):
 class ModelsRequest(BaseModel):
     base_url: str
     api_key: str
-    api_format: Literal["openai", "anthropic", "codex"]
+    api_format: Literal["openai", "anthropic", "codex", "cursor"]
+    cursor_api_key: str = ""
 
 
 class StreamTestRequest(BaseModel):
     base_url: str
     api_key: str
-    api_format: Literal["openai", "anthropic", "codex"]
+    api_format: Literal["openai", "anthropic", "codex", "cursor"]
+    cursor_api_key: str = ""
     model: str = ""
 
 
@@ -330,7 +347,7 @@ async def save_settings(payload: SettingsModel) -> dict:
     data = payload.model_dump(exclude_none=True)
     original = UserConfig.load()
     # Masked values (containing ****) or empty strings (left blank when editing) mean unchanged — keep originals
-    for secret in ("api_key", "agent_api_token", "web_access_key"):
+    for secret in ("api_key", "agent_api_token", "web_access_key", "cursor_api_key"):
         if secret not in data:
             continue
         val = data[secret] or ""
@@ -363,6 +380,60 @@ async def save_settings(payload: SettingsModel) -> dict:
 
     UserConfig.merge_save(data)
     return {"success": True}
+
+
+def _cursor_status_payload() -> dict:
+    """Collect CLI status and the live login snapshot. Safe to run in a worker thread."""
+    data = cursor_status()
+    data["login"] = cursor_login_snapshot()
+    if data["login"].get("state") == "done":
+        data = cursor_status()
+        data["login"] = cursor_login_snapshot()
+    return data
+
+
+@router.get("/cursor/status")
+async def get_cursor_status() -> dict:
+    """Return Cursor CLI install and login state."""
+    return await asyncio.to_thread(_cursor_status_payload)
+
+
+@router.post("/cursor/login")
+async def post_cursor_login() -> dict:
+    """Start a local Cursor CLI login, or return the in-flight login job."""
+    binary = await asyncio.to_thread(find_cursor_cli)
+    if not binary:
+        raise HTTPException(status_code=400, detail="Cursor CLI is missing. Install agent / cursor-agent first.")
+    snapshot = cursor_login_snapshot()
+    if snapshot.get("active"):
+        return {
+            "auth_url": snapshot.get("auth_url") or "",
+            "already_logged_in": False,
+            "state": snapshot.get("state") or "pending",
+            "login": snapshot,
+        }
+    try:
+        result = await asyncio.to_thread(start_cursor_login, binary)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    result["login"] = cursor_login_snapshot()
+    return result
+
+
+@router.post("/cursor/logout")
+@router.delete("/cursor/api-key")
+async def post_cursor_logout() -> dict:
+    """Log out the local Cursor CLI. This clears machine login, not a WinkTerm API key."""
+    await asyncio.to_thread(cancel_cursor_login)
+    binary = await asyncio.to_thread(find_cursor_cli)
+    if binary:
+        try:
+            await asyncio.to_thread(cursor_cli_logout, binary)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    data = await asyncio.to_thread(cursor_status)
+    data["login"] = cursor_login_snapshot()
+    return data
 
 
 @router.get("/codex/status")
@@ -848,6 +919,8 @@ async def fetch_models(req: ModelsRequest) -> dict:
     """Fetch available model list from the API."""
     if req.api_format == "codex":
         return await discover_codex_models()
+    if req.api_format == "cursor":
+        return await discover_cursor_models()
 
     # If api_key contains ****, use the original key from the config file
     api_key = req.api_key
@@ -910,11 +983,15 @@ async def stream_test(req: StreamTestRequest) -> StreamingResponse:
     model = req.model.strip()
     if not model:
         user_config = UserConfig.load()
-        model = user_config.get("selected_model") or ("" if req.api_format == "codex" else settings.effective_model)
+        model = user_config.get("selected_model") or (
+            "" if req.api_format in {"codex", "cursor"} else settings.effective_model
+        )
 
     if req.api_format == "codex" and not model:
         raise HTTPException(status_code=400, detail="缺少 model")
-    if req.api_format != "codex" and (not api_key or not req.base_url or not model):
+    if req.api_format == "cursor" and not model:
+        raise HTTPException(status_code=400, detail="缺少 model")
+    if req.api_format not in {"codex", "cursor"} and (not api_key or not req.base_url or not model):
         raise HTTPException(status_code=400, detail="缺少 base_url、api_key 或 model")
 
     async def gen():
@@ -923,6 +1000,15 @@ async def stream_test(req: StreamTestRequest) -> StreamingResponse:
                 UserConfig.repair_codex_models_if_needed()
                 effective_model = normalize_codex_model(model)
                 content = await run_codex("Reply with exactly: OK", model=effective_model)
+                yield f"data: {json.dumps({'type': 'token', 'content': content}, ensure_ascii=False)}\n\n"
+                yield f"data: {json.dumps({'type': 'done', 'chunks': 1}, ensure_ascii=False)}\n\n"
+                return
+            if req.api_format == "cursor":
+                try:
+                    content = await run_cursor_prompt("Reply with exactly: OK", model=model)
+                except CursorProviderError as exc:
+                    yield f"data: {json.dumps({'type': 'error', 'message': str(exc)}, ensure_ascii=False)}\n\n"
+                    return
                 yield f"data: {json.dumps({'type': 'token', 'content': content}, ensure_ascii=False)}\n\n"
                 yield f"data: {json.dumps({'type': 'done', 'chunks': 1}, ensure_ascii=False)}\n\n"
                 return
@@ -1021,14 +1107,31 @@ async def generate_title(req: TitleRequest) -> dict:
     api_format = user_config.get("api_format", "openai")
     base_url = user_config.get("base_url") or settings.effective_base_url
     api_key = user_config.get("api_key") or settings.effective_api_key
-    model = user_config.get("selected_model") or settings.effective_model
+    model = user_config.get("selected_model") or (
+        "" if api_format in {"codex", "cursor"} else settings.effective_model
+    )
 
     if not req.messages:
         return {"title": ""}
-    if api_format != "codex" and (not api_key or not model):
+    if api_format not in {"codex", "cursor"} and (not api_key or not model):
+        return {"title": ""}
+    if api_format in {"codex", "cursor"} and not model:
         return {"title": ""}
 
     try:
+        if api_format == "cursor":
+            recent = req.messages[:8]
+            history_text = "\n".join(
+                f"{m['role'].upper()}: {str(m.get('content', ''))[:300]}"
+                for m in recent
+            )
+            prompt = (
+                "Generate a very short title (3-5 words) summarizing the conversation below. "
+                "Return ONLY the title text, no quotes, no trailing punctuation.\n\n"
+                f"{history_text}"
+            )
+            title = (await run_cursor_prompt(prompt, model=model)).strip().strip('"')
+            return {"title": title}
         if api_format == "codex":
             recent = req.messages[:8]
             history_text = "\n".join(
@@ -1095,11 +1198,15 @@ async def generate_suggestions(req: SuggestionsRequest) -> dict:
     api_format = user_config.get("api_format", "openai")
     base_url = user_config.get("base_url") or settings.effective_base_url
     api_key = user_config.get("api_key") or settings.effective_api_key
-    model = user_config.get("selected_model") or settings.effective_model
+    model = user_config.get("selected_model") or (
+        "" if api_format in {"codex", "cursor"} else settings.effective_model
+    )
 
     if not req.messages:
         return {"suggestions": []}
-    if api_format != "codex" and (not api_key or not model):
+    if api_format not in {"codex", "cursor"} and (not api_key or not model):
+        return {"suggestions": []}
+    if api_format in {"codex", "cursor"} and not model:
         return {"suggestions": []}
 
     # Use recent turns as context (avoid excessive tokens)
@@ -1110,6 +1217,15 @@ async def generate_suggestions(req: SuggestionsRequest) -> dict:
     )
 
     try:
+        if api_format == "cursor":
+            prompt = (
+                "Based on the conversation below, generate exactly 3 short follow-up messages "
+                "the user might send next. Return ONLY the 3 suggestions, one per line.\n\n"
+                f"{history_text}"
+            )
+            content = await run_cursor_prompt(prompt, model=model)
+            lines = [line.strip().lstrip("0123456789.-) ") for line in content.strip().splitlines() if line.strip()]
+            return {"suggestions": lines[:3]}
         if api_format == "codex":
             prompt = (
                 "Based on the conversation below, generate exactly 3 short follow-up messages "

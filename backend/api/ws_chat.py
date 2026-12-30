@@ -15,6 +15,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from backend.agent.factory import get_agent
 from backend.agent.codex_provider import normalize_codex_model, stream_codex_response
+from backend.agent.cursor_provider import CursorProviderError, stream_cursor_turn
 from backend.agent.codex_protocol import (
     CodexStreamParser,
     append_tool_round_trip,
@@ -23,7 +24,7 @@ from backend.agent.codex_protocol import (
 )
 from backend.agent.core.approval import cancel_all as cancel_all_approvals, resolve_approval
 from backend.agent.core.approval import request_approval
-from backend.agent.core.builder import _codex_tool_schema
+from backend.agent.core.builder import _codex_tool_schema, _render_terminal_block, _render_user_docs
 from backend.agent.core.state import AgentState
 from backend.agent.mcp_manager import get_mcp_manager
 from backend.agent.registry.loader import AgentRegistry
@@ -363,7 +364,78 @@ class ChatWSHandler:
 
         try:
             user_config = UserConfig.load()
-            if user_config.get("api_format") == "codex":
+            if user_config.get("api_format") == "cursor":
+                model_name = (user_config.get("selected_model") or "").strip()
+                agent_config = AgentRegistry().get(agent_key)
+                instructions = agent_config.load_prompt(lang="en") if agent_config else ""
+                instructions += _render_user_docs()
+                instructions += get_skill_store().render_catalog()
+                instructions += _render_terminal_block()
+                if terminal_output:
+                    instructions += f"\n\nTERMINAL CONTEXT:\n{terminal_output}"
+                if not model_name:
+                    raise CursorProviderError("Cursor model is missing. Choose a model in settings.")
+                cursor_tools = get_tools(agent_config.tool_modules if agent_config else [])
+                cursor_tools.extend(build_mcp_langchain_tools())
+                try:
+                    async for event in stream_cursor_turn(
+                        instructions=instructions,
+                        messages=messages,
+                        model=model_name,
+                        tools=cursor_tools,
+                        ask_mode=ask_mode,
+                        approval_emit=_approval_emit,
+                        stop_check=lambda: self._stop_requested,
+                    ):
+                        if self._stop_requested:
+                            await _broadcast(conv_id, {"type": "stopped"})
+                            break
+                        kind = event.get("type")
+                        if kind == "token":
+                            await _on_text(str(event.get("content") or ""))
+                        elif kind == "thinking":
+                            thinking_text = str(event.get("content") or "")
+                            if thinking_text:
+                                stream["thinking"] += thinking_text
+                                await _broadcast(conv_id, {"type": "thinking", "content": thinking_text})
+                        elif kind == "tool_start":
+                            tool_name = str(event.get("tool") or "")
+                            tool_args = event.get("args") if isinstance(event.get("args"), dict) else {}
+                            stream["blocks"].append({
+                                "type": "tool",
+                                "toolCall": {
+                                    "tool": tool_name,
+                                    "args": tool_args,
+                                    "status": "running",
+                                },
+                            })
+                            await _broadcast(conv_id, {
+                                "type": "tool_start",
+                                "tool": tool_name,
+                                "args": tool_args,
+                            })
+                        elif kind == "tool_end":
+                            tool_name = str(event.get("tool") or "")
+                            tool_result = str(event.get("result") or "")
+                            for block in stream["blocks"]:
+                                if (
+                                    block.get("type") == "tool"
+                                    and block["toolCall"].get("tool") == tool_name
+                                    and block["toolCall"].get("status") == "running"
+                                ):
+                                    block["toolCall"]["status"] = "done"
+                                    block["toolCall"]["result"] = tool_result
+                                    break
+                            await _broadcast(conv_id, {
+                                "type": "tool_end",
+                                "tool": tool_name,
+                                "result": tool_result,
+                            })
+                        elif kind == "error":
+                            raise CursorProviderError(str(event.get("message") or "Cursor run failed"))
+                except CursorProviderError as exc:
+                    raise RuntimeError(str(exc)) from exc
+            elif user_config.get("api_format") == "codex":
                 model_name = normalize_codex_model(
                     user_config.get("selected_model")
                 )

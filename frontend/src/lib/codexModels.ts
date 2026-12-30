@@ -86,7 +86,7 @@ export const REASONING_EFFORT_LABEL_KEYS = {
 } as const;
 
 export function canDiscoverModels(format: string, baseUrl: string, apiKey: string): boolean {
-  if (format === "codex") return true;
+  if (format === "codex" || format === "cursor") return true;
   if (!baseUrl.trim()) return false;
   if (apiKey.trim()) return true;
   if (format !== "openai") return false;
