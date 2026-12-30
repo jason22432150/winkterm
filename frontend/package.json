@@ -43,7 +43,7 @@
     "react-markdown": "10.1.0",
     "remark-gfm": "4.0.1",
     "thinking-orbs": "0.3.2",
-    "voice-glow": "0.2.1"
+    "voice-glow": "0.5.0"
   },
   "devDependencies": {
     "@babel/core": "^7.29.0",

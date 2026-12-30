@@ -10,9 +10,25 @@ import { useTheme } from "@/lib/theme";
 import { useI18n } from "@/lib/i18n";
 
 export type EffectKind = "metal" | "beam" | "orb" | "avatar" | "voice";
+
+/** Gather the glow into a beam that sweeps while the assistant is streaming. */
+function streamingVoiceMotion() {
+  const cycleSec = 1.1;
+  const travel = 1.55;
+  const phase = (performance.now() / 1000 / cycleSec) % 2;
+  const unit = phase < 1 ? phase : 2 - phase;
+  const eased = unit * unit * (3 - 2 * unit);
+  return {
+    gather: 1,
+    offset: (eased * 2 - 1) * travel,
+    heldLevel: 0.35,
+    cornerFollow: 0.45,
+  };
+}
+
 export function ModernAdornment({ kind, busy = false, provider = "" }: { kind: EffectKind; busy?: boolean; provider?: string }) {
   const { resolvedTheme } = useTheme();
-  if (kind === "voice") return <div className="ai-voice-beam" aria-hidden="true"><VoiceBeam theme={resolvedTheme} processing level={0.35} idle={0} strength={0.6} distortion={0} borderRadius={20}><span /></VoiceBeam></div>;
+  if (kind === "voice") return <div className="ai-voice-beam" aria-hidden="true"><VoiceBeam look="dither" pixelMagnet={0} motion={streamingVoiceMotion} theme={resolvedTheme} level={0.35} idle={0} strength={0.6} distortion={0} borderRadius={20}><span /></VoiceBeam></div>;
   if (kind === "metal") return <div aria-hidden="true" className="visual-metal-layer"><MetalFx preset="chromatic" variant="circle" strength={0.78} theme={resolvedTheme} innerShadow><span className="visual-metal-shape" /></MetalFx></div>;
   if (kind === "beam") return <div aria-hidden="true" className="visual-beam-layer"><BorderBeam size="md" strength={0.55} active theme={resolvedTheme} colorVariant="colorful" borderRadius={12}><div className="visual-beam-shape" /></BorderBeam></div>;
   if (kind === "orb") return <span aria-hidden="true" className="visual-orb"><ThinkingOrb state="working" size={20} color="#9aaaf5" theme={resolvedTheme} /></span>;
