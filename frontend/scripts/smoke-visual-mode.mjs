@@ -143,8 +143,9 @@ if(window.AudioContext){const OriginalAudioContext=window.AudioContext;window.Au
  await wait("!!document.querySelector('.ai-send-dissolve')");
  assert.equal(await ev("document.querySelector('.ai-send-dissolve').textContent"),"");
  await ev("window.__chatSocket.emit({type:'start',conv_id:window.__mockSent.map(x=>JSON.parse(x)).findLast(x=>x.type==='chat').conv_id});true");
- await wait("!!document.querySelector('.ai-voice-beam')");
+ await wait("!!document.querySelector('.ai-composer-beam canvas')");
  assert.equal(await ev("window.__micRequests+window.__audioContexts"),0);
+ assert.equal(await ev("!document.querySelector('.ai-voice-beam')"),true);
  await fill("queued mock message");
  await ev("document.querySelector('.ai-input').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));true");
  await wait("document.querySelector('.ai-queue-text')?.textContent==='queued mock message'");

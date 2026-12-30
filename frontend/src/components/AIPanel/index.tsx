@@ -21,7 +21,7 @@ import {
   type SkillMention,
 } from "@/lib/skillMention";
 import "./AIPanel.css";
-import { VisualAdornment } from "@/components/VisualEffects";
+import { VisualAdornment, VisualComposerBeam } from "@/components/VisualEffects";
 import { useVisualMode } from "@/lib/visualMode";
 
 interface ModelInfo extends CatalogModel {}
@@ -910,9 +910,9 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
         </div>
       )}
 
+      <VisualComposerBeam active={isStreaming && !showingHistory}>
       <div className="ai-input-area">
         {modern && motionActive && sendPulse > 0 && <div key={sendPulse} className="ai-send-dissolve" aria-hidden="true" />}
-        {modern && isStreaming && !showingHistory && <VisualAdornment kind="voice" />}
         {mentionOpen && (
           <div className="ai-skill-mention" ref={mentionMenuRef} role="listbox">
             {mentionMatches.map((skill, index) => (
@@ -1099,11 +1099,13 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
               type="button"
               className="ai-stop-btn"
               onClick={stopGeneration}
+              aria-label={t("ai.stop")}
+              title={t("ai.stop")}
             >
-              <svg viewBox="0 0 24 24" fill="currentColor" width="14" height="14">
+              <svg viewBox="0 0 24 24" fill="currentColor" width="14" height="14" aria-hidden="true">
                 <rect x="6" y="6" width="12" height="12" rx="2" />
               </svg>
-              {t("ai.stop")}
+              <span className="ai-stop-label">{t("ai.stop")}</span>
             </button>
           ) : (
             <div className="visual-action-slot">
@@ -1126,6 +1128,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
         </div>
       </div>
       </div>
+      </VisualComposerBeam>
         </div>
       </div>
     </div>

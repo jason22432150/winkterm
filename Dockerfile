@@ -7,6 +7,7 @@ RUN npm install --global --ignore-scripts --include=optional --no-audit --no-fun
     && test "$(pnpm --version)" = "12.31.0"
 COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
 COPY frontend/vendor/no-telemetry/ ./vendor/no-telemetry/
+COPY frontend/vendor/border-beam/ ./vendor/border-beam/
 # Install lockfile-pinned native SWC binaries, without lifecycle scripts.
 # Static export uses images.unoptimized — Next does not need sharp at build time.
 RUN pnpm ci --ignore-scripts
