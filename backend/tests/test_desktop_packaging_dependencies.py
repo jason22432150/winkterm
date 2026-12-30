@@ -9,12 +9,12 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def _requirements() -> set[str]:
-    lines = (ROOT / "backend/requirements.txt").read_text().splitlines()
+    lines = (ROOT / "backend/requirements.txt").read_text(encoding="utf-8").splitlines()
     return {canonicalize_name(Requirement(text).name) for line in lines if (text := line.split("#", 1)[0].strip())}
 
 
 def _analysis() -> ast.Call:
-    spec = ast.parse((ROOT / "build/winkterm.spec").read_text())
+    spec = ast.parse((ROOT / "build/winkterm.spec").read_text(encoding="utf-8"))
     return next(node for node in ast.walk(spec) if isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name) and node.func.id == "Analysis")
 
@@ -32,7 +32,7 @@ def test_desktop_analysis_excludes_retired_cursor_sdk():
     assert "cursor_sdk" in ast.literal_eval(_keyword(analysis, "excludes"))
     for key in ("binaries", "datas", "hiddenimports"):
         assert "cursor_sdk" not in ast.unparse(_keyword(analysis, key))
-    spec = ast.parse((ROOT / "build/winkterm.spec").read_text())
+    spec = ast.parse((ROOT / "build/winkterm.spec").read_text(encoding="utf-8"))
     for call in (node for node in ast.walk(spec) if isinstance(node, ast.Call)):
         if isinstance(call.func, ast.Name) and call.func.id == "collect_all":
             assert ast.unparse(call) != "collect_all('cursor_sdk')"
