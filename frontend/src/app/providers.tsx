@@ -5,6 +5,7 @@ import { useState, ReactNode } from "react";
 import { I18nProvider } from "@/lib/i18n";
 import { TerminalFontProvider } from "@/lib/terminalFontContext";
 import { ThemeProvider } from "@/lib/theme";
+import { VisualModeProvider } from "@/lib/visualMode";
 import { ToastProvider } from "@/lib/toast";
 import AuthGate from "@/components/AuthGate";
 
@@ -24,11 +25,13 @@ export function Providers({ children }: { children: ReactNode }) {
   return (
     <QueryClientProvider client={queryClient}>
       <ThemeProvider>
-        <I18nProvider>
-          <ToastProvider>
-            <AuthGate><TerminalFontProvider>{children}</TerminalFontProvider></AuthGate>
-          </ToastProvider>
-        </I18nProvider>
+        <VisualModeProvider>
+          <I18nProvider>
+            <ToastProvider>
+              <AuthGate><TerminalFontProvider>{children}</TerminalFontProvider></AuthGate>
+            </ToastProvider>
+          </I18nProvider>
+        </VisualModeProvider>
       </ThemeProvider>
     </QueryClientProvider>
   );

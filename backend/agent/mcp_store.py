@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.config import UserConfig, _CONFIG_DIR, _ensure_config_dir
+from backend.agent.private_files import restrict_private_file
 
 MCP_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 MCP_CONFIG_FILE = _CONFIG_DIR / "mcp.json"
@@ -43,15 +44,15 @@ _SECRET_FIELDS = ("env", "headers")
 _ENTRY_FIELDS = frozenset(item.name for item in fields(McpServerConfig)) - {"name"}
 
 
-def _atomic_write(path: Path, payload: dict[str, Any], mode: int = 0o600) -> None:
+def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
     """Replace the file in one step so a failed write never leaves half a file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=path.name, dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            restrict_private_file(Path(tmp_name))
             json.dump(payload, handle, ensure_ascii=False, indent=2)
             handle.write("\n")
-        os.chmod(tmp_name, mode)
         os.replace(tmp_name, path)
     finally:
         if os.path.exists(tmp_name):

@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from backend.agent import mcp_store
+from backend.tests.private_file_assertions import assert_private_file
 from backend.agent.mcp_store import McpServerConfig, McpStore, McpStoreCorruptError, McpStoreError
 
 
@@ -149,7 +150,7 @@ def test_batch_create_is_all_or_nothing(store: McpStore, second: McpServerConfig
 
 def test_config_file_is_private_and_leaves_no_temp_file(store: McpStore) -> None:
     store.create_server(_stdio())
-    assert store.config_file.stat().st_mode & 0o777 == 0o600
+    assert_private_file(store.config_file)
     assert list(store.config_file.parent.iterdir()) == [store.config_file]
 
 
@@ -249,3 +250,16 @@ def test_parse_rejects_invalid_text(store: McpStore, text: str) -> None:
 def test_get_mcp_store_returns_singleton(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mcp_store, "_STORE", None)
     assert mcp_store.get_mcp_store() is mcp_store.get_mcp_store()
+
+
+def test_failed_file_permission_protection_never_publishes_secrets(store: McpStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    store.create_server(_stdio())
+    old = store.config_file.read_bytes()
+    def reject(path: Path) -> None:
+        assert path.stat().st_size == 0  # no secret was written before protection
+        raise OSError("test denial")
+    monkeypatch.setattr(mcp_store, "restrict_private_file", reject)
+    with pytest.raises(OSError, match="test denial"):
+        store.update_server("local-demo", {"env": {"SECRET": "mock-sensitive"}})
+    assert store.config_file.read_bytes() == old
+    assert list(store.config_file.parent.iterdir()) == [store.config_file]

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import stat
+import os
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -14,6 +14,8 @@ from backend.agent.mcp_manager import McpManager, McpServerStatus
 from backend.agent.mcp_store import McpServerConfig, McpStore, McpStoreError
 from backend.main import app
 from backend.tests.mcp_fakes.oauth_server import OAuthServer
+from backend.tests.private_file_assertions import assert_private_file
+from backend.agent.mcp_oauth import _load_or_create_key
 
 BASE = "/api/settings/mcp"
 UNKNOWN_CALLBACK = "http://127.0.0.1:8000/callback?code=abc&state=unknown"
@@ -45,7 +47,7 @@ async def _log_in(manager: McpManager, server: OAuthServer, name: str = "remote"
 
 def _saved_files(store: McpStore) -> dict[str, bytes]:
     root = store.config_file.parent
-    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
 # --- manager: login ---
@@ -105,8 +107,8 @@ async def test_credentials_are_encrypted_and_key_is_private(
         assert not any(token.encode() in content for token in server.issued)
     key_file = store.config_file.parent / "mcp-oauth.key"
     assert len(files["mcp-oauth.key"].strip()) >= 32
-    if sys.platform != "win32":
-        assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
+    assert_private_file(key_file)
+    assert_private_file(store.config_file)
 
 
 @pytest.mark.asyncio
@@ -476,3 +478,48 @@ def test_oauth_routes_require_auth_for_remote_clients(monkeypatch: pytest.Monkey
     remote = TestClient(app, client=("203.0.113.5", 50000))
     assert remote.post(f"{BASE}/remote/oauth/start").status_code == 401
     assert remote.get(f"{BASE}/oauth/abc/callback?code=a&state=b").status_code == 401
+
+
+def test_existing_oauth_key_is_protected_without_rotation(tmp_path: Path) -> None:
+    key_file = tmp_path / "mcp-oauth.key"
+    original = "x" * 48
+    key_file.write_text(original, encoding="utf-8")
+    if sys.platform != "win32":
+        os.chmod(key_file, 0o644)
+    assert _load_or_create_key(key_file) == original
+    assert key_file.read_text(encoding="utf-8") == original
+    assert_private_file(key_file)
+
+
+def test_oauth_key_symlink_is_rejected_without_changing_target(tmp_path: Path) -> None:
+    target = tmp_path / "unrelated.txt"
+    target.write_text("x" * 48, encoding="utf-8")
+    key = tmp_path / "mcp-oauth.key"
+    try:
+        key.symlink_to(target)
+    except OSError:
+        pytest.skip("this test runner cannot create symlinks")
+    if sys.platform != "win32":
+        os.chmod(target, 0o644)
+    before = target.stat().st_mode
+    with pytest.raises(OSError, match="regular file"):
+        _load_or_create_key(key)
+    assert target.stat().st_mode == before
+    assert target.read_text(encoding="utf-8") == "x" * 48
+
+
+def test_oauth_key_hardlink_is_rejected_without_changing_target(tmp_path: Path) -> None:
+    target = tmp_path / "unrelated.txt"
+    target.write_text("y" * 48, encoding="utf-8")
+    key = tmp_path / "mcp-oauth.key"
+    try:
+        os.link(target, key)
+    except OSError:
+        pytest.skip("this test runner cannot create hardlinks")
+    if sys.platform != "win32":
+        os.chmod(target, 0o644)
+    before = target.stat().st_mode
+    with pytest.raises(OSError, match="regular file"):
+        _load_or_create_key(key)
+    assert target.stat().st_mode == before
+    assert target.read_text(encoding="utf-8") == "y" * 48

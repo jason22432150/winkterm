@@ -19,6 +19,7 @@ cursor-sdk==1.7.0
 # Terminal
 ptyprocess>=0.7.0; sys_platform != 'win32'   # Unix PTY (仅非 Windows)
 pywinpty>=2.0.0; sys_platform == 'win32'     # Windows PTY (仅 Windows)
+pywin32==312; sys_platform == 'win32'     # Native ACLs for MCP credential files
 
 # Config
 pydantic>=2.7.0
