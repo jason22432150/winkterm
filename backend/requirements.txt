@@ -13,6 +13,9 @@ langchain-anthropic>=0.3.0
 # MCP client for built-in agents
 mcp==2.4.1
 
+# Cursor local agent SDK
+cursor-sdk==1.7.0
+
 # Terminal
 ptyprocess>=0.7.0; sys_platform != 'win32'   # Unix PTY (仅非 Windows)
 pywinpty>=2.0.0; sys_platform == 'win32'     # Windows PTY (仅 Windows)

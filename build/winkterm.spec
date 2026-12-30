@@ -9,6 +9,8 @@ Usage:
 import sys
 from pathlib import Path
 
+from PyInstaller.utils.hooks import collect_all
+
 block_cipher = None
 
 # Project root directory
@@ -38,10 +40,13 @@ elif IS_MACOS:
 else:
     icon_path = None
 
+# Cursor SDK ships a Node bridge and platform binaries that PyInstaller cannot infer.
+cursor_sdk_datas, cursor_sdk_binaries, cursor_sdk_hiddenimports = collect_all("cursor_sdk")
+
 a = Analysis(
     [str(ROOT / "desktop" / "entrypoint.py")],
     pathex=[str(ROOT)],
-    binaries=winpty_binaries,
+    binaries=winpty_binaries + cursor_sdk_binaries,
     datas=[
         # Frontend static assets
         (str(ROOT / "frontend" / "out"), "frontend_static"),
@@ -55,7 +60,7 @@ a = Analysis(
         (str(ROOT / "agent-skill" / "SKILL.md"), "agent-skill"),
         (str(ROOT / "agent-skill" / "HTTP_API.md"), "agent-skill"),
         (str(ROOT / "agent-skill" / "INSTALL.md"), "agent-skill"),
-    ],
+    ] + cursor_sdk_datas,
     hiddenimports=[
         # pywebview
         "webview",
@@ -97,6 +102,12 @@ a = Analysis(
         "backend.agent.mcp_manager",
         "backend.agent.mcp_oauth",
         "backend.agent.mcp_store",
+        "backend.agent.cursor_cli",
+        "backend.agent.cursor_provider",
+        "backend.agent.cursor_acp",
+        "backend.agent.cursor_mcp",
+        "cursor_sdk",
+        *cursor_sdk_hiddenimports,
         "backend.agent.prompts",
         "backend.agent.registry",
         "backend.agent.registry.loader",
@@ -135,6 +146,8 @@ a = Analysis(
         "mcp.client.oauth",
         "mcp.client.stdio",
         "mcp.client.streamable_http",
+        "mcp.server",
+        "mcp.server.mcpserver",
         "mcp.shared",
         "mcp.shared.exceptions",
         "mcp_types",

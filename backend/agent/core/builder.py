@@ -12,6 +12,7 @@ from langchain_anthropic import ChatAnthropic
 from langgraph.graph import END, StateGraph
 
 from backend.agent.codex_provider import stream_codex_response, normalize_codex_model
+from backend.agent.cursor_provider import stream_cursor_turn
 from backend.agent.codex_protocol import (
     CodexStreamParser,
     codex_input_from_messages,
@@ -213,6 +214,22 @@ class AgentBuilder:
                 stream_result.text,
                 stream_result.tool_calls,
             )
+        elif api_format == "cursor":
+            selected_model = (user_config.get("selected_model") or "").strip()
+            collected = ""
+            async for event in stream_cursor_turn(
+                instructions=system_content,
+                messages=messages,
+                model=selected_model,
+                tools=self.tools,
+                ask_mode=bool(state.get("ask_mode")),
+                approval_emit=state.get("approval_emit"),
+            ):
+                if event.get("type") == "token":
+                    collected += str(event.get("content") or "")
+                elif event.get("type") == "error":
+                    raise RuntimeError(str(event.get("message") or "Cursor run failed"))
+            response = AIMessage(content=collected)
         else:
             llm = self._build_llm()
             response: AIMessage = await llm.ainvoke(messages)
