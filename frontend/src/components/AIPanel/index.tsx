@@ -438,6 +438,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
   const [apiFormat, setApiFormat] = useState("");
   const [reasoningEffort, setReasoningEffort] = useState("");
   const [effectiveReasoningEffort, setEffectiveReasoningEffort] = useState("");
+  const messagesListRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const modeDropdownRef = useRef<HTMLDivElement>(null);
   const modelDropdownRef = useRef<HTMLDivElement>(null);
@@ -538,12 +539,25 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
   useEffect(() => {
     if (showingHistory) return;
     if (modern) {
-      const list = messagesEndRef.current?.parentElement;
+      const list = messagesListRef.current;
       list?.scrollTo({ top: list.scrollHeight, behavior: motionActive ? "smooth" : "auto" });
     } else {
       messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }
   }, [messages, showingHistory, modern, motionActive]);
+
+  // Chips, queue, approval, and errors sit below the messages viewport. Mounting
+  // them shrinks that viewport after the messages-only scroll already ran, so
+  // pin again before paint or the last reply stays clipped under the new chrome.
+  useLayoutEffect(() => {
+    if (showingHistory) return;
+    if (modern) {
+      const list = messagesListRef.current;
+      list?.scrollTo({ top: list.scrollHeight, behavior: "auto" });
+    } else {
+      messagesEndRef.current?.scrollIntoView({ behavior: "auto" });
+    }
+  }, [suggestions, messageQueue, pendingApproval, error, showingHistory, modern]);
 
   const prevIsStreamingRef = useRef(false);
   useEffect(() => {
@@ -807,7 +821,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
         onRegenerateTitle={handleRegenerateTitle}
       />
 
-      <div className="ai-messages">
+      <div className="ai-messages" ref={messagesListRef}>
         {messages.length === 0 && (
           <div className="ai-empty">
             <div className="ai-empty-icon">{MODE_ICONS[mode]}</div>
