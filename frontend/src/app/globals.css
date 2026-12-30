@@ -347,21 +347,29 @@ pre,
   }
 }
 
-/* Severity accent stripe + tinted background */
+/* Severity tint over an opaque theme surface so overlay text stays readable. */
 .toast.toast-success {
-  background: rgba(78, 201, 176, 0.08);
+  background:
+    linear-gradient(rgba(78, 201, 176, 0.16), rgba(78, 201, 176, 0.16)),
+    var(--bg-secondary);
   border-color: var(--success);
 }
 .toast.toast-error {
-  background: rgba(241, 76, 76, 0.08);
+  background:
+    linear-gradient(rgba(241, 76, 76, 0.16), rgba(241, 76, 76, 0.16)),
+    var(--bg-secondary);
   border-color: var(--error);
 }
 .toast.toast-warning {
-  background: rgba(220, 220, 170, 0.08);
+  background:
+    linear-gradient(rgba(220, 220, 170, 0.16), rgba(220, 220, 170, 0.16)),
+    var(--bg-secondary);
   border-color: var(--warning);
 }
 .toast.toast-info {
-  background: rgba(117, 190, 255, 0.08);
+  background:
+    linear-gradient(rgba(117, 190, 255, 0.16), rgba(117, 190, 255, 0.16)),
+    var(--bg-secondary);
   border-color: var(--info);
 }
 
