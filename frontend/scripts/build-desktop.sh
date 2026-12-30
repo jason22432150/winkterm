@@ -14,4 +14,4 @@ if [[ -f "$ENV_LOCAL" ]]; then
   mv "$ENV_LOCAL" "$BAK"
 fi
 unset NEXT_PUBLIC_API_URL NEXT_PUBLIC_WS_URL
-npm run build
+pnpm run build

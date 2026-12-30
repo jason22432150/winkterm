@@ -21,10 +21,10 @@ call .venv\Scripts\activate.bat
 echo.
 echo [1/3] Building frontend...
 cd frontend
-echo Installing locked npm dependencies...
-call npm ci --ignore-scripts --include=optional --no-audit --no-fund
+echo Installing locked pnpm dependencies...
+call pnpm ci --ignore-scripts
 if errorlevel 1 exit /b 1
-call npm run build:desktop
+call pnpm run build:desktop
 if errorlevel 1 (
     echo ERROR: Frontend build failed
     exit /b 1

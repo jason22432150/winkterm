@@ -1,6 +1,6 @@
 /**
  * Auto-generated API hooks (orval from /openapi.json).
- * Regenerate with `npm run gen:api`.
+ * Regenerate with `pnpm run gen:api`.
  */
 
 import { useMutation, useQuery } from "@tanstack/react-query";

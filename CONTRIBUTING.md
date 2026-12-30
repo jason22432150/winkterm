@@ -29,7 +29,8 @@ Please be respectful and constructive in all interactions. This project is a saf
 ### Prerequisites
 
 - Python 3.12+
-- Node.js 20+
+- Node.js 26.15.1
+- pnpm 12.31.0
 - Docker (optional, for containerized testing)
 
 ### Backend
@@ -48,23 +49,23 @@ python -m uvicorn backend.main:app --reload --port 8000
 
 ```bash
 cd frontend
-npm install
-npm run dev
+pnpm install
+pnpm run dev
 ```
 
 Open http://localhost:3000
 
 If you change `frontend/package.json` or any frontend dependency, commit the
-updated `frontend/package-lock.json` in the same change. Before pushing, verify
+updated `frontend/pnpm-lock.yaml` in the same change. Before pushing, verify
 the Docker install path locally:
 
 ```bash
 cd frontend
-npx npm@10.8.2 ci --omit=optional --ignore-scripts
+pnpm ci --ignore-scripts
 ```
 
 The Docker image and test-server deploy use this install path, so lockfile drift
-will break online deployment even when a local `npm install` appears healthy.
+will break online deployment even when a local `pnpm install` appears healthy.
 
 ### Environment Variables
 
@@ -84,7 +85,7 @@ ruff check .
 
 # Frontend
 cd frontend
-npm run lint
+pnpm run lint
 ```
 
 ## Project Structure

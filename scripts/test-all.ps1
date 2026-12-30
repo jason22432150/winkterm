@@ -85,11 +85,11 @@ try {
   Run "Backend unit tests" { python -m pytest backend/tests test -q }
 
   Push-Location $frontend
-  Run "Frontend lint" { npm run lint }
+  Run "Frontend lint" { pnpm run lint }
 
-  Run "Frontend production build" { npm run build }
+  Run "Frontend production build" { pnpm run build }
 
-  Run "Frontend typecheck" { npx tsc --noEmit }
+  Run "Frontend typecheck" { pnpm exec tsc --noEmit }
   Pop-Location
 
   Assert-PortFree $BackendPort
@@ -140,13 +140,15 @@ try {
     Step "Ensure scripts dependencies"
     Push-Location $scripts
     if (-not (Test-Path "node_modules\puppeteer-core")) {
-      Run "Install scripts dependencies" { npm ci --no-audit --no-fund }
+      Run "Install scripts dependencies" { pnpm ci --ignore-scripts }
     }
     Pop-Location
 
     Step "Start frontend"
     Remove-Item $frontendOut, $frontendErr -ErrorAction SilentlyContinue
-    $frontendProcess = Start-Process -FilePath npm.cmd -ArgumentList @("run", "dev", "--", "--port", "$FrontendPort") -WorkingDirectory $frontend -RedirectStandardOutput $frontendOut -RedirectStandardError $frontendErr -PassThru -WindowStyle Hidden
+    $pnpmCommand = Get-Command -Name @("pnpm.cmd", "pnpm.exe") -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $pnpmCommand) { throw "pnpm 12.31.0 is required to start the frontend" }
+    $frontendProcess = Start-Process -FilePath $pnpmCommand.Source -ArgumentList @("run", "dev", "--port", "$FrontendPort") -WorkingDirectory $frontend -RedirectStandardOutput $frontendOut -RedirectStandardError $frontendErr -PassThru -WindowStyle Hidden
     $started += $frontendProcess
     Wait-Http "http://127.0.0.1:$FrontendPort" "frontend"
 

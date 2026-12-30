@@ -6,8 +6,8 @@
     "dev": "next dev --webpack",
     "build": "next build --webpack",
     "build:desktop": "node scripts/build-desktop.mjs",
-    "build:android": "npm run build && cap sync android",
-    "android:apk": "npm run build && cap sync android && cd android && gradlew.bat assembleDebug",
+    "build:android": "pnpm run build && cap sync android",
+    "android:apk": "pnpm run build && cap sync android && cd android && gradlew.bat assembleDebug",
     "start": "next start",
     "lint": "eslint src",
     "gen:api": "orval",
@@ -15,9 +15,9 @@
     "typecheck": "tsc --noEmit",
     "test:visual-smoke": "node scripts/smoke-visual-mode.mjs",
     "check:toolchain": "node scripts/check-toolchain.mjs",
-    "predev": "npm run check:toolchain",
-    "prebuild": "npm run check:toolchain",
-    "prebuild:desktop": "npm run check:toolchain"
+    "predev": "node scripts/check-toolchain.mjs",
+    "prebuild": "node scripts/check-toolchain.mjs",
+    "prebuild:desktop": "node scripts/check-toolchain.mjs"
   },
   "browserslist": [
     "Safari >= 13",
@@ -68,11 +68,7 @@
     "typescript": "^5.5.0"
   },
   "engines": {
-    "node": ">=26.15.1 <27",
-    "npm": ">=11.21.3 <12"
+    "node": ">=26.15.1 <27"
   },
-  "packageManager": "npm@11.21.3",
-  "overrides": {
-    "@scarf/scarf": "$@scarf/scarf"
-  }
+  "packageManager": "pnpm@12.31.0"
 }

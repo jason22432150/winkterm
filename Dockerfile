@@ -2,17 +2,18 @@
 FROM node:26.15.1-alpine AS frontend-builder
 
 WORKDIR /frontend
-COPY frontend/package.json frontend/package-lock.json* ./
+# Node.js no longer bundles Corepack; use npm only to bootstrap pinned pnpm.
+RUN npm install --global --ignore-scripts --include=optional --no-audit --no-fund pnpm@12.31.0 \
+    && test "$(pnpm --version)" = "12.31.0"
+COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
 COPY frontend/vendor/no-telemetry/ ./vendor/no-telemetry/
 # Install lockfile-pinned native SWC binaries, without lifecycle scripts.
 # Static export uses images.unoptimized — Next does not need sharp at build time.
-ENV NPM_CONFIG_FETCH_TIMEOUT=300000
-ENV NPM_CONFIG_FETCH_RETRIES=5
-RUN npm ci --include=optional --ignore-scripts --no-audit --no-fund
+RUN pnpm ci --ignore-scripts
 
 COPY frontend/ .
 ENV NEXT_TELEMETRY_DISABLED=1
-RUN npm run build
+RUN pnpm run build
 
 # Stage 2: Build backend
 FROM python:3.12-slim

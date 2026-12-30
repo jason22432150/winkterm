@@ -178,7 +178,7 @@ npx winkterm help          # 免安装直接跑
 # 或全局装：npm install -g winkterm  后直接 winkterm
 ```
 
-（开发场景也可用仓库 `cli/` 目录：`cd cli && npm install && node bin/winkterm.js help`）
+（开发场景也可用仓库 `cli/` 目录：`cd cli && pnpm install && node bin/winkterm.js help`）
 
 **推荐：`login` 存一次凭据**，写到 `~/.winkterm/cli.json`（权限 0600），后续命令行不再带 token——**截图也不会泄露**：
 

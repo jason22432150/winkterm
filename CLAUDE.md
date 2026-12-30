@@ -22,12 +22,14 @@ python -m uvicorn backend.main:app --reload --port 8000
 ### Frontend Development
 ```bash
 cd frontend
-npm install
-npm run dev           # Development mode
-npm run build         # Build (output to frontend/out/)
-npm run lint          # Lint check
-npm run gen:api       # Generate TypeScript types and react-query hooks from OpenAPI
+pnpm ci --ignore-scripts
+pnpm run dev           # Development mode
+pnpm run build         # Build (output to frontend/out/)
+pnpm run lint          # Lint check
+pnpm run gen:api       # Generate TypeScript types and react-query hooks from OpenAPI
 ```
+
+When changing frontend dependencies, update `frontend/pnpm-lock.yaml` and verify the locked installation with `pnpm ci --ignore-scripts` (pnpm 12.31.0, Node.js 26.15.1). The three JavaScript projects are installed independently.
 
 ### Desktop App Packaging
 ```bash

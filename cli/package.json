@@ -1,5 +1,6 @@
 {
   "name": "winkterm",
+  "packageManager": "pnpm@12.31.0",
   "version": "0.3.0",
   "description": "Drive a WinkTerm backend over WebSocket (long-task safe) with HTTP fallback.",
   "type": "module",

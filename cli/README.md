@@ -29,9 +29,9 @@ From the repo (development):
 
 ```bash
 cd cli
-npm install            # single dependency: ws
-node bin/winkterm.js help
-# optional: npm link   # then `winkterm ...` on PATH
+pnpm install
+pnpm exec node bin/winkterm.js help
+# optional: pnpm link --global   # then `winkterm ...` on PATH
 ```
 
 ## Configure
