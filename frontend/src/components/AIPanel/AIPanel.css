@@ -786,7 +786,8 @@
   gap: 8px;
   padding: 4px 8px 8px;
   flex-shrink: 0;
-  flex-wrap: wrap;
+  /* Keep the stop button on the same row; the model label ellipsizes instead. */
+  flex-wrap: nowrap;
   min-width: 0;
 }
 
@@ -805,15 +806,18 @@
 }
 
 .ai-toolbar > .ai-mode-selector:first-child {
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
 .ai-model-selector {
-  flex: 1 1 96px;
+  /* Absorb extra stop-button width first so mode/effort labels stay intact. */
+  flex: 1 8 96px;
+  min-width: 36px;
 }
 
 .ai-effort-selector {
-  flex: 0 0 88px;
+  flex: 0 1 88px;
 }
 
 .ai-mode-btn {
@@ -831,6 +835,7 @@
   max-width: 140px;
   min-width: 0;
   width: 100%;
+  overflow: hidden;
 }
 
 .ai-mode-btn:hover:not(:disabled) {
@@ -959,6 +964,7 @@
   height: 20px;
   background: var(--border-default);
   margin: 0 4px;
+  flex-shrink: 1;
 }
 
 /* ========== 上下文用量圆圈 ========== */
