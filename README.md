@@ -267,6 +267,7 @@ ws_handler.py
 
 - Python 3.12+
 - Node.js 26.15.1 LTS (see `.nvmrc`)
+- pnpm 12.31.0
 - Docker (optional)
 
 ### Backend
@@ -283,8 +284,8 @@ python -m uvicorn backend.main:app --reload --port 8000
 
 ```bash
 cd frontend
-npm install
-npm run dev
+pnpm install
+pnpm run dev
 ```
 
 Open http://localhost:3000
@@ -298,7 +299,7 @@ In **Cursor**, use the built-in browser MCP against `http://localhost:3000` (cli
 Requires local frontend/backend, system Chrome, and `ffmpeg`. Uses your `~/.winkterm/config.json` (theme, language, SSH connections).
 
 ```bash
-cd scripts && npm install
+cd scripts && pnpm install
 node record-readme-normal.mjs   # → assets/demo.gif
 node record-promo-normal.mjs    # → assets/promo.mp4
 node capture-og-image.mjs       # → assets/og-image-social.png (from demo final frame)
@@ -311,7 +312,7 @@ Slow down an existing GIF without re-recording: `REBUILD_GIF_ONLY=1 GIF_FRAME_SE
 ```bash
 # With the backend running
 cd frontend
-npm run gen:api
+pnpm run gen:api
 ```
 
 ---

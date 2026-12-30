@@ -257,6 +257,7 @@ ws_handler.py
 
 - Python 3.12+
 - Node.js 26.15.1 LTS (see `.nvmrc`)
+- pnpm 12.31.0
 - Docker（可选）
 
 ### 后端
@@ -273,8 +274,8 @@ python -m uvicorn backend.main:app --reload --port 8000
 
 ```bash
 cd frontend
-npm install
-npm run dev
+pnpm install
+pnpm run dev
 ```
 
 打开 http://localhost:3000
@@ -288,7 +289,7 @@ npm run dev
 需本地前后端、系统 Chrome、`ffmpeg`，并读取 `~/.winkterm/config.json`（主题、语言、SSH 连接）。
 
 ```bash
-cd scripts && npm install
+cd scripts && pnpm install
 node record-readme-normal.mjs   # → assets/demo.gif
 node record-promo-normal.mjs    # → assets/promo.mp4
 node capture-og-image.mjs       # → assets/og-image-social.png（来自 demo 终帧）
@@ -301,7 +302,7 @@ node capture-og-image.mjs       # → assets/og-image-social.png（来自 demo �
 ```bash
 # 确保后端已启动
 cd frontend
-npm run gen:api
+pnpm run gen:api
 ```
 
 ---

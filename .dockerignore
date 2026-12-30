@@ -1,0 +1,16 @@
+# Never overwrite Linux dependencies with host pnpm symlinks/native modules.
+.git
+**/node_modules
+frontend/.next
+frontend/.next-dev
+frontend/out
+frontend/.turbo
+**/.venv
+**/__pycache__
+**/.pytest_cache
+**/.env
+**/.env.local
+**/.env.*.local
+**/.env.development
+**/.env.production
+**/*.build-bak

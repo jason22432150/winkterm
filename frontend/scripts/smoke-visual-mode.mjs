@@ -1,7 +1,7 @@
 // Local-only test: mock API and WebSocket. No external inference or user configuration.
 import os from "node:os";import fs from "node:fs";import http from "node:http";import path from "node:path";import {spawn} from "node:child_process";import assert from "node:assert/strict";
 const out=path.resolve("out"), dir=fs.mkdtempSync(path.join(os.tmpdir(),"winkterm-visual-smoke-"));
-if(!fs.existsSync(path.join(out,"index.html"))) throw Error("Run npm run build:desktop first");
+if(!fs.existsSync(path.join(out,"index.html"))) throw Error("Run pnpm run build:desktop first");
 const chromePath=process.env.CHROME_PATH || (process.platform==="darwin"?"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome":process.platform==="win32"?String.raw`C:\Program Files\Google\Chrome\Application\chrome.exe`:"/usr/bin/google-chrome");
 console.log("Isolated screenshots: "+dir);
 const sleep=(ms)=>new Promise(r=>setTimeout(r,ms));

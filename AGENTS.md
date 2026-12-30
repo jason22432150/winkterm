@@ -40,24 +40,24 @@ target; use `-RunVnc` only when that target is available.
 ### Frontend Development
 ```bash
 cd frontend
-npm ci --ignore-scripts
-npm run dev           # Development mode
-npm run build         # Build (output to frontend/out/)
-npm run lint          # Lint check
-npm run gen:api       # Generate TypeScript types and react-query hooks from OpenAPI
+pnpm ci --ignore-scripts
+pnpm run dev           # Development mode
+pnpm run build         # Build (output to frontend/out/)
+pnpm run lint          # Lint check
+pnpm run gen:api       # Generate TypeScript types and react-query hooks from OpenAPI
 ```
 
 When `frontend/package.json` or frontend dependencies change, always commit the
-matching `frontend/package-lock.json`. Before pushing, verify the Docker install
-path with the pinned Node and npm versions (see .nvmrc and frontend/package.json):
+matching `frontend/pnpm-lock.yaml`. Before pushing, verify the Docker install
+path with the pinned Node and pnpm versions (see .nvmrc and frontend/package.json):
 
 ```bash
 cd frontend
-npm ci --include=optional --ignore-scripts --no-audit --no-fund
+pnpm ci --ignore-scripts
 ```
 
 This prevents `docker compose up -d --build` and the GitHub Actions Docker
-pipeline from failing because `package.json` and `package-lock.json` drifted.
+pipeline from failing because `package.json` and `pnpm-lock.yaml` drifted.
 
 ### Desktop App Packaging
 ```bash
