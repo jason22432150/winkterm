@@ -1,5 +1,5 @@
 "use client";
-import { useRef } from "react";
+import { useRef, type ReactNode } from "react";
 import { MetalFx } from "metal-fx";
 import { BorderBeam } from "border-beam";
 import { ThinkingOrb } from "thinking-orbs";
@@ -9,6 +9,7 @@ import { useTheme } from "@/lib/theme";
 import { useI18n } from "@/lib/i18n";
 
 export type EffectKind = "metal" | "beam" | "orb" | "avatar";
+
 export function ModernAdornment({ kind, busy = false, provider = "" }: { kind: EffectKind; busy?: boolean; provider?: string }) {
   const { resolvedTheme } = useTheme();
   if (kind === "metal") return <div aria-hidden="true" className="visual-metal-layer"><MetalFx preset="chromatic" variant="circle" strength={0.78} theme={resolvedTheme} innerShadow><span className="visual-metal-shape" /></MetalFx></div>;
@@ -16,6 +17,24 @@ export function ModernAdornment({ kind, busy = false, provider = "" }: { kind: E
   if (kind === "orb") return <span aria-hidden="true" className="visual-orb"><ThinkingOrb state="working" size={20} color="#9aaaf5" theme={resolvedTheme} /></span>;
   const type = provider === "cursor" ? "hexagon" : provider === "codex" ? "clover" : "circle";
   return <span aria-hidden="true" className="visual-avatar"><BotAvatar type={type} size={30} state={busy ? "working" : "default"} shading="plastic" theme={resolvedTheme} interactive={false} paused={!busy} jumpEvery={0} /></span>;
+}
+
+/** Idle uses Pulse Outside; streaming switches the same beam to Rotate Large. */
+export function ModernComposerBeam({ children, active }: { children: ReactNode; active: boolean }) {
+  const { resolvedTheme } = useTheme();
+  return (
+    <BorderBeam
+      className="ai-composer-beam"
+      size={active ? "md" : "pulse-outside"}
+      look="dither"
+      active
+      theme={resolvedTheme}
+      colorVariant="colorful"
+      borderRadius={20}
+    >
+      {children}
+    </BorderBeam>
+  );
 }
 
 /** Only this synthetic preview tile can be touched by the wave. No chat, terminal or credentials. */

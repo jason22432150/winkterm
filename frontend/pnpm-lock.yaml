@@ -210,8 +210,8 @@ importers:
         specifier: ^1.7.0
         version: 1.23.0(debug@4.4.3(supports-color@7.2.0))(supports-color@7.2.0)
       border-beam:
-        specifier: 1.4.1
-        version: 1.4.1(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+        specifier: file:vendor/border-beam
+        version: file:vendor/border-beam(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       bot-avatars:
         specifier: 0.2.2
         version: 0.2.2(react@19.3.1)
@@ -2282,8 +2282,8 @@ packages:
   boolbase@1.0.0:
     resolution: {integrity: sha512-JZOSA7Mo9sNGB8+UjSgzdLtokWAky1zbztM3WRLCbZ70/3cTANmQmOdR7y2g+J0e2WXywy1yS468tY+IruqEww==}
 
-  border-beam@1.4.1:
-    resolution: {integrity: sha512-YyugmKjrhkg1PBC1ZKX7JvFo/zYzha6NXOq24VWrnvBYmDRvGCgFS9oxZoKJ+oS9Kn436l1etYGlAdGiWK+3ag==}
+  border-beam@file:vendor/border-beam:
+    resolution: {directory: vendor/border-beam, type: directory}
     peerDependencies:
       react: '>=18.0.0'
       react-dom: '>=18.0.0'
@@ -6779,7 +6779,7 @@ snapshots:
 
   boolbase@1.0.0: {}
 
-  border-beam@1.4.1(react-dom@19.3.1(react@19.3.1))(react@19.3.1):
+  border-beam@file:vendor/border-beam(react-dom@19.3.1(react@19.3.1))(react@19.3.1):
     dependencies:
       react: 19.3.1
       react-dom: 19.3.1(react@19.3.1)
