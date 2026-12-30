@@ -212,9 +212,6 @@ importers:
       border-beam:
         specifier: file:vendor/border-beam
         version: file:vendor/border-beam(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
-      bot-avatars:
-        specifier: 0.2.2
-        version: 0.2.2(react@19.3.1)
       distortion-waves:
         specifier: 0.1.0
         version: 0.1.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -239,6 +236,9 @@ importers:
       thinking-orbs:
         specifier: 0.3.2
         version: 0.3.2(react@19.3.1)
+      voice-ring:
+        specifier: 0.2.0
+        version: 0.2.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
     devDependencies:
       '@babel/core':
         specifier: ^7.29.0
@@ -2287,11 +2287,6 @@ packages:
     peerDependencies:
       react: '>=18.0.0'
       react-dom: '>=18.0.0'
-
-  bot-avatars@0.2.2:
-    resolution: {integrity: sha512-EszpDsXfbO7SD3Jv/g8/7mt3I4EpN4WuDy6Uk3reuzIgU+dl4iKtk+fuIzGgfXjOraF1jQqUjaDOdcql1khXHQ==}
-    peerDependencies:
-      react: '>=18.0.0'
 
   bplist-creator@0.1.0:
     resolution: {integrity: sha512-sXaHZicyEEmY86WyueLTQesbeoH/mquvarJaQNbjuOQO+7gbFcDEWqKmcWA4cOTLzFlfgvkiVxolk1k5bBIpmg==}
@@ -4453,6 +4448,12 @@ packages:
 
   vfile@6.0.3:
     resolution: {integrity: sha512-KzIbH/9tXat2u30jf+smMwFCsno4wHVdNmzFyL+T/L3UGqqk6JKfVqOFOZEpZSHADH1k40ab6NUIXZq422ov3Q==}
+
+  voice-ring@0.2.0:
+    resolution: {integrity: sha512-o9zpE/SV3OLOezGq8r47l3vuXi2SjlU6UyJxnll6KHpRSbCu3JojAWfT+/b9RD1odZlFqUJ1qXBg8hcusEymPg==}
+    peerDependencies:
+      react: '>=18.0.0'
+      react-dom: '>=18.0.0'
 
   webidl-conversions@3.0.1:
     resolution: {integrity: sha512-2JAn3z8AR6rjK8Sm8orRC0h/bcl/DqL7tRPdGZ4I1CjdF+EaMLmYxBHyXuKL849eucPFhvBoxMsflfOb8kxaeQ==}
@@ -6783,10 +6784,6 @@ snapshots:
     dependencies:
       react: 19.3.1
       react-dom: 19.3.1(react@19.3.1)
-
-  bot-avatars@0.2.2(react@19.3.1):
-    dependencies:
-      react: 19.3.1
 
   bplist-creator@0.1.0:
     dependencies:
@@ -9627,6 +9624,11 @@ snapshots:
     dependencies:
       '@types/unist': 3.0.3
       vfile-message: 4.0.4
+
+  voice-ring@0.2.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1):
+    dependencies:
+      react: 19.3.1
+      react-dom: 19.3.1(react@19.3.1)
 
   webidl-conversions@3.0.1: {}
 

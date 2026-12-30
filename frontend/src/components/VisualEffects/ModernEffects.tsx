@@ -4,19 +4,20 @@ import { MetalFx } from "metal-fx";
 import { BorderBeam } from "border-beam";
 import { ThinkingOrb } from "thinking-orbs";
 import { DistortionWave, type DistortionWaveHandle } from "distortion-waves";
-import { BotAvatar } from "bot-avatars";
+import { VoiceRing } from "voice-ring";
 import { useTheme } from "@/lib/theme";
 import { useI18n } from "@/lib/i18n";
 
 export type EffectKind = "metal" | "beam" | "orb" | "avatar";
 
-export function ModernAdornment({ kind, busy = false, provider = "" }: { kind: EffectKind; busy?: boolean; provider?: string }) {
+export function ModernAdornment({ kind, busy = false }: { kind: EffectKind; busy?: boolean; provider?: string }) {
   const { resolvedTheme } = useTheme();
   if (kind === "metal") return <div aria-hidden="true" className="visual-metal-layer"><MetalFx preset="chromatic" variant="circle" strength={0.78} theme={resolvedTheme} innerShadow><span className="visual-metal-shape" /></MetalFx></div>;
   if (kind === "beam") return <div aria-hidden="true" className="visual-beam-layer"><BorderBeam size="md" strength={0.55} active theme={resolvedTheme} colorVariant="colorful" borderRadius={12}><div className="visual-beam-shape" /></BorderBeam></div>;
   if (kind === "orb") return <span aria-hidden="true" className="visual-orb"><ThinkingOrb state="working" size={20} color="#9aaaf5" theme={resolvedTheme} /></span>;
-  const type = provider === "cursor" ? "hexagon" : provider === "codex" ? "clover" : "circle";
-  return <span aria-hidden="true" className="visual-avatar"><BotAvatar type={type} size={30} state={busy ? "working" : "default"} shading="plastic" theme={resolvedTheme} interactive={false} paused={!busy} jumpEvery={0} /></span>;
+  // Decorative presence orb: follow chat busy state, never open the microphone.
+  // At 30px the library's default waiting pace (calm 0.4) reads as frozen, so keep idle drifting.
+  return <span aria-hidden="true" className="visual-avatar"><VoiceRing size={30} state={busy ? "processing" : "idle"} hoverBend theme={resolvedTheme} calm={1} idle={0.32} speed={1.35} /></span>;
 }
 
 /** Idle uses Pulse Outside; streaming switches the same beam to Rotate Large. */
