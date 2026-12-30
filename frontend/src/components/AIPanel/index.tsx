@@ -21,6 +21,7 @@ import {
   type SkillMention,
 } from "@/lib/skillMention";
 import "./AIPanel.css";
+import { VisualAdornment } from "@/components/VisualEffects";
 
 interface ModelInfo extends CatalogModel {}
 
@@ -627,7 +628,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
     <div className="ai-panel">
       <div className="ai-header">
         <div className="ai-header-left">
-          <span className="ai-header-icon">{MODE_ICONS[mode]}</span>
+          <span className="ai-header-icon"><VisualAdornment kind="avatar" provider={apiFormat} busy={isStreaming} fallback={MODE_ICONS[mode]} /></span>
           <span className="ai-header-title">{t(modeKeys.label)}</span>
         </div>
         <div className="ai-header-actions">
@@ -684,9 +685,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
         ))}
         {isStreaming && (
           <div className="ai-thinking">
-            <div className="ai-thinking-dots">
-              <span /><span /><span />
-            </div>
+            <VisualAdornment kind="orb" fallback={<div className="ai-thinking-dots"><span /><span /><span /></div>} />
             {t("ai.thinking")}...
           </div>
         )}
@@ -742,6 +741,7 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
 
       {pendingApproval && (
         <div className="ai-approval">
+          <VisualAdornment kind="beam" />
           <div className="ai-approval-header">
             <span className="ai-approval-icon"><ToolIcon /></span>
             <span className="ai-approval-title">{t("ai.approval.title")}</span>
@@ -970,17 +970,21 @@ export default function AIPanel({ onClose }: { onClose?: () => void }) {
               {t("ai.stop")}
             </button>
           ) : (
-            <button
-              type="button"
-              className="ai-send-btn"
-              disabled={!isConnected || !input.trim() || isStreaming}
-              onClick={handleSubmit}
-            >
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" width="14" height="14">
-                <line x1="22" y1="2" x2="11" y2="13" />
-                <polygon points="22 2 15 22 11 13 2 9 22 2" />
-              </svg>
-            </button>
+            <div className="visual-action-slot">
+              <VisualAdornment kind="metal" />
+              <button
+                type="button"
+                className="ai-send-btn"
+                aria-label={t("ai.send")}
+                disabled={!isConnected || !input.trim() || isStreaming}
+                onClick={handleSubmit}
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" width="14" height="14">
+                  <line x1="22" y1="2" x2="11" y2="13" />
+                  <polygon points="22 2 15 22 11 13 2 9 22 2" />
+                </svg>
+              </button>
+            </div>
           )}
         </div>
       </div>

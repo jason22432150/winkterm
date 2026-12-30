@@ -5,6 +5,8 @@ import axios from "@/lib/axios";
 import { useI18n, isLocale } from "@/lib/i18n";
 import { useToast } from "@/lib/toast";
 import { useTheme } from "@/lib/theme";
+import { useVisualMode } from "@/lib/visualMode";
+import { VisualWavePreview } from "@/components/VisualEffects";
 import { getApiBaseUrl } from "@/lib/config";
 import { getAccessKey } from "@/lib/auth";
 import "./SettingsPanel.css";
@@ -396,6 +398,7 @@ export default function SettingsPanel() {
   const { t, locale, setLocale } = useI18n();
   const toast = useToast();
   const { themeMode, setThemeMode } = useTheme();
+  const visual = useVisualMode();
   const [settings, setSettings] = useState<Settings>({
     api_format: "openai",
     base_url: "",
@@ -3259,6 +3262,20 @@ export default function SettingsPanel() {
           <option value="dark">{t("settings.themeDark")}</option>
           <option value="light">{t("settings.themeLight")}</option>
         </select>
+      </div>
+      <div className="settings-field visual-preferences">
+        <label className="visual-switch-row">
+          <input type="checkbox" role="switch" checked={visual.mode === "modern"} onChange={e => visual.setMode(e.target.checked ? "modern" : "classic")} />
+          <span>{t("settings.modernVisualStyle")}</span>
+        </label>
+        <div className="settings-help">{t("settings.modernVisualStyleHelp")}</div>
+        {visual.mode === "modern" && <>
+          <label className="visual-switch-row">
+            <input type="checkbox" role="switch" checked={visual.animations} onChange={e => visual.setAnimations(e.target.checked)} />
+            <span>{t("settings.visualAnimations")}</span>
+          </label>
+          <VisualWavePreview />
+        </>}
       </div>
       <TerminalFontSettings />
     </div>

@@ -13,6 +13,7 @@
     "gen:api": "orval",
     "test": "node --test scripts/test-*.cjs",
     "typecheck": "tsc --noEmit",
+    "test:visual-smoke": "node scripts/smoke-visual-mode.mjs",
     "check:toolchain": "node scripts/check-toolchain.mjs",
     "predev": "npm run check:toolchain",
     "prebuild": "npm run check:toolchain",
@@ -32,11 +33,16 @@
     "@xterm/addon-web-links": "^0.11.0",
     "@xterm/xterm": "^5.5.0",
     "axios": "^1.7.0",
+    "border-beam": "1.4.1",
+    "bot-avatars": "0.2.2",
+    "distortion-waves": "0.1.0",
+    "metal-fx": "2.0.11",
     "next": "16.5.3",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "react-markdown": "10.1.0",
-    "remark-gfm": "4.0.1"
+    "remark-gfm": "4.0.1",
+    "thinking-orbs": "0.3.2"
   },
   "devDependencies": {
     "@babel/core": "^7.29.0",
