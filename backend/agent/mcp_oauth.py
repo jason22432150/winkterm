@@ -24,6 +24,7 @@ from mcp.client.oauth import (
 )
 
 from backend.agent.mcp_store import McpServerConfig, McpStore, McpStoreError
+from backend.agent.private_files import restrict_private_file
 
 logger = logging.getLogger("agent.mcp")
 
@@ -191,17 +192,19 @@ def _login_error(exc: OAuthError) -> McpStoreError | OSError:
 
 def _load_or_create_key(path: Path) -> str:
     """Return the store's encryption key; create it, readable only by the user, if missing."""
-    if path.exists():
+    if path.exists() or path.is_symlink():
+        restrict_private_file(path)
         key = path.read_text(encoding="utf-8").strip()
         if len(key) >= _MIN_KEY_LENGTH:
             return key
         # The SDK never accepted a key this short, so no saved login is lost.
         logger.warning("Replacing the invalid key in %s", path.name)
     key = secrets.token_urlsafe(32)
-    # mkstemp creates the file with mode 0600; the rename never exposes a partial key.
+    # Protect the empty temporary file before writing any key material.
     fd, tmp_name = tempfile.mkstemp(prefix=path.name, dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            restrict_private_file(Path(tmp_name))
             handle.write(key)
         os.replace(tmp_name, path)
     finally:

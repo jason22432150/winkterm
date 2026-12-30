@@ -12,6 +12,7 @@ import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from langchain_core.utils.function_calling import convert_to_openai_tool
@@ -44,11 +45,86 @@ def _stdio(name: str, script: Path, **extra) -> McpServerConfig:
 
 
 def _is_running(pid: int) -> bool:
+    if sys.platform == "win32":
+        import pywintypes
+        import win32api
+        import win32process
+
+        # Open a read-only handle. Windows interprets os.kill(pid, 0) as
+        # TerminateProcess, not a liveness probe.
+        try:
+            handle = win32api.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        except pywintypes.error as exc:
+            if exc.winerror == 87:  # ERROR_INVALID_PARAMETER (missing PID)
+                return False
+            raise
+        try:
+            return win32process.GetExitCodeProcess(handle) == 259  # STILL_ACTIVE
+        finally:
+            handle.Close()
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     return True
+
+
+def _terminate_fake_process(pid: int) -> None:
+    """Terminate only the test subprocess identified by its MCP pid tool."""
+    # On Windows SIGTERM maps to TerminateProcess; SIGKILL does not exist.
+    # On POSIX retain SIGKILL to exercise an abrupt connection loss.
+    os.kill(pid, signal.SIGTERM if sys.platform == "win32" else signal.SIGKILL)
+
+
+def test_windows_process_probe_is_read_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows' os.kill(pid, 0) terminates a process, unlike POSIX."""
+    class Win32Error(Exception):
+        def __init__(self, code: int) -> None:
+            self.winerror = code
+
+    closed: list[int] = []
+    opened: list[tuple[int, bool, int]] = []
+    class ProcessHandle:
+        def Close(self) -> None:
+            closed.append(1)
+
+    def open_process(access: int, inherit: bool, pid: int) -> ProcessHandle:
+        opened.append((access, inherit, pid))
+        if pid == 42:
+            raise Win32Error(87)  # ERROR_INVALID_PARAMETER: process no longer exists
+        if pid == 43:
+            raise Win32Error(5)  # ERROR_ACCESS_DENIED is not evidence of a dead process.
+        return ProcessHandle()
+
+    def forbidden_kill(*_args: object) -> None:
+        pytest.fail("the Windows liveness probe must never use os.kill")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(os, "kill", forbidden_kill)
+    monkeypatch.setitem(sys.modules, "pywintypes", SimpleNamespace(error=Win32Error))
+    monkeypatch.setitem(sys.modules, "win32api", SimpleNamespace(OpenProcess=open_process))
+    monkeypatch.setitem(sys.modules, "win32process", SimpleNamespace(GetExitCodeProcess=lambda _handle: 259))
+    assert _is_running(41)
+    monkeypatch.setitem(sys.modules, "win32process", SimpleNamespace(GetExitCodeProcess=lambda _handle: 0))
+    assert not _is_running(41)
+    assert not _is_running(42)
+    with pytest.raises(Win32Error):
+        _is_running(43)
+    assert opened == [(0x1000, False, pid) for pid in (41, 41, 42, 43)]
+    assert len(closed) == 2
+
+
+def test_process_probe_does_not_terminate_a_live_child() -> None:
+    """Exercise the actual OS process API, never a production MCP process."""
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        assert _is_running(child.pid)
+        assert _is_running(child.pid)
+        assert child.poll() is None
+    finally:
+        child.terminate()
+        child.wait(timeout=10)
+    assert not _is_running(child.pid)
 
 
 async def _wait_until_gone(pid: int) -> None:
@@ -376,7 +452,7 @@ async def test_call_reconnects_when_the_connection_was_already_lost(store: McpSt
     await manager.start()
     try:
         old = int(await manager.call_tool("tricky__pid", {}))
-        os.kill(old, signal.SIGKILL)
+        _terminate_fake_process(old)
         await _wait_until_closed(manager, "tricky")
         # Concurrent callers must share one reconnect.
         results = await asyncio.gather(*(manager.call_tool("tricky__pid", {}) for _ in range(3)))
@@ -415,7 +491,7 @@ async def test_failed_reconnect_returns_error_and_drops_tools(store: McpStore, t
     try:
         old = int(await manager.call_tool("tricky__pid", {}))
         script.unlink()
-        os.kill(old, signal.SIGKILL)
+        _terminate_fake_process(old)
         await _wait_until_closed(manager, "tricky")
         assert (await manager.call_tool("tricky__pid", {})).startswith("Error:")
         assert manager.list_status()[0].status == "error"

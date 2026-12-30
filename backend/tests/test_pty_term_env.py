@@ -11,7 +11,7 @@ import pytest
 from backend.terminal.pty_manager import PtyManager
 
 # Printed line only; the echoed command still contains the unexpanded $TERM.
-_TERM_LINE = re.compile(rb"(?:^|[\r\n])WINKTERM_TERM=([A-Za-z0-9._+-]+)")
+_TERM_LINE = re.compile(rb"(?:^|[\r\n])(?:[$#] )?WINKTERM_TERM=([A-Za-z0-9._+-]+)(?=[\r\n])")
 
 
 def _read_until_term_value(proc: object, timeout: float = 3.0) -> bytes:
@@ -49,3 +49,11 @@ def test_unix_pty_overrides_parent_dumb_term(monkeypatch: pytest.MonkeyPatch) ->
         assert match.group(1).decode("utf-8", errors="replace") == "xterm-256color"
     finally:
         pty.terminate()
+
+
+def test_term_parser_accepts_prompt_and_excludes_echo_or_partial_output() -> None:
+    sample = b"echo WINKTERM_TERM=$TERM\r\n$ WINKTERM_TERM=xterm-256color\r\n$ "
+    match = _TERM_LINE.search(sample)
+    assert match and match.group(1) == b"xterm-256color"
+    assert _TERM_LINE.search(b"$ echo WINKTERM_TERM=$TERM\r\n") is None
+    assert _TERM_LINE.search(b"$ WINKTERM_TERM=xterm-") is None
