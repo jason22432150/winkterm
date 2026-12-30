@@ -1,5 +1,6 @@
 // Local-only test: mock API and WebSocket. No external inference or user configuration.
 import os from "node:os";import fs from "node:fs";import http from "node:http";import path from "node:path";import {spawn} from "node:child_process";import assert from "node:assert/strict";
+const localeSmoke=process.env.WINKTERM_LOCALE_SMOKE==="1";
 const out=path.resolve("out"), dir=fs.mkdtempSync(path.join(os.tmpdir(),"winkterm-visual-smoke-"));
 if(!fs.existsSync(path.join(out,"index.html"))) throw Error("Run pnpm run build:desktop first");
 const chromePath=process.env.CHROME_PATH || (process.platform==="darwin"?"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome":process.platform==="win32"?String.raw`C:\Program Files\Google\Chrome\Application\chrome.exe`:"/usr/bin/google-chrome");
@@ -8,7 +9,7 @@ const sleep=(ms)=>new Promise(r=>setTimeout(r,ms));
 const server=http.createServer((req,res)=>{
  let u=new URL(req.url,"http://localhost");
  if(u.pathname.startsWith("/api/")){
-  const data=u.pathname==="/api/auth/status"?{local:true,authenticated:true,configured:false}:u.pathname==="/api/settings"?{language:"zh-TW",theme:"dark",api_format:"codex",models:[{id:"gpt-6.2-astra",name:"GPT-6.2 Astra"},{id:"gpt-5.5",name:"GPT-5.5",supported_reasoning_levels:["low","medium","high"]}],selected_model:"gpt-6.2-astra"}:u.pathname.includes("connections")?[]:u.pathname==="/api/chat/conversations"?{conversations:[{id:"1",title:"測試：工作區",messages:[{role:"user",content:"如何查看工作區？"},{role:"assistant",content:"這是隔離測試回覆，未使用外部模型。"}]},{id:"2",title:"測試：專案紀錄",messages:[{role:"assistant",content:"第二個對話的歷史紀錄。"}]}]}:u.pathname==="/api/sessions"?[]:u.pathname.includes("skills")?{skills:[{name:"mock-skill",description:"Isolated mock skill",enabled:true,valid:true}]}:u.pathname.includes("/mcp")?{servers:[]}:u.pathname.includes("fonts")?[]:{};
+  const data=u.pathname==="/api/auth/status"?{local:true,authenticated:true,configured:false}:u.pathname==="/api/settings"?{language:localeSmoke?"":"zh-TW",theme:"dark",api_format:"codex",models:[{id:"gpt-6.2-astra",name:"GPT-6.2 Astra"},{id:"gpt-5.5",name:"GPT-5.5",supported_reasoning_levels:["low","medium","high"]}],selected_model:"gpt-6.2-astra"}:u.pathname.includes("connections")?[]:u.pathname==="/api/chat/conversations"?{conversations:[{id:"1",title:"測試：工作區",messages:[{role:"user",content:"如何查看工作區？"},{role:"assistant",content:"這是隔離測試回覆，未使用外部模型。"}]},{id:"2",title:"測試：專案紀錄",messages:[{role:"assistant",content:"第二個對話的歷史紀錄。"}]}]}:u.pathname==="/api/sessions"?[]:u.pathname.includes("skills")?{skills:[{name:"mock-skill",description:"Isolated mock skill",enabled:true,valid:true}]}:u.pathname.includes("/mcp")?{servers:[]}:u.pathname.includes("fonts")?[]:{};
   res.writeHead(200,{"Content-Type":"application/json"});return res.end(JSON.stringify(data));
  }
  let f=path.join(out,u.pathname==="/"?"index.html":u.pathname);if(!f.startsWith(out)||!fs.existsSync(f)){res.writeHead(404);return res.end();}
@@ -33,7 +34,7 @@ try{
  const click=async(expr)=>{assert.equal(await ev("(()=>{const e="+expr+";if(!e)return false;e.click();return true})()"),true)};
  const screenshot=async(n)=>{let r=await send("Page.captureScreenshot",{format:"png",captureBeyondViewport:false});fs.writeFileSync(dir+"/"+n,Buffer.from(r.data,"base64"))};
  await send("Page.enable");await send("Runtime.enable");
- await send("Page.addScriptToEvaluateOnNewDocument",{source:'try{localStorage.setItem("winkterm-language","zh-TW");if(!localStorage.getItem("winkterm-theme"))localStorage.setItem("winkterm-theme","dark")}catch{}'});
+ await send("Page.addScriptToEvaluateOnNewDocument",{source:localeSmoke?`window.__preferredLanguages=["zh-TW"];Object.defineProperty(navigator,"languages",{get:()=>window.__preferredLanguages});`:'try{localStorage.setItem("winkterm-language","zh-TW");if(!localStorage.getItem("winkterm-theme"))localStorage.setItem("winkterm-theme","dark")}catch{}'});
  await send("Page.addScriptToEvaluateOnNewDocument",{source:`
 class MockSocket extends EventTarget {
  static CONNECTING=0;static OPEN=1;static CLOSING=2;static CLOSED=3;
@@ -49,6 +50,32 @@ if(navigator.mediaDevices) navigator.mediaDevices.getUserMedia=()=>{window.__mic
 if(window.AudioContext){const OriginalAudioContext=window.AudioContext;window.AudioContext=class extends OriginalAudioContext{constructor(...args){window.__audioContexts++;super(...args)}};}
 `});
  await send("Page.navigate",{url});await wait("!!document.querySelector('.terminal-layer')");
+ if(localeSmoke){
+  await wait("document.documentElement.lang==='zh-TW'");
+  assert.equal(await ev("!!document.querySelector('.language-selector-overlay')"),false);
+  assert.equal(await ev("localStorage.getItem('winkterm-language')"),null);
+  await click("document.querySelector('.activity-item[title=設定]')");
+  await wait("!!document.querySelector('.settings-nav')");
+  await click("[...document.querySelectorAll('.settings-nav-item')].find(x=>x.textContent.includes('外觀'))");
+  const selector="[...document.querySelectorAll('select')].find(x=>[...x.options].some(o=>o.value==='zh-TW'))";
+  await wait(`!!(${selector})`);
+  assert.equal(await ev(`(${selector}).value`),"system");
+  const choose=async value=>ev(`(()=>{const x=${selector};x.value=${JSON.stringify(value)};x.dispatchEvent(new Event('change',{bubbles:true}));return true})()`);
+  await choose("fr");await wait("document.documentElement.lang==='fr'");
+  await ev("window.__preferredLanguages=['en-US'];window.dispatchEvent(new Event('languagechange'));true");
+  assert.equal(await ev("document.documentElement.lang"),"fr");
+  await send("Page.reload");await wait("!!document.querySelector('.terminal-layer')&&document.documentElement.lang==='fr'");
+  await click("[...document.querySelectorAll('.activity-item')].find(x=>x.title==='Paramètres')");
+  await wait("!!document.querySelector('.settings-nav')");
+  await click("[...document.querySelectorAll('.settings-nav-item')].find(x=>x.textContent.includes('Apparence'))");
+  await wait(`!!(${selector})`);assert.equal(await ev(`(${selector}).value`),"fr");
+  await choose("system");await wait("document.documentElement.lang==='zh-TW'");
+  await ev("window.__preferredLanguages=['ja-JP','en-US'];window.dispatchEvent(new Event('languagechange'));true");
+  await wait("document.documentElement.lang==='en'");
+  assert.equal(await ev("localStorage.getItem('winkterm-language')"),"system");
+  assert.deepEqual(exceptions,[]);
+  console.log("System language smoke passed: fresh profile, no selector, manual override, reload, return to system and languagechange.");
+ } else {
  await wait("document.documentElement.dataset.visualMode==='classic'");
  assert.equal(await ev("document.querySelectorAll('.visual-metal-layer,.visual-beam-layer,.visual-avatar').length"),0);
  await ev("window.__smokeTerminal=document.querySelector('.terminal-layer');window.__smokeAI=document.querySelector('.ai-panel');true");
@@ -217,4 +244,6 @@ if(window.AudioContext){const OriginalAudioContext=window.AudioContext;window.Au
  await screenshot("actual-modern-narrow-models.png");
  assert.deepEqual(exceptions,[]);
  console.log("PASS classic default, modern switch, independent animation switch, reduced motion, preserve terminal and AI DOM nodes, classic removal, persist across reload, no JS exceptions");
-}catch(e){console.error(e);process.exitCode=1;}finally{ws?.close();chrome.kill();server.close();}
+ }
+}catch(e){console.error(e);process.exitCode=1; }
+finally{ws?.close();chrome.kill();server.close();}

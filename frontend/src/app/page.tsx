@@ -3,9 +3,8 @@
 import { useState, useEffect } from "react";
 import SplitLayout from "@/components/Layout";
 import AIPanel from "@/components/AIPanel";
-import LanguageSelector from "@/components/LanguageSelector";
 import axios from "@/lib/axios";
-import { useI18n, isLocale, type Locale } from "@/lib/i18n";
+import { useI18n, isLocalePreference, readLocalePreference } from "@/lib/i18n";
 import { useTheme } from "@/lib/theme";
 
 interface UpdateInfo {
@@ -57,7 +56,6 @@ const formatBytes = (bytes: number) => {
 export default function Home() {
   const { t, setLocale } = useI18n();
   const { setThemeMode } = useTheme();
-  const [showLangSelector, setShowLangSelector] = useState(false);
   const [ready, setReady] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updating, setUpdating] = useState(false);
@@ -65,8 +63,7 @@ export default function Home() {
   const [isDesktop, setIsDesktop] = useState(false);
 
   useEffect(() => {
-    const storedLang = localStorage.getItem("winkterm-language");
-    const savedLang = isLocale(storedLang) ? storedLang : null;
+    const savedLang = readLocalePreference();
     const savedTheme = localStorage.getItem("winkterm-theme");
 
     if (savedLang) {
@@ -81,18 +78,13 @@ export default function Home() {
     axios.get("/api/settings").then((res) => {
       if (!savedLang) {
         const lang = res.data.language;
-        if (isLocale(lang)) {
-          setLocale(lang);
-        } else {
-          setShowLangSelector(true);
-        }
+        if (isLocalePreference(lang)) setLocale(lang);
       }
       if (!savedTheme && res.data.theme) {
         setThemeMode(res.data.theme as "system" | "dark" | "light");
       }
       setReady(true);
     }).catch(() => {
-      if (!savedLang) setShowLangSelector(true);
       setReady(true);
     });
   }, [setLocale, setThemeMode]);
@@ -112,13 +104,6 @@ export default function Home() {
     const timer = window.setTimeout(() => setIsDesktop(isDesktopRuntime()), 300);
     return () => window.clearTimeout(timer);
   }, []);
-
-  const handleLanguageSelect = (language: Locale) => {
-    setLocale(language);
-    setShowLangSelector(false);
-    // Save to backend config
-    axios.post("/api/settings", { language }).catch(() => {});
-  };
 
   const handleInstallUpdate = async () => {
     if (!updateInfo) return;
@@ -163,7 +148,6 @@ export default function Home() {
 
   return (
     <>
-      {showLangSelector && <LanguageSelector onSelect={handleLanguageSelect} />}
       {updateInfo && (
         <div className="update-banner" role="status">
           <div className="update-banner-main">

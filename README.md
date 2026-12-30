@@ -9,6 +9,7 @@
   <h1>WinkTerm</h1>
   <p><strong>AI that shares your terminal session.</strong></p>
   <p>Not a chatbot that suggests commands. A collaborator that types alongside you in the same PTY.</p>
+  <p><a href="https://github.com/jason22432150/winkterm">Development fork</a> · <a href="https://github.com/Cznorth/winkterm">Original upstream project by Cznorth</a></p>
 </div>
 
 <br>
@@ -32,6 +33,9 @@
   <a href="#-demo">Demo</a> •
   <a href="#-features">Features</a> •
   <a href="#-codex-oauth-login">Codex OAuth</a> •
+  <a href="#-cursor-agent-login">Cursor Agent</a> •
+  <a href="#-modern-interface">Modern Interface</a> •
+  <a href="#-skills--mcp">Skills & MCP</a> •
   <a href="#-agent-api-highlights">Agent API</a> •
   <a href="#-quick-start">Quick Start</a> •
   <a href="#-why-winkterm">Why WinkTerm?</a> •
@@ -67,7 +71,7 @@ The AI writes directly into your terminal's input line. You stay in control — 
 ## ✨ Features
 
 - **Shared PTY Session** — AI and user operate in the same terminal process. No copy-paste, no "run this command" without context.
-- **Sidebar AI Panel** — Full conversational interface with multi-conversation tabs, AI-generated titles, and chat/craft mode switching.
+- **Sidebar AI Panel** — Full conversational interface with multi-conversation history, AI-generated titles, Chat / Craft / Ask modes, model and reasoning controls, tool approvals and a real-text composer. AI interaction is initiated from this panel, not by intercepting shell lines beginning with `#`.
 - **Persistent Chat History** — Conversations are saved to `~/.winkterm/chat_history.json` and restored on page load; survives WebSocket reconnects and backend restarts.
 - **Streaming Resume** — Refresh or reconnect mid-response without losing in-flight tokens; active streams are tracked server-side and replayed to new WebSocket clients.
 - **Streaming Queue & Suggestions** — Queue follow-up messages while the AI is responding (interrupt or drop queued items anytime), and get one-click follow-up suggestion chips after each answer.
@@ -77,8 +81,12 @@ The AI writes directly into your terminal's input line. You stay in control — 
 - **SSH Remote Connections** — Connect to remote servers with built-in file transfer. Editing a connection without re-entering the password keeps the saved credential.
 - **Settings Export & Secret-safe Saves** — Export `config.json` from Settings (`GET /api/settings/export`). Blank password or API key fields on save do not wipe stored secrets.
 - **Reliable Terminals** — Debounced PTY sizing fixes truncated PowerShell prompts; agent multi-tab creation no longer leaves empty panes; WebSocket reconnect is silent (no disconnect banner that breaks PSReadLine).
-- **Internationalization** — Built-in English / Chinese UI, with language selection on first launch.
-- **Multi-Model Support** — Bring your own LLM (OpenAI, Anthropic, Ollama, any compatible endpoint), or sign in with **Codex OAuth** and use your ChatGPT / Codex subscription directly.
+- **Internationalization** — English, Simplified Chinese, Traditional Chinese (Taiwan), and French. New profiles follow the browser or desktop WebView’s preferred system language, falling back to English when no supported language is found. Choose a different language or return to System in **Settings → Appearance**.
+- **Terminal Fonts** — Select installed fonts and a font size with live preview, automatic Nerd Font preference and a custom font family option.
+- **Classic / Modern Interface** — Optional Libraries.dev visual effects, animated conversation history, responsive chat controls, and light/dark/system themes. Classic is the default; animations can be disabled independently.
+- **Custom Skills & MCP** — Manage `SKILL.md` instructions and local/remote MCP tools, use `@` to select an enabled skill, and require approval for MCP calls.
+- **Model Discovery & Testing** — Discover provider models, preserve existing selections, choose supported Codex reasoning levels, and stop candidate-model testing from the settings panel.
+- **Multi-Model Support** — Bring your own LLM (OpenAI, Anthropic, Ollama, or an OpenAI-compatible endpoint such as llama.cpp), use **Codex OAuth**, or connect an installed **Cursor Agent CLI** through ACP. Provider availability, model access and usage are subject to your account.
 - **Docker & Desktop** — Deploy instantly with `docker compose up` or package as a standalone desktop app (Windows/macOS).
 
 ---
@@ -91,8 +99,8 @@ WinkTerm can talk to OpenAI **Codex** through an official OAuth flow — no API 
 
 | Advantage | What it means for you |
 |-----------|----------------------|
-| **ChatGPT / Codex subscription** | Use models like `gpt-5.5` with the account you already pay for — no separate OpenAI API billing. |
-| **Zero API config** | In **Settings → API format**, choose **Codex OAuth**, click login, pick a model. No `base_url` or `api_key` fields. |
+| **ChatGPT / Codex subscription** | Use Codex models available to your signed-in ChatGPT account; account-specific entitlement and usage limits apply. |
+| **Zero API config** | In **Settings → AI Setup → API Format**, choose **Codex OAuth**, click login, pick a model. No `base_url` or `api_key` fields. |
 | **Official OAuth, local tokens** | Browser authorization; tokens land in `~/.codex/auth.json` on the machine running WinkTerm. |
 | **Native WebSocket transport** | Sidebar Chat / Craft / Ask stream over Codex Responses — full tool calls (`list_terminals`, `ssh_run`, …), multi-turn history, no fallback to shelling out to the CLI. |
 | **Same human-in-the-loop UX** | Craft / chat / ask modes, streaming, queued follow-ups, and tool approval all work the same as with a BYO endpoint. |
@@ -100,11 +108,52 @@ WinkTerm can talk to OpenAI **Codex** through an official OAuth flow — no API 
 
 **Setup (30 seconds)**
 
-1. Open **Settings** → set **API format** to **Codex OAuth**.
+1. Open **Settings → AI Setup** → set **API Format** to **Codex OAuth**.
 2. Click **Login with ChatGPT** (or copy the auth URL into your browser).
-3. Select a Codex model (e.g. `gpt-5.5`) and start chatting in the sidebar.
+3. Refresh the model catalog and explicitly select a model available to your account. WinkTerm discovers visible models through the local Codex app-server or cache when available.
+4. Choose a supported reasoning effort if applicable, test the connection, and start chatting in the sidebar. Model discovery does not guarantee account authorization. Candidate tests send real requests; stopping the batch cancels the frontend request and prevents further candidates, but does not guarantee upstream cancellation.
 
 You can switch back to OpenAI / Anthropic / a custom base URL anytime — Codex OAuth is an option, not a lock-in.
+
+---
+
+## 🧩 Cursor Agent Login
+
+The Cursor provider reuses the local `agent` / `cursor-agent` CLI login on the machine running the WinkTerm backend. It streams conversations through `agent acp` (Agent Client Protocol) and exposes WinkTerm's tools through an MCP adapter, instead of launching an independent shell to operate the user's terminal.
+
+1. Install Cursor Agent CLI on the backend machine and sign in with `agent login`, or use the login control in **Settings → AI Setup → API Format → Cursor**.
+2. Check the installed CLI and login status, then refresh its model list and select a model.
+3. Use the right sidebar's Chat / Craft / Ask modes. WinkTerm's PTY tools and approval flow remain the interaction boundary.
+
+No separate Cursor API key is needed for this provider. Logging out from WinkTerm also logs out the local Cursor CLI. Cursor usage follows your Cursor account's limits. A CLI installed on a client computer is not automatically available to a remote or containerized backend.
+
+---
+
+## 🎨 Modern Interface
+
+In **Settings → Appearance**, turn on **Modern interface** to switch from Classic without closing terminal sessions or conversations. Disable visual animations separately, or use the operating system's reduced-motion preference. With Classic selected, the original interface remains available.
+
+| Effect | Where it is used |
+|--------|------------------|
+| [Metal FX](https://libraries.dev/metal.html) (`metal-fx` 2.0.11) | Decorative liquid-metal accents on controls |
+| [Border Beam](https://libraries.dev/beam.html) (vendored 1.6.0) | Dither-style composer outline: Pulse Outside at idle, rotating beam while streaming |
+| [Thinking Orbs](https://libraries.dev/orbs.html) (`thinking-orbs` 0.3.2) | Processing indicator |
+| `voice-ring` 0.2.0 | Decorative AI presence ring with idle and processing states; no microphone access |
+| [Distortion Waves](https://libraries.dev/waves) (`distortion-waves` 0.1.0) | Appearance settings preview only; does not capture terminal contents, chat messages or credentials |
+
+The modern right-hand Chat panel includes a sliding history menu, animated composer, per-conversation drafts, send feedback, and processing states driven by actual chat streaming. It preserves IME input, keyboard shortcuts, queued messages, stop controls and tool approvals. Visual effects do not add audio or voice input.
+
+---
+
+## 🛠 Skills & MCP
+
+Under **Settings → Agent Behavior**, manage Skills and MCP separately:
+
+- **Skills:** create, edit, enable, disable or delete user-owned `SKILL.md` files with YAML `name` and `description` fields. Enabled skills are available to the agent; type `@` in the Chat / Craft / Ask composer to select one. Skill files are stored under `~/.winkterm/skills/`.
+- **MCP:** add a local stdio server (command, arguments, environment) or a remote Streamable HTTP server (URL, optional headers or OAuth), via a form or pasted configuration. Review connection status and exposed tools, toggle the server, and enable **Ask me before each call** as needed. Settings are stored in `~/.winkterm/mcp.json`; OAuth data is managed separately.
+- **Modes:** Chat for conversation, Craft for terminal-assisted work, Ask to require tool approval before execution. A suggested command written into the PTY input line is not automatically submitted. Only configure trusted MCP servers and review the tools they expose.
+
+The historical `#` terminal chat trigger has been removed. A line starting with `#` is passed to the shell normally; use the sidebar to talk to AI.
 
 ---
 
@@ -184,31 +233,27 @@ A real incident write-up: user said only "the 107.173 server's load is high," an
 
 ## 🚀 Quick Start
 
-### Docker (easiest)
+### Docker (build this fork)
+
+Build from the current fork to include its latest features. The original upstream image, `ghcr.io/cznorth/winkterm`, may not contain these changes.
 
 ```bash
-docker run -p 3000:3000 -p 8000:8000 \
-  -e ANTHROPIC_API_KEY=*** \
-  ghcr.io/cznorth/winkterm:latest
-```
-
-Or with docker-compose:
-
-```bash
-git clone https://github.com/Cznorth/winkterm.git
+git clone https://github.com/jason22432150/winkterm.git
 cd winkterm
 cp .env.example .env
-# Edit .env with your API keys
-docker compose up -d
+# Edit .env or configure your provider in Settings
+docker compose up -d --build
 ```
 
 The compose file mounts a `winkterm-data` volume at `/root/.winkterm`, so config, chat history, and SSH credentials survive container rebuilds. The image also bundles the installable agent skill (no 404 on `skill.md` fetch).
 
-Then open **http://localhost:3000**
+Then open **http://localhost:8000** (the container serves the static frontend and backend on port 8000).
+
+> **Security:** keep the backend on a trusted network; bind published ports to loopback where appropriate and use authentication for remote access. Configuration exports and chat history may contain sensitive data; do not commit or share them.
 
 ### Desktop App
 
-Download the latest release for your platform from the [Releases page](https://github.com/Cznorth/winkterm/releases).
+Check the [fork Releases](https://github.com/jason22432150/winkterm/releases) for available builds. The [upstream Releases](https://github.com/Cznorth/winkterm/releases) are maintained separately and may not include the changes described here. A GitHub CI pass does not mean a desktop installer has been published.
 
 - **Windows**: `.exe` installer
 - **macOS**: `.app` bundle (Intel & Apple Silicon). The desktop build starts the embedded backend before opening the WebView and avoids baking dev-only `localhost:8000` into static assets.
@@ -219,14 +264,16 @@ Download the latest release for your platform from the [Releases page](https://g
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `ANTHROPIC_API_KEY` | Anthropic API key (required) | — |
+| `ANTHROPIC_API_KEY` | Anthropic API key (when using that provider) | — |
 | `OPENAI_API_KEY` | OpenAI API key (alternative) | — |
-| `MODEL_NAME` | Model to use | `claude-sonnet-4-20250514` |
+| `LLM_MODEL` | Backend environment model fallback (prefer selecting a model in Settings) | `claude-sonnet-4-20250514` |
 | `OPENAI_BASE_URL` | Custom API endpoint | — |
 | `AGENT_RECURSION_LIMIT` | Agent recursion limit | `100` |
 | `PROMETHEUS_URL` | Prometheus endpoint | `http://localhost:9090` |
 | `LOKI_URL` | Loki endpoint | `http://localhost:3100` |
 | `DEBUG` | Enable debug mode | `false` |
+
+> **Model environment note:** the backend reads `LLM_MODEL`; the current Compose example passes `MODEL_NAME` instead. Select the model in Settings or explicitly pass `LLM_MODEL` to the backend container.
 
 > **Bring your own LLM**: WinkTerm uses the OpenAI-compatible protocol. Set `OPENAI_BASE_URL` to any provider (Ollama, vLLM, Groq, OpenRouter, etc.) and WinkTerm will use it.
 
@@ -255,7 +302,10 @@ ws_handler.py
 | Layer | Technology |
 |-------|-----------|
 | Backend | Python + FastAPI + LangGraph + LangChain |
-| Frontend | Next.js 16 + TypeScript + xterm.js |
+| Frontend | Next.js 16.5.3 + React 19.3.1 + TypeScript + xterm.js |
+| JS tooling | Node.js 26.15.1 / pnpm 12.31.0; separate lockfiles for frontend, CLI and scripts |
+| AI provider transports | OpenAI-compatible / Anthropic, Codex Responses WebSocket, Cursor ACP |
+| Agent extensions | User Skills, MCP stdio / Streamable HTTP |
 | Database-less | `~/.winkterm/config.json` + `chat_history.json` on disk |
 | Deployment | Docker Compose / PyInstaller desktop app |
 
@@ -270,13 +320,12 @@ ws_handler.py
 - pnpm 12.31.0
 - Docker (optional)
 
-### Backend
+### Backend (from the repository root)
 
 ```bash
-cd backend
-python -m venv .venv
-source .venv/bin/activate  # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
+python -m venv backend/.venv
+source backend/.venv/bin/activate  # On Windows use backend\.venv\Scripts\activate
+python -m pip install -r backend/requirements.txt
 python -m uvicorn backend.main:app --reload --port 8000
 ```
 
@@ -284,11 +333,32 @@ python -m uvicorn backend.main:app --reload --port 8000
 
 ```bash
 cd frontend
-pnpm install
+cp .env.example .env.development.local # macOS / Linux; use Copy-Item on PowerShell
+pnpm ci --ignore-scripts
 pnpm run dev
 ```
 
 Open http://localhost:3000
+
+### Package management and CI
+
+The repository uses three independent pnpm projects (`frontend/`, `cli/`, `scripts/`), each with its own `pnpm-lock.yaml`; there is no root monorepo workspace. Use the pinned Node and pnpm versions above (install pnpm with `npm install -g pnpm@12.31.0` if necessary). Commit changes to the relevant lockfile, but never commit `node_modules/` or `.pnpm-store/`. The published CLI's `npx winkterm` and `npm install -g winkterm` usage is unchanged.
+
+```bash
+# From the repository root
+cd frontend
+pnpm ci --ignore-scripts
+pnpm test
+pnpm run lint
+pnpm run build:desktop
+pnpm run typecheck
+cd ..
+# With the backend environment activated
+python -m pip install pytest pytest-asyncio
+python -m pytest backend/tests test -q
+```
+
+The [Security toolchain verification](.github/workflows/security-build.yml) workflow runs the frontend production dependency audit, frontend build/lint/tests/typecheck and backend regressions on Windows and Linux, plus the Docker frontend build. These tests do not make real model requests. The workflow can be triggered manually from GitHub Actions; a real provider conversation and native installer testing remain separate verification steps.
 
 ### Frontend verification
 
@@ -363,7 +433,7 @@ We welcome contributions! See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
 ---
 
 <div align="center">
-  <p>Made with ❤️ by <a href="https://github.com/Cznorth">Cznorth</a></p>
+  <p>Made with ❤️ by <a href="https://github.com/Cznorth">Cznorth</a> · Fork: <a href="https://github.com/jason22432150">jason22432150</a></p>
   <p>
     <a href="https://github.com/Cznorth/winkterm/issues">Report Bug</a> •
     <a href="https://github.com/Cznorth/winkterm/discussions">Discussion</a> •

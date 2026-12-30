@@ -9,7 +9,7 @@ for (const ext of ['.tsx', '.ts']) require.extensions[ext] = (m, file) => m._com
 require.extensions['.css'] = () => {};
 const i18n = require('../src/lib/i18n.tsx');
 const Selector = require('../src/components/LanguageSelector/index.tsx').default;
-test('Taiwan locale is selectable, including on first launch', () => {
+test('Taiwan locale remains selectable', () => {
   assert.equal(i18n.isLocale('zh-TW'), true);
   assert.equal(i18n.isLocale('zh'), true);
   assert.equal(i18n.isLocale('en'), true);
@@ -31,4 +31,22 @@ test('HTML language and regional format use zh-TW', () => {
   assert.equal(i18n.localeTag('zh-TW'), 'zh-TW');
   assert.equal(i18n.localeTag('zh'), 'zh-CN');
   assert.equal(i18n.localeTag('fr'), 'fr');
+});
+
+// A fresh profile should use its preferred supported system language, not English by default.
+test('system locale selects the first supported browser language and Chinese script', () => {
+  assert.equal(typeof i18n.resolveLocale, 'function');
+  for (const [languages, expected] of [
+    [['zh-TW'], 'zh-TW'], [['zh-Hant-HK'], 'zh-TW'], [['zh-MO'], 'zh-TW'],
+    [['zh-Hans-TW'], 'zh'], [['zh-CN'], 'zh'], [['zh-SG'], 'zh'],
+    [['fr-CA'], 'fr'], [['en-GB', 'zh-TW'], 'en'], [['ja-JP', 'fr-FR'], 'fr'],
+    [['de-DE'], 'en'], [[], 'en'],
+  ]) assert.equal(i18n.resolveLocale('system', languages), expected, languages.join(','));
+});
+test('explicit language overrides system and invalid preferences follow system', () => {
+  assert.equal(typeof i18n.resolveLocale, 'function');
+  assert.equal(i18n.resolveLocale('en', ['zh-TW']), 'en');
+  assert.equal(i18n.resolveLocale('zh-TW', ['en-US']), 'zh-TW');
+  assert.equal(i18n.resolveLocale(null, ['fr-FR']), 'fr');
+  assert.equal(i18n.resolveLocale('invalid', ['zh-Hant']), 'zh-TW');
 });

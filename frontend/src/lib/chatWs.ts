@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { getWsBaseUrl } from "./config";
 import { getAccessKey } from "./auth";
 import axios from "./axios";
+import { currentLocale } from "./i18n";
 
 // Get chat WebSocket URL (replace path segment in terminal WS URL).
 // Computed lazily at connect time, not module load, so desktop runtime
@@ -146,7 +147,7 @@ export function useChatWs() {
 
     ws.onerror = () => {
       console.error("[ChatWS] Error");
-      const lang = localStorage.getItem("winkterm-language");
+      const lang = currentLocale();
       setState((s) => ({ ...s, error: lang === "zh-TW" ? "連線失敗" : lang === "zh" ? "连接失败" : lang === "fr" ? "Échec de la connexion" : "Connection failed" }));
     };
 
@@ -435,7 +436,7 @@ export function useChatWs() {
   // Send message: queue if streaming, otherwise send directly
   const sendMessage = useCallback((content: string) => {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
-      const lang = localStorage.getItem("winkterm-language");
+      const lang = currentLocale();
       setState((s) => ({ ...s, error: lang === "zh-TW" ? "尚未連線" : lang === "zh" ? "未连接" : lang === "fr" ? "Non connecté" : "Not connected" }));
       return false;
     }
@@ -449,7 +450,7 @@ export function useChatWs() {
 
     const accepted = rawSend(content);
     if (!accepted) {
-      const lang = localStorage.getItem("winkterm-language");
+      const lang = currentLocale();
       setState((s) => ({ ...s, error: lang === "zh-TW" ? "尚未連線" : lang === "zh" ? "未连接" : lang === "fr" ? "Non connecté" : "Not connected" }));
     }
     return accepted;
@@ -549,7 +550,7 @@ export function useChatWs() {
   // Switch mode
   const switchMode = useCallback((mode: ChatMode) => {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
-      const lang = localStorage.getItem("winkterm-language");
+      const lang = currentLocale();
       setState((s) => ({ ...s, error: lang === "zh-TW" ? "尚未連線" : lang === "zh" ? "未连接" : lang === "fr" ? "Non connecté" : "Not connected" }));
       return;
     }
@@ -559,7 +560,7 @@ export function useChatWs() {
   // Switch model
   const switchModel = useCallback((model: string) => {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
-      const lang = localStorage.getItem("winkterm-language");
+      const lang = currentLocale();
       setState((s) => ({ ...s, error: lang === "zh-TW" ? "尚未連線" : lang === "zh" ? "未连接" : lang === "fr" ? "Non connecté" : "Not connected" }));
       return;
     }

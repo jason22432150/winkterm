@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import axios from "@/lib/axios";
-import { useI18n } from "@/lib/i18n";
+import { useI18n, currentLocale } from "@/lib/i18n";
 import "./FileTransferDialog.css";
 
 interface FileTransferDialogProps {
@@ -97,7 +97,7 @@ function getErrorMessage(error: unknown): string {
   if (error instanceof Error) {
     return error.message;
   }
-  const lang = localStorage.getItem("winkterm-language");
+  const lang = currentLocale();
   return lang === "zh-TW" ? "檔案傳輸失敗" : lang === "zh" ? "文件传输失败" : lang === "fr" ? "Échec du transfert de fichiers" : "File transfer failed";
 }
 
@@ -138,7 +138,7 @@ function formatDate(value: string | null): string {
     return "--";
   }
 
-  const lang = localStorage.getItem("winkterm-language");
+  const lang = currentLocale();
   const locale = lang === "zh-TW" ? "zh-TW" : lang === "zh" ? "zh-CN" : lang === "fr" ? "fr-FR" : "en-US";
   return date.toLocaleString(locale, {
     hour12: false,

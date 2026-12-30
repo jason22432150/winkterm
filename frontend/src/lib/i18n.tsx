@@ -5,9 +5,46 @@ import { createContext, useContext, useState, useEffect, useCallback, ReactNode 
 import zhTW from "./zh-TW.json";
 
 export type Locale = "zh" | "zh-TW" | "en" | "fr";
+export type LocalePreference = Locale | "system";
 
 export function isLocale(value: unknown): value is Locale {
   return value === "zh" || value === "zh-TW" || value === "en" || value === "fr";
+}
+
+export function isLocalePreference(value: unknown): value is LocalePreference {
+  return value === "system" || isLocale(value);
+}
+
+/** Resolve a saved language preference against the browser/OS language list. */
+export function resolveLocale(preference: unknown, languages: readonly string[]): Locale {
+  if (isLocale(preference)) return preference;
+  for (const language of languages) {
+    const parts = language.toLowerCase().replace(/_/g, "-").split("-");
+    if (parts[0] === "zh") {
+      if (parts.includes("hans")) return "zh";
+      if (parts.includes("hant") || parts.some(part => ["tw", "hk", "mo"].includes(part))) return "zh-TW";
+      return "zh";
+    }
+    if (parts[0] === "en") return "en";
+    if (parts[0] === "fr") return "fr";
+  }
+  return "en";
+}
+
+function systemLanguages(): readonly string[] {
+  if (typeof navigator === "undefined") return [];
+  return navigator.languages?.length ? navigator.languages : [navigator.language || "en"];
+}
+
+export function readLocalePreference(): LocalePreference | null {
+  try {
+    const saved = localStorage.getItem("winkterm-language");
+    return isLocalePreference(saved) ? saved : null;
+  } catch { return null; }
+}
+
+export function currentLocale(): Locale {
+  return resolveLocale(readLocalePreference(), systemLanguages());
 }
 
 export function localeTag(locale: Locale): string {
@@ -817,32 +854,44 @@ export function translate(key: TranslationKey, locale: Locale): string {
 
 interface I18nContextType {
   locale: Locale;
-  setLocale: (locale: Locale) => void;
+  preference: LocalePreference;
+  setLocale: (locale: LocalePreference) => void;
   t: (key: TranslationKey) => string;
 }
 
 const I18nContext = createContext<I18nContextType>({
   locale: "en",
+  preference: "system",
   setLocale: () => {},
   t: (key) => key,
 });
 
 export function I18nProvider({ children }: { children: ReactNode }) {
   const [locale, setLocaleState] = useState<Locale>("en");
+  const [preference, setPreference] = useState<LocalePreference>("system");
+
+  const applyLocale = useCallback((selected: LocalePreference) => {
+    const resolved = resolveLocale(selected, systemLanguages());
+    setPreference(selected);
+    setLocaleState(resolved);
+    document.documentElement.lang = localeTag(resolved);
+  }, []);
 
   useEffect(() => {
-    const saved = localStorage.getItem("winkterm-language");
-    if (isLocale(saved)) {
-      setLocaleState(saved);
-      document.documentElement.lang = localeTag(saved);
-    }
-  }, []);
+    applyLocale(readLocalePreference() ?? "system");
+  }, [applyLocale]);
 
-  const setLocale = useCallback((lang: Locale) => {
-    setLocaleState(lang);
-    localStorage.setItem("winkterm-language", lang);
-    document.documentElement.lang = localeTag(lang);
-  }, []);
+  useEffect(() => {
+    if (preference !== "system") return;
+    const sync = () => applyLocale("system");
+    window.addEventListener("languagechange", sync);
+    return () => window.removeEventListener("languagechange", sync);
+  }, [applyLocale, preference]);
+
+  const setLocale = useCallback((selected: LocalePreference) => {
+    try { localStorage.setItem("winkterm-language", selected); } catch { /* unavailable storage */ }
+    applyLocale(selected);
+  }, [applyLocale]);
 
   const t = useCallback(
     (key: TranslationKey): string => {
@@ -852,7 +901,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   );
 
   return (
-    <I18nContext.Provider value={{ locale, setLocale, t }}>
+    <I18nContext.Provider value={{ locale, preference, setLocale, t }}>
       {children}
     </I18nContext.Provider>
   );

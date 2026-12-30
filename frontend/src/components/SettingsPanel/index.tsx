@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef, useCallback } from "react";
 import axios from "@/lib/axios";
-import { useI18n, isLocale } from "@/lib/i18n";
+import { useI18n, isLocalePreference } from "@/lib/i18n";
 import { useToast } from "@/lib/toast";
 import { useTheme } from "@/lib/theme";
 import { useVisualMode } from "@/lib/visualMode";
@@ -395,7 +395,7 @@ const SECTION_IDS: SettingsSectionId[] = [
 ];
 
 export default function SettingsPanel() {
-  const { t, locale, setLocale } = useI18n();
+  const { t, preference, setLocale } = useI18n();
   const toast = useToast();
   const { themeMode, setThemeMode } = useTheme();
   const visual = useVisualMode();
@@ -3232,14 +3232,15 @@ export default function SettingsPanel() {
         <label className="settings-label">{t("settings.language")}</label>
         <select
           className="settings-select"
-          value={locale}
+          value={preference}
           onChange={(e) => {
             const lang = e.target.value;
-            if (!isLocale(lang)) return;
+            if (!isLocalePreference(lang)) return;
             setLocale(lang);
             axios.post("/api/settings", { language: lang }).catch(() => {});
           }}
         >
+          <option value="system">{t("settings.themeSystem")}</option>
           <option value="zh">简体中文</option>
           <option value="zh-TW">繁體中文</option>
           <option value="en">English</option>
