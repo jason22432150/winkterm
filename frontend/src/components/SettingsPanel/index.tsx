@@ -18,6 +18,16 @@ import {
   REASONING_EFFORT_LABEL_KEYS,
   type CatalogModel,
 } from "@/lib/codexModels";
+import {
+  isAbortError,
+  restoreAbortedCandidateModels,
+  shouldContinueCandidateBatch,
+  canWriteCandidateTestResult,
+  resolveCandidateTestOutcome,
+  applyCandidateTestOutcome,
+  runSequentialCandidateTests,
+  type CandidateTestOutcome,
+} from "@/lib/candidateModelTest";
 
 interface ModelInfo extends CatalogModel {}
 
@@ -413,6 +423,7 @@ export default function SettingsPanel() {
   const [streamError, setStreamError] = useState("");
   const [streamSuccess, setStreamSuccess] = useState(false);
   const streamAbortRef = useRef<AbortController | null>(null);
+  const candidateAbortRef = useRef<AbortController | null>(null);
   const streamTestFingerprintRef = useRef<string>("");
   const [tokenEditing, setTokenEditing] = useState(false);
   const [agentsMd, setAgentsMd] = useState("");
@@ -703,6 +714,7 @@ export default function SettingsPanel() {
   useEffect(() => {
     return () => {
       streamAbortRef.current?.abort();
+      candidateAbortRef.current?.abort();
     };
   }, []);
 
@@ -813,7 +825,7 @@ export default function SettingsPanel() {
     return t("settings.modelStatusUnknown");
   };
 
-  const testModelAvailability = async (modelId: string) => {
+  const testModelAvailability = async (modelId: string, signal?: AbortSignal) => {
     const baseUrl = getApiBaseUrl() || (typeof window !== "undefined" ? window.location.origin : "");
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     const accessKey = getAccessKey();
@@ -828,6 +840,7 @@ export default function SettingsPanel() {
         api_format: settings.api_format,
         model: modelId,
       }),
+      signal,
     });
 
     if (!resp.ok) {
@@ -845,6 +858,11 @@ export default function SettingsPanel() {
 
     while (true) {
       const { done: streamDone, value } = await reader.read();
+      if (signal?.aborted) {
+        const abortError = new Error("The operation was aborted");
+        abortError.name = "AbortError";
+        throw abortError;
+      }
       if (streamDone) break;
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split("\n");
@@ -996,6 +1014,9 @@ export default function SettingsPanel() {
     setFetching(true);
     setFetchError("");
     setCatalogSource(null);
+    // Clearing the list hides Stop, so abort the in-flight candidate request and drop the ref.
+    candidateAbortRef.current?.abort();
+    candidateAbortRef.current = null;
     setCandidateModels([]);
     try {
       const res = await axios.post("/api/models/fetch", {
@@ -1207,25 +1228,90 @@ export default function SettingsPanel() {
     setCandidateModels(prev => prev.map(m => ({ ...m, selected: !allSelected })));
   };
 
+  const beginCandidateTestController = () => {
+    // A new run aborts the previous controller. Restore leftover testing rows first
+    // so ids the new run does not claim do not stay stuck on testing.
+    candidateAbortRef.current?.abort();
+    setCandidateModels((prev) => restoreAbortedCandidateModels(prev));
+    const controller = new AbortController();
+    candidateAbortRef.current = controller;
+    return controller;
+  };
+
+  const finishCandidateTestController = (controller: AbortController) => {
+    if (candidateAbortRef.current === controller) {
+      candidateAbortRef.current = null;
+    }
+  };
+
+  const handleStopCandidateTests = () => {
+    candidateAbortRef.current?.abort();
+    candidateAbortRef.current = null;
+    setCandidateModels((prev) => restoreAbortedCandidateModels(prev));
+  };
+
+  const writeCandidateTestOutcome = (
+    controller: AbortController,
+    modelId: string,
+    outcome: CandidateTestOutcome,
+  ) => {
+    if (!canWriteCandidateTestResult(candidateAbortRef.current, controller)) {
+      return;
+    }
+    setCandidateModels((prev) => applyCandidateTestOutcome(prev, modelId, outcome));
+  };
+
   const handleTestCandidate = async (id: string) => {
+    const controller = beginCandidateTestController();
     setCandidateModels(prev => prev.map(m => (
       m.id === id ? { ...m, status: "testing", error: "" } : m
     )));
     try {
-      await testModelAvailability(id);
-      setCandidateModels(prev => prev.map(m => (
-        m.id === id ? { ...m, status: "ok", error: "" } : m
-      )));
+      await testModelAvailability(id, controller.signal);
+      if (!shouldContinueCandidateBatch(controller.signal)) {
+        writeCandidateTestOutcome(controller, id, { status: "aborted" });
+        return;
+      }
+      writeCandidateTestOutcome(controller, id, resolveCandidateTestOutcome(undefined, controller.signal, true));
     } catch (e: unknown) {
-      setCandidateModels(prev => prev.map(m => (
-        m.id === id ? { ...m, status: "failed", error: (e as Error).message } : m
-      )));
+      if (isAbortError(e) || !shouldContinueCandidateBatch(controller.signal)) {
+        writeCandidateTestOutcome(controller, id, { status: "aborted" });
+        return;
+      }
+      writeCandidateTestOutcome(
+        controller,
+        id,
+        resolveCandidateTestOutcome(e, controller.signal, false),
+      );
+    } finally {
+      finishCandidateTestController(controller);
     }
   };
 
   const handleTestCandidates = async () => {
-    for (const model of candidateModels.filter(m => m.selected)) {
-      await handleTestCandidate(model.id);
+    const controller = beginCandidateTestController();
+    try {
+      await runSequentialCandidateTests({
+        modelIds: candidateModels.filter(m => m.selected).map(m => m.id),
+        signal: controller.signal,
+        testOne: (modelId, signal) => testModelAvailability(modelId, signal),
+        onStart: (modelId) => {
+          if (!canWriteCandidateTestResult(candidateAbortRef.current, controller)) {
+            return;
+          }
+          if (!shouldContinueCandidateBatch(controller.signal)) {
+            return;
+          }
+          setCandidateModels(prev => prev.map(m => (
+            m.id === modelId ? { ...m, status: "testing", error: "" } : m
+          )));
+        },
+        onOutcome: (modelId, outcome) => {
+          writeCandidateTestOutcome(controller, modelId, outcome);
+        },
+      });
+    } finally {
+      finishCandidateTestController(controller);
     }
   };
 
@@ -1755,6 +1841,9 @@ export default function SettingsPanel() {
   const setProviderFormat = (format: Settings["api_format"]) => {
     fetchRequestRef.current++;
     setFetching(false);
+    // Clearing the list hides Stop, so abort the in-flight candidate request and drop the ref.
+    candidateAbortRef.current?.abort();
+    candidateAbortRef.current = null;
     setCandidateModels([]);
     setCatalogSource(null);
     setFetchError("");
@@ -2291,6 +2380,14 @@ export default function SettingsPanel() {
             >
               {t("settings.testSelectedModels")}
             </button>
+            {candidateModels.some(m => m.status === "testing") && (
+              <button
+                className="settings-btn settings-btn-secondary"
+                onClick={handleStopCandidateTests}
+              >
+                {t("settings.streamTestStop")}
+              </button>
+            )}
             {!isCodexMode && !isCursorMode && <button
               className="settings-btn settings-btn-secondary"
               onClick={handleAddAvailableCandidates}
@@ -2326,7 +2423,7 @@ export default function SettingsPanel() {
                 <button
                   className="settings-model-remove"
                   onClick={() => handleTestCandidate(m.id)}
-                  disabled={m.status === "testing"}
+                  disabled={candidateModels.some(item => item.status === "testing")}
                 >
                   {t("settings.testModel")}
                 </button>
