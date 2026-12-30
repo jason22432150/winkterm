@@ -9,8 +9,6 @@ Usage:
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_all
-
 block_cipher = None
 
 # Project root directory
@@ -40,13 +38,10 @@ elif IS_MACOS:
 else:
     icon_path = None
 
-# Cursor SDK ships a Node bridge and platform binaries that PyInstaller cannot infer.
-cursor_sdk_datas, cursor_sdk_binaries, cursor_sdk_hiddenimports = collect_all("cursor_sdk")
-
 a = Analysis(
     [str(ROOT / "desktop" / "entrypoint.py")],
     pathex=[str(ROOT)],
-    binaries=winpty_binaries + cursor_sdk_binaries,
+    binaries=winpty_binaries,
     datas=[
         # Frontend static assets
         (str(ROOT / "frontend" / "out"), "frontend_static"),
@@ -60,7 +55,7 @@ a = Analysis(
         (str(ROOT / "agent-skill" / "SKILL.md"), "agent-skill"),
         (str(ROOT / "agent-skill" / "HTTP_API.md"), "agent-skill"),
         (str(ROOT / "agent-skill" / "INSTALL.md"), "agent-skill"),
-    ] + cursor_sdk_datas,
+    ],
     hiddenimports=[
         # pywebview
         "webview",
@@ -106,8 +101,6 @@ a = Analysis(
         "backend.agent.cursor_provider",
         "backend.agent.cursor_acp",
         "backend.agent.cursor_mcp",
-        "cursor_sdk",
-        *cursor_sdk_hiddenimports,
         "backend.agent.prompts",
         "backend.agent.registry",
         "backend.agent.registry.loader",
@@ -166,12 +159,8 @@ a = Analysis(
         "langchain_core.runnables",
         "langchain_openai",
         "langchain_openai.chat_models",
-        "langchain_openai.embeddings",
         "langchain_anthropic",
         "langchain_anthropic.chat_models",
-        "langchain_community",
-        "langchain_classic",
-        "langchain_text_splitters",
         "langgraph",
         "langgraph.checkpoint",
         "langgraph.prebuilt",
@@ -190,6 +179,15 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
+        # Cursor integration uses the separately installed CLI / ACP.
+        # Do not collect the obsolete SDK even in a stale build environment.
+        "cursor_sdk",
+        # Unused integration collection pulls in NumPy and SQLAlchemy.
+        "langchain_community",
+        "langchain_classic",
+        "langchain_text_splitters",
+        "numpy",
+        "sqlalchemy",
         "tkinter",
         "matplotlib",
         "PIL",

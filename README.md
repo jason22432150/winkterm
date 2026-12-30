@@ -125,7 +125,7 @@ The Cursor provider reuses the local `agent` / `cursor-agent` CLI login on the m
 2. Check the installed CLI and login status, then refresh its model list and select a model.
 3. Use the right sidebar's Chat / Craft / Ask modes. WinkTerm's PTY tools and approval flow remain the interaction boundary.
 
-No separate Cursor API key is needed for this provider. Logging out from WinkTerm also logs out the local Cursor CLI. Cursor usage follows your Cursor account's limits. A CLI installed on a client computer is not automatically available to a remote or containerized backend.
+No separate Cursor API key is needed for this provider. Logging out from WinkTerm also logs out the local Cursor CLI. Cursor usage follows your Cursor account's limits. A CLI installed on a client computer is not automatically available to a remote or containerized backend. WinkTerm does not bundle the retired Cursor SDK or its private Node.js bridge; the separately installed CLI is the supported runtime.
 
 ---
 

@@ -6,15 +6,13 @@ python-multipart>=0.0.9
 # LangGraph / LangChain
 langgraph>=0.2.0
 langchain-core>=0.3.0
-langchain-community>=0.3.0
 langchain-openai>=0.3.0
 langchain-anthropic>=0.3.0
 
 # MCP client for built-in agents
 mcp==2.4.1
 
-# Cursor local agent SDK
-cursor-sdk==1.7.0
+# Cursor uses the locally installed Agent CLI via ACP (no Python SDK).
 
 # Terminal
 ptyprocess>=0.7.0; sys_platform != 'win32'   # Unix PTY (仅非 Windows)
