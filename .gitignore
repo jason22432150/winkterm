@@ -20,6 +20,8 @@ venv/
 env/
 *.egg-info/
 dist/
+# Checked-in MIT vendor runtime required by the pnpm file dependency.
+!/frontend/vendor/border-beam/dist/
 build/winkterm/
 .pytest_cache/
 .mypy_cache/
